@@ -39,6 +39,9 @@ Intended projects:
   programs. The bootstrap compiler being written in Go is a separate concern.
 - No reflection in the project or language; no C++-style RTTI. Adapt useful Go
   library designs using generics and explicit types instead of reflection.
+- No ClassDB/ObjectDB-style foundation, universal object registry, or automatic
+  object IDs. Ordinary objects use native storage and direct typed access.
+  Specialized tracking containers require explicit selection for a concrete need.
 - Low-level `unsafe` facilities can be introduced when needed.
 
 ## Types and memory
@@ -51,10 +54,15 @@ Intended projects:
   Choosing stack storage does not by itself prohibit allocations inside its methods.
 - Memory must be explicitly cleaned up. Reference counting may be offered as an
   opt-in mechanism; it must not be imposed on every object.
+- Cleanup timing is explicit in source. No `@scoped`, automatic scope-exit
+  destruction, or implicit unlocking/joining. The analyzer should reject missing
+  required cleanup rather than insert it.
+- Integer types have explicit widths, such as `int32` and `int64`; no `int` type.
 - Immutable strings, inspired by Go. Ownership of dynamically created strings,
   views/substrings, and their cleanup remains open.
-- Analyzer-enforced attributes such as `@immutable` and `@data_class`; their exact
-  guarantees remain open.
+- Analyzer-enforced attributes such as `@immutable` and `@data_class`.
+- `@readonly` applies to fields, variables, and instance methods. Exact
+  initialization, transitive, and aliasing rules are proposed below.
 - Generics use `<T>`, leaving `[]` for arrays/indexing. Constraints and native code
   generation strategy remain open.
 - Members are declared inside their class/struct, not as separate receiver methods.
@@ -63,8 +71,8 @@ Intended projects:
 
 ### Ownership proposal (not accepted yet)
 
-Use one owner per resource and temporary borrowed access. Keep the first rules
-restricted enough to check functions against explicit signatures independently.
+Use one owner per resource, borrowed access tied to an owner/access token, and
+explicit mechanisms for persistent references. Check functions against contracts.
 Attribute and builtin names below are illustrative, not settled syntax:
 
 - `@owned`: responsibility for a resource. Resource-owning values cannot be copied
@@ -73,18 +81,15 @@ Attribute and builtin names below are illustrative, not settled syntax:
   is reinitialized. Moving a heap object's owner need not move the heap object.
 - `@borrow` parameter: temporary read access. `@borrow_mut`: temporary exclusive
   write access. Borrowing does not transfer cleanup responsibility.
-- Initially, parameter borrows cannot escape the call: no returning them, storing
-  them in longer-lived fields/globals, or capturing them in escaping callbacks.
-  Forwarding to another temporary borrow is allowed. Read borrows can coexist;
-  a mutable borrow excludes other access to the same owned storage while active.
+- Ordinary parameter borrows cannot escape their call. Longer-lived borrows need
+  an explicit contract connecting their validity to a live owner or access token.
+  Forwarding temporary borrows is allowed. Read borrows can coexist; a mutable
+  borrow excludes other access to the same owned storage while active.
 - `destroy(value)`: consume the owner and run its defined resource cleanup.
   Reject subsequent use, double destruction, and overwriting a live owner.
 - Manual cleanup proposal: every normal scope exit must release or transfer its
   outstanding resources. All branches/loops must satisfy this; unsupported or
   unprovable cases are errors. Process termination/unwinding policy remains open.
-- Optional alternative/addition: an explicit `@scoped` mode inserts cleanup on
-  normal scope exits for any resource still owned. This would be deterministic
-  generated code, without a GC or mandatory reference counting.
 
 ```plaintext
 @owned
@@ -97,14 +102,84 @@ destroy(second)
 // Using first or second here would be an error.
 ```
 
-The initial restrictions deliberately defer persistent borrowed views, graph
-back-references, partial moves, and self-referential objects. These matter for
-WGodot; longer-lived access needs explicit lifetime/region rules or checked
-handles/shared ownership before those patterns are supported. Thread sharing,
-global access, callbacks, interfaces, generics, and foreign calls must preserve
-the contracts too. This proposal is not a complete memory-safety specification.
-Compiler speed must be measured; simple attribute syntax alone does not make
-ownership checking cheap, and Rust build time is not a measure of borrowing cost.
+An owner cannot be moved twice, even in sequential calls. A global owning variable
+therefore cannot be consumed by arbitrary functions as if each invocation received
+a fresh resource. Taking ownership from shared storage needs a synchronized slot
+with an explicit empty state; a later take must report empty.
+
+Function contracts must preserve ownership, access, and thread requirements through
+globals, callbacks, interfaces, generics, and foreign calls. This is not a complete
+memory-safety specification. Compiler speed must be measured; attribute syntax
+alone does not make checking cheap.
+
+### Readonly access, immutable data, and results
+
+Accepted syntax direction:
+
+```plaintext
+func something() Result<@immutable SomeType> {
+    // body omitted
+}
+```
+
+- Qualify types, including generic arguments, with `@immutable`; no
+  `@immutable_return`. Scalars such as `int32` need no such qualification.
+- Support `Result<T>` and plain `Result` for success/error without a success value.
+  Result construction, error representation, and extraction syntax remain open.
+
+Proposed semantics, awaiting agreement:
+
+- `@borrow` provides a temporary readonly view; it does not permanently make the
+  underlying object immutable. The owner cannot mutate/destroy it during that view.
+- `@readonly` fields/variables cannot be reassigned after permitted initialization.
+  A readonly reference binding alone does not make the referenced object immutable.
+  Inline struct fields are part of that binding's value; referenced objects remain
+  governed by their own access qualifiers. Initialization rules remain open.
+- `@readonly` methods cannot modify receiver-owned data, call mutating receiver
+  helpers, or leak mutable aliases into that data. It is not a purity guarantee:
+  global access still needs its own checked contract.
+- `@immutable T` promises deeply immutable data after construction/publication,
+  including reachable owned containers. No surviving mutable alias may bypass it.
+  A possible explicit `freeze(move(value))` transition consumes exclusive mutable
+  ownership; it must not silently copy data or trust unchecked external aliases.
+- Result's success/error tag and payload slot are fixed after construction. The
+  payload type controls its own mutability: `Result<T>` does not automatically
+  make a referenced `T` deeply immutable. Consuming a result can transfer ownership
+  without mutating the payload. Immutability does not itself extend a lifetime.
+
+### Persistent references (proposal)
+
+- Start with direct references whose validity is tied to an explicit owner. A
+  returned/stored reference must carry that dependency in its contract. Destruction
+  and relocation are rejected while dependent references can still be used. This
+  needs no universal lookup table or reference counter.
+- For graphs with a shared lifetime, offer explicit lifetime groups/arenas. Stable
+  direct links can form cycles; the group owns storage and is explicitly destroyed
+  after external dependencies end. Live objects cannot be individually destroyed
+  or their storage reused while links to them may remain. Logical removal is a
+  separate operation, so this choice may retain memory until group destruction.
+- Persistent graph links and permission to read/write through them must be separate:
+  otherwise a permanent borrow would prevent future mutation. Explore checked
+  access permissions for a group, with shared reads or exclusive writes. Restrict
+  simultaneous mutable aliases unless disjointness is established. A group lifetime
+  alone does not prevent races or conflicting aliases.
+- Independently managed lifetimes can use optional direct shared/weak references,
+  with explicit retain/release. Only opted-in allocations carry control metadata;
+  no global registration or ID lookup. Atomic operations are required where counts
+  are shared between threads. Weak access must acquire a live strong reference
+  atomically with the liveness check; checking then using an unprotected pointer
+  is insufficient. Control metadata outlives the object while weak references exist.
+- Last explicit strong release performs defined cleanup. Shared ownership does not
+  synchronize mutable contents, and strong cycles need weak/non-owning links.
+  It may postpone destruction while another client retains the resource.
+- Catalogs can share one stable owner/group lifetime without per-entry counts,
+  with worker completion required before explicit destruction. Hot-loop references
+  can use direct access while their lifetime and access permissions remain valid.
+
+Exact lifetime/permission syntax and library APIs remain open. We must choose the
+required deletion behavior before selecting a mechanism for scene nodes; unrestricted
+individual deletion with surviving references cannot be treated as a free static
+check. These mechanisms belong in the initial design, even if implemented in stages.
 
 ## Declaration syntax
 
@@ -146,7 +221,7 @@ class MyClass {
 }
 ```
 
-`Result<string>` illustrates generic syntax; it does not settle error handling.
+`Result<string>` illustrates a typed success result; error handling syntax is open.
 The scope of `@private`, constructors, inheritance/interface syntax, statement
 terminators, and the remaining expression/control-flow grammar are open.
 
@@ -215,6 +290,22 @@ require something.org/x/some_lib v2.3.4 // indirect
   desktop thread choices. TinyGo is a reference for these constraints, rather than
   a reason to reject goroutines.
 
+Proposed checking rules:
+
+- Mutable globals are confined to a declared execution context or held
+  in synchronized storage. Arbitrary worker functions cannot directly access them.
+  Startup/shutdown access and global transfer need explicit exclusive authority.
+- Check thread entry arguments/captures and transitive function access contracts;
+  do not attempt to enumerate thread interleavings. Thread-transferable ownership
+  and concurrently shareable read access are distinct properties to verify.
+- A thread using borrowed data extends the borrow through explicit completion/join,
+  not merely until the spawn call returns. Reject missing joins and premature
+  mutation/destruction; detached work needs ownership or another valid long lifetime.
+- Mutex access requires a live access token tied to the protected data. Reject
+  access after unlock and paths that forget to unlock. A mutex does not turn one
+  owning resource into multiple owners. Runtime exclusion and static access checks
+  complement each other; deadlocks and application ordering are not thereby solved.
+
 TinyGo's [original rationale](https://tinygo.org/docs/concepts/faq/why-a-new-compiler/)
 covers MCU instruction sets, runtime size, RAM/flash placement, initialization,
 and C interoperability. It is historical, not a current Go benchmark. Its
@@ -250,4 +341,5 @@ Discuss one group at a time, beginning with memory and value semantics:
 5. Build workflow: dependency resolution, conditional symbols, incremental
    compilation, and which changes require rebuilding dependents.
 
-Full concurrency and library design can follow the first useful native programs.
+Ownership, lifetime, and concurrency contracts must be designed together. Runtime
+implementations and broader library features can follow the first native programs.
