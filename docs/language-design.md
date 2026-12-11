@@ -224,9 +224,23 @@ Interpolation syntax:
 - `return_err f"..."` transfers the diagnostic storage to the returned error.
   Failure to allocate required diagnostic/carrier storage uses an allocation-free
   static fallback, rather than requiring another allocation to report failure.
-- Automatic cleanup of unnamed f-string arguments at the end of their containing
-  expression remains proposed, pending clarification. Escaping, format options,
-  and exact writer APIs/layout remain open.
+- Unnamed f-string arguments borrowed by a call are automatically destroyed at
+  the end of the complete containing expression, including normal early-error
+  exits. Nested calls can use derived borrows until that expression completes;
+  reject borrowed results escaping the temporary's lifetime.
+- Passing a fresh f-string to an owning parameter transfers responsibility to the
+  recipient; do not also destroy it at the caller's expression boundary. Named
+  owners still require explicit cleanup or transfer, e.g. `move(message)`. This
+  convenience does not introduce automatic cleanup for ordinary named resources.
+- Escaping, format options, and exact writer APIs/layout remain open.
+
+```plaintext
+debug_log(first_line(f"Player: {name}\nScore: {score}"))
+// Both calls borrow. Destroy the formatted string after debug_log returns.
+
+label.set_text(f"Score: {score}")
+// An owning set_text parameter transfers the string into the label.
+```
 
 ```plaintext
 func validate_quantity(quantity int32) Result<int32> {
@@ -574,6 +588,12 @@ func load_config(@borrow path string) Result<@owned Config> {
   compiler-recognized control-flow operation on results, not an ordinary method
   that can secretly return from its caller. Requires a compatible result return
   type; plain `Result` supports it as a statement without a success value.
+- `result := operation() ? return` returns from the containing function on success;
+  on failure, assign the still-wrapped failed result for local handling. Evaluate
+  the operation once and test its result tag, not payload truthiness. Forward the
+  complete successful result with its ownership/dependencies, requiring a compatible
+  return type and executing applicable defers. Success containing null/false/zero
+  still returns. This is specifically the `? return` form; `??` stays null fallback.
 - Evaluate the receiver once, preserve ownership/dependencies/qualifiers, and run
   registered defers on early return. Inside a callback it returns from that
   callback, not its outer caller. Unhandled results are compile errors.
