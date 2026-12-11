@@ -111,14 +111,22 @@ The ownership direction is accepted; detailed checking rules remain to be comple
 
 - `@owned`: responsibility for a resource. Resource-owning values cannot be copied
   by ordinary assignment; plain values without owned resources can be copied.
-- Function signatures declare ownership/access modes explicitly. Local `:=`
-  preserves modes and dependencies already declared by its initializer; repeating
-  the attribute is optional. Explicit annotations can document/check the mode but
-  cannot silently change ownership. Resource-free copies/static literals need no
-  `@owned`. Establishing a new borrowed alias from an owner still requires an
-  explicit mode, such as `@borrow view := text`.
+- Parameters of classes, strings, containers, and resource-owning structs default
+  to readonly borrowing. Scalars and plain self-contained resource-free structs
+  use value copies. Explicit `@borrow` can avoid copying a large plain value;
+  `@borrow_mut` requests exclusive mutable access and `@owned` receives ownership.
+  Defaults follow type categories, not size-based optimization guesses.
+- Local `:=` preserves modes and dependencies already declared by its initializer;
+  repeating the attribute is optional. Explicit annotations can document/check the
+  mode but cannot silently change ownership. Resource-free copies/static literals
+  need no `@owned`. Establishing a new borrowed alias from an owner still requires
+  an explicit mode, such as `@borrow view := text`.
 - `move(value)`: explicitly transfer ownership, invalidating the source until it
   is reinitialized. Moving a heap object's owner need not move the heap object.
+  Return positions transfer eligible owned locals/parameters and owned result
+  payloads according to the return contract without requiring `move(...)`.
+  This never acquires ownership from a borrow or cancels pending deferred cleanup.
+  Local transfers such as `config := move(result.value)` remain explicit.
 - `@borrow` parameter: temporary readonly access at the borrowed level.
   `@borrow_mut`: temporary exclusive write access at that level. Neither
   recursively qualifies descendants or transfers cleanup responsibility.
@@ -173,9 +181,9 @@ alone does not make checking cheap.
   a borrowed return independent; `.clone()` explicitly creates owned string storage.
 
 ```plaintext
-func read_text(@borrow path string) Result<@owned string>
+func read_text(path string) Result<@owned string>
 
-func first_line(@borrow text string) @borrow(text) string
+func first_line(text string) @borrow(text) string
 
 func application_name() @borrow string {
     return "Artoria"
@@ -561,7 +569,7 @@ func new(@borrow path string) Result {
 Accepted result syntax:
 
 ```plaintext
-func load_config(@borrow path string) Result<@owned Config> {
+func load_config(path string) Result<@owned Config> {
     file := File.open(path)
         .return_err("opening config")
     defer file.destroy()
@@ -574,12 +582,13 @@ func load_config(@borrow path string) Result<@owned Config> {
   An expression already matching the declared return type is forwarded unchanged,
   including its error branch; otherwise wrap a matching success value once. Do not
   recursively flatten nested results. A fresh returned owner needs no temporary;
-  named owners follow explicit move rules. Bare `return` succeeds in plain `Result`.
+  eligible named owners transfer without a `move(...)` wrapper. Bare `return`
+  succeeds in plain `Result` outside a `switch_err` handler.
 - `return_err expression` explicitly returns failure from a compatible result
   function. A string literal creates a standard error referencing static text,
   without runtime allocation. Preconstructed errors must satisfy `IError` and the
   destination error/storage contract; no silent heap fallback for oversized values.
-  Transfer a named owned error with `return_err move(err)`. Run ordinary and
+  Transfer a named owned error with `return_err err`. Run ordinary and
   error-only defers on this path. Returning an error as a successful payload of
   `Result<Error>` remains distinct. F-string diagnostics use the best-effort
   formatting contract and transfer their storage to the error.
@@ -606,6 +615,44 @@ func load_config(@borrow path string) Result<@owned Config> {
 - Returning `Config.parse(file)` evaluates parsing before deferred file cleanup.
   Returning a config that borrows from that file is rejected by lifetime checks.
 
+Local result handling:
+
+- `result.is_error()` inspects the tag without consuming anything.
+  `result.is_err_of(target)` matches using the `errors.is` contract, including
+  wrapped causes; it is false for success. Neither uses success-payload truthiness.
+- Access `.error` only on a proven failure path and `.value` only on a proven
+  success path. Reading does not transfer ownership. Extracting a payload with
+  `move(...)`, or transferring it in a return position, consumes the owning result.
+  `.ignore_error()` can consume a generic result on a proven failure path.
+- `condition ? a : b` evaluates only the selected alternative. The specific form
+  `return result.is_err_of(target) ? replacement : result` consumes the owned
+  result: on a match, evaluate the replacement then release the original error;
+  otherwise forward the original result. Replacement failure still releases the
+  old error. Reject replacements retaining borrowed data from the discarded error.
+  Matching by itself does not release diagnostics.
+- `switch_err result` dispatches on errors; comma-separated case targets use the
+  error-matching contract. `default` covers success and unmatched errors. Arms do
+  not fall through and must resolve the original result. Returning a replacement
+  from a matched error arm releases the original error; successful payloads are
+  never silently discarded.
+- Bare `return` inside `switch_err` forwards the current handler's complete result
+  to a compatible enclosing function. This context does not extend into nested
+  functions/callbacks. Explicit `return result` remains available. Ownership,
+  dependency, and deferred-cleanup checks still apply to all handler paths.
+
+```plaintext
+func load_config_or_default(path string) Result<@owned Config> {
+    result := Config.load(path) ? return
+
+    switch_err result {
+        case errors.NotFound, errors.EmptyFile:
+            return Config.new()
+        default:
+            return
+    }
+}
+```
+
 Failures and remaining proposals:
 
 - Recoverable failures, including invalid indexing and missing dictionary keys,
@@ -618,7 +665,7 @@ Failures and remaining proposals:
 - Checked read indexing returns a result. Bounds/key checks happen at
   runtime when not statically known. A cheap proof can remove a redundant check
   without changing the expression's result type. Exact borrowing, indexed writes,
-  iteration, and result matching syntax still need specification.
+  and iteration still need specification.
 - `.return_err()` without a message propagates the original error;
   with a message, retain the original cause and add the operation description.
 - Optional future `@pure`: output depends only on explicit input values and the
