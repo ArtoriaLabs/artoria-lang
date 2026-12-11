@@ -109,6 +109,12 @@ The ownership direction is accepted; detailed checking rules remain to be comple
 
 - `@owned`: responsibility for a resource. Resource-owning values cannot be copied
   by ordinary assignment; plain values without owned resources can be copied.
+- Function signatures declare ownership/access modes explicitly. Local `:=`
+  preserves modes and dependencies already declared by its initializer; repeating
+  the attribute is optional. Explicit annotations can document/check the mode but
+  cannot silently change ownership. Resource-free copies/static literals need no
+  `@owned`. Establishing a new borrowed alias from an owner still requires an
+  explicit mode, such as `@borrow view := text`.
 - `move(value)`: explicitly transfer ownership, invalidating the source until it
   is reinitialized. Moving a heap object's owner need not move the heap object.
 - `@borrow` parameter: temporary readonly access at the borrowed level.
@@ -126,10 +132,8 @@ The ownership direction is accepted; detailed checking rules remain to be comple
 
 ```plaintext
 func use_buffer() Result {
-    @owned
     first := Buffer.new(1024).return_err()
 
-    @owned
     second := move(first)
 
     second.destroy()
@@ -148,6 +152,38 @@ globals, callbacks, interfaces, generics, and foreign calls. This is not a compl
 memory-safety specification. Compiler speed must be measured; attribute syntax
 alone does not make checking cheap.
 
+### Return ownership and dependencies
+
+- Annotate return types with ownership/access modes: `@owned T`, `@borrow T`,
+  or inside a result, e.g. `Result<@owned string>` for an owned success payload.
+- `@borrow(source) T` attaches the source dependency to that specific returned
+  type, including inside nested generic arguments. Source names refer to signature
+  parameters or `this`. Carry the dependency through enclosing types and verify
+  the implementation against it; no runtime registry or recursive immutability is
+  implied. No duplicate function-level dependency annotation is required.
+- Function-level `@depends(...)` describes a whole-result dependency; it does not
+  select an individual nested borrow. Retain it for aggregate dependencies,
+  including constructors storing borrowed fields. Ownership of an outer value
+  does not erase the dependencies of its contents.
+- A borrowed return without a declared dependency must reference program-lifetime
+  storage, such as a literal. It cannot borrow a local or parameter silently.
+- Callers use the signature to check lifetimes. No implicit clone or retain makes
+  a borrowed return independent; `.clone()` explicitly creates owned string storage.
+
+```plaintext
+func read_text(@borrow path string) Result<@owned string>
+
+func first_line(@borrow text string) @borrow(text) string
+
+func application_name() @borrow string {
+    return "Artoria"
+}
+```
+
+For an eager split API, `Result<@owned List<@borrow(this) string>>` expresses
+owned entry storage containing views into the receiver's text. `List` is an
+illustrative container name; its implementation/API is not settled.
+
 ### Strings
 
 - Use one `string` type rather than separate owning-string and string-view types.
@@ -157,18 +193,34 @@ alone does not make checking cheap.
   to its owner. Substrings are borrowed views without copying. Reject returning
   a view into storage destroyed on function exit.
 - `.clone()` explicitly copies text into independent owned storage and returns
-  `Result<string>`. No implicit cloning, allocation, or reference counting when
+  `Result<@owned string>`. No implicit cloning, allocation, or reference counting when
   assigning/passing a view.
-- Ownership and return-dependency contracts must distinguish owned results from
-  borrowed/static views despite the common type. Exact declaration syntax, layout,
-  default parameter modes, and builder APIs remain open.
+- String layout and builder APIs remain open.
+
+Interpolation syntax:
+
+- Opt in with `f"text {expression}"`; ordinary string literals do not interpolate.
+  Use typed formatting without reflection. Do not use `%` as string-formatting
+  syntax. Support f-strings directly in `return_err`, as in the example below.
+- Formatting/storage costs, allocation-failure behavior, standalone expression
+  type, escaping, format options, and custom formatter contracts remain open.
+
+```plaintext
+func validate_quantity(quantity int32) Result<int32> {
+    if quantity <= 0 {
+        return_err f"quantity must be positive, got {quantity}"
+    }
+
+    return quantity
+}
+```
 
 ### Readonly access, immutable data, and results
 
 Accepted syntax direction:
 
 ```plaintext
-func something() Result<@immutable SomeType> {
+func something() Result<@owned @immutable SomeType> {
     // body omitted
 }
 ```
@@ -177,8 +229,8 @@ func something() Result<@immutable SomeType> {
   separate declaration-level form or `@immutable_return`. Scalars such as `int32`
   need no such qualification.
 - Support `Result<T>` and plain `Result` for success/error without a success value.
-  Success returns need no `Result.ok(...)` wrapper. Error representation and
-  construction remain open; propagation is described below.
+  Success returns need no `Result.ok(...)` wrapper. Error representation,
+  construction, and propagation are described below.
 
 Shallow qualification is a requirement:
 
@@ -293,15 +345,14 @@ Further candidate for shared-lifetime graphs:
   with worker completion required before explicit destruction. Hot-loop references
   can use direct access while their lifetime and access permissions remain valid.
 
-Contracts for factories, multiple dependencies, and graph access permissions need
-further specification. These belong in the initial design, even if implementation
-is staged.
+Detailed rules for multiple dependencies and graph access permissions still need
+specification. These belong in the initial design, even if implementation is staged.
 
 ### Allocation and destruction
 
 Accepted direction:
 
-- `Type.new(...)` always returns `Result<Type>`, including construction whose body
+- `Type.new(...)` always returns `Result<@owned Type>`, including construction whose body
   has no fallible work. Allocation/initialization failure publishes no object.
 - Construction obtains storage through the selected allocator; final destruction
   returns it through the matching deallocator after resource cleanup. Base
@@ -340,10 +391,16 @@ func run_scene() Result {
 - Prefer statically known allocator calls where possible. If allocator choice
   escapes through a common type, preserve enough runtime information to free
   correctly. Representation/ABI is open; no global registry is required.
-- Constructor failure/partial initialization needs an explicit cleanup contract;
-  freeing raw object storage alone does not clean initialized resources.
+- A fallible constructor body declares `Result`; the external `Type.new(...)`
+  call still returns `Result<@owned Type>`. Success must initialize all required fields
+  and transfer their resource obligations to the completed object.
+- On constructor failure, explicitly registered cleanup releases acquired resources
+  before `.new()` frees the enclosing raw allocation through its matching allocator.
+  Use `@on_error defer` or explicit cleanup branches. Reject error exits that leave
+  acquired resources outstanding. Never automatically call the whole object's
+  `destroy()` on a partially initialized instance.
 - Exact allocator interface, default-selection syntax, allocator implementation
-  trust boundary, and construction-failure cleanup rules remain open.
+  trust boundary, and detailed initialization/base-construction checks remain open.
 
 Destruction error policy:
 
@@ -369,7 +426,9 @@ to the whole group.
 
 - Semicolons are allowed but optional. Newline/continuation rules remain open.
 - `name := expression` declares a local with an inferred type; attributes can
-  precede it. Preserve ownership/dependency/type qualifiers during inference.
+  precede it. Infer ownership/dependency/type qualifiers as well as the value type.
+  This introduces no implicit ownership operation: `other := owner` cannot copy
+  a resource-owning value, while `other := move(owner)` infers the transferred mode.
   Explicit `var name Type` remains available. Literal defaults and redeclaration
   rules remain open; inference does not introduce an `int` type.
 - A method chain may continue on the next line beginning with `.`.
@@ -422,13 +481,13 @@ class MyClass {
     )
 
     @private
-    func some_func(param1, param2 string) Result<string> {
+    func some_func(@borrow param1, param2 string) Result<@owned string> {
         // body omitted
     }
 }
 ```
 
-The scope of `@private`, interface declarations, constructor failure semantics,
+The scope of `@private`, interface declarations, detailed initialization rules,
 and the remaining expression/control-flow grammar are open.
 
 ## Deferred calls, failures, and purity
@@ -441,14 +500,31 @@ and the remaining expression/control-flow grammar are open.
   function exit, including error returns. Fatal aborts do not guarantee defers.
 - Deferred destruction reserves a cleanup obligation while allowing ordinary valid
   use before exit. Reject moving, replacing, or destroying the scheduled resource
-  in a way that would invalidate/double-run its pending cleanup. No implicit
-  cancellation. Deferred result/error handling remains to be specified.
+  in a way that would invalidate/double-run cleanup that can still execute. No
+  implicit cancellation. Handling fallible deferred calls remains to be specified.
+- `@on_error` on a `defer` selects only error returns from the containing function,
+  including propagated/forwarded failures; success skips the call. Registration and
+  argument evaluation still happen when reached. Ordinary and error-only defers
+  share reverse registration order, filtering by exit outcome. Fatal aborts retain
+  no cleanup guarantee. Available in ordinary functions as well as constructors.
+
+```plaintext
+// Constructor body; file and buffer are owned fields.
+func new(@borrow path string) Result {
+    this.file = File.open(path).return_err("opening file")
+
+    @on_error
+    defer this.file.destroy()
+
+    this.buffer = Buffer.new(4096).return_err("allocating read buffer")
+    return
+}
+```
 
 Accepted result syntax:
 
 ```plaintext
-func load_config(path string) Result<Config> {
-    @owned
+func load_config(@borrow path string) Result<@owned Config> {
     file := File.open(path)
         .return_err("opening config")
     defer file.destroy()
@@ -462,6 +538,14 @@ func load_config(path string) Result<Config> {
   including its error branch; otherwise wrap a matching success value once. Do not
   recursively flatten nested results. A fresh returned owner needs no temporary;
   named owners follow explicit move rules. Bare `return` succeeds in plain `Result`.
+- `return_err expression` explicitly returns failure from a compatible result
+  function. A string literal creates a standard error referencing static text,
+  without runtime allocation. Preconstructed errors must satisfy `IError` and the
+  destination error/storage contract; no silent heap fallback for oversized values.
+  Transfer a named owned error with `return_err move(err)`. Run ordinary and
+  error-only defers on this path. Returning an error as a successful payload of
+  `Result<Error>` remains distinct. F-string construction costs/failure policy are
+  still to be specified; the return syntax is accepted.
 - `.return_err("operation")` unwraps success or returns the error from the
   containing function, adding the supplied diagnostic context. This is a
   compiler-recognized control-flow operation on results, not an ordinary method
@@ -494,7 +578,6 @@ Failures and remaining proposals:
   iteration, and result matching syntax still need specification.
 - `.return_err()` without a message propagates the original error;
   with a message, retain the original cause and add the operation description.
-  Error creation and formatting costs still need a concrete representation.
 - Optional future `@pure`: output depends only on explicit input values and the
   function has no externally observable side effects. Exclude mutable-global
   reads, clocks/randomness, I/O and caller-visible mutation. Local computation is
@@ -525,12 +608,12 @@ hierarchy or a mandatory universal error-code field. Diagnostic contract:
 ```plaintext
 interface IError {
     @readonly
-    func error() string
+    func error() @borrow(this) string
 }
 
 struct ConnectionClosedError: IError {
     @readonly
-    func error() string {
+    func error() @borrow(this) string {
         return "connection closed"
     }
 }
@@ -544,7 +627,7 @@ struct ConnectionClosedError: IError {
   creation and explicit wrapping, rendered when reporting the error; no stack walk
   or mandatory long stack trace. Location encoding remains open. Release omits
   this debug-only metadata.
-- Error construction/return syntax, exact matching/unwrapping signatures, and
+- Dynamic error construction APIs, exact matching/unwrapping signatures, and
   storage/ABI details remain open.
 
 Storage and wrapping:
@@ -573,10 +656,10 @@ Storage and wrapping:
   context explicitly best-effort under allocation failure; it never loses the
   original failure or recursively allocates to report out-of-memory. Direct
   `wrap` returns its failure when callers need to handle it.
-- `error() string` provides a borrowed message view, valid while the error
+- `error() @borrow(this) string` provides a borrowed message view, valid while the error
   is alive, or static text. A wrapper returns its local context; reporting traverses
   causes and writes the pieces. Joining/formatting an owned string is a separate
-  explicit fallible operation. Return-dependency syntax and builder APIs remain open.
+  explicit fallible operation. Builder APIs remain open.
 
 ### Nullable values
 
