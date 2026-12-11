@@ -39,8 +39,9 @@ Intended projects:
 - Go-inspired runtime/library facilities, adapted to native manual memory
   management. No managed execution environment or garbage collector in Artoria
   programs. The bootstrap compiler being written in Go is a separate concern.
-- No reflection in the project or language; no C++-style RTTI. Adapt useful Go
-  library designs using generics and explicit types instead of reflection.
+- No reflection, runtime field inspection, or type lookup by name. Allow compact
+  compiler-generated type identity/compatibility information for checked casts.
+  Adapt useful Go library designs using generics and explicit contracts.
 - No ClassDB/ObjectDB-style foundation, universal object registry, or automatic
   object IDs. Ordinary objects use native storage and direct typed access.
   Specialized tracking containers require explicit selection for a concrete need.
@@ -63,8 +64,8 @@ Intended projects:
   separate low-level calls. Support a replaceable default allocator and per-object
   overrides, including user-written allocators. See allocation rules below.
 - Integer types have explicit widths, such as `int32` and `int64`; no `int` type.
-- Immutable strings, inspired by Go. Ownership of dynamically created strings,
-  views/substrings, and their cleanup remains open.
+- Immutable strings, inspired by Go; one `string` type with ownership/access modes
+  for static text, dynamically owned storage, and borrowed views.
 - Analyzer-enforced attributes such as `@immutable` and `@data_class`.
 - `@readonly` applies to fields, variables, and instance methods. Type qualifiers
   such as `@immutable` apply at one level, not recursively to an object graph.
@@ -73,6 +74,32 @@ Intended projects:
 - Members are declared inside their class/struct, not as separate receiver methods.
 - Allow partial classes through an explicit attribute such as `@partial`, and
   nested classes/structs. Scope and merging rules remain open.
+
+### Checked casts
+
+Allow compiler-owned type identity/compatibility information for dynamic `is`/`as`.
+This limited runtime type information remains in release builds where needed;
+it does not expose reflection APIs.
+
+- `value is T` checks compatibility; `value as T` returns a borrowed `T?` view,
+  null on mismatch. Preserve readonly/mutable borrowing and source lifetime;
+  do not allocate, retain, copy an owning value, or transfer ownership.
+- Statically known upcasts require no runtime test. Dynamic checks use immutable
+  records per participating type: an opaque identity, parent relationship, and
+  supported interface entries. Dispatch references reach these records. No object
+  registry, per-object registration, field enumeration, or type-name lookup.
+- Exact-type tests can compare identities; ancestor/interface tests may traverse
+  the corresponding records. Do not promise constant-time arbitrary casts or zero
+  metadata cost. Record layout and cross-module identity/ABI remain open.
+- `errors.as<T>(err)` searches the error and its cause chain, returning a readonly
+  borrow tied to the root error. Ordinary `err as T` checks only that value.
+- Go-style `errors.is(err, target)` is semantic/identity matching, not just a type
+  test. Use explicit matching contracts instead of reflective struct comparison;
+  identical message text alone does not make errors equivalent.
+- Optional `IWrappedError` exposes a borrowed cause; optional error
+  matching exposes a `matches(target)` operation. Compiler-checked interface casts
+  discover these capabilities without a general reflection system. Start with
+  single-cause wrapping; multiple-cause aggregation is not required yet.
 
 ### Ownership
 
@@ -120,6 +147,21 @@ Function contracts must preserve ownership, access, and thread requirements thro
 globals, callbacks, interfaces, generics, and foreign calls. This is not a complete
 memory-safety specification. Compiler speed must be measured; attribute syntax
 alone does not make checking cheap.
+
+### Strings
+
+- Use one `string` type rather than separate owning-string and string-view types.
+  Literals reference static storage and require no cleanup. Dynamically owned
+  strings use `@owned`, explicit destruction, and normal move rules.
+- Borrowed strings reference existing storage; the analyzer ties their validity
+  to its owner. Substrings are borrowed views without copying. Reject returning
+  a view into storage destroyed on function exit.
+- `.clone()` explicitly copies text into independent owned storage and returns
+  `Result<string>`. No implicit cloning, allocation, or reference counting when
+  assigning/passing a view.
+- Ownership and return-dependency contracts must distinguish owned results from
+  borrowed/static views despite the common type. Exact declaration syntax, layout,
+  default parameter modes, and builder APIs remain open.
 
 ### Readonly access, immutable data, and results
 
@@ -430,7 +472,7 @@ func load_config(path string) Result<Config> {
   callback, not its outer caller. Unhandled results are compile errors.
 - Keep `.on_error(handler)` for observing/logging a borrowed error. It preserves
   the result, so the error must still be handled or forwarded.
-- Explicitly discarding an error is allowed. Proposed `.ignore_error()` consumes
+- Explicitly discarding an error is allowed. `.ignore_error()` consumes
   a plain `Result`, releasing any owned diagnostics; it does not undo side effects.
   A generic `Result<T>` must also account for any owned success payload before
   discard, rather than lose that resource.
@@ -459,7 +501,7 @@ Failures and remaining proposals:
   allowed. This is stronger than shallow `@readonly`, independent of `@noheap`,
   and not needed for ownership checking. No implicit memoization is proposed.
 
-### Result representation and nullable values (proposals)
+### Result representation
 
 - `Result` is a compiler-known generic value type with inline storage, not a heap
   class. Represent either a success payload or an error payload, sharing storage
@@ -470,34 +512,117 @@ Failures and remaining proposals:
   representation when valid for the whole type; otherwise use a tag and account
   for alignment. Calling convention may use registers or caller-provided storage;
   exact sizes/ABI and performance require target-specific implementation/measurement.
-- Keep `Result<T>` with a default `Error` value and plain `Result` without a success
-  payload. Consider optional `Result<T, E>` for explicit small domain errors, without
-  reflection or automatic boxing. Cross-error-type propagation needs a declared
-  conversion; contextual messages require an error type that supports them.
-- Start `Error` design from machine-readable domain/code and diagnostic information,
-  rather than an exception hierarchy. Basic codes/static descriptions must work
-  without allocation, including out-of-memory errors. Dynamic messages and context
-  chains need explicit storage/ownership rules before committing the representation.
-  No mandatory stack capture. Exact fields, construction, and matching remain open.
-- Prefer one absence spelling, `null`, and opt-in `@nullable T`; ordinary `T` cannot
-  be null. Assign/return a present value directly without a `Some(...)` wrapper.
-  Absence is separate from error: `Result<@nullable T>` can fail, succeed absent,
-  or succeed with a value.
-- Require a checked present state before access. Local `if value != null`/early
-  return checks refine access until invalidated; shared mutable fields cannot rely
+- `Result<T>` uses the standard error representation accepting `IError`; plain
+  `Result` has no success payload. Support optional `Result<T, E>` for concrete
+  error types implementing `IError`. Cross-error-type propagation needs a declared
+  conversion; contextual messages require an error representation that supports them.
+
+### Errors and diagnostics
+
+Use a small interface implemented by error structs, without an exception-class
+hierarchy or a mandatory universal error-code field. Diagnostic contract:
+
+```plaintext
+interface IError {
+    @readonly
+    func error() string
+}
+
+struct ConnectionClosedError: IError {
+    @readonly
+    func error() string {
+        return "connection closed"
+    }
+}
+```
+
+- Support contextual wrapping that preserves the original cause. A wrapper owns
+  its cause or carries a checked lifetime dependency; never retain a dangling local
+  struct. Ownership follows propagation and is discharged by handling or explicit
+  discard. No mandatory reference counting or garbage collection.
+- Debug builds implicitly attach compiler-emitted file/line/column sites at error
+  creation and explicit wrapping, rendered when reporting the error; no stack walk
+  or mandatory long stack trace. Location encoding remains open. Release omits
+  this debug-only metadata.
+- Error construction/return syntax, exact matching/unwrapping signatures, and
+  storage/ABI details remain open.
+
+Storage and wrapping:
+
+- Use an owning `Error` value as the default result's error carrier. Candidate
+  release layout: an operations-table pointer plus one word of payload, which can
+  hold a small inline value or a pointer to static/explicitly allocated storage.
+  This is a starting layout, not a measured final ABI. Debug source information
+  may require additional storage.
+- Inline packing checks size/alignment at compile time; no silent heap fallback.
+  A static error can reference immortal data. Larger runtime payloads use explicit
+  allocation, or remain inline in a concrete `Result<T, E>`. The operations table
+  selects message access, cleanup, and checked casts. Compute inline payload
+  addresses when accessed; do not store pointers into a movable carrier itself.
+- Out-of-memory errors must be reportable without allocation.
+- A carrier owns dynamic payloads and their allocator association. Moving transfers
+  responsibility; propagation/explicit discard eventually cleans the active error.
+  Borrowed error views cannot outlive or permit relocation of their owner. No
+  reference counting is needed for uniquely owned error/cause chains.
+- A wrapping node owns the previous error plus its context.
+  `err.wrap(message) Result` updates an owned error only after allocating the node;
+  failure leaves the original error intact. The call exposes allocation and its
+  failure, and can take an explicit allocator.
+- `.return_err("context")` wraps only on the error path. If storing
+  extra context fails, propagate the original error unchanged. This makes additional
+  context explicitly best-effort under allocation failure; it never loses the
+  original failure or recursively allocates to report out-of-memory. Direct
+  `wrap` returns its failure when callers need to handle it.
+- `error() string` provides a borrowed message view, valid while the error
+  is alive, or static text. A wrapper returns its local context; reporting traverses
+  causes and writes the pieces. Joining/formatting an owned string is a separate
+  explicit fallible operation. Return-dependency syntax and builder APIs remain open.
+
+### Nullable values
+
+- Use `null` and suffix `T?`; ordinary `T` cannot be null. Nullable declarations
+  without an initializer start as null. Assign/return present values directly;
+  no `Some(...)` wrapper. `Result<T?>` distinguishes failure, successful absence,
+  and success with a value.
+- `value?.member` returns null when the receiver is null; otherwise accesses the
+  member. Evaluate the receiver once. Conditional method calls skip arguments and
+  the call when absent. Existing access/ownership rules still apply. A nullable
+  member remains nullable, rather than creating a second layer of nullability.
+- `value ?? fallback` evaluates the fallback only when value is null.
+  `slot ??= expression` evaluates the target location once and assigns only if its
+  current value is null; skip the right-hand expression otherwise. `?.`, `??`, and
+  `??=` test absence, not truthiness: a present false value is retained. These do
+  not introduce locking or atomic initialization.
+- Null operators do not unwrap results or suppress errors. Inside a result-returning
+  function, lazy object initialization is
+  `slot ??= UserInfo.new().return_err("creating user")`. Failure leaves the slot
+  null and follows the normal error-return/cleanup path.
+- Prefer implicit truthiness checks through `if value` and `if !value`. Null,
+  boolean false, numeric zero, and empty strings/arrays/maps are falsy. Non-null
+  object references are truthy; do not inspect their fields. Container emptiness
+  uses length/count, not a scan of elements. Explicit null comparisons test presence
+  alone. For nullable values, a true condition proves presence; a false condition
+  may mean null or a present falsy value. In particular, `!value` does not generally
+  prove that the value is safe to dereference.
+- Branch checks refine access until invalidated; shared mutable fields cannot rely
   on a stale check. Null checks do not replace ownership, borrowing, or weak-access
-  tokens. Nulling an owned slot must not leak its previous resource.
+  tokens. Nulling an owned slot must not leak its previous resource. `?.` and `??`
+  do not implicitly copy or retain owned payloads.
+- Nullable output formatting prints `null` for absence using ordinary typed/generic
+  formatting, without reflection. Operator precedence, nullable-result method calls,
+  and optional indexed-access syntax still need specification.
 - For ordinary references, null can use the unused null pointer representation;
   nullable integers require presence information without sacrificing valid integer
   values. Neither requires allocating a wrapper. Other representations depend on
   their payload/ownership metadata; do not promise pointer-sized results universally.
 
 ```plaintext
-func health_or_zero(@borrow player @nullable Player) int32 {
-    if player == null {
-        return 0
-    }
-    return player.health
+func health_or_zero(@borrow player Player?) int32 {
+    return player?.health ?? 0
+}
+
+func health_or_null(@borrow player Player?) int32? {
+    return player?.health
 }
 ```
 
@@ -547,7 +672,8 @@ require something.org/x/some_lib v2.3.4 // indirect
 
 - Debug: source debugging with a PDB-like artifact that is fast to produce.
   Actual format, debugger compatibility, and incremental generation remain open.
-- Release: strip all application/debug symbols; no reflection or RTTI metadata.
+- Release: strip all application/debug symbols. Retain the compact runtime type
+  compatibility records required for checked casts; no reflection metadata.
   The request to leave literally no symbols needs a precise boundary for native
   linking: required imports/exports and execution metadata are separate from
   removable debugging information.
