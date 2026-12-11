@@ -191,8 +191,57 @@ func application_name() @borrow string {
 ```
 
 For an eager split API, `Result<@owned List<@borrow(this) string>>` expresses
-owned entry storage containing views into the receiver's text. `List` is an
-illustrative container name; its implementation/API is not settled.
+owned entry storage containing views into the receiver's text.
+
+### Arrays, slices, and lists
+
+- `[N]T` is a fixed-length array with inline element slots, following struct storage
+  placement. The array itself requires no separate allocation; owning elements can
+  still have their own resource obligations. Its length cannot change.
+- `[]T` is a borrowed view of existing contiguous elements, represented by a storage
+  reference and length. Creating a view does not allocate/copy elements, transfer
+  their ownership, or authorize resizing. Access follows the applicable qualifiers.
+- `List<T>` is a small inline owner of separately allocated growable element
+  storage. Methods can grow that storage; operations requiring allocation expose
+  failure through `Result`. Exact layout, capacity policy, and APIs remain open.
+- `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
+  checked subrange and returns a result; bounds failures require handling. Both
+  retain the backing-storage dependency without copying elements.
+- Reject destroying or relocating backing storage while a view can still be used.
+  This includes moving an inline array and list operations such as `reserve` that
+  can relocate storage. The restriction ends after the view's final use.
+- Element ownership remains explicit: `List<@owned T>` destroys its owned elements
+  before releasing collection storage; `List<@borrow(source) T>` releases its
+  collection storage without destroying the borrowed targets. `destroy()` on the
+  list authorizes this cleanup according to its element contract.
+- Initialization, index types, slice-range conventions, and indexed writes remain
+  to be specified.
+
+Iteration:
+
+- `for element in collection` iterates fixed arrays, slices, and lists;
+  `for index, element in collection` also supplies the index. Evaluate the
+  collection expression once. Support ordinary `break` and `continue`.
+- Elements are readonly borrows by default, following shallow access rules.
+  Iteration does not copy whole structs, move owners, or retain shared references.
+- `for @borrow_mut element in collection` grants exclusive mutable access to
+  each actual element when permitted by the source/element qualifiers. Reject
+  conflicting access and retaining a mutable element borrow into a later iteration;
+  this mode cannot override immutable or readonly targets.
+- Keep backing storage valid throughout traversal. Reject resizing, removal, or
+  destruction during iteration; retained views also follow normal lifetime checks.
+- Built-in iteration uses its normal termination check to yield valid elements,
+  without a per-element `Result` or a heap-allocated iterator object. Arbitrary
+  indexing retains its checked-access contract.
+
+```plaintext
+func reset_positions(@borrow_mut positions []Position) {
+    for @borrow_mut position in positions {
+        position.x = 0
+        position.y = 0
+    }
+}
+```
 
 ### Strings
 
@@ -664,8 +713,8 @@ Failures and remaining proposals:
   runtime panic remains, recovery must be designed; no application-callable panic.
 - Checked read indexing returns a result. Bounds/key checks happen at
   runtime when not statically known. A cheap proof can remove a redundant check
-  without changing the expression's result type. Exact borrowing, indexed writes,
-  and iteration still need specification.
+  without changing the expression's result type. Exact indexed-access borrowing
+  and indexed writes still need specification.
 - `.return_err()` without a message propagates the original error;
   with a message, retain the original cause and add the operation description.
 - Optional future `@pure`: output depends only on explicit input values and the
