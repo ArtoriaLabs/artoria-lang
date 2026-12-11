@@ -77,6 +77,72 @@ Intended projects:
 - Allow partial classes through an explicit attribute such as `@partial`, and
   nested classes/structs. Scope and merging rules remain open.
 
+### Numeric literals and conversions
+
+- Without an expected type, integer literals infer `int32` and decimal
+  floating-point literals infer `float64`. A declaration, parameter, or return
+  type supplies the expected type when available; no repeated cast is needed.
+- Integer literals must fit their selected type. Reject out-of-range literals;
+  do not automatically widen an oversized default `int32` to `int64`.
+- Use `Type(value)` for explicit numeric conversion. A widening conversion such
+  as `int64(uint8_value)` produces `int64` without an error path; the compiler
+  recognizes that every source value is representable.
+- Allow an ordinary conversion when the compiler proves it preserves the value,
+  including proofs about the current value rather than only its full source-type
+  range. Reject unproven conversions instead of silently losing information.
+- `Type.try_from(value)` performs a checked conversion and returns `Result<Type>`.
+  `Type.wrap(value)` explicitly selects integer wrapping to the destination width;
+  e.g. converting a `uint32` value of 300 with `uint8.wrap(...)` yields 44.
+- Ordinary integer arithmetic must be proved safe from overflow/underflow.
+  Otherwise require a checked operation returning `Result` or an explicitly named
+  wrapping operation. Wrapping must remain visible in source for code review.
+- Mixed typed arithmetic and detailed floating-point precision/range policies
+  remain to be specified.
+
+```plaintext
+count := 10                 // int32
+ratio := 0.5                // float64
+var total int64 = 10
+var distance float32 = 0.5
+
+var my_uint8 uint8 = 10
+something := int64(my_uint8)
+```
+
+### Integer arithmetic
+
+- Ordinary operators require a proof that the operation is valid. Use constants,
+  type ranges, and straightforward local conditions with bounded analysis; no
+  expensive whole-program search. Invalidate facts when mutation or writable
+  aliases can change the relevant values. Acceptance is identical in debug and
+  release and does not depend on optimization settings.
+- `a.try_add(b)`, `a.try_sub(b)`, and `a.try_mul(b)` return `Result<T>` for operands
+  of type `T`, reporting overflow/underflow. `a.wrap_add(b)`, `a.wrap_sub(b)`, and
+  `a.wrap_mul(b)` explicitly select destination-width wrapping.
+- `a.try_div(b)` reports division by zero and signed minimum divided by `-1`.
+  Ordinary division requires proof that both failures are excluded.
+- These are compiler-known primitive operations, not allocating method dispatch.
+  Arithmetic failures can use static errors without allocation.
+
+```plaintext
+func increment(value uint8) Result<uint8> {
+    if value == 255 {
+        return_err "counter overflow"
+    }
+    return value + 1 // value is now known to be 0..254
+}
+
+func add_quantities(a, b int32) Result<int32> {
+    return a.try_add(b)
+}
+
+func add_wide(a, b int32) int64 {
+    return int64(a) + int64(b) // every possible sum fits int64
+}
+
+counter = counter.wrap_add(1) // uint8: 255 becomes 0
+```
+
 ### Checked casts
 
 Allow compiler-owned type identity/compatibility information for dynamic `is`/`as`.
@@ -523,8 +589,8 @@ to the whole group.
   precede it. Infer ownership/dependency/type qualifiers as well as the value type.
   This introduces no implicit ownership operation: `other := owner` cannot copy
   a resource-owning value, while `other := move(owner)` infers the transferred mode.
-  Explicit `var name Type` remains available. Literal defaults and redeclaration
-  rules remain open; inference does not introduce an `int` type.
+  Explicit `var name Type` remains available. Redeclaration rules remain open;
+  inference does not introduce an `int` type.
 - A method chain may continue on the next line beginning with `.`.
 - Returning a value requires `return`; no implicit final-expression return.
   Functions without a return value can end without a `return` statement.
