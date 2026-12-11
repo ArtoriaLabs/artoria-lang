@@ -11,6 +11,8 @@ proposed still need a decision. Examples describe syntax, not complete programs.
 - Fast development builds and fast generated programs are both priorities.
 - Write less while retaining explicit control. Infer obvious information, such as
   a local's type, and avoid temporary variables or wrappers with no useful purpose.
+- Explicitness should expose meaningful choices, not repetitive syntax. Frequently
+  used features such as string interpolation must stay concise and readable.
 - First target: Windows. Later: Linux, using the available VM, then Android.
   Embedded systems are also a future target; no board/CPU is selected yet.
 - Source extension: `.atl`. Compiler command: `atl`.
@@ -202,8 +204,29 @@ Interpolation syntax:
 - Opt in with `f"text {expression}"`; ordinary string literals do not interpolate.
   Use typed formatting without reflection. Do not use `%` as string-formatting
   syntax. Support f-strings directly in `return_err`, as in the example below.
-- Formatting/storage costs, allocation-failure behavior, standalone expression
-  type, escaping, format options, and custom formatter contracts remain open.
+- F-strings produce an owning string directly, with no `Result` or per-use
+  `.return_err()`. Named results follow normal explicit cleanup/transfer rules.
+- Formatting is for diagnostics/display and general textual representation, with
+  no round-trip parsing guarantee. Exact conversions/serialization use separate
+  APIs with explicit error handling where needed.
+- Use an `IRepr` contract: `@readonly func repr(@borrow_mut out ReprWriter)`.
+  Return nothing; handle any fallible operations internally and write diagnostic
+  markers for unavailable representations. Use direct calls or ordinary interface
+  dispatch. Unsupported formatting must be diagnosed through type checking.
+- Representation methods write directly into the destination, avoiding separately
+  allocated strings for each interpolated value. Integer formatting can use bounded
+  stack scratch space. Inputs are borrowed during formatting; internal scratch and
+  output construction buffers are managed by the formatting operation.
+- Formatting is best effort. On output allocation failure, release partial storage
+  and return a static marker such as `<formatting unavailable: out of memory>`;
+  reporting this failure must not allocate. An owning string can use static fallback
+  storage, for which destruction performs no deallocation.
+- `return_err f"..."` transfers the diagnostic storage to the returned error.
+  Failure to allocate required diagnostic/carrier storage uses an allocation-free
+  static fallback, rather than requiring another allocation to report failure.
+- Automatic cleanup of unnamed f-string arguments at the end of their containing
+  expression remains proposed, pending clarification. Escaping, format options,
+  and exact writer APIs/layout remain open.
 
 ```plaintext
 func validate_quantity(quantity int32) Result<int32> {
@@ -544,8 +567,8 @@ func load_config(@borrow path string) Result<@owned Config> {
   destination error/storage contract; no silent heap fallback for oversized values.
   Transfer a named owned error with `return_err move(err)`. Run ordinary and
   error-only defers on this path. Returning an error as a successful payload of
-  `Result<Error>` remains distinct. F-string construction costs/failure policy are
-  still to be specified; the return syntax is accepted.
+  `Result<Error>` remains distinct. F-string diagnostics use the best-effort
+  formatting contract and transfer their storage to the error.
 - `.return_err("operation")` unwraps success or returns the error from the
   containing function, adding the supplied diagnostic context. This is a
   compiler-recognized control-flow operation on results, not an ordinary method
@@ -658,8 +681,8 @@ Storage and wrapping:
   `wrap` returns its failure when callers need to handle it.
 - `error() @borrow(this) string` provides a borrowed message view, valid while the error
   is alive, or static text. A wrapper returns its local context; reporting traverses
-  causes and writes the pieces. Joining/formatting an owned string is a separate
-  explicit fallible operation. Builder APIs remain open.
+  causes and writes the pieces. Exact message joining uses a separate fallible API;
+  diagnostic formatting follows the f-string contract. Builder APIs remain open.
 
 ### Nullable values
 
