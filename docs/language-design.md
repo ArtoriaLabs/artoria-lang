@@ -9,6 +9,8 @@ proposed still need a decision. Examples describe syntax, not complete programs.
 - Add features for actual project needs. Avoid legacy features and speculative
   generality; improve heavily used features instead.
 - Fast development builds and fast generated programs are both priorities.
+- Write less while retaining explicit control. Infer obvious information, such as
+  a local's type, and avoid temporary variables or wrappers with no useful purpose.
 - First target: Windows. Later: Linux, using the available VM, then Android.
   Embedded systems are also a future target; no board/CPU is selected yet.
 - Source extension: `.atl`. Compiler command: `atl`.
@@ -57,6 +59,9 @@ Intended projects:
 - Cleanup timing is explicit in source: immediate calls or an explicit `defer`.
   No `@scoped` or unrequested destruction/unlocking/joining. The analyzer rejects
   missing required cleanup rather than inventing it.
+- `.new()` and `.destroy()` authorize underlying allocation/deallocation without
+  separate low-level calls. Support a replaceable default allocator and per-object
+  overrides, including user-written allocators. See allocation rules below.
 - Integer types have explicit widths, such as `int32` and `int64`; no `int` type.
 - Immutable strings, inspired by Go. Ownership of dynamically created strings,
   views/substrings, and their cleanup remains open.
@@ -90,17 +95,20 @@ The ownership direction is accepted; detailed checking rules remain to be comple
   Reject subsequent use, double destruction, and overwriting a live owner.
 - Every normal scope exit must release or transfer its outstanding resources,
   including explicitly deferred cleanup. All branches/loops must satisfy this;
-  unsupported or unprovable cases are errors. Panic policy remains open.
+  unsupported or unprovable cases are errors. Error returns are normal exits too.
 
 ```plaintext
-@owned
-var first Buffer = Buffer.new(1024)
+func use_buffer() Result {
+    @owned
+    first := Buffer.new(1024).return_err()
 
-@owned
-var second Buffer = move(first)
+    @owned
+    second := move(first)
 
-second.destroy()
-// Using first or second here would be an error.
+    second.destroy()
+    // Using first or second here would be an error.
+    return
+}
 ```
 
 An owner cannot be moved twice, even in sequential calls. A global owning variable
@@ -127,13 +135,19 @@ func something() Result<@immutable SomeType> {
   separate declaration-level form or `@immutable_return`. Scalars such as `int32`
   need no such qualification.
 - Support `Result<T>` and plain `Result` for success/error without a success value.
-  Result construction, error representation, and extraction syntax remain open.
+  Success returns need no `Result.ok(...)` wrapper. Error representation and
+  construction remain open; propagation is described below.
 
 Shallow qualification is a requirement:
 
 - `@borrow` provides a temporary readonly view; it does not permanently make the
   underlying object immutable. `@borrow_mut` grants exclusive access at that level.
   Descendant access follows the descendant's own qualifiers and access contracts.
+- `@borrow catalog Catalog` and `@borrow catalog @immutable Catalog` provide the
+  same shallow readonly borrowed view; prefer the shorter form. Either accepts a
+  mutable or immutable source without granting mutation rights. Preserve the
+  readonly access through aliases and calls; borrowing never removes a source's
+  qualifiers. Once the borrow ends, the owner's own type determines its access.
 - `@readonly` fields/variables cannot be reassigned after permitted initialization.
   A readonly reference binding alone does not make the referenced object immutable.
   Inline struct fields are part of that binding's value; referenced objects remain
@@ -156,7 +170,9 @@ Shallow qualification is a requirement:
   without mutating the payload. Immutability does not itself extend a lifetime.
 
 ```plaintext
-var catalog @immutable Catalog = Catalog.new()
+// Inside a result-returning function; cleanup omitted to show access rules.
+@owned
+var catalog @immutable Catalog = Catalog.new().return_err()
 catalog.something = other_value          // error at the catalog level
 catalog.something.deeper_level = 120     // governed by the deeper field/type
 ```
@@ -187,13 +203,13 @@ Accepted modes; implementation/API details still need specification:
 - `Shared<@immutable Catalog>` accounts for the catalog/snapshot ownership, not
   automatically each entry. Ordinary assignments never silently retain references.
 
-### Declared lifetime dependencies (proposal)
+### Declared lifetime dependencies
 
 - Start with direct references whose validity is tied to an explicit owner. A
   returned/stored reference must carry that dependency in its contract. Destruction
   and relocation are rejected while dependent references can still be used. This
   needs no universal lookup table or reference counter.
-- Proposed `@depends(catalog)` on a constructor declares that the created object
+- `@depends(catalog)` on a constructor declares that the created object
   may retain the parameter borrow for its lifetime. A field marked `@borrow`
   stores the non-owning reference. The constructor body must satisfy that contract;
   a normal temporary parameter borrow cannot be retained without it.
@@ -206,11 +222,11 @@ Accepted modes; implementation/API details still need specification:
 class Strategy {
     @readonly
     @borrow
-    var catalog @immutable Catalog
+    var catalog Catalog
 
     @depends(catalog)
-    func new(@borrow catalog @immutable Catalog) {
-        self.catalog = catalog
+    func new(@borrow catalog Catalog) {
+        this.catalog = catalog
     }
 
     func destroy() {
@@ -235,8 +251,70 @@ Further candidate for shared-lifetime graphs:
   with worker completion required before explicit destruction. Hot-loop references
   can use direct access while their lifetime and access permissions remain valid.
 
-Exact dependency/permission syntax remains open. These contracts belong in the
-initial design, even if the mechanisms are implemented in stages.
+Contracts for factories, multiple dependencies, and graph access permissions need
+further specification. These belong in the initial design, even if implementation
+is staged.
+
+### Allocation and destruction
+
+Accepted direction:
+
+- `Type.new(...)` always returns `Result<Type>`, including construction whose body
+  has no fallible work. Allocation/initialization failure publishes no object.
+- Construction obtains storage through the selected allocator; final destruction
+  returns it through the matching deallocator after resource cleanup. Base
+  construction/cleanup uses the existing allocation and never allocates/frees it
+  again. Parent calls remain explicit and optional, subject to resource checks.
+- Treat allocation/deallocation as a matching pair, including allocator instance
+  and allocation layout. Moving, returning, or sharing an owner must preserve this
+  association. Selecting another default must not change how existing objects free.
+- Stateful allocators must outlive outstanding allocations and any tracking/control
+  records allocated from them. A pool cannot reset/free storage still in use.
+- Per-object selection concerns that allocation, not all allocations in the
+  constructor or descendant objects. Pass an allocator explicitly when a container
+  or factory should use it internally.
+
+Per-object selection:
+
+```plaintext
+func run_scene() Result {
+    @owned
+    pool := PoolAllocator.new().return_err("creating scene pool")
+    defer pool.destroy()
+
+    @owned
+    @allocator(pool)
+    player := Player.new().return_err("creating player")
+    defer player.destroy()
+
+    // Use player. Defers destroy player before pool.
+    return
+}
+```
+
+- `@allocator(pool)` selects the allocator for the direct `Type.new(...)`
+  initializer; it cannot retroactively change an arbitrary factory's allocations.
+  The dependency on a stateful allocator follows the resulting owner.
+- Prefer statically known allocator calls where possible. If allocator choice
+  escapes through a common type, preserve enough runtime information to free
+  correctly. Representation/ABI is open; no global registry is required.
+- Constructor failure/partial initialization needs an explicit cleanup contract;
+  freeing raw object storage alone does not clean initialized resources.
+- Exact allocator interface, default-selection syntax, allocator implementation
+  trust boundary, and construction-failure cleanup rules remain open.
+
+Destruction error policy:
+
+- `func destroy()` has no result and consumes the owner. A conforming allocator
+  must accept deallocation of its valid live allocations without a recoverable
+  failure. Unexpected failure to uphold that contract is a fatal runtime/allocator
+  fault; it does not restore a usable, possibly partially destroyed object.
+- Fallible work such as saving, flushing, or committing has a separate `Result`
+  operation. Developers may explicitly discard such errors, e.g. a failed WebSocket
+  close handshake followed by local destruction. Destruction does not silently
+  discard them. A resource whose release itself can fail needs an explicit
+  close/release contract stating whether it remains owned on failure.
+- Final memory cleanup and `defer value.destroy()` are non-fallible.
 
 ## Declaration syntax
 
@@ -248,16 +326,22 @@ Declarations are public by default. An attribute on a declaration group applies
 to the whole group.
 
 - Semicolons are allowed but optional. Newline/continuation rules remain open.
+- `name := expression` declares a local with an inferred type; attributes can
+  precede it. Preserve ownership/dependency/type qualifiers during inference.
+  Explicit `var name Type` remains available. Literal defaults and redeclaration
+  rules remain open; inference does not introduce an `int` type.
+- A method chain may continue on the next line beginning with `.`.
 - Returning a value requires `return`; no implicit final-expression return.
   Functions without a return value can end without a `return` statement.
+- Functions without fallible work need no `Result`; return an ordinary value or
+  nothing according to their purpose.
+- Use `this` for the receiver and `base` for the parent; no `self`/`super` aliases.
 - Constructors are named `new` and invoked as `Type.new(...)`.
 - Cleanup methods are named `destroy`.
 - Inheritance uses `class Name: Parent, Interface1, Interface2`.
 - `base.new(...)` and `base.destroy()` are explicit, optional calls; the developer
   chooses their placement. Do not insert calls or impose unconditional ordering.
-  Exact initialization/cleanup checks and allocation/freeing semantics remain open.
-  Proposed: base cleanup does not free the enclosing allocation; final destruction
-  frees it once. The analyzer still checks initialization and outstanding resources.
+  The analyzer still checks initialization and outstanding resources.
 
 ```plaintext
 class MyClass: MyBaseClass, ISomething1, ISomething2 {
@@ -302,48 +386,120 @@ class MyClass {
 }
 ```
 
-`Result<string>` illustrates a typed success result; error handling syntax is open.
 The scope of `@private`, interface declarations, constructor failure semantics,
 and the remaining expression/control-flow grammar are open.
 
 ## Deferred calls, failures, and purity
 
-Accepted:
-
 - Support explicit Go-like `defer`. This is requested scheduling in source;
   it does not authorize automatic cleanup for unannotated resources.
-- Panics originate in language/runtime checks, not an application-callable
-  `panic` operation. Ordinary application failures use results. Exact panic
-  categories and recovery behavior remain open.
-
-Proposed details:
-
 - `defer call(...)` registers when reached, evaluates the callee/receiver/arguments
   then, and executes registered calls in reverse order when the function exits.
   Inner block exit does not execute them; registrations in loops accumulate until
-  function exit. Panic behavior depends on the selected panic policy.
+  function exit, including error returns. Fatal aborts do not guarantee defers.
 - Deferred destruction reserves a cleanup obligation while allowing ordinary valid
   use before exit. Reject moving, replacing, or destroying the scheduled resource
   in a way that would invalidate/double-run its pending cleanup. No implicit
   cancellation. Deferred result/error handling remains to be specified.
-- A possible `expression or return` unwraps `Result<T>` on success and explicitly
-  propagates its error from the containing result-returning function on failure.
-  Plain `Result` supports the statement form. Evaluate the operand once; transfer
-  resources/errors without hidden copies, preserve dependencies/qualifiers, and run
-  registered defers on this return path. No exception unwinding is involved.
-- Library methods such as `.context("operation")` can wrap only the error branch;
-  `.on_error(handler)` can borrow the error for logging. Neither operation is
-  reflection or special syntax. General custom error branches remain available.
-- Recommendation for the first compiler: diagnose and terminate on fatal runtime
-  failure, with no recovery or deferred-cleanup guarantee for an abort. Later
-  recovery would require a separate, documented recoverable category, explicit
-  boundaries, unwind-safe runtime paths and foreign-call rules. Defers release
-  resources but do not repair partially updated application state.
+
+Accepted result syntax:
+
+```plaintext
+func load_config(path string) Result<Config> {
+    @owned
+    file := File.open(path)
+        .return_err("opening config")
+    defer file.destroy()
+
+    return Config.parse(file)
+}
+```
+
+- In a `Result<T>` function, `return value` succeeds when returning a `T`.
+  An expression already matching the declared return type is forwarded unchanged,
+  including its error branch; otherwise wrap a matching success value once. Do not
+  recursively flatten nested results. A fresh returned owner needs no temporary;
+  named owners follow explicit move rules. Bare `return` succeeds in plain `Result`.
+- `.return_err("operation")` unwraps success or returns the error from the
+  containing function, adding the supplied diagnostic context. This is a
+  compiler-recognized control-flow operation on results, not an ordinary method
+  that can secretly return from its caller. Requires a compatible result return
+  type; plain `Result` supports it as a statement without a success value.
+- Evaluate the receiver once, preserve ownership/dependencies/qualifiers, and run
+  registered defers on early return. Inside a callback it returns from that
+  callback, not its outer caller. Unhandled results are compile errors.
+- Keep `.on_error(handler)` for observing/logging a borrowed error. It preserves
+  the result, so the error must still be handled or forwarded.
+- Explicitly discarding an error is allowed. Proposed `.ignore_error()` consumes
+  a plain `Result`, releasing any owned diagnostics; it does not undo side effects.
+  A generic `Result<T>` must also account for any owned success payload before
+  discard, rather than lose that resource.
+- Returning `Config.parse(file)` evaluates parsing before deferred file cleanup.
+  Returning a config that borrows from that file is rejected by lifetime checks.
+
+Failures and remaining proposals:
+
+- Recoverable failures, including invalid indexing and missing dictionary keys,
+  must have an explicit error path instead of panicking. Use `Result<T>` where an
+  operation can fail; no `@requires` system is needed for this design direction.
+- Static checking enforces handling of declared failure paths, not discovery of
+  every domain-specific bug or proof of every runtime input. True fatal failures
+  remain fatal. Do not turn ordinary recoverable checks into aborts. If any normal
+  runtime panic remains, recovery must be designed; no application-callable panic.
+- Checked read indexing returns a result. Bounds/key checks happen at
+  runtime when not statically known. A cheap proof can remove a redundant check
+  without changing the expression's result type. Exact borrowing, indexed writes,
+  iteration, and result matching syntax still need specification.
+- `.return_err()` without a message propagates the original error;
+  with a message, retain the original cause and add the operation description.
+  Error creation and formatting costs still need a concrete representation.
 - Optional future `@pure`: output depends only on explicit input values and the
   function has no externally observable side effects. Exclude mutable-global
   reads, clocks/randomness, I/O and caller-visible mutation. Local computation is
   allowed. This is stronger than shallow `@readonly`, independent of `@noheap`,
   and not needed for ownership checking. No implicit memoization is proposed.
+
+### Result representation and nullable values (proposals)
+
+- `Result` is a compiler-known generic value type with inline storage, not a heap
+  class. Represent either a success payload or an error payload, sharing storage
+  plus a discriminator where needed. Do not store two simultaneously live payloads.
+  Ownership depends on the active payload; resource-owning results are not freely
+  copyable. No allocation, reflection, or exception unwinding is inherent in wrapping.
+- Compute layout from concrete types with deterministic rules. Reuse an invalid
+  representation when valid for the whole type; otherwise use a tag and account
+  for alignment. Calling convention may use registers or caller-provided storage;
+  exact sizes/ABI and performance require target-specific implementation/measurement.
+- Keep `Result<T>` with a default `Error` value and plain `Result` without a success
+  payload. Consider optional `Result<T, E>` for explicit small domain errors, without
+  reflection or automatic boxing. Cross-error-type propagation needs a declared
+  conversion; contextual messages require an error type that supports them.
+- Start `Error` design from machine-readable domain/code and diagnostic information,
+  rather than an exception hierarchy. Basic codes/static descriptions must work
+  without allocation, including out-of-memory errors. Dynamic messages and context
+  chains need explicit storage/ownership rules before committing the representation.
+  No mandatory stack capture. Exact fields, construction, and matching remain open.
+- Prefer one absence spelling, `null`, and opt-in `@nullable T`; ordinary `T` cannot
+  be null. Assign/return a present value directly without a `Some(...)` wrapper.
+  Absence is separate from error: `Result<@nullable T>` can fail, succeed absent,
+  or succeed with a value.
+- Require a checked present state before access. Local `if value != null`/early
+  return checks refine access until invalidated; shared mutable fields cannot rely
+  on a stale check. Null checks do not replace ownership, borrowing, or weak-access
+  tokens. Nulling an owned slot must not leak its previous resource.
+- For ordinary references, null can use the unused null pointer representation;
+  nullable integers require presence information without sacrificing valid integer
+  values. Neither requires allocating a wrapper. Other representations depend on
+  their payload/ownership metadata; do not promise pointer-sized results universally.
+
+```plaintext
+func health_or_zero(@borrow player @nullable Player) int32 {
+    if player == null {
+        return 0
+    }
+    return player.health
+}
+```
 
 ## Imports and initialization
 
