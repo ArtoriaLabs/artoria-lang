@@ -1,0 +1,103 @@
+from platform.arguments import envp
+from platform.heap import alloc, atl_free
+from platform.system import Call, atl_syscall3, atl_syscall6, close, interrupted
+from rt.core.console import flush
+from rt.core.failure import Code, fail, no_memory
+from rt.core.memory import offset
+
+// Build argv before fork. The child must never take an allocator or console
+// lock that might have belonged to a different thread in the parent.
+@private
+func arguments(command string) uint64 {
+    var count int64
+    for c in command {
+        if !c {
+            count = count.wrap_add(1)
+        }
+    }
+    argv := alloc(count.wrap_add(1).wrap_mul(8))
+    if !argv {
+        return 0
+    }
+    ptr := raw.data(command)
+    next := argv
+    var start int64
+    for i, c in command {
+        if !c {
+            raw.store(next, offset(ptr, start))
+            next = offset(next, 8)
+            start = i.wrap_add(1)
+        }
+    }
+    raw.store(next, uint64(0))
+    return argv
+}
+
+@private
+func wait(out, site, pid uint64) bool {
+    var status int32
+    for {
+        result := atl_syscall6(Call.wait4, pid, raw.address(status), 0, 0, 0, 0)
+        if result == interrupted {
+            continue
+        }
+        if result < 0 {
+            return fail(out, site, Code.io, "cannot wait for process")
+        }
+        break
+    }
+    signal := status & 127
+    code := signal ? signal.wrap_add(128) : (status >> 8) & 255
+    raw.store(out, code)
+    return false
+}
+
+@export
+func atl_run_command(out, site uint64, command string) bool {
+    if !command || !(command.get(0) ?? 0) || (command.get(command.len.wrap_sub(1)) ?? 1) != 0 {
+        return fail(out, site, Code.invalid, "expected arguments from Command")
+    }
+    argv := arguments(command)
+    if !argv {
+        return no_memory(out, site)
+    }
+    defer atl_free(argv)
+    var pipe uint32[2]
+    if atl_syscall3(Call.pipe2, raw.address(pipe), 0x80000, 0) {
+        return fail(out, site, Code.io, "cannot create process pipe")
+    }
+    reader := uint64(pipe.get(0) ?? 0)
+    writer := uint64(pipe.get(1) ?? 0)
+    flush()
+    pid := atl_syscall3(Call.fork, 0, 0, 0)
+    if !pid {
+        close(reader)
+        status := atl_syscall3(Call.execve, raw.data(command), argv, envp())
+        for atl_syscall3(Call.write, writer, raw.address(status), 8) == interrupted {
+        }
+        _ = atl_syscall3(Call.exit, 127, 0, 0)
+    }
+    close(writer)
+    if pid < 0 {
+        close(reader)
+        return fail(out, site, Code.io, "cannot fork process")
+    }
+    // Successful exec closes the pipe, distinguishing an exec error from
+    // an application that intentionally returns exit status 127.
+    var error_code int64
+    var bytes int64
+    for {
+        bytes = atl_syscall3(Call.read, reader, raw.address(error_code), 8)
+        if bytes != interrupted {
+            break
+        }
+    }
+    close(reader)
+    if wait(out, site, uint64.wrap(pid)) {
+        return true
+    }
+    if bytes {
+        return fail(out, site, Code.io, "cannot execute program")
+    }
+    return false
+}

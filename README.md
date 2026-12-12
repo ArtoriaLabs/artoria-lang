@@ -6,7 +6,7 @@ written in ATL. Windows AMD64 is the platform currently tested end to end.
 
 ## Build from source
 
-Run in PowerShell at the repository root.
+Run in PowerShell 7.4+ at the repository root.
 
 ```powershell
 ./bootstrap.ps1
@@ -16,10 +16,12 @@ $atl = ".local-build/toolchain/atlc.exe"
 & $atl build -debug -o .local-build/numbers.exe examples/numbers
 ```
 
-The script checks the SHA-256 of the bundled stage 0 compiler archive. Pass
-`-Seed path/to/atlc.exe` to use an existing compiler instead. Stage 1 builds
-the toolchain from source and verifies that stage 2 reproduces both objects
-and the executable byte for byte. Keep the output directory together.
+A full clone can bootstrap offline. The script reads the compiler snapshot
+and matching runtime from `v0.0.1` in local Git history. For a source archive
+or shallow clone, pass `-Seed path/to/windows-amd64.zip` from the release, or
+`-Seed path/to/atlc.exe` for a trusted current compiler. Seed archives are
+SHA-256 checked. Stage 2 rebuilds both objects and the executable from current
+sources and checks the results byte for byte. Keep the output directory together.
 
 ## Working on ATL
 

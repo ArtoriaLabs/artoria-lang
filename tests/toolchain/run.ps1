@@ -45,6 +45,7 @@ try {
     Write-Output "Verified $($rejections.Count) rejections in both modes"
     & "$PSScriptRoot/cache.ps1"
     & "$PSScriptRoot/output.ps1"
+    & "$PSScriptRoot/targets.ps1"
 } finally {
     Pop-Location
 }

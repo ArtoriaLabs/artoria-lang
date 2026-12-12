@@ -1,0 +1,183 @@
+from platform.pages import map, unmap, remap
+from platform.mutex import acquire, release
+from rt.core.memory import atl_move, atl_zero, offset
+
+// A size class owns a doubly linked list of spans with available blocks.
+// Fresh blocks use a bump pointer. Frees link into the unused payload.
+// At most one empty span stays mapped per class to absorb short bursts.
+@private
+const span_bytes int64 = 65536
+@private
+const largest int64 = 8192
+
+@private
+struct Bucket {
+    var lock, first uint64
+}
+
+@private
+struct Span {
+    var next, prev, free, cursor uint64
+    var remaining, live int64
+    var bucket uint64
+    var stride int64
+}
+
+@private
+struct Block {
+    var span uint64
+    var capacity int64
+}
+
+@private
+var buckets Bucket[10] // 16, 32, ..., 8192 bytes
+
+@private
+func insert(ptr uint64, @borrow_mut span Span) {
+    head := offset(span.bucket, 8)
+    span.next = raw.load<uint64>(head)
+    if span.next {
+        raw.store(offset(span.next, 8), ptr)
+    }
+    raw.store(head, ptr)
+}
+
+@private
+func unlink(@borrow_mut span Span) {
+    if span.prev {
+        raw.store(span.prev, span.next)
+    } else {
+        raw.store(offset(span.bucket, 8), span.next)
+    }
+    if span.next {
+        raw.store(offset(span.next, 8), span.prev)
+    }
+    span.next = 0
+    span.prev = 0
+}
+
+@private
+func small(size int64) uint64 {
+    var index int64
+    if size > 16 {
+        index = int64(60).wrap_sub(size.wrap_sub(1).leading_zeros())
+    }
+    bucket := offset(raw.address(buckets), index.wrap_mul(raw.size<Bucket>()))
+    acquire(bucket)
+    ptr := raw.load<uint64>(offset(bucket, 8))
+    var span Span
+    if unlikely(!ptr) {
+        ptr = map(span_bytes)
+        if !ptr {
+            release(bucket)
+            return 0
+        }
+        span.bucket = bucket
+        span.stride = (int64(16) << (index & 63)).wrap_add(raw.size<Block>())
+        span.cursor = offset(ptr, raw.size<Span>())
+        stride := span.stride
+        if stride > 0 {
+            span.remaining = span_bytes.wrap_sub(raw.size<Span>()) / stride
+        }
+        insert(ptr, span)
+    } else {
+        span = raw.load<Span>(ptr)
+    }
+    block := span.free
+    if block {
+        span.free = raw.load<uint64>(block)
+    } else {
+        block = span.cursor
+        span.cursor = offset(block, span.stride)
+        span.remaining = span.remaining.wrap_sub(1)
+    }
+    span.live = span.live.wrap_add(1)
+    if !span.free && !span.remaining {
+        unlink(span)
+    }
+    raw.store(ptr, span)
+    release(bucket)
+    raw.store(block, Block{span: ptr, capacity: span.stride.wrap_sub(raw.size<Block>())})
+    return offset(block, raw.size<Block>())
+}
+
+func alloc(size int64) uint64 {
+    if size <= largest {
+        if unlikely(size < 0) {
+            return 0
+        }
+        return small(size)
+    }
+    ptr := map(size.wrap_add(raw.size<Block>()))
+    if !ptr {
+        return 0
+    }
+    raw.store(ptr, Block{capacity: size})
+    return offset(ptr, raw.size<Block>())
+}
+
+@export
+func atl_alloc_object(size int64) uint64 {
+    ptr := alloc(size)
+    if ptr && size <= largest {
+        atl_zero(ptr, size)
+    }
+    return ptr
+}
+
+@export
+func atl_free(ptr uint64) {
+    if !ptr {
+        return
+    }
+    address := ptr.wrap_sub(uint64.wrap(raw.size<Block>()))
+    block := raw.load<Block>(address)
+    if !block.span {
+        unmap(address, block.capacity.wrap_add(raw.size<Block>()))
+        return
+    }
+    index := int64(59).wrap_sub(block.capacity.leading_zeros())
+    bucket := offset(raw.address(buckets), index.wrap_mul(raw.size<Bucket>()))
+    acquire(bucket)
+    span := raw.load<Span>(block.span)
+    if !span.free && !span.remaining {
+        insert(block.span, span)
+    }
+    span.live = span.live.wrap_sub(1)
+    if !span.live && (span.prev || span.next) {
+        unlink(span)
+        release(bucket)
+        unmap(block.span, span_bytes)
+        return
+    }
+    raw.store(address, span.free)
+    span.free = address
+    raw.store(block.span, span)
+    release(bucket)
+}
+
+func resize(ptr uint64, size int64) uint64 {
+    if !ptr {
+        return alloc(size)
+    }
+    address := ptr.wrap_sub(uint64.wrap(raw.size<Block>()))
+    block := raw.load<Block>(address)
+    if size <= block.capacity {
+        return ptr
+    }
+    if !block.span {
+        header := raw.size<Block>()
+        resized := remap(address, block.capacity.wrap_add(header), size.wrap_add(header))
+        if !resized {
+            return 0
+        }
+        raw.store(resized, Block{capacity: size})
+        return offset(resized, header)
+    }
+    next := alloc(size)
+    if next {
+        atl_move(next, ptr, block.capacity)
+        atl_free(ptr)
+    }
+    return next
+}
