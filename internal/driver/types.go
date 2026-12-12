@@ -17,7 +17,6 @@ type Config struct {
 
 type Artifact struct {
 	Path       string
-	Cached     bool
 	TestMarker string
 	Assembly   string
 }
@@ -27,4 +26,10 @@ type toolchain struct {
 	cache    string
 	runtime  string
 	identity string
+}
+
+type dependencies struct {
+	Files     []string
+	Digest    string
+	CacheTest bool
 }

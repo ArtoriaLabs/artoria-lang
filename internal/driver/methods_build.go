@@ -1,19 +1,17 @@
 package driver
 
 import (
-	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/amd64"
 	"github.com/ArtoriaLabs/artoria-lang/internal/compiler"
 	"github.com/ArtoriaLabs/artoria-lang/internal/project"
+	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
 
 func (c Config) Build(entry, action string) (Artifact, error) {
@@ -37,39 +35,38 @@ func (c Config) Build(entry, action string) (Artifact, error) {
 		"TEST":    c.Options.Test,
 	}
 	for _, name := range c.Defines {
-		if _, ok := defs[name]; ok || name == "" {
-			return a, fmt.Errorf("reserved, empty or duplicate build symbol %q", name)
+		if _, ok := defs[name]; ok || !syntax.ValidName(name) {
+			return a, fmt.Errorf("reserved, invalid or duplicate build symbol %q", name)
 		}
 		defs[name] = true
 	}
-	g, err := project.Load(entry, defs)
+	input, err := project.Open(entry)
 	if err != nil {
 		return a, err
 	}
 
-	mark("load + parse")
 	var tools *toolchain
+	var key string
 	if action != "check" && action != "asm" {
 		tools, err = findTools(c.Cache)
 		if err != nil {
 			return a, err
 		}
 
-		names := slices.Clone(c.Defines)
-		slices.Sort(names)
-		key := fmt.Sprintf("%s %s %v %q", tools.identity, g.Digest, c.Options, names)
-		base := filepath.Join(tools.cache, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
-		a.Path = base + ".exe"
-		if exists(a.Path) {
-			a.Cached = true
-			if c.Options.Test && !exists(base+".external") {
-				a.TestMarker = base + ".pass"
-			}
+		key = buildKey(tools, input.Entry, c)
+		mark("toolchain")
+		if cached, ok := reuse(key, input); ok {
 			mark("cache hit")
-			return a, nil
+			return cached, nil
 		}
-		mark("cache lookup")
 	}
+
+	g, err := input.Load(defs)
+	if err != nil {
+		return a, err
+	}
+
+	mark("load + parse")
 
 	program, err := compiler.Compile(g, c.Options)
 	if err != nil {
@@ -81,6 +78,16 @@ func (c Config) Build(entry, action string) (Artifact, error) {
 		return a, nil
 	}
 
+	cacheTest := c.Options.Test && !program.ExternalInput
+	if tools != nil {
+		a = artifact(key, g.Digest, cacheTest)
+		if exists(a.Path) {
+			remember(key, g, cacheTest)
+			mark("cache hit")
+			return a, nil
+		}
+	}
+
 	asm := amd64.Assembly(program)
 	mark("x64")
 	if action == "asm" {
@@ -88,21 +95,11 @@ func (c Config) Build(entry, action string) (Artifact, error) {
 		return a, nil
 	}
 
-	if c.Options.Test {
-		base := strings.TrimSuffix(a.Path, ".exe")
-		if program.ExternalInput {
-			if err = os.WriteFile(base+".external", []byte("external\n"), 0644); err != nil {
-				return a, err
-			}
-		} else {
-			a.TestMarker = base + ".pass"
-		}
-	}
-
 	if err = tools.link(asm, a.Path, c.Options.Release, mark); err != nil {
 		return a, err
 	}
 
+	remember(key, g, cacheTest)
 	return a, nil
 }
 
@@ -172,7 +169,7 @@ func (tc *toolchain) link(asm, dest string, release bool, mark func(string)) err
 	} else {
 		args = append(args, "-Wa,--gdwarf-4")
 	}
-	args = append(args, source, tc.runtime)
+	args = append(args, source, tc.runtime, "-lbcrypt")
 	if err = tc.run(args...); err != nil {
 		return err
 	}
@@ -186,15 +183,14 @@ func (a Artifact) Execute(
 	force bool,
 	stdin io.Reader,
 	stdout, stderr io.Writer,
-) (int, error) {
+) (int, bool, error) {
 	if !force && a.TestMarker != "" && exists(a.TestMarker) {
-		fmt.Fprintln(stdout, "ok (cached)")
-		return 0, nil
+		return 0, true, nil
 	}
 
 	if a.TestMarker != "" && force {
 		if err := os.Remove(a.TestMarker); err != nil && !os.IsNotExist(err) {
-			return 1, err
+			return 1, false, err
 		}
 	}
 
@@ -202,17 +198,17 @@ func (a Artifact) Execute(
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
 	if err := cmd.Run(); err != nil {
 		if failed, ok := err.(*exec.ExitError); ok {
-			return failed.ExitCode(), nil
+			return failed.ExitCode(), false, nil
 		}
 
-		return 1, err
+		return 1, false, err
 	}
 
 	if a.TestMarker != "" {
 		if err := os.WriteFile(a.TestMarker, []byte("pass\n"), 0644); err != nil {
-			return 1, err
+			return 1, false, err
 		}
 	}
 
-	return 0, nil
+	return 0, false, nil
 }

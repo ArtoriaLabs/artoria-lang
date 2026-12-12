@@ -21,12 +21,9 @@ func (p *Program) Optimize() {
 		f := work[i]
 		f.inlineCalls(inline)
 		f.simplify()
+		p.ExternalInput = p.ExternalInput || f.ExternalInput
 		for _, ins := range f.Code {
 			if ins.Op == Call {
-				switch ins.Func {
-				case "atl_arg", "atl_arg_count", "atl_read", "atl_write_file", "atl_program_path", "atl_temp_file", "atl_remove", "atl_rename", "atl_run_command":
-					p.ExternalInput = true
-				}
 				if callee := originals[ins.Func]; callee != nil && !live[ins.Func] {
 					live[ins.Func] = true
 					work = append(work, callee)
@@ -85,6 +82,7 @@ func (f *Func) inlineCalls(inline map[string]Func) {
 			continue
 		}
 		budget -= len(target.Code)
+		f.ExternalInput = f.ExternalInput || target.ExternalInput
 		expanded = append(expanded, f.Code[start:i]...)
 		start = i + 1
 		locals := make([]*Local, len(target.Locals))

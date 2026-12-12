@@ -49,7 +49,8 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 				s.Fail("range iteration takes a single readonly index")
 			}
 
-			start := b.eval(s.Right.Left, nil)
+			mode = plain
+            start := b.eval(s.Right.Left, nil)
 			elem = start.typ
 			if elem.kind != integer {
 				s.Fail("range endpoints must be integers")
@@ -66,8 +67,9 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 
 			if mode == mutable {
 				b.writable(x)
-				if x.typ == stringType {
-					s.Fail("strings are immutable")
+				if x.typ == stringType || x.typ.elem.mode == borrow || x.typ.elem.typ == stringType ||
+					x.typ.elem.immutable {
+					s.Fail("cannot mutate readonly elements")
 				}
 			}
 			data, limit, elem = b.contents(x)

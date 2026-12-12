@@ -73,8 +73,8 @@ func TestBootstrap(t *testing.T) {
 			func(t *testing.T) {
 				cmd := exec.Command(tool, "check", path)
 				output, err := cmd.CombinedOutput()
-				if err == nil || cmd.ProcessState.ExitCode() != 1 ||
-					!bytes.Contains(output, []byte(path+":")) {
+				if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 ||
+					!bytes.Contains(output, []byte(filepath.Base(path)+":")) {
 					t.Fatalf("expected a located rejection, got %v\n%s", err, output)
 				}
 			},
@@ -146,13 +146,23 @@ func TestATLFrontend(t *testing.T) {
 						t.Fatal(err)
 					}
 
-					tokens, err := syntax.Tokenize(file, string(source), nil)
+					tokens, err := syntax.Tokenize(file, string(source), map[string]bool{
+						"WINDOWS": true,
+						"AMD64":   true,
+						"RELEASE": true,
+					})
 					if err != nil {
 						t.Fatal(err)
 					}
 
 					var stdout, stderr bytes.Buffer
-					status, err := a.Execute([]string{"tokens", file}, true, nil, &stdout, &stderr)
+					status, _, err := a.Execute(
+						[]string{"tokens", file},
+						true,
+						nil,
+						&stdout,
+						&stderr,
+					)
 					if err != nil || status != 0 {
 						t.Fatalf("exit %d, %v: %s", status, err, stderr.String())
 					}

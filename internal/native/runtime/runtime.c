@@ -3,5 +3,7 @@
 #include "text.c"
 #include "error.c"
 #include "list.c"
+#include "files.c"
+#include "hash.c"
 #include "defer.c"
 #include "decimal.c"

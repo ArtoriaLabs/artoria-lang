@@ -45,7 +45,13 @@ func (b *builder) index(x value, e *syntax.Expr) value {
 	defer b.protect(x)()
 	i := b.indexArg(e)
 	data, n, t := b.contents(x)
-	v := b.newResult(valueSpec(t))
+	item := x.typ.elementView(t)
+	v := b.newResult(item)
+	if item.mode == borrow {
+		v.source = x.origin()
+		v.ephemeral = x.ephemeral
+	}
+
 	fail, end := b.label(), b.label()
 	b.branch(ir.If, b.op(ir.Ge, ir.Byte, b.cast(i, ir.Word), b.cast(n, ir.Word)), fail)
 	b.copy(v.typ.payload(v.loc), b.element(data, i, t))
@@ -85,8 +91,8 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		defer b.protect(x)()
 		i := b.indexArg(args[0])
 		data, n, elem := b.contents(x)
-		if elem.kind == nullable {
-			b.pos.Fail("use checked indexing for nullable elements")
+		if elem.kind == nullable || x.typ.elem.mode != plain {
+			b.pos.Fail("use checked indexing for borrowed or nullable elements")
 		}
 
 		t := b.composite(nullable, valueSpec(elem), 0)
@@ -131,8 +137,20 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			b.pos.Fail("clear requires a List")
 		}
 		b.writable(x)
-		b.zero(x.loc.At(8, ir.I64))
+		if x.typ.elem.mode == owned {
+			b.dropTail(x, ir.Int(0))
+		} else {
+			b.zero(x.loc.At(8, ir.I64))
+		}
+
 		return noValue()
+	case "pop":
+		b.arity(name, args, 0)
+		if x.typ.kind != list {
+			b.pos.Fail("pop requires a List")
+		}
+		b.writable(x)
+		return b.pop(x)
 	case "truncate":
 		b.arity(name, args, 1)
 		if x.typ.kind != list {
@@ -145,7 +163,11 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		v := b.newResult(valueSpec(voidType))
 		fail, end := b.label(), b.label()
 		b.branch(ir.If, b.op(ir.Gt, ir.Byte, b.cast(n, ir.Word), b.cast(length, ir.Word)), fail)
-		b.copy(length, n)
+		if x.typ.elem.mode == owned {
+			b.dropTail(x, b.snapshot(n))
+		} else {
+			b.copy(length, n)
+		}
 		b.zero(v.typ.flag(v.loc))
 		b.jump(end)
 		b.mark(fail)
@@ -156,6 +178,10 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		b.arity(name, args, 1)
 		if x.typ.kind != list {
 			b.pos.Fail("extend requires a List")
+		}
+
+		if x.typ.elem.mode != plain {
+			b.pos.Fail("extend would copy owners, append individual transfers")
 		}
 		b.writable(x)
 		defer b.protect(x)()
@@ -180,22 +206,28 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 	case "set":
 		b.arity(name, args, 2)
 		b.writable(x)
-		if x.typ == stringType {
-			b.pos.Fail("strings are immutable")
+		if x.typ == stringType || x.typ.elem.mode == borrow || x.typ.elem.immutable {
+			b.pos.Fail("cannot replace readonly elements")
 		}
 
 		defer b.protect(x)()
 		index := b.snapshot(b.indexArg(args[0]))
-		item := b.eval(args[1], x.typ.elem.typ)
-		b.require(item, x.typ.elem.typ)
+		item := b.elementArgument(x.typ.elem, args[1])
 		data, n, t := b.contents(x)
 		v := b.newResult(valueSpec(voidType))
 		fail, end := b.label(), b.label()
 		b.branch(ir.If, b.op(ir.Ge, ir.Byte, b.cast(index, ir.Word), b.cast(n, ir.Word)), fail)
-		b.copy(b.element(data, index, t), item.loc)
+		dst := b.element(data, index, t)
+		if x.typ.elem.mode == owned {
+			b.destroy(makeValue(t, dst))
+		}
+		b.copy(dst, item.loc)
 		b.zero(v.typ.flag(v.loc))
 		b.jump(end)
 		b.mark(fail)
+		if x.typ.elem.mode == owned {
+			b.destroy(item)
+		}
 		b.setError(v, "index out of bounds", errBounds)
 		b.mark(end)
 		return v
@@ -218,15 +250,22 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			)
 		}
 
-		item := b.eval(args[0], x.typ.elem.typ)
-		b.require(item, x.typ.elem.typ)
-		return b.runtimeResult(
+		item := b.elementArgument(x.typ.elem, args[0])
+		result := b.runtimeResult(
 			valueSpec(voidType),
 			"atl_append",
 			b.address(x.loc),
-			b.address(b.snapshotToSlot(item.loc)),
+			b.address(item.loc),
 			width,
 		)
+		if x.typ.elem.mode == owned {
+			ok := b.label()
+			b.branch(ir.Unless, result.typ.flag(result.loc), ok)
+			b.destroy(item)
+			b.mark(ok)
+		}
+
+		return result
 	}
 	b.pos.Fail("unknown collection method %s", name)
 	return noValue()
@@ -240,9 +279,7 @@ func (b *builder) view(x value, name string, args []*syntax.Expr) value {
 
 	t := stringType
 	if x.typ != stringType {
-		t = b.composite(slice, spec{
-			typ: elem,
-		}, 0)
+		t = b.composite(slice, x.typ.elementView(elem), 0)
 	}
 
 	s := spec{
@@ -252,8 +289,8 @@ func (b *builder) view(x value, name string, args []*syntax.Expr) value {
 	if name != "slice" {
 		switch name {
 		case "view_mut":
-			if x.typ == stringType {
-				b.pos.Fail("strings are immutable")
+			if x.typ == stringType || x.typ.elem.mode != plain || x.typ.elem.immutable {
+				b.pos.Fail("mutable views require plain mutable elements")
 			}
 			b.writable(x)
 			s.mode = mutable

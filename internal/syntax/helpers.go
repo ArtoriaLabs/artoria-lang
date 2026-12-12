@@ -58,7 +58,7 @@ func namePart(b byte) bool {
 	return isLetter(b) || isDigit(b)
 }
 
-func validName(s string) bool {
+func ValidName(s string) bool {
 	if s == "" || !isLetter(s[0]) {
 		return false
 	}

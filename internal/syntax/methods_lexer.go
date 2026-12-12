@@ -69,7 +69,7 @@ func (l *lexer) directive() {
 		parts := strings.Fields(line)
 		switch parts[0] {
 		case "#ifdef":
-			if len(parts) != 2 || !validName(parts[1]) {
+			if len(parts) != 2 || !ValidName(parts[1]) {
 				pos.Fail("expected #ifdef NAME")
 			}
 			l.directives = append(l.directives, pos)

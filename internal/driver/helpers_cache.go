@@ -7,7 +7,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -54,17 +53,30 @@ func hashFile(path string) (string, error) {
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 
+// Only an actual MinGW executable is usable here. Search absolute PATH
+// directories once per candidate, skipping script extensions and the cwd.
+func findGCC() (string, fs.FileInfo, error) {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if filepath.IsAbs(dir) {
+			path := filepath.Join(dir, "gcc.exe")
+			info, err := os.Stat(path)
+			if err == nil && info.Mode().IsRegular() {
+				return path, info, nil
+			}
+		}
+	}
+
+	return "", nil, fmt.Errorf("Windows x64 MinGW gcc.exe is required on PATH")
+}
+
 func findTools(cache string) (*toolchain, error) {
 	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" {
 		return nil, fmt.Errorf("the bootstrap toolchain targets Windows amd64")
 	}
 
-	gcc, err := exec.LookPath("gcc")
+	gcc, info, err := findGCC()
 	if err != nil {
-		return nil, fmt.Errorf(
-			"Windows x64 MinGW gcc is required for assembly and linking: %w",
-			err,
-		)
+		return nil, err
 	}
 
 	if cache == "" {
@@ -81,11 +93,6 @@ func findTools(cache string) (*toolchain, error) {
 	}
 
 	if err = os.MkdirAll(cache, 0755); err != nil {
-		return nil, err
-	}
-
-	info, err := os.Stat(gcc)
-	if err != nil {
 		return nil, err
 	}
 

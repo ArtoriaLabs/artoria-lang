@@ -84,7 +84,7 @@ func (b *builder) invokeExpr(e *syntax.Expr) value {
 			return b.userCall(fn, nil, args)
 		}
 
-		if base.Text == "os" || base.Text == "math" {
+		if base.Text == "os" || base.Text == "math" || base.Text == "hash" {
 			return b.nativeCall(base.Text, name, args)
 		}
 	}
@@ -260,6 +260,9 @@ func (b *builder) destroy(v value) {
 	case text:
 		b.invoke("atl_text_drop", b.address(v.loc))
 	case list:
+		if v.typ.elem.mode == owned {
+			b.dropTail(v, ir.Int(0))
+		}
 		b.invoke("atl_list_drop", b.address(v.loc))
 	case class:
 		if fn := v.typ.record.methods["destroy"]; fn != nil {

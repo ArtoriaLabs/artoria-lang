@@ -1,9 +1,9 @@
 package project
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,6 +33,14 @@ func manifest(start string) (string, string, []byte, error) {
 					)
 				}
 				name = fields[1]
+				if !syntax.ValidName(name) || name == "std" {
+					return "", "", nil, fmt.Errorf(
+						"%s:%d: invalid or reserved module name %q",
+						path,
+						i+1,
+						name,
+					)
+				}
 			}
 			if name == "" {
 				return "", "", nil, fmt.Errorf("%s: missing module name", path)
@@ -51,7 +59,7 @@ func manifest(start string) (string, string, []byte, error) {
 	}
 }
 
-func Load(entry string, symbols map[string]bool) (*Graph, error) {
+func Open(entry string) (*Input, error) {
 	entry, err := filepath.Abs(entry)
 	if err != nil {
 		return nil, err
@@ -62,65 +70,17 @@ func Load(entry string, symbols map[string]bool) (*Graph, error) {
 		return nil, err
 	}
 
-	digest := sha256.New()
-	fmt.Fprintf(digest, "%d:%s", len(manifestData), manifestData)
-	g := &Graph{
-		Imports: make(map[*syntax.File][]*syntax.File),
-	}
-	seen := make(map[string]*syntax.File)
-	var visit func(string) (*syntax.File, error)
-	visit = func(path string) (*syntax.File, error) {
-		key := strings.ToLower(path)
-		if file := seen[key]; file != nil {
-			return file, nil
-		}
+	return &Input{
+		Entry:    entry,
+		root:     root,
+		module:   module,
+		manifest: manifestData,
+	}, nil
+}
 
-		data, err := readSource(path)
-		if err != nil {
-			return nil, err
-		}
-
-		fmt.Fprintf(digest, "%d:%s%d:%s", len(path), path, len(data), data)
-		file, err := syntax.Parse(path, string(data), symbols)
-		if err != nil {
-			return nil, err
-		}
-
-		seen[key] = file
-		g.Files = append(g.Files, file)
-		for _, im := range file.Imports {
-			rel, ok := strings.CutPrefix(im.Module, module+".")
-			std, standard := strings.CutPrefix(im.Module, "std.")
-			if !ok && !standard {
-				return nil, fmt.Errorf(
-					"%s: import %q must start with module %q",
-					im.Pos,
-					im.Module,
-					module,
-				)
-			}
-
-			target := filepath.Join(root, strings.ReplaceAll(rel, ".", "/")+".atl")
-			if standard {
-				target = "std:/" + strings.ReplaceAll(std, ".", "/") + ".atl"
-			}
-
-			loaded, err := visit(target)
-			if err != nil {
-				return nil, fmt.Errorf("%s: importing %s: %w", im.Pos, im.Module, err)
-			}
-
-			g.Imports[file] = append(g.Imports[file], loaded)
-		}
-		return file, nil
-	}
-	g.Entry, err = visit(entry)
-	if err != nil {
-		return nil, err
-	}
-
-	g.Digest = fmt.Sprintf("%x", digest.Sum(nil))
-	return g, nil
+func addSource(h hash.Hash, path string, data []byte) {
+	fmt.Fprintf(h, "%d:%s%d:", len(path), path, len(data))
+	h.Write(data)
 }
 
 func readSource(path string) ([]byte, error) {

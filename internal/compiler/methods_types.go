@@ -132,15 +132,20 @@ func (p *program) resolve(f *file, ref *syntax.Type, vars map[string]*typ) spec 
 			}
 
 			elem := p.resolve(f, ref.Args[0], vars)
-			if !elem.typ.plainData() || elem.mode != plain {
-				ref.Fail("collection elements must be self-contained values, got %s", elem)
-			}
-
 			k := map[string]kind{
 				"array": array,
 				"[]":    slice,
 				"List":  list,
 			}[ref.Name]
+			resource := elem.typ.kind == class || elem.typ.kind == list || elem.typ == stringType
+			if !(elem.typ.plainData() && elem.mode == plain ||
+				resource && (k == list && elem.mode == owned || k == slice && elem.mode == borrow)) {
+				ref.Fail(
+					"expected plain elements, owning List elements or borrowed slice elements, got %s",
+					elem,
+				)
+			}
+
 			if k == array && (ref.Length == 0 || ref.Length > 1<<20/elem.typ.layout.Size) {
 				ref.Fail("fixed array size must be between 1 byte and 1 MiB")
 			}

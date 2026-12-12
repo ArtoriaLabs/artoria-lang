@@ -54,7 +54,9 @@ func (p *program) declare(g *project.Graph) {
 					name.Fail("%s does not export %q", im.Module, name.Name)
 				}
 				checkName(name.Pos, name.Alias)
-				if f.symbols[name.Alias] != nil || p.primitives[name.Alias] != nil {
+				if f.symbols[name.Alias] != nil || p.primitives[name.Alias] != nil ||
+					name.Alias == "List" ||
+					name.Alias == "Result" {
 					name.Fail("duplicate imported name %q", name.Alias)
 				}
 				f.symbols[name.Alias] = sym

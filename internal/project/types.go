@@ -3,6 +3,13 @@ package project
 
 import "github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 
+type Input struct {
+	Entry    string
+	root     string
+	module   string
+	manifest []byte
+}
+
 type Graph struct {
 	Entry   *syntax.File
 	Files   []*syntax.File

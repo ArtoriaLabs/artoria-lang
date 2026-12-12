@@ -1,16 +1,14 @@
 from compiler.amd64.code import Code
-from compiler.amd64.literals import text_constant
-from compiler.amd64.machine import load, store, address, copy, constant, arg_reg
+from compiler.amd64.machine import load, store, copy, constant, arg_reg
+from compiler.amd64.program import finish, location
 from compiler.amd64.values import flag
 from compiler.analysis.bindings import Value, shape
-from compiler.analysis.effects import check_effects
 from compiler.analysis.flow import bind
 from compiler.analysis.state import check_exit
 from compiler.lower.cleanup import cleanup
 from compiler.lower.control import sequence
 from compiler.lower.storage import bind_fields
-from compiler.syntax.tree import Op
-from compiler.types.model import Model, Form, Mode, aligned
+from compiler.types.model import Model, Form, Mode
 
 func incoming(@borrow_mut c Code, i int64, v Value) {
     if i >= 4 {
@@ -40,42 +38,12 @@ func parameter(m Model, @borrow_mut c Code, i, typ int64, mode Mode) Value {
     return v
 }
 
-func finish(@borrow_mut c Code, name string) Result {
-    size := aligned(c.frame.wrap_add(c.outgoing), 16)
-    c.line(f"add rsp, {size}")
-    c.line("pop rbp")
-    c.line("ret")
-    c.line(".seh_endproc")
-    header := f".text\n.p2align 4\n.seh_proc {name}\n{name}:\n"
-    defer header.destroy()
-    c.output.extend(header).return_err()
-    c.output.extend("push rbp\n.seh_pushreg rbp\nmov rbp, rsp\n").return_err()
-    if size >= 4096 {
-        c.output.extend(f"mov eax, {size}\ncall ___chkstk_ms\nsub rsp, rax\n").return_err()
-    } else {
-        c.output.extend(f"sub rsp, {size}\n").return_err()
-    }
-    c.output.extend(f".seh_stackalloc {size}\n.seh_endprologue\n").return_err()
-    if c.defer_stack.slot {
-        for i in 0..3 {
-            offset := c.defer_stack.slot.wrap_sub(int64(i).wrap_mul(8))
-            c.output.extend(f"mov QWORD PTR [rbp-{offset}], 0\n").return_err()
-        }
-    }
-    for action in c.cleanups {
-        if !action.active.slot {
-            break
-        }
-        c.output.extend(f"mov BYTE PTR [rbp-{action.active.slot}], 0\n").return_err()
-    }
-    return c.flush()
-}
-
 func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
     fn := m.tree.node(m.original(id))
     info := m.info(id)
     c.reset(id, m.tree.file_of(fn.token))
     info.calls = c.calls.len
+    location(m, c, fn.token)
     var i int64
     if m.typ(info.typ).aggregate() {
         c.hidden = c.allocate(8)
@@ -138,128 +106,13 @@ func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
     }
     info.limit = c.calls.len
     info.heap = c.heap
+    info.external = c.external
     m.details.set(id, info).return_err()
+    if c.checking {
+        return
+    }
+    if c.debug {
+        c.output.extend(f"atl_{id}_{m.tree.text(fn.token)}:\n").return_err()
+    }
     return finish(c, f"atl_f{id}")
-}
-
-func invoke_entry(m Model, @borrow_mut c Code, id int64, status Value, testing bool) Result {
-    fn := m.tree.node(id)
-    t := m.info(id).typ
-    result := m.typ(t)
-    if fn.op != Op.function || fn.left || m.info(id).receiver {
-        return_err m.tree.error_at(fn.token, "entry must be a function without arguments")
-    }
-    if testing {
-        if t && (result.form != Form.result || result.elem) {
-            return_err m.tree.error_at(fn.token, "@test must return nothing or Result")
-        }
-        name := text_constant(m, c, m.tree.text(fn.token))
-        address(c, name, "rcx")
-        c.line("call atl_test")
-    }
-    if result.form == Form.result {
-        if result.elem && result.elem != m.i32 {
-            return_err m.tree.error_at(fn.token, "invalid success type for main")
-        }
-        out := c.temp(m, t)
-        address(c, out, "rcx")
-        c.line(f"call atl_f{id}")
-        success := c.label()
-        end := c.label()
-        load(c, flag(m, out), "rax")
-        c.line("test al, al")
-        c.line(f"je .L{success}")
-        address(c, out, "rcx")
-        c.line("call atl_report")
-        constant(c, status, 1)
-        c.jump(end)
-        c.mark(success)
-        if result.elem {
-            copy(c, status, out.part(0, 4))
-        }
-        c.mark(end)
-    } else {
-        if t && t != m.i32 {
-            return_err m.tree.error_at(fn.token, "invalid return type for main")
-        }
-        c.line(f"call atl_f{id}")
-        if t {
-            store(c, status)
-        }
-    }
-}
-
-func entry(m Model, @borrow_mut c Code, testing bool) Result {
-    c.reset(0, 0)
-    c.output.extend(".globl wmain\n").return_err()
-    c.line("call atl_start")
-    status := c.temp(m, m.i32)
-    constant(c, status, 0)
-    if testing {
-        var found bool
-        for id, fn in m.tree.nodes {
-            if fn.op == Op.function && m.tree.has(fn.attrs, "test") {
-                found = true
-                invoke_entry(m, c, id, status, true).return_err()
-            }
-        }
-        if !found {
-            return_err "no @test functions found"
-        }
-    } else {
-        fn := m.tree.resolve(0, "main")
-        if !fn {
-            return_err "expected func main() in the entry file"
-        }
-        invoke_entry(m, c, fn, status, false).return_err()
-    }
-    load(c, status, "rax")
-    return finish(c, "wmain")
-}
-
-func generate(@borrow_mut m Model, testing, library bool) Result<@owned string> {
-    c := Code.new().return_err()
-    defer c.destroy()
-    c.line(".intel_syntax noprefix")
-    var i int64
-    for i < m.tree.files.len {
-        unit := m.tree.unit(i)
-        id := m.tree.node(unit.root).left
-        for id {
-            item := m.tree.node(id)
-            if item.op == Op.variable {
-                if item.right {
-                    return_err m.tree.error_at(item.token, "expected an uninitialized global")
-                }
-                typ := m.typ(m.info(id).typ)
-                c.line(f".lcomm .Lg{id}, {typ.size}, {typ.align}")
-            }
-            id = item.next
-        }
-        i = i.wrap_add(1)
-    }
-    c.flush().return_err()
-    i = 1
-    for i < m.tree.nodes.len {
-        n := m.tree.node(i)
-        if n.op == Op.function && m.tree.node(n.left).op != Op.type_param {
-            function(m, c, i).return_err()
-        }
-        i = i.wrap_add(1)
-    }
-    i = 0
-    for i < m.instances.len {
-        id := m.instances[i].return_err()
-        m.active = m.original(id)
-        m.shift = id.wrap_sub(m.active)
-        function(m, c, id).return_err()
-        i = i.wrap_add(1)
-    }
-    m.active = 0
-    m.shift = 0
-    check_effects(m, c.calls).return_err()
-    if !library {
-        entry(m, c, testing).return_err()
-    }
-    return c.output.text().clone()
 }

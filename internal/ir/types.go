@@ -42,14 +42,15 @@ type Inst struct {
 }
 
 type Func struct {
-	Name   string
-	Pos    syntax.Pos
-	Params []Value
-	Locals []*Local
-	Code   []Inst
-	Labels int
-	Inline bool
-	Cold   bool
+	Name          string
+	Pos           syntax.Pos
+	Params        []Value
+	Locals        []*Local
+	Code          []Inst
+	Labels        int
+	Inline        bool
+	Cold          bool
+	ExternalInput bool
 }
 
 type Data struct {

@@ -199,6 +199,8 @@ bool atl_run_command(void *out, const Text *site, const Text *command) {
     STARTUPINFOW start = {0};
     PROCESS_INFORMATION process;
     start.cb = sizeof(start);
+    fflush(stdout);
+    fflush(stderr);
     BOOL launched = CreateProcessW(NULL, wide, NULL, NULL, TRUE, 0, NULL, NULL, &start, &process);
     free(wide);
     if (!launched) {
@@ -214,4 +216,44 @@ bool atl_run_command(void *out, const Text *site, const Text *command) {
     }
     *(int32_t *)out = (int32_t)code;
     return false;
+}
+
+bool atl_env(void *out, const Text *site, const Text *name) {
+    wchar_t *wide = to_wide(out, site, name);
+    if (!wide) {
+        return true;
+    }
+    DWORD capacity = GetEnvironmentVariableW(wide, NULL, 0);
+    if (!capacity) {
+        DWORD reason = GetLastError();
+        free(wide);
+        return fail(out, site, reason == ERROR_ENVVAR_NOT_FOUND ? ERR_NOT_FOUND : ERR_IO,
+                    ATL_TEXT("cannot read environment variable"));
+    }
+    wchar_t *data = malloc((size_t)capacity * sizeof(wchar_t));
+    if (!data) {
+        free(wide);
+        return no_memory(out, site);
+    }
+    SetLastError(ERROR_SUCCESS);
+    DWORD n = GetEnvironmentVariableW(wide, data, capacity);
+    DWORD reason = GetLastError();
+    free(wide);
+    if ((!n && reason != ERROR_SUCCESS) || n >= capacity) {
+        free(data);
+        return fail(out, site, ERR_IO, ATL_TEXT("environment variable changed"));
+    }
+    data[n] = 0;
+    bool failed = from_wide(out, site, data);
+    free(data);
+    return failed;
+}
+
+int64_t atl_monotonic_ns(void) {
+    LARGE_INTEGER count, frequency;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&count);
+    int64_t seconds = count.QuadPart / frequency.QuadPart;
+    int64_t ticks = count.QuadPart % frequency.QuadPart;
+    return seconds * 1000000000 + ticks * 1000000000 / frequency.QuadPart;
 }

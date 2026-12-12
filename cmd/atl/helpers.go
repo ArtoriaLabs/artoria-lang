@@ -115,7 +115,13 @@ func run(args []string) int {
 				fmt.Println(entry)
 			}
 
-			status, err := a.Execute(programArgs, config.Force, os.Stdin, os.Stdout, os.Stderr)
+			status, cached, err := a.Execute(
+				programArgs,
+				config.Force,
+				os.Stdin,
+				os.Stdout,
+				os.Stderr,
+			)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, err)
 				return 1
@@ -125,7 +131,9 @@ func run(args []string) int {
 				return status
 			}
 
-			if action == "test" && (a.TestMarker == "" || config.Force || !a.Cached) {
+			if cached {
+				fmt.Println("ok (cached)")
+			} else if action == "test" {
 				fmt.Println("ok")
 			}
 		}
