@@ -61,7 +61,8 @@ selection. A new port needs no changes to the seed or a Go installation.
   `-target OS[-ARCH]` to select a target, e.g. `check -target linux src/compiler`.
 - `& $atl run benchmarks/hashing.atl` compares binary SHA-256 and BLAKE3
   digests. Add `-D HEX` before the filename to include formatting.
-  `& $atl run benchmarks/cache.atl -- .local-tmp/graph` generates 8,321
+  `& $atl run benchmarks/stream.atl` hashes a million varied inputs per algorithm.
+- `& $atl run benchmarks/cache.atl -- .local-tmp/graph` generates 8,321
   sources in a fresh directory. Repeat `& $atl build -timings .local-tmp/graph`
   to measure cache validation.
 - [Examples](examples) and [tests](tests) show current syntax.
