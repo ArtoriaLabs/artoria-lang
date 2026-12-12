@@ -1,0 +1,50 @@
+#requires -Version 7.3
+param([string] $Compiler = '.local-build/toolchain/atlc.exe')
+
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$tool = (Get-Item -LiteralPath $Compiler).FullName
+$root = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '../..')).FullName
+$work = Join-Path $root ".local-tmp/test $(New-Guid)"
+$cache = Join-Path $work 'cache 计数'
+$null = New-Item -ItemType Directory -Path $work
+
+function Assert-SameFile($Left, $Right) {
+    if ((Get-FileHash -LiteralPath $Left).Hash -ne (Get-FileHash -LiteralPath $Right).Hash) {
+        throw "Different files $Left and $Right"
+    }
+}
+
+function Assert-Rejected($File, $Mode) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $output = & $tool check $Mode $File.FullName 2>&1
+    if ($LASTEXITCODE -ne 1 -or "$output" -notmatch '\.atl:[1-9]\d*:[1-9]\d*:') {
+        throw "Expected a located diagnostic for $File ($Mode), got $output"
+    }
+}
+
+Push-Location $root
+try {
+    & $tool check src/compiler
+    & $tool check -runtime src/runtime
+    & $tool test -force -cache $cache tests
+    & $tool test -force -debug -cache $cache tests
+    foreach ($example in Get-ChildItem examples -Directory) {
+        & $tool run -cache $cache $example.FullName
+    }
+    $rejections = Get-ChildItem tests/rejected -Filter '*.atl' -File
+    if (!$rejections) {
+        throw 'Missing rejection corpus'
+    }
+    foreach ($file in $rejections) {
+        # A parse error should never count as an ownership or type check.
+        $null = & $tool parse $file.FullName
+        Assert-Rejected $file '-release'
+        Assert-Rejected $file '-debug'
+    }
+    Write-Output "Verified $($rejections.Count) rejections in both modes"
+    & "$PSScriptRoot/cache.ps1"
+    & "$PSScriptRoot/output.ps1"
+} finally {
+    Pop-Location
+}

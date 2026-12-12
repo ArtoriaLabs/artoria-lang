@@ -1,0 +1,75 @@
+$project = Join-Path $work 'reachability'
+$null = New-Item -ItemType Directory -Path $project
+Set-Content "$project/atl.mod" 'module probe'
+Set-Content "$project/main.atl" @'
+from probe.util import used
+
+func main() {
+    assert(used() == 42)
+}
+'@
+Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
+& $tool obj $project "$work/small.o"
+Set-Content "$project/unimported.atl" 'invalid syntax outside the graph'
+Add-Content "$project/util.atl" @'
+const dormant = uint64[65536]{12345}
+var unused string = "unused global data"
+var empty uint8[1048576]
+
+@inline
+func never() {
+    println("dead inline marker")
+}
+
+func dead() {
+    println("dead function marker")
+    never()
+}
+
+func unreachable() {
+    no_such_function()
+}
+'@
+& $tool obj $project "$work/pruned.o"
+Assert-SameFile "$work/small.o" "$work/pruned.o"
+& $tool run -cache $cache $project
+Assert-Rejected (Get-Item "$project/main.atl") '-release'
+Write-Output 'Verified per-file compilation and dead code elimination'
+
+$dest = Join-Path $work 'ATL 工具'
+$oldPath = $env:PATH
+try {
+    $env:PATH = ''
+    & $tool bootstrap -o $dest
+    $next = Join-Path $dest 'atlc.exe'
+    & $next build -cache $cache src/compiler "$dest/rebuilt.exe"
+    Assert-SameFile $next "$dest/rebuilt.exe"
+    & $next build -debug -cache $cache examples/numbers "$work/direct.exe"
+    & $next obj -debug examples/numbers "$work/program.o"
+    & $next link "$work/program.o" "$dest/runtime.o" "$work/linked.exe"
+    Assert-SameFile "$work/direct.exe" "$work/linked.exe"
+} finally {
+    $env:PATH = $oldPath
+}
+
+if (Get-Command objdump -ErrorAction SilentlyContinue) {
+    $headers = & objdump -h -p "$work/linked.exe"
+    $dlls = $headers | Select-String 'DLL Name:'
+    if (!$dlls -or ($dlls -notmatch '(kernel32|bcrypt)\.dll\s*$') -or
+        "$headers" -notmatch '\.pdata' -or "$headers" -notmatch '\.debug_line') {
+        throw 'Invalid imports or missing unwind and line information'
+    }
+}
+if (Get-Command gdb -ErrorAction SilentlyContinue) {
+    Push-Location $work
+    try {
+        Set-Content 'lines.gdb' 'info line increment', 'info line main'
+        $lines = & gdb -batch -nx -q -x lines.gdb linked.exe
+    } finally {
+        Pop-Location
+    }
+    if (($lines -match 'main\.atl.*address').Count -ne 2) {
+        throw "Debugger could not locate caller and callee in main.atl, got $lines"
+    }
+}
+Write-Output 'Verified standalone bootstrap and debug object round trip'

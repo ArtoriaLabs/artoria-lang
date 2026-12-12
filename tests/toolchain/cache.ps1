@@ -1,0 +1,122 @@
+# Called by run.ps1, with its own empty project and cache.
+$project = Join-Path $work 'modules'
+$library = Join-Path $project 'shared 计数'
+foreach ($dir in $library, "$project/v1", "$project/v2") {
+    $null = New-Item -ItemType Directory -Path $dir
+}
+
+function Assert-TestRun([bool] $Success, [bool] $Cached, [string[]] $Flags = @()) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $log = & $tool test -cache $cache @Flags "$project/suite.atl" 2>&1
+    $hit = "$log".Contains('(cached)')
+    if (($LASTEXITCODE -eq 0) -ne $Success -or $hit -ne $Cached -or
+        (!$hit -and "$log" -notmatch 'test check_answer')) {
+        throw "Expected success=$Success cached=$Cached, got $log"
+    }
+}
+
+function Set-Dependency($File, $Source) {
+    $stamp = (Get-Item -LiteralPath $File).LastWriteTimeUtc
+    Set-Content -LiteralPath $File -Value $Source
+    (Get-Item -LiteralPath $File).LastWriteTimeUtc = $stamp
+}
+
+Set-Content "$project/atl.mod" 'module project'
+Set-Content "$project/suite.atl" @'
+from project.lib import (
+    read as answer,
+)
+
+func constant() int32 {
+    return 42
+}
+
+func unused() int32 {
+    return os.arg_count()
+}
+
+@test
+func check_answer() {
+#ifdef ALTERNATIVE
+    assert(false)
+#else
+    assert(answer() == 42)
+#endif
+}
+'@
+Set-Content "$project/lib.atl" @'
+from project.suite import constant
+func read() int32 {
+    return constant()
+}
+'@
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Assert-TestRun $true $false '-force'
+Assert-TestRun $false $false @('-D', 'ALTERNATIVE')
+Assert-TestRun $true $true
+
+Set-Content "$project/lib.atl" @'
+from project.nested import value
+func read() int32 {
+    return value()
+}
+'@
+Set-Content "$project/nested.atl" 'func value() int32 { return 42 }'
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Set-Dependency "$project/nested.atl" 'func value() int32 { return 43 }'
+Assert-TestRun $false $false
+Assert-TestRun $false $false
+
+# External reads through inline expansion and deferred cleanup prevent reuse.
+Set-Content "$project/lib.atl" '@inline func read() int32 { return os.arg_count().wrap_add(42) }'
+Assert-TestRun $true $false
+Assert-TestRun $true $false
+Set-Content "$project/lib.atl" @'
+func audit() {
+    _ = os.monotonic_ns()
+}
+func read() int32 {
+    defer audit()
+    return 42
+}
+'@
+Assert-TestRun $true $false
+Assert-TestRun $true $false
+
+# Redirect a transitive import by changing only a dependency manifest.
+Set-Content "$project/atl.mod" @'
+module project
+require "./shared 计数"
+'@
+Set-Content "$project/lib.atl" @'
+from library.client import query
+func read() int32 {
+    return query()
+}
+'@
+Set-Content "$library/atl.mod" "module library`nrequire ../v1 as api"
+Set-Content "$library/client.atl" @'
+from api.data import value
+func query() int32 {
+    return value()
+}
+'@
+Set-Content "$project/v1/atl.mod" "module data`nrequire ../ as app"
+Set-Content "$project/v1/data.atl" @'
+from app.suite import constant
+func value() int32 {
+    return constant()
+}
+'@
+Set-Content "$project/v2/atl.mod" 'module data'
+Set-Content "$project/v2/data.atl" 'func value() int32 { return 41 }'
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Set-Dependency "$library/atl.mod" "module library`nrequire ../v2 as api"
+Assert-TestRun $false $false
+Set-Dependency "$project/v2/data.atl" 'func value() int32 { return 42 }'
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Write-Output 'Verified test caching and dependency changes'
