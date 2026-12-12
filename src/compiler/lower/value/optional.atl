@@ -4,7 +4,7 @@ from compiler.amd64.lower.machine import branch_zero, constant
 from compiler.amd64.lower.values import unwrapped, flag, payload, snapshot
 from compiler.analysis.bindings import Value
 from compiler.analysis.state import save, join
-from compiler.lower.call.dispatch import call, method
+from compiler.lower.call.dispatch import call, method, CallContext
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.members import member
@@ -60,24 +60,57 @@ func conditional_access(@borrow_mut m Model, @borrow_mut c Code, n Node, args in
     return out
 }
 
-func coalesce(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
-    left := m.tree.node(n.left)
-    var none int64
-    var value Value
-    if left.op == Op.call {
-        none = c.label()
-        value = call(m, c, left, none)?
-    } else {
-        value = eval(m, c, n.left, 0)?
-    }
-    if !none {
-        if value.form != Form.optional || m.typ(value.typ).borrowed_optional() {
-            return_err m.tree.error_at(n.token, "?? requires a plain nullable value")
+// A guard and ?? both branch on absence, never on the payload's
+// truthiness. Stable get calls can branch directly from the bounds check.
+// A guard with temporary arguments must clean them up on both paths first.
+func unwrap_or_branch(@borrow_mut m Model, @borrow_mut c Code, id, none int64, guard bool) Result<Value> {
+    expr := m.tree.node(id)
+    before := c.next_slot
+    var source Value
+    if expr.op == Op.call && (!guard || (m.tree.node(expr.left).stable && m.tree.node(expr.right).stable)) {
+        context := CallContext{fallback: none}
+        source = call(m, c, expr, context)?
+        if context.fallback {
+            return source
         }
-        none = c.label()
-        branch_zero(c, flag(m, value), none)
-        value = snapshot(m, c, payload(m, value))
+    } else {
+        source = eval(m, c, id, 0)?
     }
+    if source.form != Form.optional {
+        message := guard ? "a conditional binding needs a nullable value" : "?? requires a nullable value"
+        return_err m.tree.error_at(expr.token, message)
+    }
+    borrowed := m.typ(source.typ).borrowed_optional()
+    if borrowed && !guard {
+        return_err m.tree.error_at(expr.token, "?? requires a plain nullable value")
+    }
+    if guard {
+        if source.transient || source.temporary {
+            return_err m.tree.error_at(expr.token, "conditional borrow would outlive a temporary")
+        }
+        release(c, 0)?
+    }
+    branch_zero(c, flag(m, source), none)
+    inner := unwrapped(m, c, source)
+    // A fresh slot can become the local. Copy a named value so that
+    // assigning the binding never changes the original nullable slot.
+    if !(borrowed && (inner.form == Form.record || inner.form == Form.resource)) && !inner.fresh(before) {
+        inner = snapshot(m, c, inner)
+    }
+    if borrowed {
+        inner.derive(source)
+        inner.via = source.local ? source.local : source.via
+        inner.mode = Mode.read
+    } else {
+        inner.readonly = false
+        inner.mode = Mode.plain
+    }
+    return inner
+}
+
+func coalesce(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    none := c.label()
+    value := unwrap_or_branch(m, c, n.left, none, false)?
     end := c.label()
     c.jump(end)
     c.mark(none)

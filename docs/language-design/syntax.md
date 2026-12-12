@@ -111,6 +111,9 @@ Prefer `identity(x)` when the arguments determine the types. Write
   without an initializer start as null. Assign/return present values directly;
   no `Some(...)` wrapper. `Result<T?>` distinguishes failure, successful absence,
   and success with a value.
+- `if x := nullable` binds the payload in the true branch, including zero,
+  false and empty values. `for x := next()` repeats until the first null.
+  Use `next()?` for a producer returning `Result<T?>`.
 - `value?.member` returns null when the receiver is null; otherwise accesses the
   member. Evaluate the receiver once. Conditional method calls skip arguments and
   the call when absent. Existing access/ownership rules still apply. A nullable

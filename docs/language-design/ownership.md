@@ -27,6 +27,10 @@ The ownership direction is accepted; detailed checking rules remain to be comple
 - `@borrow` parameter: temporary readonly access at the borrowed level.
   `@borrow_mut`: temporary exclusive write access at that level. Neither
   recursively qualifies descendants or transfers cleanup responsibility.
+- A return type like `Result<@borrow_mut(this) T>` or `@borrow_mut(items) T`
+  ties a writable place to a mutable receiver or parameter. An inferred local
+  keeps that borrow. With a plain value, `var copy T = expression` requests
+  a copy. The original storage stays exclusively borrowed through last use.
 - Ordinary parameter borrows cannot escape their call. Longer-lived borrows need
   an explicit contract connecting their validity to a live owner or access token.
   Forwarding temporary borrows is allowed. Read borrows can coexist; a mutable

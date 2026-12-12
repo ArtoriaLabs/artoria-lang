@@ -68,6 +68,9 @@ or strings. Values can be plain values or strings. `Map<string, int64>.new()?`
 creates an empty owner. Use `defer counts.destroy()` as for lists.
 
 - `counts[key]? = value` inserts or replaces. The map copies string inputs.
+- `count := counts.entry(word, 0)?` borrows the stored value, inserting the
+  initial value only on a miss. Plain values are writable in place. Strings
+  stay readonly. Finish using the borrow before mutating the map again.
 - `counts[key]` returns a result with `errors.NotFound` for missing keys.
   A returned string borrows the map. `counts.find(key)?` gives a nullable index.
 - `for key, value in counts` walks pairs. A single binding iterates values.
@@ -77,7 +80,8 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
   reports whether a key existed and can move the last pair into the gap.
 - Other structs and classes can opt into brackets with `@operator(index)`
   on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
-  Both return results.
+  Both return results. An `@operator(len) @pure func len() int64` method
+  also supplies `x.len`, `len(x)` and the nonempty test `if x`.
 
 ## Strings
 
@@ -90,7 +94,12 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - `.clone()` explicitly copies text into independent owned storage and returns
   `Result<@owned string>`. No implicit cloning, allocation, or reference counting when
   assigning/passing a view.
-- String layout and builder APIs remain open.
+- `text.index_of(needle)` returns an optional byte offset. `contains` tests
+  presence. An empty needle matches at zero.
+- Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
+  between ASCII whitespace, and `.split(sep)` to retain empty fields.
+  `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
+  These loops borrow slices and accept an optional leading ordinal binding.
 
 Interpolation syntax:
 
