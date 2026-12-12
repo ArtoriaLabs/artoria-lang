@@ -143,7 +143,25 @@ func (b *builder) resultMethod(v value, name string, args []*syntax.Expr) value 
 }
 
 func (b *builder) exitWith(failed bool) {
+	var released []*binding
+	for _, sym := range b.replaced {
+		f := b.state[sym]
+		if !f.dead {
+			if f.locked {
+				b.pos.Fail("cannot replace %s while a deferred call borrows its error", sym.name)
+			}
+			b.invoke("atl_error_drop", b.address(sym.loc))
+			f.dead = true
+			b.state[sym] = f
+			released = append(released, sym)
+		}
+	}
 	b.checkExit(failed)
+	for _, sym := range released {
+		f := b.state[sym]
+		f.dead = false
+		b.state[sym] = f
+	}
 	b.dropTemps()
 	b.jump(b.exit)
 }
@@ -197,6 +215,11 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 		expr.Fail("this function returns nothing")
 	}
 
+	if expr.Op == "?" {
+		b.conditionalReturn(expr)
+		return
+	}
+
 	b.returnExpr = expr
 	v := b.eval(expr, expected(s.typ))
 	b.returnExpr = nil
@@ -247,8 +270,8 @@ func (b *builder) checkDependency(v value) {
 	}
 
 	source := v.origin()
-	for source!=nil && source.parent!=nil {
-		source=source.parent
+	for source != nil && source.parent != nil {
+		source = source.parent
 	}
 	if v.ephemeral || source == nil || !source.param || source.mode == owned ||
 		source.name != b.fn.dependency {

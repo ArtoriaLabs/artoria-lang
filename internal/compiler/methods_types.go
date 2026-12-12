@@ -25,7 +25,7 @@ func (s spec) String() string {
 }
 
 func (t *typ) scalar() bool {
-	return t.kind == integer || t.kind == floating || t.kind == boolean
+	return t.kind == integer || t.kind == floating || t.kind == boolean || t.kind == enumeration
 }
 
 func (t *typ) plainData() bool {
@@ -223,8 +223,9 @@ func (p *program) layout(r *record) {
 			s.mode = owned
 		}
 
-		if s.mode==owned {
-			if r.typ.kind!=class || (s.typ.kind!=class && s.typ!=stringType && s.typ.kind!=list) {
+		if s.mode == owned {
+			if r.typ.kind != class ||
+				(s.typ.kind != class && s.typ != stringType && s.typ.kind != list) {
 				v.Fail("only classes can own strings, lists or other classes")
 			}
 		} else if s.mode != plain || !s.typ.plainData() && s.typ != stringType {

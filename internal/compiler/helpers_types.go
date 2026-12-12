@@ -123,6 +123,8 @@ func access(attrs syntax.Attrs) mode {
 
 func checkName(pos syntax.Pos, name string) {
 	switch name {
+	case "switch", "enum":
+		pos.Fail("%q is reserved", name)
 	case "null", "true", "false", "this", "base", "return", "return_err", "if", "else", "for", "while", "break", "continue", "defer", "func", "class", "struct", "var", "const", "from", "import", "switch_err", "case", "default", "interface", "in", "is", "as", "move":
 		pos.Fail("%q is reserved", name)
 	}

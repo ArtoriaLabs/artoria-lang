@@ -40,8 +40,8 @@ func (b *builder) statement(s *syntax.Stmt) bool {
 		}
 	case "if":
 		return b.conditional(s)
-	case "switch_err":
-		return b.switchError(s)
+	case "switch_err", "switch":
+		return b.dispatch(s)
 	case "break", "continue":
 		b.loopExit(s)
 		return false
@@ -120,6 +120,7 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 			sym.source = v.source
 		}
 	case borrow, mutable:
+		b.requireComplete(v)
 		if v.ephemeral || v.mode == owned && v.binding == nil {
 			s.Fail("borrow would outlive its temporary owner")
 		}
@@ -133,7 +134,9 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 			s.Fail("use @borrow to alias an owner")
 		}
 
-		if explicit != plain && v.binding != nil && v.typ.kind != class && v.typ.kind != slice &&
+		if (explicit != plain || declared.mode == mutable) && (v.binding != nil || v.source != nil) &&
+			v.typ.kind != class &&
+			v.typ.kind != slice &&
 			v.typ.kind != text {
 			sym.loc = v.loc
 		}
@@ -159,6 +162,7 @@ func (b *builder) assign(s *syntax.Stmt) {
 	if b.initializeField(s) {
 		return
 	}
+
 	if s.Left.Op != "name" && s.Left.Op != "." {
 		s.Fail("assignment requires a local or field, use .set(index, value) for checked indexing")
 	}

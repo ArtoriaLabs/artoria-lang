@@ -137,6 +137,8 @@ func (p *parser) file(path string) *File {
 			f.Decls = append(f.Decls, p.function(attrs, false))
 		case p.at("class"), p.at("struct"), p.at("interface"):
 			f.Decls = append(f.Decls, p.record(attrs))
+		case p.match("enum"):
+			f.Decls = append(f.Decls, p.enumeration(attrs))
 		case p.at("var"), p.at("const"):
 			keyword := p.name()
 			for _, v := range p.fields(attrs) {
@@ -156,6 +158,36 @@ func (p *parser) file(path string) *File {
 		p.end()
 	}
 	return f
+}
+
+func (p *parser) enumeration(attrs Attrs) *Decl {
+	name := p.name()
+	d := &Decl{
+		Pos:   name.Pos,
+		Kind:  "enum",
+		Name:  name.Text,
+		Attrs: attrs,
+	}
+	p.lines()
+	p.expect("{")
+	p.lines()
+	for !p.at("}") {
+		t := p.name()
+		d.Fields = append(d.Fields, Field{
+			Pos:  t.Pos,
+			Name: t.Text,
+		})
+		if !p.match(",") {
+			p.end()
+		}
+		p.lines()
+	}
+	p.expect("}")
+	if len(d.Fields) == 0 {
+		name.Fail("enum must declare at least one member")
+	}
+
+	return d
 }
 
 func (p *parser) typeClose() {

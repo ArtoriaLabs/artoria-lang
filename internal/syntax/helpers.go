@@ -14,6 +14,19 @@ func Catch(err *error) {
 }
 
 func Parse(path, source string, symbols map[string]bool) (file *File, err error) {
+	tokens, err := Tokenize(path, source, symbols)
+	if err != nil {
+		return nil, err
+	}
+
+	defer Catch(&err)
+	p := parser{
+		tokens: tokens,
+	}
+	return p.file(path), nil
+}
+
+func Tokenize(path, source string, symbols map[string]bool) (tokens []Token, err error) {
 	defer Catch(&err)
 	start := Pos{
 		path,
@@ -30,10 +43,7 @@ func Parse(path, source string, symbols map[string]bool) (file *File, err error)
 		symbols: symbols,
 	}
 	l.lex()
-	p := parser{
-		tokens: l.tokens,
-	}
-	return p.file(path), nil
+	return l.tokens, nil
 }
 
 func isLetter(b byte) bool {

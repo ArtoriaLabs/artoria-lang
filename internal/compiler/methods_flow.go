@@ -75,12 +75,14 @@ func (b *builder) block(body []*syntax.Stmt) bool {
 }
 
 func (b *builder) obligation(s *binding, f fact, errorPath bool) {
-	if s.field!=nil && b.fn.decl.Name=="new" && !errorPath {
+	if s.field != nil && b.fn.decl.Name == "new" && !errorPath {
 		if f.dead || f.deferred {
-			b.pos.Fail("constructor must initialize and retain %s",s.name)
+			b.pos.Fail("constructor must initialize and retain %s", s.name)
 		}
+
 		return
 	}
+
 	if s.mode != owned || f.dead || f.deferred || f.onError && errorPath {
 		return
 	}
@@ -147,13 +149,13 @@ func (s *binding) root() *binding {
 }
 
 func (s *binding) overlaps(other *binding) bool {
-	for parent:=s;parent!=nil;parent=parent.parent {
-		if parent==other {
+	for parent := s; parent != nil; parent = parent.parent {
+		if parent == other {
 			return true
 		}
 	}
-	for parent:=other;parent!=nil;parent=parent.parent {
-		if parent==s {
+	for parent := other; parent != nil; parent = parent.parent {
+		if parent == s {
 			return true
 		}
 	}
@@ -211,8 +213,9 @@ func (b *builder) read(s *binding) value {
 	if s.typ.kind == result {
 		v.source = s.source
 	}
-	if s.typ.kind==class && s.mode==owned && !s.immutable {
-		v.readonly=false
+
+	if s.typ.kind == class && s.mode == owned && !s.immutable {
+		v.readonly = false
 	}
 
 	if s.global || s.mode == mutable {

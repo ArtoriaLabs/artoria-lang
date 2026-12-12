@@ -52,6 +52,15 @@ func (b *builder) member(e *syntax.Expr) value {
 	if e.Left.Op == "name" && b.locals[e.Left.Text] == nil {
 		sym := b.file.symbols[e.Left.Text]
 		if sym != nil && sym.record != nil {
+			if sym.record.typ.kind == enumeration {
+				item := sym.record.fields[e.Text]
+				if item == nil {
+					e.Fail("unknown member %s.%s", sym.record.typ.name, e.Text)
+				}
+
+				return makeValue(sym.record.typ, ir.Imm(ir.I32, uint64(item.offset)))
+			}
+
 			g := sym.record.statics[e.Text]
 			if g == nil || g.decl.Attrs.Has("private") && g.file != b.file {
 				e.Fail("no accessible static field %s", e.Text)
@@ -79,7 +88,7 @@ func (b *builder) member(e *syntax.Expr) value {
 
 func (b *builder) fieldValue(x value, name string) value {
 	r := x.typ.record
-	if r == nil || r.fields[name] == nil {
+	if r == nil || r.typ.kind == enumeration || r.fields[name] == nil {
 		b.pos.Fail("%s has no field %q", x.typ.name, name)
 	}
 
@@ -87,7 +96,8 @@ func (b *builder) fieldValue(x value, name string) value {
 	if f.decl.Attrs.Has("private") && b.file != r.file {
 		b.pos.Fail("field %s is private", name)
 	}
-	if x.binding!=nil && x.binding.name=="this" && b.fieldOwners[f]!=nil {
+
+	if x.binding != nil && x.binding.name == "this" && b.fieldOwners[f] != nil {
 		return b.read(b.fieldOwners[f])
 	}
 
@@ -102,17 +112,19 @@ func (b *builder) fieldValue(x value, name string) value {
 		source = x.source
 	}
 
-	if source!=nil && f.mode==owned {
-		source=b.subobject(source.root(),f)
+	if source != nil && f.mode == owned {
+		source = b.subobject(source.root(), f)
 	}
-	s:=f.spec
-	readonly:=x.readonly || x.immutable || f.decl.Attrs.Has("readonly") && !init
-	if f.mode==owned {
-		s.mode=mutable
-		if readonly || s.typ==stringType || s.immutable {
-			s.mode=borrow
+
+	s := f.spec
+	readonly := x.readonly || x.immutable || f.decl.Attrs.Has("readonly") && !init
+	if f.mode == owned {
+		s.mode = mutable
+		if readonly || s.typ == stringType || s.immutable {
+			s.mode = borrow
 		}
 	}
+
 	return value{
 		spec:     s,
 		loc:      base.At(f.offset, f.typ.layout),

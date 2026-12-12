@@ -228,7 +228,7 @@ func (b *builder) arguments(
 
 func (b *builder) invalidate(v value) {
 	root := v.origin()
-	if root != nil && !root.global {
+	if _, tracked := b.state[root]; tracked {
 		f := b.state[root]
 		f.bounds = root.typ.limits
 		f.tag = 0

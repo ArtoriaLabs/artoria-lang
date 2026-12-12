@@ -16,6 +16,7 @@ const (
 	structure
 	class
 	contract
+	enumeration
 )
 
 const (

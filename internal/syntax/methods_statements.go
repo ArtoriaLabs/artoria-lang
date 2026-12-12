@@ -61,7 +61,7 @@ func (p *parser) stmt() *Stmt {
 			s.Right = p.cond()
 		}
 		s.Body, s.End = p.block()
-	case p.match("switch_err"):
+	case p.match("switch_err"), p.match("switch"):
 		s.Right = p.cond()
 		p.lines()
 		p.expect("{")

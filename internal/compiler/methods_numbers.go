@@ -208,6 +208,10 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 	}
 
 	x := b.eval(args[0], want)
+	if t == intType && x.typ.kind == enumeration && name == "" {
+		return makeValue(intType, x.loc)
+	}
+
 	if t == decimalType {
 		b.require(x, stringType)
 		return b.runtimeResult(valueSpec(t), "atl_decimal_parse", b.address(x.loc))

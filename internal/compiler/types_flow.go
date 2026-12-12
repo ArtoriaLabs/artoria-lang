@@ -62,30 +62,31 @@ type deferred struct {
 
 type builder struct {
 	*program
-	fn         *function
-	file       *file
-	code       *ir.Func
-	pos        syntax.Pos
-	exit       ir.Label
-	ret        ir.Value
-	locals     map[string]*binding
-	state      flow
-	level      int
-	loop       *loopScope
-	defers     []deferred
-	repeated   []deferred
-	deferStack ir.Value
-	temps      []ir.Value
-	pending    map[int]syntax.Pos
-	nextOwner  int
-	uses       map[string]int
-	step       int
-	last       map[*syntax.Stmt]int
-	handler    *binding
-	returnExpr *syntax.Expr
+	fn          *function
+	file        *file
+	code        *ir.Func
+	pos         syntax.Pos
+	exit        ir.Label
+	ret         ir.Value
+	locals      map[string]*binding
+	state       flow
+	level       int
+	loop        *loopScope
+	defers      []deferred
+	repeated    []deferred
+	deferStack  ir.Value
+	temps       []ir.Value
+	pending     map[int]syntax.Pos
+	nextOwner   int
+	uses        map[string]int
+	step        int
+	last        map[*syntax.Stmt]int
+	handler     *binding
+	replaced    []*binding
+	returnExpr  *syntax.Expr
 	fieldOwners map[*field]*binding
-	subobjects map[fieldKey]*binding
-	loans      []loan
+	subobjects  map[fieldKey]*binding
+	loans       []loan
 }
 
 type loan struct {
@@ -95,5 +96,5 @@ type loan struct {
 
 type fieldKey struct {
 	parent *binding
-	field *field
+	field  *field
 }

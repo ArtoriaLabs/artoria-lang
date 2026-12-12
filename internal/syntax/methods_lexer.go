@@ -217,6 +217,10 @@ func (l *lexer) quoted(pos Pos, format bool, depth int) {
 	}
 
 	start := l.offset
+	segment := pos
+	if format {
+		segment = l.pos
+	}
 	for l.offset < len(l.source) && l.at(0) != '\n' {
 		current := l.pos
 		b := l.take()
@@ -251,7 +255,7 @@ func (l *lexer) quoted(pos Pos, format bool, depth int) {
 		}
 
 		if !format || text != "" {
-			l.add(pos, String, text)
+			l.add(segment, String, text)
 		}
 
 		if b == '"' {
@@ -276,6 +280,7 @@ func (l *lexer) quoted(pos Pos, format bool, depth int) {
 			l.token(depth + 1)
 		}
 		start = l.offset
+		segment = l.pos
 	}
 	pos.Fail("unterminated string")
 }

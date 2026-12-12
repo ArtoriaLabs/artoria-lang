@@ -1,0 +1,292 @@
+from std.ascii import (is_digit, is_letter)
+
+enum Kind {
+    eof, word, integer, floating, string_lit, punctuation,
+    format_start, format_end, newline, fragment, character, raw
+}
+
+struct Token {
+    var kind Kind
+    var start, end int64
+    var line, column int32
+
+    @readonly
+    func text(input string) Result<@borrow(input) string> {
+        return input.slice(this.start, this.end)
+    }
+}
+
+@inline @noheap
+func byte_at(input string, index int64) uint8 {
+    return input.get(index) ?? 0
+}
+
+@inline @noheap
+func identifier(c uint8) bool {
+    return c == '_' || is_letter(c) || is_digit(c)
+}
+
+@noheap
+func pair(c, next uint8) bool {
+    switch c {
+        case ':', '=', '!', '+', '-', '*', '/', '%', '^':
+            return next == '='
+        case '<', '>', '&', '|':
+            return next == '=' || next == c
+        case '?':
+            return next == '?' || next == '.'
+        case '.':
+            return next == '.'
+    }
+    return false
+}
+
+struct Scanner {
+    var pos, line_start int64
+    var line int32
+    var depth int32
+    var previous Kind
+
+    @readonly @inline
+    func begin(kind Kind) Token {
+        return Token{
+            kind: kind,
+            start: this.pos,
+            line: this.line,
+            column: int32.wrap(this.pos.wrap_sub(this.line_start)).wrap_add(1),
+        }
+    }
+
+    @inline
+    func emit(@borrow_mut tokens List<Token>, token Token) Result {
+        token.end = this.pos
+        if token.kind == Kind.newline && (this.previous == Kind.newline || !tokens.len) {
+            return
+        }
+        this.previous = token.kind
+        return tokens.append(token)
+    }
+
+    @inline
+    func advance() {
+        this.pos = this.pos.wrap_add(1)
+    }
+
+    func line_break() {
+        this.advance()
+        this.line = this.line.wrap_add(1)
+        this.line_start = this.pos
+    }
+
+    func digits(input string) {
+        for this.pos < input.len {
+            c := byte_at(input, this.pos)
+            if !is_digit(c) && c != '_' {
+                break
+            }
+            this.advance()
+        }
+    }
+
+    func number(input string, first uint8) Kind {
+        c := byte_at(input, this.pos)
+        if first == '0' {
+            switch c {
+                case 'x', 'X', 'b', 'B', 'o', 'O':
+                    for identifier(byte_at(input, this.pos)) {
+                        this.advance()
+                    }
+                    return Kind.integer
+            }
+        }
+        this.digits(input)
+        kind := Kind.integer
+        c = byte_at(input, this.pos)
+        if c == '.' && is_digit(byte_at(input, this.pos.wrap_add(1))) {
+            kind = Kind.floating
+            this.advance()
+            this.digits(input)
+        }
+        c = byte_at(input, this.pos)
+        if c == 'e' || c == 'E' {
+            kind = Kind.floating
+            this.advance()
+            sign := byte_at(input, this.pos)
+            if sign == '+' || sign == '-' {
+                this.advance()
+            }
+            this.digits(input)
+        }
+        return kind
+    }
+
+    func quoted(input string, quote uint8) Result {
+        for this.pos < input.len {
+            c := byte_at(input, this.pos)
+            if c == '\n' {
+                if quote != 96 {
+                    break
+                }
+                this.line_break()
+                continue
+            }
+            this.advance()
+            if c == quote {
+                return
+            }
+            if c == '\\' && quote != 96 {
+                this.advance()
+            }
+        }
+        return_err f"line {this.line}: unterminated literal"
+    }
+
+    func interpolation(input string, @borrow_mut tokens List<Token>) Result {
+        if this.depth >= 64 {
+            return_err "interpolation nesting limit exceeded"
+        }
+        this.depth = this.depth.wrap_add(1)
+        levels := 1
+        for this.pos < input.len {
+            c := byte_at(input, this.pos)
+            if c == '{' {
+                levels = levels.wrap_add(1)
+            } else if c == '}' {
+                levels = levels.wrap_sub(1)
+            }
+            this.scan(input, tokens).return_err()
+            if levels == 0 {
+                this.depth = this.depth.wrap_sub(1)
+                return
+            }
+        }
+        return_err "unterminated interpolation"
+    }
+
+    func formatted(input string, @borrow_mut tokens List<Token>) Result {
+        fragment := this.begin(Kind.fragment)
+        for this.pos < input.len {
+            c := byte_at(input, this.pos)
+            if c == '\n' {
+                break
+            }
+            if c == '\\' {
+                this.pos = this.pos.wrap_add(2)
+                continue
+            }
+            if (c == '{' || c == '}') && byte_at(input, this.pos.wrap_add(1)) == c {
+                this.pos = this.pos.wrap_add(2)
+                continue
+            }
+            if c == '}' {
+                return_err "unmatched interpolation brace"
+            }
+            if c == '"' || c == '{' {
+                if this.pos != fragment.start {
+                    this.emit(tokens, fragment).return_err()
+                }
+                if c == '"' {
+                    close := this.begin(Kind.format_end)
+                    this.advance()
+                    return this.emit(tokens, close)
+                }
+                opening := this.begin(Kind.punctuation)
+                this.advance()
+                this.emit(tokens, opening).return_err()
+                this.interpolation(input, tokens).return_err()
+                fragment = this.begin(Kind.fragment)
+                continue
+            }
+            this.advance()
+        }
+        return_err "unterminated formatted string"
+    }
+
+    func scan(input string, @borrow_mut tokens List<Token>) Result {
+        token := this.begin(Kind.punctuation)
+        c := byte_at(input, this.pos)
+        if c == '\n' {
+            this.line_break()
+            token.kind = Kind.newline
+            return this.emit(tokens, token)
+        }
+        this.advance()
+        next := byte_at(input, this.pos)
+        switch c {
+            case ' ', '\t', '\r':
+                return
+            case '/':
+                if next == '/' {
+                    for this.pos < input.len && byte_at(input, this.pos) != '\n' {
+                        this.advance()
+                    }
+                    return
+                }
+                if next == '*' {
+                    this.advance()
+                    for this.pos < input.len {
+                        ch := byte_at(input, this.pos)
+                        if ch == '\n' {
+                            this.line_break()
+                            continue
+                        }
+                        this.advance()
+                        if ch == '*' && byte_at(input, this.pos) == '/' {
+                            this.advance()
+                            if token.line != this.line {
+                                token.kind = Kind.newline
+                                return this.emit(tokens, token)
+                            }
+                            return
+                        }
+                    }
+                    return_err f"line {token.line}: unterminated comment"
+                }
+            case 96, '"', '\'':
+                token.kind = Kind.string_lit
+                if c == 96 {
+                    token.kind = Kind.raw
+                } else if c == '\'' {
+                    token.kind = Kind.character
+                }
+                this.quoted(input, c).return_err()
+                return this.emit(tokens, token)
+            case 'f':
+                if next == '"' {
+                    token.kind = Kind.format_start
+                    this.advance()
+                    this.emit(tokens, token).return_err()
+                    return this.formatted(input, tokens)
+                }
+        }
+        if is_digit(c) {
+            token.kind = this.number(input, c)
+        } else if is_letter(c) || c == '_' {
+            token.kind = Kind.word
+            for identifier(byte_at(input, this.pos)) {
+                this.advance()
+            }
+        } else if pair(c, next) {
+            this.advance()
+            if c == '?' && next == '?' && byte_at(input, this.pos) == '=' {
+                this.advance()
+            }
+        } else if c < 32 || c >= 127 {
+            return_err f"line {token.line}: invalid byte {c}"
+        }
+        return this.emit(tokens, token)
+    }
+}
+
+func tokenize(input string, @borrow_mut tokens List<Token>) Result {
+    scanner := Scanner{line: 1}
+    if byte_at(input, 0) == 239 && byte_at(input, 1) == 187 && byte_at(input, 2) == 191 {
+        scanner.pos = 3
+        scanner.line_start = 3
+    }
+    for scanner.pos < input.len {
+        scanner.scan(input, tokens).return_err()
+    }
+    end := scanner.begin(Kind.eof)
+    return scanner.emit(tokens, end)
+}

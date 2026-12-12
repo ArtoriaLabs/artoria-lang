@@ -79,6 +79,25 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		b.pos.Fail("bind the owner before calling %s", name)
 	}
 	switch name {
+	case "get":
+		b.arity(name, args, 1)
+		i := b.indexArg(args[0])
+		data, n, elem := b.contents(x)
+		if elem.kind == nullable {
+			b.pos.Fail("use checked indexing for nullable elements")
+		}
+
+		t := b.composite(nullable, valueSpec(elem), 0)
+		loc := b.temp(t.layout)
+		absent, end := b.label(), b.label()
+		b.branch(ir.If, b.op(ir.Ge, ir.Byte, b.cast(i, ir.Word), b.cast(n, ir.Word)), absent)
+		b.copy(t.payload(loc), b.element(data, i, elem))
+		b.copy(t.flag(loc), ir.Imm(ir.Byte, 1))
+		b.jump(end)
+		b.mark(absent)
+		b.zero(loc)
+		b.mark(end)
+		return makeValue(t, loc)
 	case "len":
 		b.arity(name, args, 0)
 		return b.length(x)

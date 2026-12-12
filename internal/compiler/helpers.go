@@ -31,8 +31,8 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 			}
 			r.methods[d.Name] = p.signature(r.file, d, r, nil)
 		}
-		for _,field:=range r.ordered {
-			if field.mode==owned && (r.methods["new"]==nil || r.methods["destroy"]==nil) {
+		for _, field := range r.ordered {
+			if field.mode == owned && (r.methods["new"] == nil || r.methods["destroy"] == nil) {
 				field.decl.Fail("an owning class needs explicit new and destroy methods")
 			}
 		}
@@ -92,6 +92,21 @@ func newRecord(f *file, d *syntax.Decl) *record {
 	if d.Kind == "class" {
 		r.typ.kind = class
 		r.typ.layout = ir.Pointer
+	}
+
+	if d.Kind == "enum" {
+		r.typ.kind = enumeration
+		r.typ.layout = ir.I32
+		r.storage = ir.I32
+		for i, item := range d.Fields {
+			if r.fields[item.Name] != nil {
+				item.Fail("duplicate enum member %s", item.Name)
+			}
+			r.fields[item.Name] = &field{
+				decl:   item,
+				offset: i,
+			}
+		}
 	}
 
 	return r
