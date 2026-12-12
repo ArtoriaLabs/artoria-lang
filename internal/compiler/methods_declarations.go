@@ -91,9 +91,9 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 				s.mode = borrow
 			}
 			fn.params = append(fn.params, parameter{
-				s,
-				"this",
-				d.Pos,
+				spec: s,
+				name: "this",
+				pos:  d.Pos,
 			})
 			seen["this"] = true
 		}
@@ -145,9 +145,10 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 			arg.Fail("cannot mutably borrow %s", s)
 		}
 		fn.params = append(fn.params, parameter{
-			s,
-			arg.Name,
-			arg.Pos,
+			spec:     s,
+			name:     arg.Name,
+			pos:      arg.Pos,
+			readonly: arg.Attrs.Has("readonly"),
 		})
 	}
 	ret := d.Type

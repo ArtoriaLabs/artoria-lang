@@ -227,9 +227,17 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 	b.returnExpr = nil
 	if v.typ == s.typ && s.typ.kind == result {
 		b.checkDependency(v)
+		tag := b.state[v.binding].tag
 		b.transfer(v, true)
 		b.copy(b.ret, v.loc)
-		b.exitWith(false)
+		if tag == 0 && b.fn.receiver != nil && b.fn.decl.Name == "new" {
+			// A forwarded Result can be either exit. On failure the caller
+			// frees the outer allocation without running the destructor.
+			for _, field := range b.fieldOwners {
+				b.obligation(field, b.state[field], true)
+			}
+		}
+		b.exitWith(tag == -1)
 		return
 	}
 

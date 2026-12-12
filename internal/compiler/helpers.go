@@ -77,7 +77,7 @@ func mergeMode(pos syntax.Pos, s spec, attrs syntax.Attrs) spec {
 }
 
 func newRecord(f *file, d *syntax.Decl) *record {
-	checkAttrs(d.Attrs, "private data_class")
+	checkAttrs(d.Attrs, "private")
 	if len(d.Params) != 0 || len(d.Bases) != 0 || d.Kind == "interface" {
 		d.Fail("generic records, inheritance and interfaces are not supported yet")
 	}

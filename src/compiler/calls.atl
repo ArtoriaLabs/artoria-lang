@@ -2,6 +2,7 @@ from compiler.syntax import (Op, Node)
 from compiler.model import (Form, Mode, Model)
 from compiler.code import (Code, Value, shape)
 from compiler.types import (named_type, resolve_type)
+from compiler.generics import specialize
 from compiler.machine import (address, load, store, copy, constant, word, zero, branch_zero, branch_nonzero, invoke)
 from compiler.eval import eval
 from compiler.format import display
@@ -12,40 +13,57 @@ from compiler.places import (
 from compiler.literals import text_constant
 from compiler.sequence import (new_list, collection, length)
 
+from compiler.state import (release_errors, check_exit)
+
+func error_match(m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
+    target := m.tree.node(args)
+    operand := m.tree.node(target.left)
+    if target.op != Op.member || operand.op != Op.name || m.tree.text(operand.token) != "errors" {
+        return_err m.tree.error_at(target.token, "expected an error identity")
+    }
+    var code int64
+    switch m.tree.text(m.tree.node(args).token) {
+        case "Overflow":
+            code = 1
+        case "DivisionByZero":
+            code = 2
+        case "Bounds":
+            code = 3
+        case "OutOfMemory":
+            code = 4
+        case "Invalid":
+            code = 5
+        case "Inexact":
+            code = 6
+        case "NotFound":
+            code = 7
+        case "IO":
+            code = 8
+        default:
+            return_err m.tree.error_at(target.token, "unknown error identity")
+    }
+    out := c.temp(m, m.boolean)
+    address(c, x, "rcx")
+    load(c, flag(m, x), "rdx")
+    c.line(f"mov r8d, {code}")
+    c.line("call atl_matches")
+    store(c, out)
+    return out
+}
+
 func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    if !x.local && (m.tree.text(token) == "is_error" || m.tree.text(token) == "is_err_of") {
+        return_err m.tree.error_at(token, "bind the Result before inspecting it")
+    }
     switch m.tree.text(token) {
         case "is_error":
             return shape(m, flag(m, x), m.boolean)
         case "is_err_of":
-            var code int64
-            switch m.tree.text(m.tree.node(args).token) {
-                case "Overflow":
-                    code = 1
-                case "DivisionByZero":
-                    code = 2
-                case "Bounds":
-                    code = 3
-                case "OutOfMemory":
-                    code = 4
-                case "Invalid":
-                    code = 5
-                case "Inexact":
-                    code = 6
-                case "NotFound":
-                    code = 7
-                case "IO":
-                    code = 8
-                default:
-                    return_err m.tree.error_at(token, "unknown error identity")
-            }
-            out := c.temp(m, m.boolean)
-            address(c, x, "rcx")
-            load(c, flag(m, x), "rdx")
-            c.line(f"mov r8d, {code}")
-            c.line("call atl_matches")
-            store(c, out)
-            return out
+            return error_match(m, c, x, args)
         case "ignore_error":
+            if m.typ(x.typ).mode == Mode.owner && (!x.local || c.locals[x.local.wrap_sub(1)].return_err().tag != -1) {
+                return_err m.tree.error_at(token, "cannot discard an owned success value")
+            }
             consume(c, x).return_err()
             ok := c.label()
             branch_zero(c, flag(m, x), ok)
@@ -69,6 +87,8 @@ func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args
                 c.line("call atl_wrap")
             }
             constant(c, flag(m, c.ret), 1)
+            check_exit(m, c, true).return_err()
+            release_errors(c)
             drop_temps(c, 0)
             c.jump(c.done)
             c.mark(ok)
@@ -80,10 +100,10 @@ func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args
 }
 
 func parameters(@borrow_mut m Model, @borrow_mut c Code, fn, args int64) Result {
-    param := m.tree.node(fn).left
+    param := m.first_param(fn)
     arg := args
     for param && arg {
-        info := m.info(param)
+        info := m.param_info(fn, param)
         actual := eval(m, c, arg, info.typ).return_err()
         v := coerce(m, c, actual, info.typ, m.tree.node(arg).token).return_err()
         if info.mode == Mode.owner {
@@ -103,14 +123,17 @@ func parameters(@borrow_mut m Model, @borrow_mut c Code, fn, args int64) Result 
         arg = m.tree.node(arg).next
     }
     if param || arg {
-        return_err m.tree.error_at(m.tree.node(fn).token, "wrong argument count")
+        return_err m.tree.error_at(m.tree.node(m.original(fn)).token, "wrong argument count")
     }
 }
 
 func direct_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
-    decl := m.tree.node(fn)
+    decl := m.tree.node(m.original(fn))
     if decl.op != Op.function {
         return_err "not a function"
+    }
+    if m.tree.node(decl.left).op == Op.type_param && fn == m.original(fn) {
+        return_err m.tree.error_at(decl.token, "generic function requires explicit type arguments")
     }
     info := m.info(fn)
     out := c.temp(m, info.typ)
@@ -240,6 +263,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Resu
             consume(c, v).return_err()
             v.local = 0
             v.temporary = false
+            v.pending = false
             return v
         case "len":
             v := eval(m, c, args, 0).return_err()
@@ -269,6 +293,10 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
     args := n.right
     if callee.op == Op.name {
         return named_call(m, c, callee.token, args)
+    }
+    if callee.op == Op.generic {
+        fn := specialize(m, c.file, callee).return_err()
+        return direct_call(m, c, fn, Value{}, args)
     }
     if callee.op != Op.member {
         return_err m.tree.error_at(callee.token, "expected a method")

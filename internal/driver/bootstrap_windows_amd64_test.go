@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -11,6 +12,82 @@ import (
 	"github.com/ArtoriaLabs/artoria-lang/internal/driver"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
+
+func standalone(t *testing.T, cfg driver.Config) string {
+	t.Helper()
+	dir := t.TempDir()
+	stage, err := cfg.Bootstrap("../..", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	next := filepath.Join(dir, "atlc 计数.exe")
+	cmd := exec.Command(stage, "build", "../../src/compiler/main.atl", next)
+	if log, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("standalone rebuild failed: %v\n%s", err, log)
+	}
+
+	first, err := os.ReadFile(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	second, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(first, second) {
+		t.Fatal("independent rebuild differs from the bootstrap executable")
+	}
+
+	return next
+}
+
+func runStandalone(t *testing.T, tool string, args ...string) string {
+	t.Helper()
+	output, err := exec.Command(tool, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("atlc %v: %v\n%s", args, err, output)
+	}
+
+	return string(output)
+}
+
+func TestBootstrap(t *testing.T) {
+	cfg := driver.Config{
+		Cache: t.TempDir(),
+		Options: compiler.Options{
+			Release: true,
+		},
+	}
+	tool := standalone(t, cfg)
+	for _, pattern := range []string{"../../tests/*_test.atl", "../../examples/*/main.atl"} {
+		files, err := filepath.Glob(pattern)
+		if err != nil || len(files) == 0 {
+			t.Fatal("corpus", pattern, err)
+		}
+		for _, path := range files {
+			t.Run(path, func(t *testing.T) {
+				action := "run"
+				cfg.Options.Test = filepath.Base(path) != "main.atl"
+				if cfg.Options.Test {
+					action = "test"
+				}
+
+				a, err := cfg.Build(path, action)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				want := execute(t, a, true)
+				if got := runStandalone(t, tool, action, path); got != want {
+					t.Fatalf("native output differs\nGo: %q\nATL: %q", want, got)
+				}
+			})
+		}
+	}
+}
 
 // Use the independent bootstrap implementations as each other's oracle.
 // Token positions exercise the entire source corpus, including interpolation.

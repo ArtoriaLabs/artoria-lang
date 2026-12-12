@@ -1,0 +1,112 @@
+from compiler.syntax import Op
+from compiler.model import (Model, Form, Mode)
+from compiler.code import (Code, Local)
+from compiler.places import local_id
+from compiler.machine import address
+
+func save(locals List<Local>) Result<@owned List<Local>> {
+    saved := List<Local>.new(locals.len).return_err()
+    @on_error defer saved.destroy()
+    saved.extend(locals).return_err()
+    return saved
+}
+
+func restore(@borrow_mut c Code, state List<Local>) Result {
+    c.locals.clear()
+    return c.locals.extend(state)
+}
+
+func join(m Model, @borrow_mut c Code, state List<Local>) Result {
+    for i, other in state {
+        local := c.locals[i].return_err()
+        v := local.value
+        if v.form == Form.result && m.typ(v.typ).mode != Mode.owner && local.dead != other.dead {
+            if (local.dead && other.tag == 1) || (other.dead && local.tag == 1) {
+                local.dead = true
+            } else {
+                return_err m.tree.error_at(local.token, "unhandled Result on one branch")
+            }
+        } else if v.mode == Mode.owner && (local.dead != other.dead || local.deferred != other.deferred || local.on_error != other.on_error) {
+            return_err m.tree.error_at(local.token, "incompatible ownership between branches")
+        }
+        if local.tag != other.tag {
+            local.tag = 0
+        }
+        c.locals.set(i, local).return_err()
+    }
+}
+
+func result_subject(m Model, c Code, id int64) int64 {
+    call := m.tree.node(id)
+    member := m.tree.node(call.left)
+    subject := m.tree.node(member.left)
+    if call.op == Op.call && member.op == Op.member && subject.op == Op.name {
+        return local_id(m, c, m.tree.text(subject.token))
+    }
+    return 0
+}
+
+func refine(m Model, @borrow_mut c Code, id int64, yes bool) Result {
+    n := m.tree.node(id)
+    op := m.tree.text(n.token)
+    if n.op == Op.prefix && op == "!" {
+        return refine(m, c, n.left, !yes)
+    }
+    if n.op == Op.binary && ((yes && op == "&&") || (!yes && op == "||")) {
+        refine(m, c, n.left, yes).return_err()
+        return refine(m, c, n.right, yes)
+    }
+    index := result_subject(m, c, id)
+    if !index {
+        return
+    }
+    local := c.locals[index.wrap_sub(1)].return_err()
+    if local.value.form == Form.result {
+        name := m.tree.text(m.tree.node(n.left).token)
+        if name == "is_error" || (yes && name == "is_err_of") {
+            local.tag = yes ? -1 : 1
+            c.locals.set(index.wrap_sub(1), local).return_err()
+        }
+    }
+}
+
+func replacing(@borrow_mut c Code, index int64) Result {
+    local := c.locals[index.wrap_sub(1)].return_err()
+    local.replaced = true
+    local.tag = -1
+    c.locals.set(index.wrap_sub(1), local).return_err()
+}
+
+func release_errors(@borrow_mut c Code) {
+    for i in int64(0)..c.locals.len {
+        local := c.locals.get(i) ?? Local{}
+        if local.replaced && !local.dead {
+            address(c, local.value, "rcx")
+            c.line("call atl_error_drop")
+        }
+    }
+}
+
+func check_scope(m Model, c Code, start int64, exiting, failed bool) Result {
+    for i in start..c.locals.len {
+        local := c.locals[i].return_err()
+        v := local.value
+        if v.mode != Mode.owner || local.dead || local.deferred || (failed && local.on_error) {
+            continue
+        }
+        if v.form == Form.result {
+            if (exiting && local.replaced) || (local.tag == 1 && m.typ(v.typ).mode != Mode.owner) {
+                continue
+            }
+            return_err m.tree.error_at(local.token, "unhandled Result on this path")
+        }
+        return_err m.tree.error_at(local.token, "owner needs destruction or transfer on this path")
+    }
+}
+
+func check_exit(m Model, c Code, failed bool) Result {
+    if c.pending {
+        return_err m.tree.error_at(m.tree.node(m.original(c.fn)).token, "unhandled temporary owner on exit")
+    }
+    return check_scope(m, c, 0, true, failed)
+}

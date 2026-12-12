@@ -99,8 +99,9 @@ type global struct {
 
 type parameter struct {
 	spec
-	name string
-	pos  syntax.Pos
+	name     string
+	pos      syntax.Pos
+	readonly bool
 }
 
 type function struct {

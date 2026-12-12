@@ -90,6 +90,8 @@ type builder struct {
 	fieldOwners map[*field]*binding
 	subobjects  map[fieldKey]*binding
 	loans       []loan
+	mutations   int
+	stale       map[*syntax.Expr]bool
 }
 
 type loan struct {

@@ -1,11 +1,13 @@
 from compiler.syntax import (Op, Node)
 from compiler.model import (Model, Form, Mode, access)
-from compiler.code import (Code, Value, Cleanup)
+from compiler.code import (Code, Value)
 from compiler.types import resolve_type
-from compiler.machine import (copy, zero, constant, branch_zero, branch_nonzero, invoke)
-from compiler.places import (bind, destroy, consume, coerce, snapshot, flag, payload, error_value, release)
+from compiler.machine import (copy, zero, constant, branch_zero, branch_nonzero)
+from compiler.places import (bind, consume, coerce, flag, payload, error_value, release)
 from compiler.eval import eval
 from compiler.arithmetic import arithmetic
+from compiler.state import (save, restore, result_subject, refine, replacing, release_errors, check_exit)
+from compiler.control import condition
 
 func declare_local(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     t := resolve_type(m, n.left).return_err()
@@ -22,7 +24,7 @@ func declare_local(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     if n.right {
         mode := v.mode
         if n.left {
-            mode = m.info(n.left).mode
+            mode = m.local_info(n.left).mode
         }
         out.mode = access(m.tree, n.attrs, mode)
         if out.mode == Mode.owner {
@@ -40,6 +42,12 @@ func declare_local(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     }
     out.readonly = m.tree.has(n.attrs, "readonly") || m.tree.has(n.attrs, "const")
     bind(m, c, n.token, out).return_err()
+    if m.tree.node(n.right).op == Op.early_success {
+        id := c.locals.len.wrap_sub(1)
+        local := c.locals[id].return_err()
+        local.tag = -1
+        c.locals.set(id, local).return_err()
+    }
 }
 
 func assignment(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
@@ -66,8 +74,35 @@ func assignment(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     c.mark(end)
 }
 
+func conditional_return(@borrow_mut m Model, @borrow_mut c Code, n Node, expr Node) Result {
+    test := condition(m, c, expr.left).return_err()
+    other := c.label()
+    branch_zero(c, test, other)
+    before := save(c.locals).return_err()
+    defer before.destroy()
+    refine(m, c, expr.left, true).return_err()
+    id := result_subject(m, c, expr.left)
+    alternate := m.tree.node(expr.third)
+    if id && alternate.op == Op.name && m.tree.text(c.locals[id.wrap_sub(1)].return_err().token) == m.tree.text(alternate.token) {
+        if m.tree.text(m.tree.node(m.tree.node(expr.left).left).token) == "is_err_of" {
+            replacing(c, id).return_err()
+        }
+    }
+    var arm Node = n
+    arm.left = expr.right
+    return_value(m, c, arm).return_err()
+    c.mark(other)
+    restore(c, before).return_err()
+    refine(m, c, expr.left, false).return_err()
+    arm.left = expr.third
+    return return_value(m, c, arm)
+}
+
 func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     ret := c.ret
+    if n.op == Op.returned && m.tree.node(n.left).op == Op.choice {
+        return conditional_return(m, c, n, m.tree.node(n.left))
+    }
     if n.op == Op.failed {
         if ret.form != Form.result {
             return_err m.tree.error_at(n.token, "return_err requires Result")
@@ -80,6 +115,13 @@ func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
             consume(c, message).return_err()
         }
         error_value(m, c, ret, message, 0, message.mode == Mode.owner)
+    } else if !n.left && c.handler {
+        local := c.locals[c.handler.wrap_sub(1)].return_err()
+        if local.value.typ != ret.typ {
+            return_err m.tree.error_at(n.token, "incompatible Result in switch_err")
+        }
+        consume(c, local.value).return_err()
+        copy(c, ret, local.value)
     } else {
         var dst Value = ret
         if ret.form == Form.result {
@@ -105,75 +147,8 @@ func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
             return_err m.tree.error_at(n.token, "expected return value")
         }
     }
+    check_exit(m, c, n.op == Op.failed).return_err()
+    release_errors(c)
     release(c, 0).return_err()
     c.jump(c.done)
-}
-
-func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
-    call := m.tree.node(n.left)
-    fn := m.tree.node(call.left)
-    if call.op != Op.call {
-        return_err m.tree.error_at(n.token, "expected deferred call")
-    }
-    active := c.allocate(1)
-    deferred := Cleanup{active: active, on_error: m.tree.has(n.attrs, "on_error")}
-    if fn.op == Op.member && m.tree.text(fn.token) == "destroy" {
-        item := eval(m, c, fn.left, 0).return_err()
-        deferred.item = item
-        deferred.drop = true
-        if item.local {
-            index := item.local.wrap_sub(1)
-            local := c.locals[index].return_err()
-            if local.deferred || local.on_error {
-                return_err m.tree.error_at(n.token, "duplicate deferred cleanup")
-            }
-            local.deferred = !deferred.on_error
-            local.on_error = deferred.on_error
-            c.locals.set(index, local).return_err()
-        }
-    } else {
-        deferred.fn = m.tree.resolve(c.file, m.tree.text(fn.token))
-        deferred.first = c.saved.len
-        param := m.tree.node(deferred.fn).left
-        arg := call.right
-        for arg && param {
-            info := m.info(param)
-            v := eval(m, c, arg, info.typ).return_err()
-            saved := snapshot(m, c, v)
-            saved.reference = m.typ(v.typ).aggregate()
-            c.saved.append(saved).return_err()
-            deferred.count = deferred.count.wrap_add(1)
-            param = m.tree.node(param).next
-            arg = m.tree.node(arg).next
-        }
-        if !deferred.fn || param || arg {
-            return_err m.tree.error_at(n.token, "invalid deferred call")
-        }
-    }
-    c.cleanups.append(deferred).return_err()
-    constant(c, active, 1)
-}
-
-func cleanup(m Model, @borrow_mut c Code) Result {
-    index := c.cleanups.len
-    for index {
-        index = index.wrap_sub(1)
-        action := c.cleanups[index].return_err()
-        skip := c.label()
-        branch_zero(c, action.active, skip)
-        if action.on_error {
-            branch_zero(c, flag(m, c.ret), skip)
-        }
-        if action.drop {
-            destroy(m, c, action.item).return_err()
-        } else {
-            start := c.args.len
-            for i in int64(0)..action.count {
-                v := c.saved[action.first.wrap_add(i)].return_err()
-                c.push(v).return_err()
-            }
-            invoke(c, f"atl_f{action.fn}", start, Value{}).return_err()
-        }
-        c.mark(skip)
-    }
 }

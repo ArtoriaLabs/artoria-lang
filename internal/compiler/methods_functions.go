@@ -172,7 +172,7 @@ func (p *program) lower(fn *function) {
 			pos:      arg.pos,
 			param:    true,
 			loc:      loc,
-			readonly: arg.mode == borrow,
+			readonly: arg.mode == borrow || arg.readonly,
 		}
 		b.bind(sym, fact{
 			bounds: arg.typ.limits,

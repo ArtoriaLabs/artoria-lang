@@ -255,7 +255,9 @@ func (b *builder) refine(e *syntax.Expr, yes bool) {
 	}
 
 	if e.Op == "&&" && yes || e.Op == "||" && !yes {
-		b.refine(e.Left, yes)
+		if !b.stale[e] {
+			b.refine(e.Left, yes)
+		}
 		b.refine(e.Right, yes)
 		return
 	}

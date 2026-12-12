@@ -177,6 +177,21 @@ func (v value) origin() *binding {
 	return v.binding.root()
 }
 
+// Hold the backing storage while evaluating later operands. A copy of a
+// string or list descriptor alone cannot keep its allocation alive.
+func (b *builder) protect(v value) func() {
+	start := len(b.loans)
+	if root := v.origin(); root != nil {
+		b.loans = append(b.loans, loan{
+			source: root,
+		})
+	}
+
+	return func() {
+		b.loans = b.loans[:start]
+	}
+}
+
 func (b *builder) accessSource(s *binding, write bool) {
 	if s == nil {
 		return

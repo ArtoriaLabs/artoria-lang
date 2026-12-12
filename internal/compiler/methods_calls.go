@@ -247,6 +247,7 @@ func (b *builder) arguments(
 func (b *builder) invalidate(v value) {
 	root := v.origin()
 	if _, tracked := b.state[root]; tracked {
+		b.mutations++
 		f := b.state[root]
 		f.bounds = root.typ.limits
 		f.tag = 0

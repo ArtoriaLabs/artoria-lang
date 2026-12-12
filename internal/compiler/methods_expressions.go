@@ -103,6 +103,10 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 		e.Fail("handle Result before using %s", e.Op)
 	}
 	x = b.freeze(b.present(x))
+	if x.typ == stringType {
+		defer b.protect(x)()
+	}
+
 	y := b.present(b.eval(e.Right, x.typ))
 	return b.binaryOp(op, x, y)
 }
@@ -145,7 +149,16 @@ func (b *builder) logical(e *syntax.Expr) value {
 
 	skip := maps.Clone(b.state)
 	b.refine(e.Left, e.Op == "&&")
+	before := b.mutations
 	b.copy(out, b.truth(b.eval(e.Right, nil)))
+	if b.mutations != before {
+		// A later mutable call may invalidate a test made on the left.
+		// Keep the right-hand proof and conservatively drop the earlier one.
+		if b.stale == nil {
+			b.stale = make(map[*syntax.Expr]bool)
+		}
+		b.stale[e] = true
+	}
 	b.releaseSince(base)
 	b.mark(end)
 	b.state = b.join(skip, b.state)

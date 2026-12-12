@@ -58,6 +58,7 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 			b.arity(name, args, 2)
 			path := b.eval(args[0], stringType)
 			b.require(path, stringType)
+			defer b.protect(path)()
 			text := b.eval(args[1], stringType)
 			b.require(text, stringType)
 			if name == "rename" {

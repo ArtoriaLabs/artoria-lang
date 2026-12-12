@@ -42,6 +42,7 @@ func (b *builder) element(data, index ir.Value, elem *typ) ir.Value {
 }
 
 func (b *builder) index(x value, e *syntax.Expr) value {
+	defer b.protect(x)()
 	i := b.indexArg(e)
 	data, n, t := b.contents(x)
 	v := b.newResult(valueSpec(t))
@@ -81,6 +82,7 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 	switch name {
 	case "get":
 		b.arity(name, args, 1)
+		defer b.protect(x)()
 		i := b.indexArg(args[0])
 		data, n, elem := b.contents(x)
 		if elem.kind == nullable {
@@ -137,6 +139,7 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			b.pos.Fail("truncate requires a List")
 		}
 		b.writable(x)
+		defer b.protect(x)()
 		n := b.indexArg(args[0])
 		length := x.loc.At(8, ir.I64)
 		v := b.newResult(valueSpec(voidType))
@@ -155,6 +158,7 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			b.pos.Fail("extend requires a List")
 		}
 		b.writable(x)
+		defer b.protect(x)()
 		input := b.eval(args[0], nil)
 		data, count, elem := b.contents(input)
 		if elem != x.typ.elem.typ {
@@ -180,6 +184,7 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			b.pos.Fail("strings are immutable")
 		}
 
+		defer b.protect(x)()
 		index := b.snapshot(b.indexArg(args[0]))
 		item := b.eval(args[1], x.typ.elem.typ)
 		b.require(item, x.typ.elem.typ)
@@ -200,6 +205,7 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			b.pos.Fail("%s requires a List", name)
 		}
 		b.writable(x)
+		defer b.protect(x)()
 		width := ir.Int(x.typ.elem.typ.layout.Size)
 		if name == "reserve" {
 			capacity := b.indexArg(args[0])
@@ -228,6 +234,10 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 
 func (b *builder) view(x value, name string, args []*syntax.Expr) value {
 	data, n, elem := b.contents(x)
+	if x.typ.kind == array && x.origin() == nil {
+		x.ephemeral = true
+	}
+
 	t := stringType
 	if x.typ != stringType {
 		t = b.composite(slice, spec{
@@ -268,6 +278,7 @@ func (b *builder) view(x value, name string, args []*syntax.Expr) value {
 		}
 	}
 	b.arity(name, args, 2)
+	defer b.protect(x)()
 	start := b.snapshot(b.indexArg(args[0]))
 	stop := b.indexArg(args[1])
 	v := b.newResult(s)
