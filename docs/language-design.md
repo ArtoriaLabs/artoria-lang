@@ -12,9 +12,8 @@ These notes include proposals. Use the [executable suites](../tests) for current
   a local's type, and avoid temporary variables or wrappers with no useful purpose.
 - Explicitness should expose meaningful choices, not repetitive syntax. Frequently
   used features such as string interpolation must stay concise and readable.
-- First target: Windows. Later: Linux, using the available VM, then Android.
-  Embedded systems are also a future target; no board/CPU is selected yet.
-- Source extension: `.atl`. Compiler command: `atl`.
+- Separate host and target so new systems can supply their own platform modules.
+- Source extension `.atl`, compiler command `atlc`.
 
 Intended projects:
 

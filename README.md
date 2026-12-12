@@ -1,39 +1,34 @@
 # Artoria (ATL)
 
-A native programming language for Windows x64. The compiler, x64 encoder, PE linker,
-runtime and standard library are written in ATL. The Go compiler seeds the first build.
+Artoria is a native language designed to be completely cross-platform. Its
+compiler, assembler, linker, runtime and [standard library](src/stdlib) are
+written in ATL. Windows AMD64 is the platform currently tested end to end.
 
 ## Build from source
 
-Run from the repository root in PowerShell with Go 1.26+ and Windows x64 GNU
-binutils (`as.exe` and `ld.exe`) on PATH.
+Run in PowerShell at the repository root.
 
 ```powershell
-go run ./cmd/atl bootstrap -timings
-$atl = ".local-build\selfhost\atlc.exe"
-& $atl run examples\numbers
+./bootstrap.ps1
+$atl = ".local-build/toolchain/atlc.exe"
+& $atl run examples/numbers
 & $atl test tests
+& $atl build -debug -o .local-build/numbers.exe examples/numbers
 ```
 
-Bootstrap compares two native builds of the compiler object, runtime object and
-executable byte for byte. Keep `atlc.exe`, `runtime.o` and `stdlib\` together.
-That directory can build programs and rebuild the toolchain on Windows 10+ x64
-without Go, binutils or a C runtime.
-
-```powershell
-& $atl bootstrap -o .local-build\next
-& $atl check src\compiler
-& $atl build -debug -o .local-build\numbers.exe examples\numbers
-& $atl asm -release -o .local-build\compute.s benchmarks\compute.atl
-```
-
-The native compiler defaults to release. Use `-debug` for DWARF line information,
-`-timings` for phase times and `-force` to rerun cached tests. A directory resolves
-to `main.atl` or to its `*_test.atl` suites for `test`.
+The script checks the SHA-256 of the bundled stage 0 compiler archive. Pass
+`-Seed path/to/atlc.exe` to use an existing compiler instead. Stage 1 builds
+the toolchain from source and verifies that stage 2 reproduces both objects
+and the executable byte for byte. Keep the output directory together.
 
 ## Working on ATL
 
-- [Examples](examples) and [executable language tests](tests) show current syntax.
-- [Design notes](docs/language-design.md) include proposals for future work.
-- [Compiler](src/compiler), [runtime](src/runtime) and [standard library](stdlib) are the native sources.
-- `go test ./...` exercises both compilers, bootstrap reproducibility, the cache and debugger information.
+- Run `./tests/toolchain/run.ps1` with PowerShell 7.3+ for release, debug,
+  rejection, cache, reachability and bootstrap checks. If present, GDB and
+  objdump also inspect the generated program.
+- `& $atl check src/compiler` checks all bodies in the import graph.
+  `build` and `run` emit only reachable code. Release is the default.
+- Use `-timings` for compiler phases, `-force` to rerun cached tests, and
+  `-target OS[-ARCH]` to select a target, e.g. `check -target linux src/compiler`.
+- [Examples](examples) and [tests](tests) show current syntax.
+  [Design notes](docs/language-design.md) include proposals.

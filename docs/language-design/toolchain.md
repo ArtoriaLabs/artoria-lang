@@ -1,31 +1,21 @@
 # Compiler and runtime
 
-- Go seeds the ATL compiler. Native builds use the Windows x64 calling convention,
-  a dedicated instruction encoder, COFF objects and a PE32+ linker.
-- Use `@inline` for small, frequently called functions and `@cold` for rare paths.
-  The compiler bounds expansion to keep build times predictable.
-- Humans and AI agents choose among supported storage/optimization/ownership modes.
-  The compiler/analyzer enforces the selected rules across the codebase; annotations
-  are not permission to trust unchecked claims. Keep semantic requirements distinct
-  from performance hints, whose benefit depends on the workload.
-- Go-inspired runtime/library facilities, adapted to native manual memory
-  management. No managed execution environment or garbage collector in Artoria
-  programs. The bootstrap compiler being written in Go is a separate concern.
-- No reflection, runtime field inspection, or type lookup by name. Allow compact
-  compiler-generated type identity/compatibility information for checked casts.
-  Adapt useful Go library designs using generics and explicit contracts.
-- No ClassDB/ObjectDB-style foundation, universal object registry, or automatic
-  object IDs. Ordinary objects use native storage and direct typed access.
-  Specialized tracking containers require explicit selection for a concrete need.
-- Low-level `unsafe` facilities can be introduced when needed.
+- A previous ATL compiler seeds a self-hosted build. The runtime uses native
+  storage, explicit ownership and platform services without libc or a GC.
+- Each build starts from `main`, the entry file's `@test` functions, or the
+  runtime exports. Calls, callbacks, cleanup and dynamic dispatch determine
+  which bodies and storage are needed. The linker also prunes runtime fragments.
+- `check` analyzes the entire imported program, including unused bodies.
+- Debug builds include DWARF functions and source lines. Release builds keep
+  the type information needed for checked casts and strip debugger symbols.
+- `likely(condition)` and `unlikely(condition)` guide release code layout.
+  Error propagation and failed bounds checks already use cold paths.
+  `@cold` groups infrequent functions. `@inline` requests bounded expansion.
 
-## Builds and conditional compilation
+## Target selection
 
-- Native debug builds include DWARF function and line information.
-- Release: strip all application/debug symbols. Retain the compact runtime type
-  compatibility records required for checked casts; no reflection metadata.
-  The request to leave literally no symbols needs a precise boundary for native
-  linking: required imports/exports and execution metadata are separate from
-  removable debugging information.
-- Use `#ifdef NAME` and `#endif`. Built-in symbols include `WINDOWS`, `AMD64`,
-  `TEST` and one of `DEBUG` or `RELEASE`. Add project symbols with `-D NAME`.
+Use `#platform linux || macos` on the first line to select an entire file.
+Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
+manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
+and `ARM64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
+for project symbols. Source analysis accepts custom OS names.
