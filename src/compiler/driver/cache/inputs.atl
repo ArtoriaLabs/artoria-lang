@@ -1,11 +1,11 @@
+from compiler.driver.cache.digest import checksum
 from compiler.driver.project.modules import Project
 from compiler.syntax.tree import Syntax
 from std.fs.path import Path
 
 @private
 func append_input(@borrow_mut out List<uint8>, path Path, source string) Result {
-    digest := hash.sha256(source)?
-    defer digest.destroy()
+    digest := checksum(source)?
     out.append_le(uint32.try_from(path.len)?)?
     out.extend(path)?
     out.extend(digest)?
@@ -14,7 +14,7 @@ func append_input(@borrow_mut out List<uint8>, path Path, source string) Result 
 // Frame paths by byte count. A path may contain whitespace, including
 // line breaks. The digest covers exactly the bytes used by this build.
 func record(tree Syntax, project Project, external bool) Result<@owned string> {
-    data := List<uint8>.new()?
+    data := List<uint8>.new(tree.files.len.wrap_mul(128))?
     @on_error defer data.destroy()
     data.append(external ? uint8(1) : uint8(0))?
     for i in int64(0)..tree.files.len {
@@ -28,34 +28,84 @@ func record(tree Syntax, project Project, external bool) Result<@owned string> {
     return data.take_string()
 }
 
+// A separate scope releases this file before the next read. A defer in
+// the scanning loop would retain every source until validation finished.
 @private
-func unchanged(data string, entry Path) Result<bool> {
-    if data.len < 2 || (data.get(0) ?? 2) > 1 {
-        return false
-    }
-    var pos int64 = 1
+func matches(path Path, expected string) Result<bool> {
+    source := path.read_text()?
+    defer source.destroy()
+    actual := checksum(source)?
+    return actual.text() == expected
+}
+
+@private
+func validate(data string) Result<bool> {
+    var pos int64
     for pos < data.len {
         size := int64(data.read_le<uint32>(pos)?)
         first := pos.wrap_add(4)
         end := first.wrap_add(size)
         path := Path(data.slice(first, end)?)
-        if pos == 1 && path != entry {
-            return false
-        }
-        pos = end.wrap_add(64)
-        expected := data.slice(end, pos)?
-        actual := path.digest()
-        if actual.is_error() {
-            actual.ignore_error()
-            return false
-        }
-        matches := actual.value == expected
-        actual.value.destroy()
-        if !matches {
+        pos = end.wrap_add(32)
+        if !matches(path, data.slice(end, pos)?)? {
             return false
         }
     }
     return true
+}
+
+// Split only between complete records. The byte midpoint approximates
+// equal file counts without allocating a table of paths or digests.
+@private
+func split(data string) Result<int64> {
+    var pos int64
+    for pos < data.len / 2 {
+        size := int64(data.read_le<uint32>(pos)?)
+        pos = pos.wrap_add(36).wrap_add(size)
+    }
+    if pos > data.len {
+        return_err "truncated dependency record"
+    }
+    return pos
+}
+
+@private
+func validate_pair(data string) Result<bool> {
+    middle := split(data)?
+    first := Thread.start(validate, data.prefix(middle))?
+    @on_error defer first.join_discard()
+    second := validate(data.drop(middle))?
+    return first.join()? && second
+}
+
+@private
+func unchanged(data string, entry Path) Result<bool> {
+    if data.len < 5 || (data.get(0) ?? 2) > 1 || int64(data.read_le<uint32>(1)?) != entry.len {
+        return false
+    }
+    end := entry.len.wrap_add(5)
+    start := end.wrap_add(32)
+    if Path(data.slice(5, end)?) != entry || !matches(entry, data.slice(end, start)?)? {
+        return false
+    }
+    rest := data.drop(start)
+    // Check the entry first. Small graphs never pay for CPU discovery or
+    // worker startup. Larger scans use at most four readers including us.
+    if rest.len < 65536 {
+        return validate(rest)
+    }
+    cpus := os.parallelism()
+    if cpus < 2 {
+        return validate(rest)
+    }
+    if cpus < 4 || rest.len < 131072 {
+        return validate_pair(rest)
+    }
+    middle := split(rest)?
+    first := Thread.start(validate_pair, rest.prefix(middle))?
+    @on_error defer first.join_discard()
+    second := validate_pair(rest.drop(middle))?
+    return first.join()? && second
 }
 
 func previous(index, entry Path) Result<@owned string> {

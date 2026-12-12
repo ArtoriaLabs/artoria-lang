@@ -46,7 +46,7 @@ function Invoke-AtlStage($Tool, $Arguments) {
 }
 
 $stage = Join-Path $work 'stage1.exe'
-Invoke-AtlStage $Seed @('obj', "$src/compiler", "$work/compiler.o", "$src/stdlib")
+Invoke-AtlStage $Seed @('obj', "$src/compiler/seed.atl", "$work/compiler.o", "$src/stdlib")
 Invoke-AtlStage $Seed @('obj', '-runtime', $runtime, "$work/runtime.o", "$src/stdlib")
 Invoke-AtlStage $Seed @('link', "$work/compiler.o", "$work/runtime.o", $stage)
 $options = @('bootstrap', '-stage2', '-timings')

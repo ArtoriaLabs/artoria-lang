@@ -1,0 +1,104 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond, Inst
+from compiler.amd64.ir.registers import Reg, saved_vector
+from compiler.amd64.program import publish_primitive
+
+// Four independent columns per XMM row. All instructions are baseline
+// AMD64. The runtime supplies chaining state, message, control words and IV.
+@private
+func shuffle(@borrow_mut c Code, dst, src Reg, lanes int64) {
+    c.emit(Inst{op: Asm.shufps, dst: dst, src: src, value: lanes, width: 16})
+}
+
+@private
+func rotate(@borrow_mut c Code, row Reg, count int64) {
+    c.pair(Asm.movaps, Reg.xmm8, row, 16)
+    c.immediate(Asm.psrl, row, count, 4)
+    c.immediate(Asm.psll, Reg.xmm8, int64(32).wrap_sub(count), 4)
+    c.pair(Asm.pxor, row, Reg.xmm8, 16)
+}
+
+@private
+func mix(@borrow_mut c Code, message Reg, first, second int64) {
+    c.pair(Asm.paddd, Reg.xmm0, message, 16)
+    c.pair(Asm.paddd, Reg.xmm0, Reg.xmm1, 16)
+    c.pair(Asm.pxor, Reg.xmm3, Reg.xmm0, 16)
+    rotate(c, Reg.xmm3, first)
+    c.pair(Asm.paddd, Reg.xmm2, Reg.xmm3, 16)
+    c.pair(Asm.pxor, Reg.xmm1, Reg.xmm2, 16)
+    rotate(c, Reg.xmm1, second)
+}
+
+@private
+func messages(@borrow_mut c Code, even, odd Reg, at int64) {
+    c.read(Asm.movdqu, even, Reg.rdx, at, 16)
+    c.read(Asm.movdqu, Reg.xmm8, Reg.rdx, at.wrap_add(16), 16)
+    c.pair(Asm.movaps, odd, even, 16)
+    shuffle(c, even, Reg.xmm8, 0x88)
+    shuffle(c, odd, Reg.xmm8, 0xdd)
+}
+
+// XMM4..7 initially contain the even/odd words of each half of a block.
+// Keep that layout across the seven rounds, with no memory gathers.
+@private
+func permute(@borrow_mut c Code) {
+    c.pair(Asm.movaps, Reg.xmm8, Reg.xmm4, 16)
+    shuffle(c, Reg.xmm8, Reg.xmm5, 0xd9)
+    shuffle(c, Reg.xmm8, Reg.xmm8, 0x78) // 2 3 7 4
+    c.pair(Asm.movaps, Reg.xmm9, Reg.xmm6, 16)
+    shuffle(c, Reg.xmm9, Reg.xmm7, 0xa5)
+    shuffle(c, Reg.xmm4, Reg.xmm9, 0x83)
+    shuffle(c, Reg.xmm4, Reg.xmm4, 0xd8) // 6 10 0 13
+    c.pair(Asm.movaps, Reg.xmm9, Reg.xmm5, 16)
+    shuffle(c, Reg.xmm9, Reg.xmm6, 0xa0)
+    shuffle(c, Reg.xmm9, Reg.xmm7, 0xc8) // 1 12 9 15
+    shuffle(c, Reg.xmm7, Reg.xmm5, 0xa5)
+    shuffle(c, Reg.xmm7, Reg.xmm6, 0x38) // 11 5 14 8
+    c.pair(Asm.movaps, Reg.xmm5, Reg.xmm4, 16)
+    c.pair(Asm.movaps, Reg.xmm4, Reg.xmm8, 16)
+    c.pair(Asm.movaps, Reg.xmm6, Reg.xmm9, 16)
+}
+
+func compression(@borrow_mut c Code) Result {
+    c.immediate(Asm.sub, Reg.rsp, 72, 8)
+    c.emit(Inst{op: Asm.alloc_stack, value: 72})
+    for i in int64(0)..4 {
+        c.write(Asm.movaps, Reg.rsp, i * 16, saved_vector(i), 16)
+        c.emit(Inst{op: Asm.save_vector, dst: saved_vector(i), value: i * 16})
+    }
+    c.emit(Inst{op: Asm.end_prologue})
+    c.read(Asm.movdqu, Reg.xmm0, Reg.rcx, 0, 16)
+    c.read(Asm.movdqu, Reg.xmm1, Reg.rcx, 16, 16)
+    c.read(Asm.movdqu, Reg.xmm2, Reg.r9, 0, 16)
+    c.read(Asm.movdqu, Reg.xmm3, Reg.r8, 0, 16)
+    messages(c, Reg.xmm4, Reg.xmm5, 0)
+    messages(c, Reg.xmm6, Reg.xmm7, 32)
+    again := c.label()
+    round := c.label()
+    c.immediate(Asm.mov, Reg.rax, 7, 4)
+    c.jump(round)
+    c.mark(again)
+    permute(c)
+    c.mark(round)
+    mix(c, Reg.xmm4, 16, 12)
+    mix(c, Reg.xmm5, 8, 7)
+    shuffle(c, Reg.xmm1, Reg.xmm1, 0x39)
+    shuffle(c, Reg.xmm2, Reg.xmm2, 0x4e)
+    shuffle(c, Reg.xmm3, Reg.xmm3, 0x93)
+    mix(c, Reg.xmm6, 16, 12)
+    mix(c, Reg.xmm7, 8, 7)
+    shuffle(c, Reg.xmm1, Reg.xmm1, 0x93)
+    shuffle(c, Reg.xmm2, Reg.xmm2, 0x4e)
+    shuffle(c, Reg.xmm3, Reg.xmm3, 0x39)
+    c.unary(Asm.dec, Reg.rax, 4)
+    c.branch(Cond.unequal, again)
+    c.pair(Asm.pxor, Reg.xmm0, Reg.xmm2, 16)
+    c.pair(Asm.pxor, Reg.xmm1, Reg.xmm3, 16)
+    c.write(Asm.movdqu, Reg.rcx, 0, Reg.xmm0, 16)
+    c.write(Asm.movdqu, Reg.rcx, 16, Reg.xmm1, 16)
+    for i in int64(0)..4 {
+        c.read(Asm.movaps, saved_vector(i), Reg.rsp, i * 16, 16)
+    }
+    c.immediate(Asm.add, Reg.rsp, 72, 8)
+    return publish_primitive(c, "atl_blake3_compress")
+}
