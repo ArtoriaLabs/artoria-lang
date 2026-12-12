@@ -8,7 +8,7 @@ func (p *parser) block() ([]*Stmt, Pos) {
 	p.lines()
 	var body []*Stmt
 	for !p.at("}") {
-		body = append(body, p.stmt())
+		body = p.statement(body)
 		p.end()
 	}
 	end := p.peek().Pos
@@ -16,10 +16,30 @@ func (p *parser) block() ([]*Stmt, Pos) {
 	return body, end
 }
 
-func (p *parser) stmt() *Stmt {
+func (p *parser) statement(body []*Stmt) []*Stmt {
+	attrs := p.attrs()
+	if !p.at("var") && !p.at("const") {
+		return append(body, p.stmt(attrs))
+	}
+
+	keyword := p.name()
+	for _, v := range p.fields(attrs) {
+		body = append(body, &Stmt{
+			Pos:   v.Pos,
+			Attrs: v.Attrs,
+			Name:  v.Name,
+			Op:    keyword.Text,
+			Type:  v.Type,
+			Right: v.Init,
+		})
+	}
+
+	return body
+}
+
+func (p *parser) stmt(a Attrs) *Stmt {
 	p.enter()
 	defer p.leave()
-	a := p.attrs()
 	tok := p.peek()
 	s := &Stmt{
 		Pos:   tok.Pos,
@@ -35,7 +55,7 @@ func (p *parser) stmt() *Stmt {
 		if p.match("else") {
 			if p.at("if") {
 				s.Else = []*Stmt{
-					p.stmt(),
+					p.stmt(nil),
 				}
 			} else {
 				s.Else, s.End = p.block()
@@ -83,7 +103,7 @@ func (p *parser) stmt() *Stmt {
 			p.expect(":")
 			p.lines()
 			for !p.at("case") && !p.at("default") && !p.at("}") {
-				arm.Body = append(arm.Body, p.stmt())
+				arm.Body = p.statement(arm.Body)
 				p.end()
 			}
 			s.Arms = append(s.Arms, arm)
@@ -95,15 +115,6 @@ func (p *parser) stmt() *Stmt {
 	case p.match("return_err"), p.match("defer"):
 		s.Right = p.expr()
 	case p.match("break"), p.match("continue"):
-	case p.match("var"), p.match("const"):
-		s.Name = p.name().Text
-		if !p.at("=") {
-			s.Type = p.typ()
-		}
-
-		if p.match("=") {
-			s.Right = p.expr()
-		}
 	case tok.Kind == Ident && p.tokens[p.index+1].Text == ":=":
 		s.Op = "var"
 		s.Name = p.name().Text

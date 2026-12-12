@@ -1,0 +1,166 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond, Inst
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.platform.zero import zero_memory
+from compiler.amd64.program import publish_primitive
+
+// Read both ends before writing. The two ranges may overlap each other
+// and the input, but neither range crosses the end of the object.
+@private
+func edges(@borrow_mut c Code, width, done int64) {
+    tail := int64(0).wrap_sub(width)
+    c.read(Asm.mov, Reg.rax, Reg.rsi, 0, width)
+    c.read(Asm.mov, Reg.rdx, Reg.r9, tail, width)
+    c.write(Asm.mov, Reg.rdi, 0, Reg.rax, width)
+    c.write(Asm.mov, Reg.r10, tail, Reg.rdx, width)
+    c.jump(done)
+}
+
+// XMM0..5 are volatile on Windows x64. Keep the entire copy in those
+// registers for the common descriptor, record and short text sizes.
+@private
+func vectors(@borrow_mut c Code, blocks, done int64) {
+    c.read(Asm.movdqu, Reg.xmm0, Reg.rsi, 0, 16)
+    c.read(Asm.movdqu, Reg.xmm1, Reg.r9, -16, 16)
+    if blocks >= 2 {
+        c.read(Asm.movdqu, Reg.xmm2, Reg.rsi, 16, 16)
+        c.read(Asm.movdqu, Reg.xmm3, Reg.r9, -32, 16)
+    }
+    if blocks == 3 {
+        c.read(Asm.movdqu, Reg.xmm4, Reg.rsi, 32, 16)
+        c.read(Asm.movdqu, Reg.xmm5, Reg.r9, -48, 16)
+    }
+    c.write(Asm.movdqu, Reg.rdi, 0, Reg.xmm0, 16)
+    c.write(Asm.movdqu, Reg.r10, -16, Reg.xmm1, 16)
+    if blocks >= 2 {
+        c.write(Asm.movdqu, Reg.rdi, 16, Reg.xmm2, 16)
+        c.write(Asm.movdqu, Reg.r10, -32, Reg.xmm3, 16)
+    }
+    if blocks == 3 {
+        c.write(Asm.movdqu, Reg.rdi, 32, Reg.xmm4, 16)
+        c.write(Asm.movdqu, Reg.r10, -48, Reg.xmm5, 16)
+    }
+    c.jump(done)
+}
+
+@private
+func small_copy(@borrow_mut c Code, done int64) {
+    tiny := c.label()
+    byte := c.label()
+    word := c.label()
+    dword := c.label()
+    pair := c.label()
+    four := c.label()
+    c.immediate(Asm.cmp, Reg.rcx, 16, 8)
+    c.branch(Cond.below_equal, tiny)
+    c.immediate(Asm.cmp, Reg.rcx, 32, 8)
+    c.branch(Cond.below_equal, pair)
+    c.immediate(Asm.cmp, Reg.rcx, 64, 8)
+    c.branch(Cond.below_equal, four)
+    vectors(c, 3, done)
+    c.mark(four)
+    vectors(c, 2, done)
+    c.mark(pair)
+    vectors(c, 1, done)
+
+    c.mark(tiny)
+    c.pair(Asm.test, Reg.rcx, Reg.rcx, 8)
+    c.branch(Cond.equal, done)
+    c.immediate(Asm.cmp, Reg.rcx, 2, 8)
+    c.branch(Cond.below_equal, byte)
+    c.immediate(Asm.cmp, Reg.rcx, 4, 8)
+    c.branch(Cond.below_equal, word)
+    c.immediate(Asm.cmp, Reg.rcx, 8, 8)
+    c.branch(Cond.below_equal, dword)
+    edges(c, 8, done)
+    c.mark(dword)
+    edges(c, 4, done)
+    c.mark(word)
+    edges(c, 2, done)
+    c.mark(byte)
+    edges(c, 1, done)
+}
+
+@private
+func endpoints(@borrow_mut c Code) {
+    c.pair(Asm.mov, Reg.r9, Reg.rsi, 8)
+    c.pair(Asm.add, Reg.r9, Reg.rcx, 8)
+    c.pair(Asm.mov, Reg.r10, Reg.rdi, 8)
+    c.pair(Asm.add, Reg.r10, Reg.rcx, 8)
+}
+
+@private
+func forward_blocks(@borrow_mut c Code) {
+    next := c.label()
+    c.mark(next)
+    c.read(Asm.movdqu, Reg.xmm0, Reg.rsi, 0, 16)
+    c.read(Asm.movdqu, Reg.xmm1, Reg.rsi, 16, 16)
+    c.read(Asm.movdqu, Reg.xmm2, Reg.rsi, 32, 16)
+    c.read(Asm.movdqu, Reg.xmm3, Reg.rsi, 48, 16)
+    c.write(Asm.movdqu, Reg.rdi, 0, Reg.xmm0, 16)
+    c.write(Asm.movdqu, Reg.rdi, 16, Reg.xmm1, 16)
+    c.write(Asm.movdqu, Reg.rdi, 32, Reg.xmm2, 16)
+    c.write(Asm.movdqu, Reg.rdi, 48, Reg.xmm3, 16)
+    c.immediate(Asm.add, Reg.rsi, 64, 8)
+    c.immediate(Asm.add, Reg.rdi, 64, 8)
+    c.immediate(Asm.sub, Reg.rcx, 64, 8)
+    c.immediate(Asm.cmp, Reg.rcx, 96, 8)
+    c.branch(Cond.above, next)
+}
+
+@private
+func preserve(@borrow_mut c Code, reg Reg) {
+    c.unary(Asm.push, reg, 8)
+    c.emit(Inst{op: Asm.save_reg, dst: reg})
+}
+
+func memory(@borrow_mut c Code) Result {
+    zero_memory(c)?
+
+    preserve(c, Reg.rdi)
+    preserve(c, Reg.rsi)
+    c.emit(Inst{op: Asm.end_prologue})
+    c.pair(Asm.mov, Reg.rdi, Reg.rcx, 8)
+    c.pair(Asm.mov, Reg.rsi, Reg.rdx, 8)
+    c.pair(Asm.mov, Reg.rcx, Reg.r8, 8)
+    small := c.label()
+    backwards := c.label()
+    next := c.label()
+    done := c.label()
+    bulk := c.label()
+    c.immediate(Asm.cmp, Reg.rcx, 96, 8)
+    c.branch(Cond.below_equal, small)
+    c.pair(Asm.mov, Reg.rax, Reg.rdi, 8)
+    c.pair(Asm.sub, Reg.rax, Reg.rsi, 8)
+    c.pair(Asm.cmp, Reg.rax, Reg.rcx, 8)
+    c.branch(Cond.below, backwards)
+    c.immediate(Asm.cmp, Reg.rcx, 512, 8)
+    c.branch(Cond.above, bulk)
+    forward_blocks(c)
+    c.jump(small)
+    c.mark(bulk)
+    c.emit(Inst{op: Asm.repeat_copy})
+    c.jump(done)
+
+    // A higher overlapping destination requires descending order. Leave
+    // the direction flag clear and finish the prefix using the same tail.
+    c.mark(backwards)
+    c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+    c.branch(Cond.equal, done)
+    endpoints(c)
+    c.mark(next)
+    c.immediate(Asm.sub, Reg.r9, 16, 8)
+    c.immediate(Asm.sub, Reg.r10, 16, 8)
+    c.read(Asm.movdqu, Reg.xmm0, Reg.r9, 0, 16)
+    c.write(Asm.movdqu, Reg.r10, 0, Reg.xmm0, 16)
+    c.immediate(Asm.sub, Reg.rcx, 16, 8)
+    c.immediate(Asm.cmp, Reg.rcx, 96, 8)
+    c.branch(Cond.above, next)
+    c.mark(small)
+    endpoints(c)
+    small_copy(c, done)
+    c.mark(done)
+    c.unary(Asm.pop, Reg.rsi, 8)
+    c.unary(Asm.pop, Reg.rdi, 8)
+    return publish_primitive(c, "atl_move")
+}

@@ -9,11 +9,16 @@ const (
 	decimal
 	result
 	failure
+	reprWriter
+	arena
+	thread
+	shared
 	array
 	slice
 	list
 	nullable
 	structure
+	resource
 	class
 	contract
 	enumeration

@@ -33,7 +33,7 @@ func (p *program) enumeration(r *record) {
 
 		if item.Init != nil {
 			next = enumLiteral(item.Init, backing)
-		} else if !backing.limits.contains(next) {
+		} else if !backing.limits.Contains(next) {
 			item.Fail("enum member %s exceeds %s", item.Name, backing.name)
 		}
 		r.members[item.Name] = next

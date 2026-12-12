@@ -74,6 +74,21 @@ func (b *builder) block(body []*syntax.Stmt) bool {
 }
 
 func (b *builder) obligation(s *binding, f fact, errorPath bool) {
+	if s == b.base {
+		parent := s.typ.record
+		if b.fn.decl.Name == "new" && !errorPath {
+			if f.dead && parent.needsInit || f.deferred {
+				b.pos.Fail("constructor must initialize and retain base with base.new")
+			}
+
+			return
+		}
+
+		if !parent.needsDrop {
+			return
+		}
+	}
+
 	if s.field != nil && b.fn.decl.Name == "new" && !errorPath {
 		if f.dead || f.deferred {
 			b.pos.Fail("constructor must initialize and retain %s", s.name)
@@ -84,6 +99,10 @@ func (b *builder) obligation(s *binding, f fact, errorPath bool) {
 
 	if s.mode != owned || f.dead || f.deferred || f.onError && errorPath {
 		return
+	}
+
+	if s.typ.kind == thread {
+		b.pos.Fail("thread %q from %s needs .join() on this path", s.name, s.pos)
 	}
 
 	if s.typ.kind == result {
@@ -140,7 +159,7 @@ func (b *builder) join(left, right flow) flow {
 		}
 
 		if s.typ.kind == integer {
-			a.bounds = a.bounds.union(c.bounds)
+			a.bounds = a.bounds.Union(c.bounds)
 		}
 		a.locked = a.locked || c.locked
 		out[s] = a
@@ -193,18 +212,33 @@ func (b *builder) protect(v value) func() {
 }
 
 func (b *builder) accessSource(s *binding, write bool) {
+	b.accessStorage(s, write, false)
+}
+
+func (b *builder) accessStorage(s *binding, write, allocate bool) {
 	if s == nil {
 		return
 	}
 
 	root := s.root()
+	if write {
+		for parent := root.parent; parent != nil; parent = parent.parent {
+			if b.state[parent].locked {
+				b.pos.Fail("%q is still used by defer", parent.name)
+			}
+		}
+	}
 	for _, l := range b.loans {
 		if write && l.source.overlaps(root) {
 			b.pos.Fail("conflicting access to %q during borrow", root.name)
 		}
 	}
 	for alias, f := range b.state {
-		if write && alias.depends != nil && alias.depends.overlaps(root) && !f.dead {
+		if alias.depends != nil && !f.dead && alias.depends.overlaps(root) &&
+			(write && !allocate || alias.typ.exclusiveThread()) {
+			if alias.typ.hasThread() {
+				b.pos.Fail("cannot access %s until %s has joined", root.name, alias.name)
+			}
 			b.pos.Fail("%s must remain valid while %s depends on it", root.name, alias.name)
 		}
 
@@ -220,6 +254,10 @@ func (b *builder) accessSource(s *binding, write bool) {
 }
 
 func (b *builder) read(s *binding) value {
+	if s.global && !s.readonly {
+		b.effect("global " + s.name)
+	}
+
 	if s.constant != nil {
 		return *s.constant
 	}
@@ -234,6 +272,7 @@ func (b *builder) read(s *binding) value {
 		loc:      s.loc,
 		binding:  s,
 		depends:  s.depends,
+		pooled:   s.pooled,
 		bounds:   f.bounds,
 		readonly: s.readonly || s.immutable || s.mode == borrow,
 	}

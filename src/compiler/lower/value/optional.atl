@@ -1,0 +1,96 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.blocks import copy, zero
+from compiler.amd64.lower.machine import branch_zero, constant
+from compiler.amd64.lower.values import unwrapped, flag, payload, snapshot
+from compiler.analysis.bindings import Value
+from compiler.analysis.state import save, join
+from compiler.lower.call.dispatch import call, method
+from compiler.lower.ownership import release
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.members import member
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Model, Form, Mode
+
+// The receiver is evaluated once. Arguments, their temporary storage and
+// cleanup belong only to the present path.
+func conditional_access(@borrow_mut m Model, @borrow_mut c Code, n Node, args int64, invoke bool) Result<Value> {
+    receiver := eval(m, c, n.left, 0)?
+    if receiver.form != Form.optional {
+        return_err m.tree.error_at(n.token, "?. requires a nullable receiver")
+    }
+    absent := c.label()
+    branch_zero(c, flag(m, receiver), absent)
+    inner := unwrapped(m, c, receiver)
+    inner.readonly = receiver.readonly || receiver.immutable || receiver.mode == Mode.read
+    start := c.temps.len
+    var v Value
+    if invoke {
+        skip := save(c.flow.locals)?
+        defer skip.destroy()
+        v = method(m, c, inner, n, args)?
+        join(m, c.flow, skip)?
+    } else {
+        v = member(m, c, inner, n.token)?
+    }
+    if !v.typ {
+        release(c, start)?
+        c.mark(absent)
+        return Value{}
+    }
+    if v.mode != Mode.plain || v.transient || (!m.typ(v.typ).plain() && v.form != Form.text) {
+        return_err m.tree.error_at(n.token, "conditional access cannot transfer ownership, borrow or hide a Result")
+    }
+    typ := v.typ
+    if v.form != Form.optional {
+        typ = m.optional(v.typ)?
+    }
+    out := c.temp(m, typ)
+    if v.form == Form.optional {
+        copy(c, out, v)
+    } else {
+        copy(c, payload(m, out), v)
+        constant(c, flag(m, out), 1)
+    }
+    release(c, start)?
+    end := c.label()
+    c.jump(end)
+    c.mark(absent)
+    zero(c, out)
+    c.mark(end)
+    return out
+}
+
+func coalesce(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    left := m.tree.node(n.left)
+    var none int64
+    var value Value
+    if left.op == Op.call {
+        none = c.label()
+        value = call(m, c, left, none)?
+    } else {
+        value = eval(m, c, n.left, 0)?
+    }
+    if !none {
+        if value.form != Form.optional || m.typ(value.typ).optional_ref() {
+            return_err m.tree.error_at(n.token, "?? requires a plain nullable value")
+        }
+        none = c.label()
+        branch_zero(c, flag(m, value), none)
+        value = snapshot(m, c, payload(m, value))
+    }
+    end := c.label()
+    c.jump(end)
+    c.mark(none)
+    start := c.temps.len
+    skip := save(c.flow.locals)?
+    defer skip.destroy()
+    fallback := eval(m, c, n.right, value.typ)?
+    if fallback.typ != value.typ || fallback.mode != Mode.plain || fallback.transient {
+        return_err m.tree.error_at(n.token, "incompatible fallback")
+    }
+    join(m, c.flow, skip)?
+    copy(c, value, fallback)
+    release(c, start)?
+    c.mark(end)
+    return value
+}

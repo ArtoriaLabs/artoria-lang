@@ -1,0 +1,109 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.blocks import copy, zero
+from compiler.amd64.lower.casts import coerce
+from compiler.analysis.bindings import Value
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.names import field_id, aggregate_type
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Model, Form, Mode
+
+@private
+struct Element {
+    var typ, offset int64
+}
+
+@private
+func element(m Model, c Code, n Node, typ, item, index int64) Result<Element> {
+    t := m.typ(typ)
+    arg := m.tree.node(item)
+    var field int64
+    var offset int64
+    if t.form == Form.record {
+        id := field_id(m, c, typ, arg.token, false)?
+        if m.tree.find(n.right, m.tree.text(arg.token)) != item {
+            return_err m.tree.error_at(arg.token, "duplicate field initializer")
+        }
+        info := m.info(id)
+        field = info.typ
+        offset = info.offset
+    } else {
+        if index >= t.count {
+            return_err m.tree.error_at(arg.token, "too many array elements")
+        }
+        field = t.elem
+        offset = index.wrap_mul(m.typ(field).size)
+    }
+    return Element{typ: field, offset: offset}
+}
+
+func composite(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    typ := aggregate_type(m, c, n)?
+    v := c.temp(m, typ)
+    zero(c, v)
+    item := n.right
+    var index int64
+    for item {
+        arg := m.tree.node(item)
+        part := element(m, c, n, typ, item, index)?
+        field := part.typ
+        x := eval(m, c, arg.left, field)?
+        y := coerce(m, c, x, field, arg.token)?
+        if y.mode == Mode.owner || y.transient || (y.mode != Mode.plain && !m.typ(y.typ).plain()) {
+            return_err m.tree.error_at(arg.token, "field would retain borrowed storage")
+        }
+        copy(c, v.part(part.offset, y.size), y)
+        item = arg.next
+        index = index.wrap_add(1)
+    }
+    return v
+}
+
+
+@private
+func fill_data(@borrow_mut m Model, @borrow_mut c Code, n Node, typ, start int64, @borrow_mut bytes List<uint8>) Result {
+    item := n.right
+    var index int64
+    for item {
+        arg := m.tree.node(item)
+        part := element(m, c, n, typ, item, index)?
+        offset := start.wrap_add(part.offset)
+        expr := m.tree.node(arg.left)
+        if expr.op == Op.composite {
+            if aggregate_type(m, c, expr)? != part.typ {
+                return_err m.tree.error_at(arg.token, "mismatched initializer")
+            }
+            fill_data(m, c, expr, part.typ, offset, bytes)?
+        } else {
+            value := eval(m, c, arg.left, part.typ)?
+            if !value.immediate || value.typ != part.typ || value.size > 8 {
+                return_err m.tree.error_at(arg.token, "expected a constant scalar initializer")
+            }
+            bits := uint64.wrap(value.bits)
+            for i in int64(0)..value.size {
+                bytes.set(offset.wrap_add(i), uint8.wrap(bits))?
+                bits = bits >> 8
+            }
+        }
+        index = index.wrap_add(1)
+        item = arg.next
+    }
+}
+
+func static_data(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<int64> {
+    decl := m.tree.node(id)
+    n := m.tree.node(decl.right)
+    typ := aggregate_type(m, c, n)?
+    if expected && typ != expected {
+        return_err m.tree.error_at(n.token, "mismatched initializer")
+    }
+    t := m.typ(typ)
+    bytes := List<uint8>.new(t.size)?
+    defer bytes.destroy()
+    bytes.resize(t.size)?
+    fill_data(m, c, n, typ, 0, bytes)?
+    if !c.checking {
+        fixed := m.tree.has(decl.attrs, "const") || m.tree.has(decl.attrs, "readonly")
+        c.unit.data(id, t.size, t.align, bytes.text(), fixed)?
+    }
+    return typ
+}

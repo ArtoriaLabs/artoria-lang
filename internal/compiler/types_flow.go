@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -12,6 +13,7 @@ type binding struct {
 	loc                     ir.Value
 	readonly, global, param bool
 	iteration               bool
+	pooled                  bool
 	level                   int
 	lastUse                 int
 	source                  *binding
@@ -23,7 +25,7 @@ type binding struct {
 
 // Facts are path specific. Bindings, storage and declared contracts are shared.
 type fact struct {
-	bounds   interval
+	bounds   numbers.Interval
 	dead     bool
 	deferred bool
 	onError  bool
@@ -36,12 +38,13 @@ type flow map[*binding]fact
 type value struct {
 	spec
 	loc       ir.Value
-	bounds    interval
+	bounds    numbers.Interval
 	binding   *binding
 	source    *binding
 	depends   *binding
 	readonly  bool
 	payload   bool
+	pooled    bool
 	ephemeral bool
 	literal   bool
 	pending   int
@@ -64,34 +67,37 @@ type deferred struct {
 
 type builder struct {
 	*program
-	fn          *function
-	file        *file
-	code        *ir.Func
-	pos         syntax.Pos
-	exit        ir.Label
-	ret         ir.Value
-	locals      map[string]*binding
-	state       flow
-	level       int
-	loop        *loopScope
-	defers      []deferred
-	repeated    []deferred
-	deferStack  ir.Value
-	temps       []ir.Value
-	pending     map[int]syntax.Pos
-	nextOwner   int
-	uses        map[string]int
-	repeats     []repetition
-	step        int
-	last        map[*syntax.Stmt]int
-	handler     *binding
-	replaced    []*binding
-	returnExpr  *syntax.Expr
-	fieldOwners map[*field]*binding
-	subobjects  map[fieldKey]*binding
-	loans       []loan
-	mutations   int
-	stale       map[*syntax.Expr]bool
+	fn           *function
+	file         *file
+	code         *ir.Func
+	pos          syntax.Pos
+	exit         ir.Label
+	ret          ir.Value
+	locals       map[string]*binding
+	state        flow
+	level        int
+	loop         *loopScope
+	defers       []deferred
+	repeated     []deferred
+	deferStack   ir.Value
+	temps        []ir.Value
+	pending      map[int]syntax.Pos
+	nextOwner    int
+	uses         map[string]int
+	repeats      []repetition
+	step         int
+	last         map[*syntax.Stmt]int
+	handler      *binding
+	replaced     []*binding
+	returnExpr   *syntax.Expr
+	base         *binding
+	fieldOwners  map[*field]*binding
+	subobjects   map[fieldKey]*binding
+	loans        []loan
+	mutations    int
+	stale        map[*syntax.Expr]bool
+	comparisons  map[*syntax.Expr]numbers.Interval
+	genericCalls map[*syntax.Expr]*function
 }
 
 type loan struct {

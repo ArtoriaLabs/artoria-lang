@@ -1,0 +1,281 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.collections import (
+    length,
+    data,
+    element_type,
+    element_mode,
+    bounds,
+    element,
+)
+from compiler.amd64.lower.machine import address, load, store, constant, word
+from compiler.amd64.lower.values import begin_result, native_result, flag, failure, snapshot
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.indexes import within
+from compiler.analysis.loans import reserve, writable
+from compiler.lower.call.arguments import arity, index_arg
+from compiler.lower.collections.elements import incoming_element, pop
+from compiler.lower.collections.lists import append_item, insert_item, remove_item
+from compiler.lower.ownership import drop_tail, destroy, consume
+from compiler.lower.value.expressions import eval
+from compiler.types.model import Model, Form, Mode
+
+func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
+    lo := index_arg(m, c, args)?
+    start := snapshot(m, c, lo)
+    stop := index_arg(m, c, m.tree.node(args).next)?
+    elem := element_type(m, x)
+    target := m.text
+    if x.form != Form.text {
+        target = m.qualified(Form.slice, elem, 0, element_mode(m, x), m.typ(x.typ).immutable)?
+    }
+    typ := m.result(target, Mode.read)?
+    out := c.temp(m, typ)
+    out.derive(x)
+    fail := c.label()
+    end := c.label()
+    count := length(m, c, x)?
+    start_ok := within(start, stop, true)
+    stop_ok := within(stop, count, true)
+    if !start_ok {
+        bounds(c, start, stop, fail, true)
+    }
+    if !stop_ok {
+        bounds(c, stop, count, fail, true)
+    }
+    operand := data(x)
+    item := element(m, c, operand, start, elem)
+    address(c, item, Reg.rax)
+    store(c, out.part(0, 8))
+    load(c, start, Reg.rcx)
+    load(c, stop, Reg.rax)
+    c.pair(Asm.sub, Reg.rax, Reg.rcx, 8)
+    store(c, out.part(8, 8))
+    constant(c, flag(m, out), 0)
+    if !start_ok || !stop_ok {
+        c.jump(end)
+        c.mark(fail)
+        failure(m, c, out, "slice out of bounds", 3)
+        c.mark(end)
+    }
+    return out
+}
+
+func new_list(@borrow_mut m Model, @borrow_mut c Code, typ, arg int64) Result<Value> {
+    start := c.args.len
+    out := begin_result(m, c, typ, Mode.owner)?
+    var capacity Value
+    if arg {
+        capacity = index_arg(m, c, arg)?
+    } else {
+        capacity = word(0)
+    }
+    stride := word(m.typ(m.typ(typ).elem).size)
+    c.push(capacity)?
+    c.push(stride)?
+    return native_result(m, c, out, "atl_list_new", start)
+}
+
+func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool) Result<Value> {
+    count := length(m, c, x)?
+    position := index_arg(m, c, args)?
+    index := snapshot(m, c, position)
+    var item Value
+    t := element_type(m, x)
+    owning := m.typ(x.typ).mode == Mode.owner
+    if !truncate {
+        if m.typ(x.typ).mode == Mode.read || m.typ(x.typ).immutable {
+            return_err m.tree.error_at(c.flow.step, "cannot replace readonly elements")
+        }
+        item = incoming_element(m, c, x, m.tree.node(args).next)?
+    }
+    result := m.result(0, Mode.plain)?
+    out := c.temp(m, result)
+    fail := c.label()
+    end := c.label()
+    proven := within(index, count, truncate)
+    if !proven {
+        bounds(c, index, count, fail, truncate)
+    }
+    if truncate {
+        if owning {
+            drop_tail(m, c, x, index)?
+        } else {
+            load(c, index, Reg.rax)
+            store(c, count)
+        }
+    } else {
+        operand := data(x)
+        dst := element(m, c, operand, index, t)
+        if owning {
+            destroy(m, c, dst)?
+        }
+        copy(c, dst, item)
+    }
+    constant(c, flag(m, out), 0)
+    if proven {
+        return out
+    }
+    c.jump(end)
+    c.mark(fail)
+    if owning && !truncate {
+        destroy(m, c, item)?
+    }
+    failure(m, c, out, "index out of bounds", 3)
+    c.mark(end)
+    return out
+}
+
+func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    mark := c.flow.loans.len
+    switch m.tree.text(token) {
+        case "set", "slice", "insert":
+            arity(m, token, args, 2)?
+        case "append", "append_reserved", "reserve", "extend", "truncate", "resize", "remove", "swap_remove":
+            arity(m, token, args, 1)?
+        default:
+            arity(m, token, args, 0)?
+    }
+    if args {
+        switch m.tree.text(token) {
+            case "slice":
+                reserve(m, c.flow, x, false, mark)?
+            default:
+                reserve(m, c.flow, x, true, mark)?
+        }
+    }
+    v := operation(m, c, x, token, args)?
+    if args {
+        c.flow.loans.truncate(mark)?
+    }
+    return v
+}
+
+func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    elem := element_type(m, x)
+    switch m.tree.text(token) {
+        case "len":
+            return length(m, c, x)
+        case "slice":
+            return slice_value(m, c, x, args)
+        case "clone":
+            if x.form != Form.text {
+                return_err m.tree.error_at(token, "clone expects a string")
+            }
+            start := c.args.len
+            out := begin_result(m, c, m.text, Mode.owner)?
+            c.push(x.ref())?
+            return native_result(m, c, out, "atl_clone", start)
+        case "view", "view_mut", "text", "bytes":
+            if m.tree.text(token) == "bytes" && x.form != Form.text {
+                return_err m.tree.error_at(token, "bytes expects a string")
+            }
+            if m.tree.text(token) == "text" && (elem != m.u8 || x.form == Form.text) {
+                return_err m.tree.error_at(token, "text expects a collection of bytes")
+            }
+            t := m.text
+            if m.tree.text(token) != "text" {
+                t = m.qualified(Form.slice, elem, 0, element_mode(m, x), m.typ(x.typ).immutable)?
+            }
+            out := c.temp(m, t)
+            out.mode = Mode.read
+            out.derive(x)
+            if m.tree.text(token) == "view_mut" {
+                writable(m, c.flow, x)?
+                if x.form == Form.text || m.typ(x.typ).mode != Mode.plain || m.typ(x.typ).immutable {
+                    return_err m.tree.error_at(token, "mutable views require plain elements")
+                }
+                out.mode = Mode.write
+            }
+            ptr := data(x)
+            n := length(m, c, x)?
+            copy(c, out.part(0, 8), ptr)
+            copy(c, out.part(8, 8), n)
+            return out
+        case "take_string":
+            if x.form != Form.list || elem != m.u8 {
+                return_err m.tree.error_at(token, "take_string requires List<uint8>")
+            }
+            if c.flow.returning && m.tree.node(m.tree.node(c.flow.returning).left).token == token {
+                c.flow.disarm_error_cleanup(x)?
+            }
+            consume(m, c, x)?
+            out := shape(m, x.part(0, 16), m.text)
+            out.local = 0
+            out.mode = Mode.owner
+            return out
+    }
+    if !args {
+        writable(m, c.flow, x)?
+    }
+    if x.form == Form.text {
+        return_err m.tree.error_at(token, "readonly collection")
+    }
+    if m.tree.text(token) == "set" {
+        return edit(m, c, x, args, false)
+    }
+    if x.form != Form.list {
+        return_err m.tree.error_at(token, "expected list")
+    }
+    switch m.tree.text(token) {
+        case "append", "append_reserved":
+            return append_item(m, c, x, args, m.tree.text(token) == "append_reserved")
+        case "insert":
+            return insert_item(m, c, x, args)
+        case "remove", "swap_remove":
+            return remove_item(m, c, x, args, m.tree.text(token) == "swap_remove")
+    }
+    if m.tree.text(token) == "truncate" {
+        return edit(m, c, x, args, true)
+    }
+    if m.tree.text(token) == "pop" {
+        return pop(m, c, x)
+    }
+    if m.tree.text(token) == "clear" {
+        if m.typ(x.typ).mode == Mode.owner {
+            drop_tail(m, c, x, Value{})?
+        } else {
+            constant(c, x.part(8, 8), 0)
+        }
+        return Value{}
+    }
+    start := c.args.len
+    out := begin_result(m, c, 0, Mode.plain)?
+    c.push(x.ref())?
+    width := word(m.typ(elem).size)
+    switch m.tree.text(token) {
+        case "extend":
+            if m.typ(x.typ).mode != Mode.plain {
+                return_err m.tree.error_at(token, "extend would copy ownership")
+            }
+            arg := eval(m, c, args, 0)?
+            if arg.origin().overlaps(x.origin()) {
+                return_err m.tree.error_at(token, "cannot extend from the same storage")
+            }
+            if element_type(m, arg) != elem {
+                return_err m.tree.error_at(token, "incompatible extend")
+            }
+            ptr := data(arg)
+            n := length(m, c, arg)?
+            c.push(ptr)?
+            c.push(n)?
+            c.push(width)?
+            return native_result(m, c, out, "atl_extend", start)
+        case "resize":
+            if m.typ(x.typ).mode != Mode.plain || !m.typ(elem).plain() {
+                return_err m.tree.error_at(token, "resize requires a list of plain values")
+            }
+            size := index_arg(m, c, args)?
+            c.push(size)?
+            c.push(width)?
+            return native_result(m, c, out, "atl_resize", start)
+        case "reserve":
+            capacity := index_arg(m, c, args)?
+            c.push(capacity)?
+            c.push(width)?
+            return native_result(m, c, out, "atl_reserve", start)
+    }
+    return_err m.tree.error_at(token, "unknown list method")
+}

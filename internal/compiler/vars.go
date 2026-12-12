@@ -29,6 +29,16 @@ var (
 		Size:  8,
 		Align: 8,
 	})
+	arenaType = &typ{
+		name:   "Arena",
+		kind:   arena,
+		layout: ir.Aggregate(24, 8),
+	}
+	writerType = &typ{
+		name:   "ReprWriter",
+		kind:   reprWriter,
+		layout: ir.Aggregate(32, 8),
+	}
 	errorType = &typ{
 		name:   "Error",
 		kind:   failure,

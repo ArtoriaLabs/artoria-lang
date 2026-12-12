@@ -1,0 +1,127 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.collections import element
+from compiler.amd64.lower.machine import load, address, store
+from compiler.analysis.bindings import Value, Local
+from compiler.analysis.loans import access_place
+from compiler.types.model import Model, Form, Mode
+
+func consume(m Model, @borrow_mut c Code, v Value) Result {
+    if v.mode != Mode.owner {
+        return_err m.tree.error_at(c.flow.step, "a borrowed value cannot transfer ownership")
+    }
+    if v.local {
+        index := v.local.wrap_sub(1)
+        item := c.flow.locals[index]?
+        access_place(m, c.flow, v, true)?
+        if item.dead || item.deferred || item.locked || item.on_error {
+            return_err m.tree.error_at(c.flow.step, "owner is unavailable or reserved for defer")
+        }
+        item.dead = true
+        c.flow.locals.set(index, item)?
+    }
+    if v.pending {
+        c.flow.pending = c.flow.pending.wrap_sub(1)
+    }
+    if v.temporary {
+        for @borrow_mut temp in c.temps {
+            if temp.slot == v.slot {
+                temp.slot = 0
+            }
+        }
+    }
+}
+
+func drop_temps(@borrow_mut c Code, start int64) {
+    index := c.temps.len
+    for index > start {
+        index = index.wrap_sub(1)
+        item := c.temps.get(index) ?? Value{}
+        if item.slot {
+            address(c, item, Reg.rcx)
+            c.call("atl_text_drop")
+        }
+    }
+}
+
+func release(@borrow_mut c Code, start int64) Result {
+    if c.temps.len > start {
+        drop_temps(c, start)
+        c.temps.truncate(start)?
+    }
+}
+
+func destroy(m Model, @borrow_mut c Code, item Value) Result {
+    switch item.form {
+        case Form.shared:
+            load(c, item, Reg.rcx)
+            c.native("atl_shared_release")
+            done := c.label()
+            c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+            c.branch(Cond.equal, done)
+            target := c.temp(m, m.typ(item.typ).elem)
+            store(c, target)
+            destroy(m, c, target)?
+            c.mark(done)
+        case Form.text:
+            address(c, item, Reg.rcx)
+            c.call("atl_text_drop")
+        case Form.arena, Form.list:
+            if m.typ(item.typ).mode == Mode.owner {
+                drop_tail(m, c, item, Value{})?
+            }
+            address(c, item, Reg.rcx)
+            c.call("atl_list_drop")
+        case Form.resource:
+            address(c, item, Reg.rcx)
+            c.direct(m.field(item.typ, "destroy"))
+        case Form.object:
+            method := m.field(item.typ, "destroy")
+            if method {
+                load(c, item, Reg.rcx)
+                c.direct(method)
+            }
+            if !item.pooled {
+                load(c, item, Reg.rcx)
+                c.call("atl_free")
+            }
+        default:
+            return_err "value cannot be destroyed"
+    }
+}
+
+
+func release_errors(@borrow_mut c Code) {
+    for pos in int64(0)..c.flow.owners.len {
+        i := c.flow.owners.get(pos) ?? 0
+        local := c.flow.locals.get(i) ?? Local{}
+        if local.replaced && !local.dead {
+            address(c, local.value, Reg.rcx)
+            c.call("atl_error_drop")
+        }
+    }
+}
+
+func drop_tail(m Model, @borrow_mut c Code, x, keep Value) Result {
+    count := x.part(8, 8)
+    next := c.label()
+    done := c.label()
+    c.frame.begin_cycle()?
+    c.mark(next)
+    if keep.size {
+        load(c, keep, Reg.rcx)
+    } else {
+        c.pair(Asm.bit_xor, Reg.rcx, Reg.rcx, 4)
+    }
+    load(c, count, Reg.rax)
+    c.pair(Asm.cmp, Reg.rax, Reg.rcx, 8)
+    c.branch(Cond.equal, done)
+    c.unary(Asm.dec, Reg.rax, 8)
+    store(c, count)
+    item := element(m, c, x.part(0, 8), count, m.typ(x.typ).elem)
+    destroy(m, c, item)?
+    c.jump(next)
+    c.frame.end_cycle()?
+    c.mark(done)
+}

@@ -51,18 +51,33 @@ type Func struct {
 	Inline        bool
 	Cold          bool
 	ExternalInput bool
+	Exported      bool
 }
 
 type Data struct {
 	Name, Bytes string
 	Type        Type
 	Text        bool
+	ReadOnly    bool
+	References  []string
+	Header      int
+	TypeIndex   bool
+}
+
+// Dispatch describes a method slot shared by all implementations of an interface.
+// Targets are the finite set of callees for reachability and effect checking.
+type Dispatch struct {
+	Receiver int
+	Offset   int
+	Targets  []string
 }
 
 type Program struct {
+	Dispatch      map[string]*Dispatch
 	Funcs         []*Func
 	Globals       []Data
 	Strings       map[string]Value
+	Imports       map[string]string
 	Release       bool
 	ExternalInput bool
 }

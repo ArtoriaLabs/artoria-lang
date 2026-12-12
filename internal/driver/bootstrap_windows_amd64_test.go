@@ -2,6 +2,7 @@ package driver_test
 
 import (
 	"bytes"
+	"debug/pe"
 	"fmt"
 	"io/fs"
 	"os"
@@ -22,8 +23,25 @@ func standalone(t *testing.T, cfg driver.Config) string {
 		t.Fatal(err)
 	}
 
-	next := filepath.Join(dir, "atlc 计数.exe")
-	cmd := exec.Command(stage, "build", "-cache", t.TempDir(), "../../src/compiler", next)
+	// A native distribution must rebuild its own compiler and runtime
+	// with no Go installation, assembler or linker on PATH.
+	dest := filepath.Join(t.TempDir(), "ATL 工具")
+	bootstrap := exec.Command(stage, "bootstrap", "-o", dest, "../..")
+	bootstrap.Env = append(os.Environ(), "PATH=")
+	if output, err := bootstrap.CombinedOutput(); err != nil {
+		t.Fatalf("native bootstrap failed: %v\n%s", err, output)
+	}
+
+	next := filepath.Join(dest, "atlc 计数.exe")
+	cmd := exec.Command(
+		filepath.Join(dest, "atlc.exe"),
+		"build",
+		"-cache",
+		t.TempDir(),
+		"../../src/compiler",
+		next,
+	)
+	cmd.Env = append(os.Environ(), "PATH=")
 	if log, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("standalone rebuild failed: %v\n%s", err, log)
 	}
@@ -42,6 +60,13 @@ func standalone(t *testing.T, cfg driver.Config) string {
 		t.Fatal("independent rebuild differs from the bootstrap executable")
 	}
 
+	image, err := pe.Open(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer image.Close()
+	checkImports(t, image)
 	return next
 }
 
@@ -64,6 +89,9 @@ func TestBootstrap(t *testing.T) {
 	}
 	tool := standalone(t, cfg)
 	cache := t.TempDir()
+	t.Run("debugger", func(t *testing.T) {
+		standaloneDebug(t, tool)
+	})
 	t.Run("cache", func(t *testing.T) {
 		standaloneCache(t, tool)
 	})
@@ -126,7 +154,7 @@ func TestATLFrontend(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, root := range []string{"tests", "stdlib", "src/compiler", "examples"} {
+	for _, root := range []string{"tests", "stdlib", "src/compiler", "src/runtime", "examples"} {
 		var files []string
 		err := filepath.WalkDir(
 			filepath.Join("../..", root),

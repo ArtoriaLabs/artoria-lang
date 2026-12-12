@@ -1,12 +1,15 @@
 from compiler.syntax.attributes import Site, validate
+from compiler.syntax.scope import resolve_name
 from compiler.syntax.tree import Op
+from compiler.types.generics import Evidence, explicit_types, instantiate
 from compiler.types.model import Model, Info, Form, Mode, access
 from compiler.types.records import layout
 from std.numbers import parse_int64
 
 func named_type(m Model, token int64) int64 {
     name := m.tree.text(token)
-    param := m.tree.node(m.active).left
+    scope := m.tree.node(m.active)
+    param := scope.op == Op.record ? scope.right : scope.left
     for m.tree.node(param).op == Op.type_param {
         if name == m.tree.text(m.tree.node(param).token) {
             return m.local_info(param).typ
@@ -17,12 +20,39 @@ func named_type(m Model, token int64) int64 {
     if primitive {
         return primitive
     }
-    decl := m.tree.resolve(m.tree.file_of(token), name)
+    decl := resolve_name(m.tree, m.tree.file_of(token), name)
     kind := m.tree.node(decl).op
     if kind == Op.record || kind == Op.enumeration {
         return m.info(decl).typ
     }
     return 0
+}
+
+func concrete(@borrow_mut m Model, token, args int64) Result<int64> {
+    decl := resolve_name(m.tree, m.tree.file_of(token), m.tree.text(token))
+    n := m.tree.node(decl)
+    if n.op != Op.record || !n.right {
+        return_err m.tree.error_at(token, "expected a generic record")
+    }
+    types := List<Evidence>.new()?
+    defer types.destroy()
+    explicit_types(m, args, types)?
+    instance := instantiate(m, decl, token, types)?
+    t := m.info(instance).typ
+    if (m.typ(t).form == Form.record || m.typ(t).form == Form.resource) && !m.typ(t).size {
+        layout(m, instance)?
+    }
+    return t
+}
+
+@private
+func shared_type(@borrow_mut m Model, token, args int64) Result<int64> {
+    if !args || m.tree.node(args).next {
+        return_err m.tree.error_at(token, "Shared expects one class type")
+    }
+    elem := resolve_type(m, args)?
+    spec := m.local_info(args)
+    return m.qualified(Form.shared, elem, 0, spec.mode, spec.immutable)
 }
 
 func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
@@ -34,51 +64,68 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
         return known.typ
     }
     n := m.tree.node(id)
-    validate(m.tree, n.attrs, Site.type_use).return_err()
-    if m.tree.node(n.left).next {
-        return_err m.tree.error_at(n.token, "expected a single type argument")
-    }
+    validate(m.tree, n.attrs, Site.type_use)?
     var t int64
-    if n.op == Op.type_name {
+    if n.op == Op.generic {
+        name := m.tree.node(n.left).token
+        if m.tree.text(name) == "Shared" {
+            t = shared_type(m, name, n.right)?
+        } else {
+            t = concrete(m, name, n.right)?
+        }
+    } else if n.op == Op.type_name {
         t = named_type(m, n.token)
         if t && n.left {
             return_err m.tree.error_at(n.token, "this type does not accept arguments")
         }
-        if t && m.typ(t).form == Form.record && !m.typ(t).size {
-            layout(m, m.typ(t).decl).return_err()
+        if m.tree.text(n.token) == "Shared" {
+            t = shared_type(m, n.token, n.left)?
+        }
+        if !t && n.left && m.tree.text(n.token) != "List" && m.tree.text(n.token) != "Result" {
+            t = concrete(m, n.token, n.left)?
+        }
+        if t && (m.typ(t).form == Form.record || m.typ(t).form == Form.resource) && !m.typ(t).size {
+            layout(m, m.typ(t).decl)?
         }
     }
     if !t {
-        elem := resolve_type(m, n.left).return_err()
+        if m.tree.node(n.left).next {
+            return_err m.tree.error_at(n.token, "expected a single type argument")
+        }
+        elem := resolve_type(m, n.left)?
         mode := m.local_info(n.left).mode
         immutable := m.local_info(n.left).immutable
         if n.op == Op.array_type {
-            count := parse_int64(m.tree.text(n.token)).return_err()
-            t = m.qualified(Form.array, elem, count, mode, immutable).return_err()
+            count := parse_int64(m.tree.text(n.token))?
+            t = m.qualified(Form.array, elem, count, mode, immutable)?
         } else if n.op == Op.slice_type {
-            t = m.qualified(Form.slice, elem, 0, mode, immutable).return_err()
+            t = m.qualified(Form.slice, elem, 0, mode, immutable)?
         } else if n.op == Op.nullable_type {
-            if !m.typ(elem).plain() && elem != m.text && m.typ(elem).form != Form.object {
+            inner := m.typ(elem)
+            if inner.can_view() && (inner.form != Form.record || access(m.tree, n.attrs, Mode.plain) != Mode.plain) {
+                t = m.compound(Form.optional, elem, 0, Mode.read)?
+            } else if inner.plain() || elem == m.text {
+                t = m.optional(elem)?
+            } else {
                 return_err m.tree.error_at(n.token, "unsupported nullable type")
             }
-            t = m.optional(elem).return_err()
         } else if m.tree.text(n.token) == "Result" {
             if mode == Mode.write {
                 return_err m.tree.error_at(n.token, "mutable result borrows are not supported")
             }
-            t = m.qualified(Form.result, elem, 0, mode, immutable).return_err()
+            t = m.qualified(Form.result, elem, 0, mode, immutable)?
         } else if m.tree.text(n.token) == "List" && elem {
-            t = m.qualified(Form.list, elem, 0, mode, immutable).return_err()
+            t = m.qualified(Form.list, elem, 0, mode, immutable)?
         } else {
             return_err m.tree.error_at(n.token, f"unknown type {m.tree.text(n.token)}")
         }
     }
     mode := access(m.tree, n.attrs, m.typ(t).ownership())
     form := m.typ(t).form
-    if mode == Mode.owner && form != Form.object && form != Form.list && form != Form.result && form != Form.text {
+    if mode == Mode.owner && !m.typ(t).resource() && form != Form.result {
         return_err m.tree.error_at(n.token, "this type cannot own resources")
     }
     immutable := m.tree.has(n.attrs, "immutable")
-    m.details.set(id.wrap_add(m.shift), Info{typ: t, mode: mode, immutable: immutable}).return_err()
+    m.details.set(id.wrap_add(m.shift), Info{typ: t, mode: mode, immutable: immutable})?
     return t
 }

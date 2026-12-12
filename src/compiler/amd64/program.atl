@@ -1,70 +1,98 @@
+from compiler.abi.layout import aligned
 from compiler.amd64.code import Code
-from compiler.amd64.constants import Constants
-from compiler.amd64.encoding import render
-from compiler.amd64.registers import reg_name, saved_reg, saved_vector
-from compiler.types.model import aligned, Model
-
-struct Section {
-    var fn, start, end int64
-    var cold bool
-}
-
-func source_files(m Model, @borrow_mut c Code) Result {
-    path := List<uint8>.new().return_err()
-    defer path.destroy()
-    for index in int64(0)..m.tree.files.len {
-        path.clear()
-        for byte in m.tree.path(index) {
-            if byte == '\\' {
-                path.append('/').return_err()
-            } else {
-                path.append(byte).return_err()
-            }
-        }
-        c.line(f".file {index.wrap_add(1)} \"{path.text()}\"")
-    }
-}
+from compiler.amd64.frame.encoding import render
+from compiler.amd64.ir.instructions import Inst, Args, Asm
+from compiler.amd64.ir.registers import Reg, saved_reg, saved_vector
+from compiler.amd64.ir.unit import Unit
+from compiler.types.model import Model
 
 func location(m Model, @borrow_mut c Code, token int64) {
     if c.debug {
-        t := m.tree.token(token)
-        c.line(f".loc {c.file.wrap_add(1)} {t.line} {t.column}")
+        c.emit(Inst{op: Asm.location, value: token, target: c.file})
     }
 }
 
-// Keep assembly in one buffer while emitting functions. Gather reachable
-// sections in two linear passes so cold code lands after the entry point.
-func collect(m Model, source string, blocks List<Section>, constants Constants) Result<@owned string> {
-    var total int64
-    for block in blocks {
-        if !block.fn || m.info(block.fn).live {
-            total = total.wrap_add(block.end.wrap_sub(block.start))
+// Compact the live procedures in place and append cold functions last.
+// Both output formats walk this exact order.
+func select_live(m Model, @borrow_mut u Unit) Result {
+    count := u.procedures.len
+    var next int64
+    for i in int64(0)..count {
+        proc := u.procedures[i]?
+        if proc.fn && !m.info(proc.fn).live {
+            continue
+        }
+        if proc.cold {
+            u.procedures.append(proc)?
+        } else {
+            u.procedures.set(next, proc)?
+            next = next.wrap_add(1)
         }
     }
-    output := List<uint8>.new(total).return_err()
-    @on_error defer output.destroy()
-    for pass in 0..2 {
-        for block in blocks {
-            if block.cold == (pass == 1) && (!block.fn || m.info(block.fn).live) {
-                text := source.slice(block.start, block.end).return_err()
-                output.extend(text).return_err()
-            }
-        }
+    for i in count..u.procedures.len {
+        item := u.procedures[i]?
+        u.procedures.set(next, item)?
+        next = next.wrap_add(1)
     }
-    constants.emit(output).return_err()
-    return output.take_string()
+    u.procedures.truncate(next)?
 }
 
-func finish(@borrow_mut c Code, name string) Result {
+@private
+func push(@borrow_mut out List<Inst>, reg Reg) Result {
+    out.append(Inst{op: Asm.push, args: Args.single, dst: reg, width: 8})?
+    out.append(Inst{op: Asm.save_reg, dst: reg})?
+}
+
+@private
+func prologue(@borrow_mut c Code, size, vector_base int64) Result {
+    push(c.unit.instructions, Reg.rbp)?
+    c.unit.instructions.append(Inst{op: Asm.mov, dst: Reg.rbp, src: Reg.rsp, width: 8})?
+    for i in int64(0)..c.frame.saved {
+        push(c.unit.instructions, saved_reg(i))?
+    }
+    if size >= 4096 {
+        probe := c.unit.named("atl_probe_stack")?
+        c.unit.instructions.append(Inst{op: Asm.mov, args: Args.immediate, dst: Reg.rax, value: size, width: 4})?
+        c.unit.instructions.append(Inst{op: Asm.call, value: probe})?
+        c.unit.instructions.append(Inst{op: Asm.sub, dst: Reg.rsp, src: Reg.rax, width: 8})?
+    } else {
+        c.unit.instructions.append(Inst{op: Asm.sub, args: Args.immediate, dst: Reg.rsp, value: size, width: 8})?
+    }
+    c.unit.instructions.append(Inst{op: Asm.alloc_stack, value: size})?
+    for i in int64(0)..c.frame.vectors {
+        reg := saved_vector(i)
+        offset := vector_base.wrap_add(i.wrap_mul(16))
+        c.unit.instructions.append(Inst{
+            op: Asm.movaps, args: Args.store, dst: reg, src: Reg.rsp, value: offset, width: 16,
+        })?
+        c.unit.instructions.append(Inst{op: Asm.save_vector, dst: reg, value: offset})?
+    }
+    c.unit.instructions.append(Inst{op: Asm.end_prologue})?
+    if c.defer_stack.slot {
+        for i in 0..3 {
+            offset := int64(i).wrap_mul(8).wrap_sub(c.frame.place(c.defer_stack.slot).offset)
+            c.unit.instructions.append(Inst{op: Asm.mov, args: Args.clear, src: Reg.rbp, value: offset, width: 8})?
+        }
+    }
+    for action in c.cleanups {
+        if !action.active.slot {
+            break
+        }
+        at := int64(0).wrap_sub(c.frame.place(action.active.slot).offset)
+        c.unit.instructions.append(Inst{op: Asm.mov, args: Args.clear, src: Reg.rbp, value: at, width: 1})?
+    }
+}
+
+func finish(@borrow_mut c Code, fn int64, name string, exported, cold bool) Result {
     if c.failed {
         return_err "invalid machine operand or out of memory"
     }
     for action in c.cleanups {
         if action.active.slot {
-            c.frame.pin(action.active.slot).return_err()
+            c.frame.pin(action.active.slot)?
         }
     }
-    c.frame.assign().return_err()
+    c.frame.assign()?
     pushed := c.frame.saved.wrap_mul(8)
     size := aligned(c.frame.bytes.wrap_add(c.outgoing).wrap_add(pushed), 16).wrap_sub(pushed)
     vector_base := aligned(c.outgoing, 16)
@@ -72,49 +100,34 @@ func finish(@borrow_mut c Code, name string) Result {
         top := aligned(c.frame.bytes.wrap_add(pushed), 16)
         size = top.wrap_sub(pushed).wrap_add(vector_base).wrap_add(c.frame.vectors.wrap_mul(16))
     }
+    first := c.unit.instructions.len
+    prologue(c, size, vector_base)?
+    render(c)?
     for i in int64(0)..c.frame.vectors {
         offset := vector_base.wrap_add(i.wrap_mul(16))
-        c.line(f"movaps {reg_name(saved_vector(i), 8)}, [rsp+{offset}]")
+        c.unit.instructions.append(Inst{
+            op: Asm.movaps, args: Args.load, dst: saved_vector(i), src: Reg.rsp, value: offset, width: 16,
+        })?
     }
-    c.line(f"add rsp, {size}")
+    c.unit.instructions.append(Inst{op: Asm.add, args: Args.immediate, dst: Reg.rsp, value: size, width: 8})?
     for i in int64(0)..c.frame.saved {
         reg := saved_reg(c.frame.saved.wrap_sub(i).wrap_sub(1))
-        c.line(f"pop {reg_name(reg, 8)}")
+        c.unit.instructions.append(Inst{op: Asm.pop, args: Args.single, dst: reg, width: 8})?
     }
-    c.line("pop rbp")
-    c.line("ret")
-    c.line(".seh_endproc")
-    header := f".text\n.p2align 4\n.seh_proc {name}\n{name}:\n"
-    defer header.destroy()
-    c.output.extend(header).return_err()
-    c.output.extend("push rbp\n.seh_pushreg rbp\nmov rbp, rsp\n").return_err()
-    for i in int64(0)..c.frame.saved {
-        reg := reg_name(saved_reg(i), 8)
-        c.output.extend(f"push {reg}\n.seh_pushreg {reg}\n").return_err()
+    c.unit.instructions.append(Inst{op: Asm.pop, args: Args.single, dst: Reg.rbp, width: 8})?
+    c.unit.instructions.append(Inst{op: Asm.ret})?
+    return c.unit.procedure(fn, first, name, exported, cold)
+}
+
+// The compiler supplies the operations that require a special register ABI
+// or a specific instruction. Everything else uses normal runtime functions.
+func publish_primitive(@borrow_mut c Code, name string) Result {
+    c.emit(Inst{op: Asm.ret})
+    if c.failed {
+        return_err "could not emit platform primitive"
     }
-    if size >= 4096 {
-        c.output.extend(f"mov eax, {size}\ncall ___chkstk_ms\nsub rsp, rax\n").return_err()
-    } else {
-        c.output.extend(f"sub rsp, {size}\n").return_err()
-    }
-    c.output.extend(f".seh_stackalloc {size}\n").return_err()
-    for i in int64(0)..c.frame.vectors {
-        reg := reg_name(saved_vector(i), 8)
-        offset := vector_base.wrap_add(i.wrap_mul(16))
-        c.output.extend(f"movaps [rsp+{offset}], {reg}\n.seh_savexmm {reg}, {offset}\n").return_err()
-    }
-    c.output.extend(".seh_endprologue\n").return_err()
-    if c.defer_stack.slot {
-        for i in 0..3 {
-            offset := c.frame.place(c.defer_stack.slot).offset.wrap_sub(int64(i).wrap_mul(8))
-            c.output.extend(f"mov QWORD PTR [rbp-{offset}], 0\n").return_err()
-        }
-    }
-    for action in c.cleanups {
-        if !action.active.slot {
-            break
-        }
-        c.output.extend(f"mov BYTE PTR [rbp-{c.frame.place(action.active.slot).offset}], 0\n").return_err()
-    }
-    return render(c)
+    first := c.unit.instructions.len
+    c.unit.instructions.extend(c.body)?
+    c.body.clear()
+    return c.unit.procedure(0, first, name, true, false)
 }

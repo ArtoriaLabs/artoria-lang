@@ -3,18 +3,20 @@ from compiler.syntax.lexer import Kind, Token, tokenize_at
 
 // A zero index means no node. Siblings are linked by index so growing the
 // arena cannot invalidate links. Token indices point into the source buffer.
-enum Op {
+enum Op: uint8 {
     absent, file, import_decl, import_name, attribute, type_param,
-    type_name, array_type, slice_type, nullable_type,
+    base_type, type_name, array_type, slice_type, nullable_type,
     function, record, enumeration, enum_member, parameter, field,
     variable, block, assign, conditional, loop, dispatch, arm,
     deferred, returned, failed, jump, statement,
     name, literal, format, composite, element, prefix, binary,
-    member, call, index, generic, choice, early_success
+    member, call, index, generic, choice, early_success, propagate
 }
 
 struct Node {
     var op Op
+    var stable bool
+    var height uint16
     var token, left, right, third int64
     var attrs, next int64
 }
@@ -28,27 +30,38 @@ struct Unit {
     var first, root int64
 }
 
+// File and record scopes are immutable after binding. Use the existing
+// source spans as keys so an alias doesn't allocate an extra string.
+struct Symbol {
+    var scope, token, id int64
+}
+
 class Syntax {
     var bytes List<uint8>
     var tokens List<Token>
     var nodes List<Node>
     var files List<Unit>
+    var symbols List<Symbol>
+    var declarations int64
     var cursor int64
     var depth int32
 
     func new() Result {
-        this.bytes = List<uint8>.new().return_err()
+        this.bytes = List<uint8>.new()?
         @on_error defer this.bytes.destroy()
-        this.tokens = List<Token>.new().return_err()
+        this.tokens = List<Token>.new()?
         @on_error defer this.tokens.destroy()
-        this.nodes = List<Node>.new().return_err()
+        this.nodes = List<Node>.new()?
         @on_error defer this.nodes.destroy()
-        this.files = List<Unit>.new().return_err()
+        this.files = List<Unit>.new()?
         @on_error defer this.files.destroy()
-        this.nodes.append(Node{}).return_err()
+        this.symbols = List<Symbol>.new()?
+        @on_error defer this.symbols.destroy()
+        this.nodes.append(Node{})?
     }
 
     func destroy() {
+        this.symbols.destroy()
         this.files.destroy()
         this.nodes.destroy()
         this.tokens.destroy()
@@ -57,17 +70,17 @@ class Syntax {
 
     func feed(path, input string, symbols Symbols) Result {
         start := this.bytes.len
-        this.bytes.extend(path).return_err()
+        this.bytes.extend(path)?
         stop := this.bytes.len
-        this.bytes.extend(input).return_err()
+        this.bytes.extend(input)?
         this.cursor = this.tokens.len
-        this.files.append(Unit{path_start: start, path_end: stop, first: this.cursor}).return_err()
+        this.files.append(Unit{path_start: start, path_end: stop, first: this.cursor})?
         return tokenize_at(input, this.tokens, stop, symbols)
     }
 
     func enter() Result {
         if this.depth >= 256 {
-            return_err "syntax nesting limit exceeded"
+            return_err this.error("syntax nesting limit exceeded")
         }
         this.depth = this.depth.wrap_add(1)
     }
@@ -104,14 +117,17 @@ class Syntax {
 
     @readonly
     func file_of(token int64) int64 {
-        var index int64
-        for i, file in this.files {
-            if file.first > token {
-                break
+        var lo int64
+        hi := this.files.len
+        for hi.wrap_sub(lo) > 1 {
+            middle := lo.wrap_add(hi) >> 1
+            if this.unit(middle).first > token {
+                hi = middle
+            } else {
+                lo = middle
             }
-            index = i
         }
-        return index
+        return lo
     }
 
     @readonly
@@ -137,44 +153,12 @@ class Syntax {
         current := first
         for current {
             item := this.node(current)
-            if item.op != Op.import_decl && this.text(item.token) == name {
+            if item.op != Op.import_decl && item.op != Op.base_type && this.text(item.token) == name {
                 return current
             }
             current = item.next
         }
         return 0
-    }
-
-    @readonly
-    func imported(file int64, name string) int64 {
-        start := this.node(this.unit(file).root).left
-        id := start
-        for id {
-            decl := this.node(id)
-            if decl.op != Op.import_decl {
-                break
-            }
-            item := decl.left
-            for item {
-                entry := this.node(item)
-                if this.text(entry.left) == name {
-                    return item
-                }
-                item = entry.next
-            }
-            id = decl.next
-        }
-        return 0
-    }
-
-    @readonly
-    func resolve(file int64, name string) int64 {
-        start := this.node(this.unit(file).root).left
-        local := this.find(start, name)
-        if local {
-            return local
-        }
-        return this.node(this.imported(file, name)).right
     }
 
     @readonly
@@ -210,14 +194,21 @@ class Syntax {
 
     @readonly
     func at(s string) bool {
-        return this.spelling() == s
+        t := this.token(this.cursor)
+        if t.end.wrap_sub(t.start) != s.len {
+            return false
+        }
+        if s.len == 1 {
+            return (this.bytes.get(t.start) ?? 0) == (s.get(0) ?? 0)
+        }
+        return this.span(t.start, t.end) == s
     }
 
     @readonly
     func error_at(index int64, description string) @owned string {
         t := this.token(index)
         path := this.path(this.file_of(index))
-        return f"{path}:{t.line}:{t.column}: {description}"
+        return f"{path}:{t}: {description}"
     }
 
     @readonly
@@ -266,9 +257,64 @@ class Syntax {
         this.lines()
     }
 
+    @readonly
+    func chain_height(first int64) uint16 {
+        var height uint16
+        id := first
+        for id {
+            item := this.node(id)
+            if item.height > height {
+                height = item.height
+            }
+            id = item.next
+        }
+        return height
+    }
+
     func add(node Node) Result<int64> {
         id := this.nodes.len
-        this.nodes.append(node).return_err()
+        var item Node = node
+        // Iterative parsing can produce arbitrarily deep chains. Bound their
+        // height before recursive visitors and summarize side effects here.
+        switch node.op {
+            case Op.import_name, Op.function, Op.field, Op.record, Op.enumeration, Op.enum_member, Op.variable:
+                this.declarations = this.declarations.wrap_add(1)
+            case Op.literal, Op.name:
+                item.stable = true
+                item.height = 1
+            case Op.member, Op.prefix:
+                left := this.node(node.left)
+                item.stable = left.stable
+                item.height = left.height.wrap_add(1)
+            case Op.binary, Op.index, Op.choice:
+                left := this.node(node.left)
+                right := this.node(node.right)
+                item.height = higher(left.height, right.height)
+                if node.op == Op.choice {
+                    other := this.node(node.third)
+                    item.height = higher(item.height, other.height)
+                    item.stable = left.stable && right.stable && other.stable
+                } else {
+                    item.stable = left.stable && right.stable
+                }
+                item.height = item.height.wrap_add(1)
+            case Op.propagate, Op.early_success:
+                left := this.node(node.left)
+                item.stable = left.op == Op.index && left.stable
+                item.height = left.height.wrap_add(1)
+            case Op.generic, Op.element:
+                item.height = this.node(node.left).height
+            case Op.call:
+                item.height = higher(this.node(node.left).height, this.chain_height(node.right)).wrap_add(1)
+            case Op.format:
+                item.height = this.chain_height(node.left).wrap_add(1)
+            case Op.composite:
+                item.height = this.chain_height(node.right).wrap_add(1)
+        }
+        if item.height > 256 {
+            return_err this.error_at(node.token, "expression nesting limit exceeded")
+        }
+        this.nodes.append(item)?
         return id
     }
 
@@ -276,10 +322,15 @@ class Syntax {
         if chain.tail {
             last := this.node(chain.tail)
             last.next = id
-            this.nodes.set(chain.tail, last).return_err()
+            this.nodes.set(chain.tail, last)?
         } else {
             chain.head = id
         }
         chain.tail = id
     }
+}
+
+@private @inline
+func higher(a, b uint16) uint16 {
+    return a > b ? a : b
 }

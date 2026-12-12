@@ -1,27 +1,52 @@
+from compiler.abi.layout import aligned
 from compiler.syntax.attributes import Site, validate
 from compiler.syntax.tree import Node, Op
-from compiler.types.model import Mode, Model, Info, Form, aligned, access
+from compiler.types.inheritance import check_inheritance
+from compiler.types.interfaces import implement
+from compiler.types.model import Type, Mode, Model, Info, Form, access
 from compiler.types.resolve import resolve_type
+from compiler.types.signatures import signature
+
+func record_type(m Model, id, origin int64) Result<Type> {
+    decl := m.tree.node(origin)
+    t := Type{decl: id, form: Form.record}
+    if m.tree.text(decl.third) == "class" {
+        t.form = Form.object
+        t.parent = m.info(origin).receiver
+        t.size = 8
+        t.align = 8
+    } else {
+        constructor := m.tree.find(decl.left, "new")
+        destructor := m.tree.find(decl.left, "destroy")
+        if (constructor && !destructor) || (!constructor && destructor) {
+            return_err m.tree.error_at(decl.token, "owning structs require both new and destroy")
+        }
+        if destructor {
+            t.form = Form.resource
+        }
+    }
+    return t
+}
 
 func field_type(@borrow_mut m Model, decl Node, owner int64, n Node) Result<Info> {
     if !n.left || n.right {
         return_err m.tree.error_at(n.token, "initialize fields in a literal or constructor")
     }
-    typ := resolve_type(m, n.left).return_err()
-    spec := m.info(n.left)
+    typ := resolve_type(m, n.left)?
+    spec := m.local_info(n.left)
     field := m.typ(typ)
-    object := m.typ(owner).form == Form.object
+    owns := m.typ(owner).resource()
     spec.mode = access(m.tree, n.attrs, spec.mode)
     if spec.mode == Mode.owner {
-        if !object || (field.form != Form.object && field.form != Form.list && field.form != Form.text) {
-            return_err m.tree.error_at(n.token, "only classes can own strings, lists or other classes")
+        if !owns || !field.resource() {
+            return_err m.tree.error_at(n.token, "owning fields need a class or a struct with new and destroy")
         }
         if !m.tree.find(decl.left, "new") || !m.tree.find(decl.left, "destroy") {
             return_err m.tree.error_at(n.token, "an owning class needs new and destroy methods")
         }
     } else if spec.mode == Mode.read {
-        if !object || !m.tree.has(n.attrs, "readonly") || (field.form != Form.object && field.form != Form.text) {
-            return_err m.tree.error_at(n.token, "borrowed fields require a readonly string or class field in a class")
+        if !owns || !m.tree.has(n.attrs, "readonly") || (field.form != Form.object && field.form != Form.text) {
+            return_err m.tree.error_at(n.token, "borrowed fields require a readonly string or class field in an owner")
         }
         ctor := m.tree.node(m.tree.find(decl.left, "new"))
         if !m.tree.has(ctor.attrs, "depends") {
@@ -35,35 +60,64 @@ func field_type(@borrow_mut m Model, decl Node, owner int64, n Node) Result<Info
 
 func layout(@borrow_mut m Model, id int64) Result {
     meta := m.info(id)
-    decl := m.tree.node(id)
+    decl := m.node(id)
     if meta.size < 0 {
         return_err m.tree.error_at(decl.token, "recursive inline record")
     }
     if meta.size {
         return
     }
+    if m.layout_depth >= 256 {
+        return_err m.tree.error_at(decl.token, "record nesting limit exceeded")
+    }
+    m.layout_depth = m.layout_depth.wrap_add(1)
+    active := m.active
+    previous := m.shift
+    m.active = m.original(id)
+    m.shift = id.wrap_sub(m.active)
     meta.size = -1
-    m.details.set(id, meta).return_err()
+    m.details.set(id, meta)?
     member := decl.left
     var size int64
     var alignment int64 = 1
+    t := m.typ(meta.typ)
+    if t.parent {
+        layout(m, m.typ(t.parent).decl)?
+        check_inheritance(m, id, t.parent)?
+        parent := m.typ(t.parent)
+        t.needs_init = parent.needs_init
+        t.needs_drop = parent.needs_drop
+        size = m.info(parent.decl).size
+        alignment = 8
+    } else if t.subclassed {
+        size = 8
+        alignment = 8
+    }
     for member {
         n := m.tree.node(member)
         if n.op == Op.field {
             if m.tree.text(n.token) == "new" || m.tree.text(n.token) == "destroy" {
                 return_err m.tree.error_at(n.token, "reserved lifecycle method name")
             }
-            validate(m.tree, n.attrs, Site.field).return_err()
+            validate(m.tree, n.attrs, Site.field)?
             if m.tree.has(n.attrs, "static") {
                 member = n.next
                 continue
             }
-            info := field_type(m, decl, meta.typ, n).return_err()
+            info := field_type(m, decl, meta.typ, n)?
             field := m.typ(info.typ)
             size = aligned(size, field.align)
             info.offset = size
-            m.details.set(member, info).return_err()
-            size = size.try_add(field.size).return_err()
+            info.receiver = meta.typ
+            if info.mode == Mode.owner {
+                t.needs_drop = true
+                t.needs_init = true
+            } else if info.mode == Mode.read {
+                t.needs_init = true
+            }
+            info.origin = member
+            m.details.set(member.wrap_add(m.shift), info)?
+            size = size.try_add(field.size)?
             if field.align > alignment {
                 alignment = field.align
             }
@@ -77,11 +131,43 @@ func layout(@borrow_mut m Model, id int64) Result {
     if meta.size > 1048576 {
         return_err m.tree.error_at(decl.token, "record is larger than 1 MiB")
     }
-    m.details.set(id, meta).return_err()
-    t := m.typ(meta.typ)
-    if t.form == Form.record {
+    m.details.set(id, meta)?
+    if t.form == Form.record || t.form == Form.resource {
         t.size = meta.size
         t.align = alignment
-        m.types.set(meta.typ, t).return_err()
     }
+    m.types.set(meta.typ, t)?
+    m.active = active
+    m.shift = previous
+    m.layout_depth = m.layout_depth.wrap_sub(1)
+}
+
+// A method signature may use its own receiver as a return type. Resolve
+// signatures from a work list once the layout they depend on is complete.
+func prepare_records(@borrow_mut m Model) Result {
+    if m.preparing || m.layout_depth {
+        return
+    }
+    m.preparing = true
+    active := m.active
+    previous := m.shift
+    for m.prepared < m.records.len {
+        id := m.records[m.prepared]?
+        m.prepared = m.prepared.wrap_add(1)
+        layout(m, id)?
+        m.active = m.original(id)
+        m.shift = id.wrap_sub(m.active)
+        member := m.tree.node(m.active).left
+        for member {
+            child := m.tree.node(member)
+            if child.op == Op.function {
+                signature(m, member, m.info(id).typ)?
+            }
+            member = child.next
+        }
+        implement(m, id)?
+    }
+    m.active = active
+    m.shift = previous
+    m.preparing = false
 }

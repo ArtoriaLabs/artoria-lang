@@ -1,0 +1,210 @@
+from compiler.abi.layout import aligned
+from compiler.amd64.ir.registers import Reg, saved_reg, saved_vector, vector
+
+enum Action: uint8 {
+    read, write, address, buffer, commit
+}
+
+struct Transfer {
+    var at, slot, global_id, offset, width int64
+    var cycle int64
+    var action Action
+    var reg Reg
+    var indirect, signed, final bool
+}
+
+struct Slot {
+    var first, past, width, offset int64
+    var reg Reg
+    var pinned, used, floating, escaped bool
+}
+
+struct Home {
+    var offset, past int64
+}
+
+struct Cycle {
+    var parent, slots, past int64
+}
+
+// Record uses while lowering. Their order supplies sorted interval starts
+// without another sort. Cleanup and loop back edges may extend the last use.
+struct Frame {
+    var slots List<Slot>
+    var moves List<Transfer>
+    var cycles List<Cycle>
+    var cycle, bytes, saved, vectors int64
+
+    func new() Result {
+        this.slots = List<Slot>.new()?
+        @on_error defer this.slots.destroy()
+        this.moves = List<Transfer>.new()?
+        @on_error defer this.moves.destroy()
+        this.cycles = List<Cycle>.new()?
+    }
+
+    func destroy() {
+        this.cycles.destroy()
+        this.moves.destroy()
+        this.slots.destroy()
+    }
+
+    func reset() {
+        this.slots.clear()
+        this.moves.clear()
+        this.cycles.clear()
+        this.cycle = 0
+        this.bytes = 0
+        this.saved = 0
+        this.vectors = 0
+    }
+
+    func begin_cycle() Result {
+        this.cycles.append(Cycle{parent: this.cycle, slots: this.slots.len})?
+        this.cycle = this.cycles.len
+    }
+
+    func end_cycle() Result {
+        i := this.cycle.wrap_sub(1)
+        loop := this.cycles[i]?
+        loop.past = this.moves.len
+        this.cycles.set(i, loop)?
+        this.cycle = loop.parent
+    }
+
+    func pin(slot int64) Result {
+        i := slot.wrap_sub(1)
+        place := this.slots[i]?
+        place.pinned = true
+        place.escaped = true
+        this.slots.set(i, place)?
+    }
+
+    func intervals() Result {
+        var prev Transfer
+        for i, use in this.moves {
+            if use.global_id {
+                prev = use
+                continue
+            }
+            index := use.slot.wrap_sub(1)
+            slot := this.slots[index]?
+            if !slot.past {
+                slot.first = i
+            }
+            // Adjacent store/read pairs with no intervening instructions
+            // already have their result in a register, including a pointer
+            // immediately used as a memory base. Later uses cancel forwarding.
+            slot.reg = Reg.memory
+            if !prev.indirect && use.action == Action.read && prev.action == Action.write &&
+                prev.slot == use.slot && prev.at == use.at && slot.first == i - 1 {
+                slot.reg = prev.reg
+            }
+            prev = use
+            if !use.indirect && vector(use.reg) {
+                slot.floating = true
+            }
+            if !use.indirect && use.action == Action.address {
+                slot.escaped = true
+            }
+            if !use.indirect && (slot.escaped || use.action == Action.buffer || use.offset || use.width != slot.width) {
+                slot.pinned = true
+            }
+            if use.action != Action.write || use.indirect {
+                slot.used = true
+            }
+            past := i + 1
+            // Only values allocated before the header survive its back edge.
+            outer := use.cycle
+            for outer {
+                loop := this.cycles[outer.wrap_sub(1)]?
+                if use.slot > loop.slots {
+                    break
+                }
+                past = loop.past
+                outer = loop.parent
+            }
+            if past > slot.past {
+                slot.past = past
+            }
+            this.slots.set(index, slot)?
+        }
+    }
+
+    func assign() Result {
+        this.intervals()?
+        var until [17]int64
+        var homes [32]Home
+        var vectors, saved, stack int64
+        for i, use in this.moves {
+            if use.global_id {
+                continue
+            }
+            index := use.slot.wrap_sub(1)
+            slot := this.slots[index]?
+            if slot.first != i || (!slot.pinned && !slot.used) {
+                continue
+            }
+            if !slot.pinned && slot.reg != Reg.memory && slot.past == i.wrap_add(2) {
+                continue
+            }
+            slot.reg = Reg.memory
+            if !slot.pinned && slot.width <= 8 {
+                first := slot.floating ? int64(7) : int64(0)
+                limit := slot.floating ? until.len : int64(7)
+                for r in first..limit {
+                    if until[r]? > slot.first {
+                        continue
+                    }
+                    until.set(r, slot.past)?
+                    if slot.floating {
+                        rank := r.wrap_sub(first)
+                        slot.reg = saved_vector(rank)
+                        if rank >= vectors {
+                            vectors = rank.wrap_add(1)
+                        }
+                    } else {
+                        slot.reg = saved_reg(r)
+                        if r >= saved {
+                            saved = r.wrap_add(1)
+                        }
+                    }
+                    break
+                }
+            }
+            if slot.reg == Reg.memory {
+                width := aligned(slot.width, 8)
+                group := (width >> 3).wrap_sub(1)
+                if !slot.escaped && group < homes.len {
+                    // Keep the earliest available home in each eight-byte
+                    // size class. Escaping addresses need a dedicated slot.
+                    previous := homes[group]?
+                    if previous.past <= slot.first {
+                        slot.offset = previous.offset
+                    }
+                    if !slot.offset {
+                        stack = stack.wrap_add(width)
+                        slot.offset = stack
+                    }
+                    if previous.past <= slot.first || previous.past > slot.past {
+                        homes.set(group, Home{offset: slot.offset, past: slot.past})?
+                    }
+                } else {
+                    stack = stack.wrap_add(width)
+                    slot.offset = stack
+                }
+            }
+            this.slots.set(index, slot)?
+        }
+        this.saved = saved
+        this.vectors = vectors
+        this.bytes = stack
+    }
+
+    @readonly
+    func place(slot int64) Slot {
+        value := this.slots.get(slot.wrap_sub(1)) ?? Slot{}
+        value.offset = value.offset.wrap_add(this.saved.wrap_mul(8))
+        return value
+    }
+}

@@ -1,0 +1,106 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Inst
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.machine import load, address, store
+from compiler.amd64.lower.values import snapshot, indirect
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.ranges import singleton
+from compiler.lower.call.arguments import arity, exact
+from compiler.lower.call.targets import callback, function_address
+from compiler.lower.value.expressions import eval
+from compiler.types.model import Model, Mode
+from compiler.types.resolve import resolve_type
+
+// Raw addresses are only available when compiling the freestanding runtime.
+func raw_call(@borrow_mut m Model, @borrow_mut c Code, token, types, args int64) Result<Value> {
+    if m.tree.text(token) != "size" {
+        c.effect = token
+    }
+    var target int64
+    if m.tree.text(token) == "load" || m.tree.text(token) == "size" {
+        if !types || m.tree.node(types).next {
+            return_err m.tree.error_at(token, "expected one type argument")
+        }
+        target = resolve_type(m, types)?
+        if m.local_info(types).mode != Mode.plain || !m.typ(target).plain() {
+            return_err m.tree.error_at(token, "expected a self-contained type")
+        }
+    } else if types {
+        return_err m.tree.error_at(token, "unexpected type argument")
+    }
+    switch m.tree.text(token) {
+        case "callback":
+            arity(m, token, args, 1)?
+            fn := callback(m, c, args, 0)?
+            return function_address(m, c, fn)
+        case "invoke_result":
+            arity(m, token, args, 3)?
+            return invoke_result(m, c, args)
+        case "size":
+            arity(m, token, args, 0)?
+            size := m.typ(target).size
+            out := shape(m, Value{immediate: true, literal: true, bits: size}, m.i64)
+            out.bounds = singleton(uint64.wrap(size))
+            return out
+        case "address", "data":
+            arity(m, token, args, 1)?
+            out := c.temp(m, m.u64)
+            if m.tree.text(token) == "data" {
+                arg := exact(m, c, args, m.text)?
+                copy(c, out, arg.part(0, 8))
+            } else {
+                arg := eval(m, c, args, 0)?
+                if !arg.typ || (arg.mode == Mode.owner && !arg.local) {
+                    return_err m.tree.error_at(token, "address requires stable storage")
+                }
+                address(c, arg, Reg.rax)
+                store(c, out)
+            }
+            return out
+        case "load":
+            arity(m, token, args, 1)?
+            ptr := exact(m, c, args, m.u64)?
+            out := c.temp(m, target)
+            source := shape(m, indirect(c, ptr), target)
+            copy(c, out, source)
+            return out
+        case "store", "view":
+            arity(m, token, args, 2)?
+            ptr := exact(m, c, args, m.u64)?
+            next := m.tree.node(args).next
+            if m.tree.text(token) == "view" {
+                out := c.temp(m, m.text)
+                copy(c, out.part(0, 8), ptr)
+                length := exact(m, c, next, m.i64)?
+                copy(c, out.part(8, 8), length)
+                return out
+            }
+            place := indirect(c, ptr)
+            item := eval(m, c, next, 0)?
+            if !m.typ(item.typ).plain() || item.mode == Mode.owner {
+                return_err m.tree.error_at(token, "raw.store requires a self-contained value")
+            }
+            copy(c, shape(m, place, item.typ), item)
+            return Value{}
+    }
+    return_err m.tree.error_at(token, "unknown raw memory operation")
+}
+
+@private
+func invoke_result(@borrow_mut m Model, @borrow_mut c Code, args int64) Result<Value> {
+    entry := exact(m, c, args, m.u64)?
+    target := snapshot(m, c, entry)
+    next := m.tree.node(args).next
+    output := exact(m, c, next, m.u64)?
+    dst := snapshot(m, c, output)
+    input := exact(m, c, m.tree.node(next).next, m.u64)?
+    load(c, dst, Reg.rcx)
+    load(c, input, Reg.rdx)
+    // RCX carries the Result destination. The worker reads its argument
+    // from RDX or XMM1 according to the declared parameter type.
+    c.pair(Asm.mov_bits, Reg.xmm1, Reg.rdx, 8)
+    load(c, target, Reg.rax)
+    c.emit(Inst{op: Asm.dispatch, src: Reg.rax})
+    return Value{}
+}

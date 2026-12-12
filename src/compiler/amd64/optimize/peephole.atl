@@ -1,0 +1,116 @@
+from compiler.amd64.ir.instructions import Asm, Args, Inst, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.ir.unit import Unit
+from compiler.amd64.optimize.operands import compare_registers
+
+// Upper bounds include prefixes and displacements. Conservative estimates
+// avoid repeating instruction selection until all branch sizes stabilize.
+@private
+func bound(ins Inst) int64 {
+    switch ins.op {
+        case Asm.omit, Asm.location, Asm.save_reg, Asm.save_vector, Asm.alloc_stack, Asm.end_prologue, Asm.label:
+            return 0
+        case Asm.jump, Asm.branch:
+            return ins.width == 1 ? int64(2) : int64(6)
+        case Asm.call, Asm.import_call, Asm.direct:
+            return 6
+    }
+    switch ins.args {
+        case Args.pair, Args.single:
+            return 5
+        case Args.immediate:
+            return 10
+    }
+    return 12
+}
+
+@private
+func full_copy(ins Inst) bool {
+    return ins.args == Args.pair && (ins.op == Asm.movaps || (ins.op == Asm.mov && ins.width == 8))
+}
+
+// A forwarded boolean is only consumed by the branch. Reuse the flags
+// directly instead of materializing, widening and re-testing AL.
+@private
+func fuse(@borrow_mut code List<Inst>, at, start int64, branch Inst) Result<Inst> {
+    if at < start.wrap_add(3) || (branch.cc != Cond.equal && branch.cc != Cond.unequal) {
+        return branch
+    }
+    test := code[at.wrap_sub(1)]?
+    if test.op != Asm.test || test.args != Args.pair || test.dst != Reg.rax || test.src != Reg.rax {
+        return branch
+    }
+    extend := code[at.wrap_sub(2)]?
+    if extend.op != Asm.movzx || extend.width != 1 || extend.args != Args.pair ||
+        extend.dst != Reg.rax || extend.src != Reg.rax {
+        return branch
+    }
+    set := code[at.wrap_sub(3)]?
+    if set.op != Asm.set_if || set.dst != Reg.rax {
+        return branch
+    }
+    code.set(at.wrap_sub(3), Inst{})?
+    code.set(at.wrap_sub(2), Inst{})?
+    code.set(at.wrap_sub(1), Inst{})?
+    var out Inst = branch
+    out.cc = branch.cc == Cond.equal ? set.cc.inverse() : set.cc
+    return out
+}
+
+func optimize(@borrow_mut u Unit, last_label int64) Result {
+    targets := List<int64>.new(last_label.wrap_add(1))?
+    defer targets.destroy()
+    targets.resize(last_label.wrap_add(1))?
+    for proc in u.procedures {
+        var next Inst
+        var next_at int64
+        var distance int64 = 1
+        at := proc.end
+        for at > proc.start {
+            at = at.wrap_sub(1)
+            ins := u.instructions[at]?
+            if ins.op == Asm.omit {
+                continue
+            }
+            if ins.op == Asm.label {
+                targets.set(ins.value, distance)?
+            } else if ins.op == Asm.jump || ins.op == Asm.branch {
+                if next.op == Asm.label && next.value == ins.value {
+                    u.instructions.set(at, Inst{})?
+                    continue
+                }
+                if ins.op == Asm.branch {
+                    ins = fuse(u.instructions, at, proc.start, ins)?
+                }
+                target := targets[ins.value]?
+                if target && distance.wrap_sub(target) <= 127 {
+                    ins.width = 1
+                }
+                u.instructions.set(at, ins)?
+            } else if ins.op == Asm.compare_values {
+                ins = compare_registers(u.instructions, at, proc.start, ins)?
+                u.instructions.set(at, ins)?
+            } else if ins.op == Asm.lea && !ins.value && !ins.target && next.args == Args.load &&
+                next.src == ins.dst && next.dst == ins.dst && !next.target &&
+                (!next.scale || (!ins.scale && next.index != ins.dst)) &&
+                (next.op == Asm.movzx || next.op == Asm.movsx || (next.op == Asm.mov && next.width >= 4)) {
+                // The load consumes the address and overwrites its register.
+                // Put the scaled index directly on that memory operand.
+                if ins.scale {
+                    next.index = ins.index
+                    next.scale = ins.scale
+                }
+                next.src = ins.src
+                u.instructions.set(next_at, next)?
+                u.instructions.set(at, Inst{})?
+                continue
+            } else if full_copy(ins) && full_copy(next) && ins.dst == next.src && ins.src == next.dst {
+                // The second copy writes a value already in its destination.
+                u.instructions.set(next_at, Inst{})?
+            }
+            distance = distance.wrap_add(bound(ins))
+            next_at = at
+            next = ins
+        }
+    }
+}

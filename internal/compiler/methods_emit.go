@@ -149,6 +149,10 @@ func (b *builder) invoke(name string, args ...ir.Value) {
 }
 
 func (b *builder) callATL(fn *function, args []ir.Value) value {
+	if fn.decl.Attrs.Has("extern") {
+		b.effect(fn.name)
+	}
+
 	s := fn.result
 	var loc ir.Value
 	if s.typ.layout.Kind == ir.Block {

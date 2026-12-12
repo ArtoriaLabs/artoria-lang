@@ -1,0 +1,169 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import zero, copy
+from compiler.amd64.lower.machine import address, load, store, branch_zero, constant
+from compiler.amd64.lower.values import flag, unwrapped, present
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import require_complete
+from compiler.types.diagnostics import mismatch
+from compiler.types.interfaces import implementation
+from compiler.types.model import Model, Form, Mode
+
+// Check the lifetime once, before erasing a concrete receiver's type.
+@private
+func borrow(m Model, c Code, v Value, token int64, @borrow_mut out Value) Result {
+    require_complete(m, c.flow, v)?
+    if v.transient || v.temporary || !v.origin().id || (v.mode == Mode.owner && !v.local) {
+        return_err m.tree.error_at(token, "bind the receiver before borrowing it as a view")
+    }
+    out.derive(v)
+    out.via = v.local ? v.local : v.via
+    out.readonly = v.readonly || v.immutable || v.mode == Mode.read
+    if !out.readonly {
+        out.mode = Mode.write
+    }
+}
+
+// Static views use a direct table address. Dynamic tests compare the type
+// word, or look up the target interface table by that same opaque ID.
+func cast_view(m Model, @borrow_mut c Code, input Value, target, result_type, token int64) Result<Value> {
+    dest := m.typ(target)
+    test := result_type == m.boolean
+    out := c.temp(m, result_type)
+    var v Value = input
+    nullable := m.typ(v.typ).optional_ref()
+    var failure int64
+    if nullable {
+        failure = c.label()
+        branch_zero(c, flag(m, v), failure)
+        v = unwrapped(m, c, input)
+    }
+    if !m.typ(v.typ).can_view() || !dest.can_view() {
+        return_err mismatch(m, token, target, v.typ)?
+    }
+    if test {
+        require_complete(m, c.flow, v)?
+    } else {
+        borrow(m, c, v, token, out)?
+    }
+    source := m.typ(v.typ)
+    if result_type == target && dest.form == Form.contract && !implementation(m, v.typ, target) {
+        return_err mismatch(m, token, target, v.typ)?
+    }
+    if v.typ == target || (dest.form == Form.object && m.derives(v.typ, target)) {
+        if !test && dest.form == Form.contract {
+            load(c, v.part(8, 8), Reg.rax)
+            store(c, out.part(8, 8))
+        }
+    } else if v.form != Form.contract && !source.subclassed {
+        table := implementation(m, v.typ, target)
+        if !table {
+            if failure {
+                c.mark(failure)
+            }
+            zero(c, out)
+            return out
+        }
+        if !test {
+            c.calls.append(table)?
+            address(c, Value{global_id: table, size: 8}, Reg.rax)
+            store(c, out.part(8, 8))
+        }
+    } else {
+        header := v.form == Form.contract ? v.part(8, 8) : v.part(0, 8)
+        load(c, header, Reg.rax)
+        var success Cond
+        if dest.form == Form.contract || dest.subclassed {
+            c.calls.append(dest.decl)?
+            c.read(Asm.mov, Reg.rdx, Reg.rax, 0, 8)
+            address(c, Value{global_id: dest.decl, size: 8}, Reg.rcx)
+            if dest.subclassed {
+                c.call("atl_is_class")
+                c.pair(Asm.test, Reg.rax, Reg.rax, 1)
+            } else {
+                c.call("atl_find_table")
+                c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+            }
+            success = Cond.unequal
+        } else {
+            c.read(Asm.mov, Reg.rax, Reg.rax, 0, 8)
+            c.immediate(Asm.cmp, Reg.rax, target, 8)
+            success = Cond.equal
+        }
+        if test && !failure {
+            c.set_if(success, Reg.rax)
+            store(c, out)
+            return out
+        }
+        if !failure {
+            failure = c.label()
+        }
+        c.branch(success.inverse(), failure)
+        if !test && dest.form == Form.contract {
+            store(c, out.part(8, 8))
+        }
+    }
+
+    if test {
+        constant(c, out, 1)
+    } else {
+        if v.form == Form.object || v.form == Form.contract {
+            load(c, v.part(0, 8), Reg.rax)
+        } else {
+            address(c, v, Reg.rax)
+        }
+        store(c, out.part(0, 8))
+    }
+    if failure {
+        end := c.label()
+        c.jump(end)
+        c.mark(failure)
+        zero(c, out)
+        c.mark(end)
+    }
+    return out
+}
+
+func as_parent(m Model, c Code, @borrow v Value, target, token int64) Result<Value> {
+    var out Value = v
+    borrow(m, c, v, token, out)?
+    out.typ = target
+    if out.readonly {
+        out.mode = Mode.read
+    }
+    return out
+}
+
+func set_identity(@borrow_mut c Code, @borrow object Value, typ int64) {
+    load(c, object, Reg.rax)
+    c.immediate(Asm.mov, Reg.rdx, typ, 8)
+    c.write(Asm.mov, Reg.rax, 0, Reg.rdx, 8)
+}
+
+func coerce(m Model, @borrow_mut c Code, @borrow v Value, expected, token int64) Result<Value> {
+    if !expected || v.typ == expected {
+        return v
+    }
+    t := m.typ(expected)
+    if t.optional_ref() && m.derives(v.typ, t.elem) {
+        return cast_view(m, c, v, t.elem, expected, token)
+    }
+    if t.form == Form.optional && t.elem == v.typ && v.mode == Mode.plain && !v.transient {
+        dst := c.temp(m, expected)
+        copy(c, dst.part(0, v.size), v)
+        constant(c, dst.part(t.count, 1), 1)
+        return dst
+    }
+    inner := present(m, c, v)
+    if inner.typ == expected {
+        return inner
+    }
+    if t.form == Form.object && m.derives(inner.typ, expected) {
+        return as_parent(m, c, inner, expected, token)
+    }
+    if t.form == Form.contract && inner.form != Form.contract {
+        return cast_view(m, c, inner, expected, expected, token)
+    }
+    return_err mismatch(m, token, expected, v.typ)?
+}

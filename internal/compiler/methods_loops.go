@@ -3,6 +3,7 @@ package compiler
 import (
 	"maps"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -21,16 +22,7 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 		end:    b.label(),
 	}
 	b.loop = l
-	// Do not carry a proof about a mutable value across the loop back edge.
-	for sym, f := range b.state {
-		if !sym.readonly {
-			f.bounds = sym.typ.limits
-			if sym.typ.kind != result {
-				f.tag = 0
-			}
-			b.state[sym] = f
-		}
-	}
+	var bounds numbers.Interval
 	var index, limit, data ir.Value
 	var elem *typ
 	var source *binding
@@ -59,6 +51,7 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 			stop := b.eval(s.Right.Right, elem)
 			b.require(stop, elem)
 			limit = b.snapshot(stop.loc)
+			bounds = numbers.Induction(start.bounds, stop.bounds, elem.limits)
 		} else {
 			x := b.eval(s.Right, nil)
 			if x.ephemeral {
@@ -78,8 +71,25 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 			index = b.temp(ir.I64)
 			b.zero(index)
 			source = x.origin()
+			if s.Index != "" {
+				count := numbers.Size()
+				if x.typ.kind == array {
+					count = b.length(x).bounds
+				}
+				bounds = numbers.Induction(numbers.Size(), count, longType.limits)
+			}
 		}
 		b.releaseTemps()
+	}
+	// Do not carry a proof about a mutable value across the loop back edge.
+	for sym, f := range b.state {
+		if !sym.readonly {
+			f.bounds = sym.typ.limits
+			if sym.typ.kind != result {
+				f.tag = 0
+			}
+			b.state[sym] = f
+		}
 	}
 	l.entry = maps.Clone(b.state)
 	b.mark(l.start)
@@ -94,13 +104,14 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 				loc:      index,
 				readonly: true,
 			}, fact{
-				bounds: longType.limits,
+				bounds: bounds,
 			})
 		}
 
 		loc := index
 		if data.Valid() {
 			loc = b.element(data, index, elem)
+			bounds = elem.limits
 		}
 
 		item := &binding{
@@ -116,7 +127,7 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 			readonly:  mode != mutable,
 		}
 		b.bind(item, fact{
-			bounds: elem.limits,
+			bounds: bounds,
 		})
 		b.level--
 	} else if s.Right != nil {

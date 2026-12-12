@@ -1,9 +1,9 @@
 package compiler
 
 import (
-	"math/big"
 	"strings"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -19,20 +19,7 @@ func numberType(name string, layout ir.Type) *typ {
 		return t
 	}
 
-	bits := layout.Size * 8
-	if layout.Kind == ir.Signed {
-		bits--
-	}
-
-	limit := new(big.Int).Lsh(big.NewInt(1), uint(bits))
-	lo := new(big.Int)
-	if layout.Kind == ir.Signed {
-		lo.Neg(limit)
-	}
-	t.limits = interval{
-		lo: lo,
-		hi: new(big.Int).Sub(limit, big.NewInt(1)),
-	}
+	t.limits = numbers.Limits(layout)
 	return t
 }
 
@@ -47,6 +34,8 @@ func builtins() map[string]*typ {
 		stringType,
 		decimalType,
 		errorType,
+		writerType,
+		arenaType,
 	} {
 		types[t.name] = t
 	}
@@ -93,7 +82,8 @@ func checkAttrs(attrs syntax.Attrs, allowed string) {
 			a.Fail("duplicate @%s", a.Name)
 		}
 
-		if len(a.Args) != 0 && a.Name != "borrow" && a.Name != "depends" {
+		if len(a.Args) != 0 && a.Name != "borrow" && a.Name != "depends" && a.Name != "allocator" &&
+			a.Name != "extern" {
 			a.Fail("@%s takes no arguments", a.Name)
 		}
 	}
@@ -123,7 +113,7 @@ func access(attrs syntax.Attrs) mode {
 
 func checkName(pos syntax.Pos, name string) {
 	switch name {
-	case "switch", "enum":
+	case "switch", "enum", "_":
 		pos.Fail("%q is reserved", name)
 	case "null", "true", "false", "this", "base", "return", "return_err", "if", "else", "for", "while", "break", "continue", "defer", "func", "class", "struct", "var", "const", "from", "import", "switch_err", "case", "default", "interface", "in", "is", "as", "move":
 		pos.Fail("%q is reserved", name)
@@ -134,13 +124,43 @@ func valueSpec(t *typ) spec {
 	s := spec{
 		typ: t,
 	}
-	if t.kind == result || t.kind == list || t.kind == class {
+	if t.kind == result || t.kind == thread || t.resource() && t.kind != text {
 		s.mode = owned
 	}
 
-	if t.kind == slice {
+	if t.kind == slice || t.kind == contract || t.kind == reprWriter || t.optionalRef() {
 		s.mode = borrow
 	}
 
 	return s
+}
+
+func inferBinding(ref *syntax.Type, t *typ, literal bool, typed, defaults map[string]*typ) {
+	if t == nil {
+		return
+	}
+
+	if ref.Nullable && t.kind == nullable {
+		t = t.elem.typ
+	}
+
+	if len(ref.Args) > 0 {
+		if t.record != nil && len(t.record.arguments) == len(ref.Args) {
+			for i, arg := range ref.Args {
+				inferBinding(arg, t.record.arguments[i], false, typed, defaults)
+			}
+		} else if len(ref.Args) == 1 {
+			inferBinding(ref.Args[0], t.elem.typ, false, typed, defaults)
+		}
+
+		return
+	}
+
+	if literal {
+		if defaults[ref.Name] == nil || t == doubleType {
+			defaults[ref.Name] = t
+		}
+	} else if typed[ref.Name] == nil {
+		typed[ref.Name] = t
+	}
 }

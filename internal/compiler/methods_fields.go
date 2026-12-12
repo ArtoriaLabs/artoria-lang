@@ -15,12 +15,32 @@ func (b *builder) bindFields() {
 
 	self := b.locals["this"]
 	b.fieldOwners = make(map[*field]*binding)
+	if receiver.parent != nil {
+		b.base = &binding{
+			spec: spec{
+				typ:  receiver.parent.typ,
+				mode: owned,
+			},
+			loc:    self.loc,
+			name:   "base",
+			pos:    b.fn.decl.Pos,
+			parent: self,
+		}
+		b.state[b.base] = fact{
+			dead: name == "new",
+		}
+	}
 	for _, f := range receiver.ordered {
 		if f.mode != owned && !(name == "new" && f.mode == borrow) {
 			continue
 		}
 
-		loc := b.deref(self.loc, receiver.storage).At(f.offset, f.typ.layout)
+		storage := self.loc
+		if receiver.typ.kind == class {
+			storage = b.deref(self.loc, receiver.storage)
+		}
+
+		loc := storage.At(f.offset, f.typ.layout)
 		owner := &binding{
 			spec:   f.spec,
 			loc:    loc,
@@ -53,8 +73,7 @@ func (b *builder) initializeField(s *syntax.Stmt) bool {
 		s.Fail("cannot overwrite live field %s", sym.name)
 	}
 
-	v := b.eval(s.Right, sym.typ)
-	b.require(v, sym.typ)
+	v := b.coerce(b.eval(s.Right, sym.typ), sym.typ)
 	if v.immutable && !sym.immutable {
 		s.Fail("cannot discard @immutable")
 	}
@@ -76,9 +95,10 @@ func (b *builder) initializeField(s *syntax.Stmt) bool {
 }
 
 func (b *builder) requireComplete(v value) {
-	if len(b.fieldOwners) == 0 || v.binding != b.locals["this"] {
+	if b.fn == nil || v.binding == nil || v.binding != b.locals["this"] {
 		return
 	}
+	b.requireBase()
 	for _, f := range b.fieldOwners {
 		if b.state[f].dead {
 			b.pos.Fail("cannot use this while %s is uninitialized or destroyed", f.name)

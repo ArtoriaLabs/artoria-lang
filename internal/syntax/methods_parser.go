@@ -139,7 +139,7 @@ func (p *parser) file(path string) *File {
 		attrs := p.attrs()
 		switch {
 		case p.at("func"):
-			f.Decls = append(f.Decls, p.function(attrs, false))
+			f.Decls = append(f.Decls, p.function(attrs, attrs.Has("extern")))
 		case p.at("class"), p.at("struct"), p.at("interface"):
 			f.Decls = append(f.Decls, p.record(attrs))
 		case p.match("enum"):
@@ -303,7 +303,7 @@ func (p *parser) fields(attrs Attrs) []Field {
 		var init *Expr
 		if p.match("=") {
 			if len(names) != 1 {
-				names[0].Fail("use a separate initializer for each field")
+				names[0].Fail("use a separate initializer for each name")
 			}
 			init = p.expr()
 		}

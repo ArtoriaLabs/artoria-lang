@@ -1,0 +1,135 @@
+from rt.core.memory import offset, atl_move
+from rt.windows.system import write_all
+from rt.windows.unicode import MultiByteToWideChar
+
+@extern(kernel32) func InitializeSRWLock(@borrow_mut lock uint64)
+@extern(kernel32) func AcquireSRWLockExclusive(@borrow_mut lock uint64)
+@extern(kernel32) func ReleaseSRWLockExclusive(@borrow_mut lock uint64)
+
+@extern(kernel32) func GetStdHandle(which int32) uint64
+@extern(kernel32) func GetConsoleMode(handle uint64, @borrow_mut mode uint32) int32
+@extern(kernel32) func WriteConsoleW(handle, data uint64, count uint32, @borrow_mut written uint32, reserved uint64) int32
+
+@private
+struct Stream {
+    var handle uint64
+    var terminal, failed bool
+}
+
+@private
+var output Stream
+@private
+var errors_stream Stream
+@private
+var buffer [8192]uint8
+@private
+var used int64
+@private
+var console_lock uint64
+@private
+var shared bool
+
+@private
+func stream(which int32) Stream {
+    handle := GetStdHandle(which)
+    var mode uint32
+    return Stream{handle: handle, terminal: GetConsoleMode(handle, mode) != 0}
+}
+
+func init_console() {
+    output = stream(-11)
+    errors_stream = stream(-12)
+}
+
+// Only the main thread can see shared == false. Do not take the lock
+// around user formatting or while waiting for a child process.
+func share_console() {
+    if !shared {
+        InitializeSRWLock(console_lock)
+        shared = true
+    }
+}
+
+func flush() {
+    if shared {
+        AcquireSRWLockExclusive(console_lock)
+    }
+    drain()
+    if shared {
+        ReleaseSRWLockExclusive(console_lock)
+    }
+}
+
+@private
+func drain() {
+    if used {
+        output.failed = !write_all(output.handle, raw.address(buffer), used)
+        used = 0
+    }
+}
+
+@private
+func terminal(handle, data uint64, size int64) {
+    var wide [1024]uint16
+    ptr := data
+    left := size
+    for left > 0 {
+        count := left
+        if count > 1024 {
+            count = 1024
+            // Don't split a code point across conversion calls.
+            for count > 1020 && (raw.load<uint8>(offset(ptr, count)) & 192) == 128 {
+                count = count.wrap_sub(1)
+            }
+        }
+        n := MultiByteToWideChar(65001, 0, ptr, int32.wrap(count), raw.address(wide), 1024)
+        var written uint32
+        if !n || !WriteConsoleW(handle, raw.address(wide), uint32.wrap(n), written, 0) {
+            return
+        }
+        ptr = offset(ptr, count)
+        left = left.wrap_sub(count)
+    }
+}
+
+func console(stderr_output bool, data uint64, size int64) {
+    if shared {
+        AcquireSRWLockExclusive(console_lock)
+    }
+    emit(stderr_output, data, size)
+    if shared {
+        ReleaseSRWLockExclusive(console_lock)
+    }
+}
+
+@private
+func emit(stderr_output bool, data uint64, size int64) {
+    if stderr_output {
+        if errors_stream.failed {
+            return
+        }
+        drain()
+        if errors_stream.terminal {
+            terminal(errors_stream.handle, data, size)
+        } else {
+            errors_stream.failed = !write_all(errors_stream.handle, data, size)
+        }
+        return
+    }
+    if output.failed {
+        return
+    }
+    if output.terminal {
+        terminal(output.handle, data, size)
+        return
+    }
+    if size > int64(8192).wrap_sub(used) {
+        drain()
+        if size >= 8192 {
+            output.failed = !write_all(output.handle, data, size)
+            return
+        }
+    }
+    atl_move(offset(raw.address(buffer), used), data, size)
+    used = used.wrap_add(size)
+}

@@ -1,0 +1,118 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.blocks import zero
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.flow import local_id
+from compiler.analysis.loans import require_base, access_place
+from compiler.analysis.ranges import singleton
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Model, Form
+from compiler.types.resolve import named_type, resolve_type
+
+func field_id(m Model, c Code, typ, token int64, is_static bool) Result<int64> {
+    name := m.tree.text(token)
+    id := m.field(typ, name)
+    decl := m.node(id)
+    if decl.op != Op.field || m.tree.has(decl.attrs, "static") != is_static {
+        return_err m.tree.error_at(token, f"unknown field {name}")
+    }
+    if m.tree.has(decl.attrs, "private") && m.tree.file_of(decl.token) != c.file {
+        return_err m.tree.error_at(token, f"field {name} is private")
+    }
+    return id
+}
+
+func aggregate_type(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<int64> {
+    operand := m.tree.node(n.left)
+    var typ int64
+    if operand.op == Op.name {
+        typ = named_type(m, operand.token)
+    } else {
+        typ = resolve_type(m, n.left)?
+    }
+    t := m.typ(typ)
+    if t.form != Form.record && t.form != Form.array {
+        return_err m.tree.error_at(n.token, "expected a record or array")
+    }
+    return typ
+}
+
+func enum_value(m Model, id int64) Value {
+    item := m.info(id)
+    v := shape(m, Value{immediate: true, bits: item.offset, literal: true, readonly: true}, item.typ)
+    v.bounds = singleton(uint64.wrap(item.offset))
+    return v
+}
+
+func lookup(m Model, @borrow_mut c Code, token, expected int64) Result<Value> {
+    name := m.tree.text(token)
+    if name == "base" && m.typ(c.receiver.typ).parent {
+        require_base(m, c.flow)?
+        access_place(m, c.flow, c.receiver, false)?
+        v := c.receiver
+        v.typ = m.typ(v.typ).parent
+        return v
+    }
+    if name == "this" && c.receiver.typ {
+        access_place(m, c.flow, c.receiver, false)?
+        return c.receiver
+    }
+    if name == "true" || name == "false" {
+        bits := name == "true" ? int64(1) : int64(0)
+        return shape(m, Value{immediate: true, bits: bits, literal: true}, m.boolean)
+    }
+    if name == "null" {
+        if m.typ(expected).form != Form.optional {
+            return_err m.tree.error_at(token, "null requires an optional type")
+        }
+        v := c.temp(m, expected)
+        zero(c, v)
+        v.literal = true
+        return v
+    }
+    id := local_id(m, c.flow, name)
+    if id {
+        local := c.flow.locals[id.wrap_sub(1)]?
+        if local.dead {
+            return_err m.tree.error_at(token, f"{name} was already consumed")
+        }
+        access_place(m, c.flow, local.value, false)?
+        return local.value
+    }
+    receiver := m.info(c.flow.fn).receiver
+    if m.typ(receiver).form == Form.enumeration {
+        item := m.field(receiver, name)
+        if m.tree.node(item).op == Op.enum_member {
+            return enum_value(m, item)
+        }
+    }
+    global := resolve_name(m.tree, c.file, name)
+    if m.tree.node(global).op == Op.variable {
+        return global_value(m, c, global, token)
+    }
+    return_err m.tree.error_at(token, f"unknown name {name}")
+}
+
+func global_value(m Model, @borrow_mut c Code, id, token int64) Result<Value> {
+    decl := m.tree.node(id)
+    spec := m.info(id)
+    if !spec.typ {
+        return_err m.tree.error_at(token, "global is not initialized yet")
+    }
+    v := shape(m, Value{global_id: id}, spec.typ)
+    v.immutable = spec.immutable
+    v.literal = m.tree.has(decl.attrs, "const")
+    v.readonly = v.literal || m.tree.has(decl.attrs, "readonly")
+    if !v.readonly {
+        c.effect = token
+    }
+    if spec.immediate {
+        v.immediate = true
+        v.bits = spec.offset
+        v.global_id = 0
+    }
+    if v.literal && m.typ(spec.typ).numeric() {
+        v.bounds = singleton(uint64.wrap(spec.offset))
+    }
+    return v
+}

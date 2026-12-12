@@ -19,6 +19,9 @@ const (
 	Copy
 	Zero
 	Convert
+	Bitcast
+	Sqrt
+	Abs
 	Neg
 	Not
 	Add

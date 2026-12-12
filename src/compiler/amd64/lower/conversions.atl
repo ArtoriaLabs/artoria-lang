@@ -1,0 +1,111 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import store_float, load, store, constant
+from compiler.amd64.lower.truncate import checked_truncate
+from compiler.amd64.lower.values import flag, payload, failure
+from compiler.analysis.bindings import shape, Value
+from compiler.analysis.constants import integer_constant
+from compiler.analysis.numeric_diagnostics import conversion_error
+from compiler.analysis.ranges import range_of
+from compiler.types.model import Model, Form, Mode
+
+func convert(m Model, @borrow_mut c Code, x Value, typ int64, wrapping bool) Result<Value> {
+    if x.form == Form.enumeration && m.typ(typ).numeric() {
+        number := shape(m, x, m.typ(x.typ).elem)
+        return convert(m, c, number, typ, wrapping)
+    }
+    target := m.typ(typ)
+    if target.numeric() && m.typ(x.typ).numeric() {
+        if !wrapping {
+            bounds := range_of(x.bounds, m.typ(x.typ))
+            if !bounds.fits(x.form == Form.signed_number, target) {
+                message := conversion_error(m.typ(x.typ), bounds, target)
+                defer message.destroy()
+                return_err m.tree.error_at(c.flow.step, message)
+            }
+        }
+        if x.immediate {
+            return integer_constant(m, typ, uint64.wrap(x.bits))
+        }
+    } else if wrapping || !(target.form == Form.real && (x.form == Form.real || m.typ(x.typ).numeric())) {
+        return_err m.tree.error_at(c.flow.step, "invalid numeric conversion")
+    }
+    out := c.temp(m, typ)
+    if out.form == Form.real {
+        if x.form == Form.real {
+            load(c, x, Reg.xmm0)
+            if x.size != out.size {
+                if out.size == 4 {
+                    c.pair(Asm.convert_float, Reg.xmm0, Reg.xmm0, 8)
+                } else {
+                    c.pair(Asm.convert_float, Reg.xmm0, Reg.xmm0, 4)
+                }
+            }
+        } else {
+            load(c, x, Reg.rax)
+            if x.typ == m.u64 {
+                // The signed instruction cannot accept the upper half of uint64.
+                // Fold the discarded bit into the mantissa before scaling back.
+                normal := c.label()
+                done := c.label()
+                c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+                c.branch(Cond.nonnegative, normal)
+                c.pair(Asm.mov, Reg.rcx, Reg.rax, 8)
+                c.immediate(Asm.bit_and, Reg.rcx, 1, 4)
+                c.immediate(Asm.shr, Reg.rax, 1, 8)
+                c.pair(Asm.bit_or, Reg.rax, Reg.rcx, 8)
+                c.pair(Asm.int_to_float, Reg.xmm0, Reg.rax, out.size)
+                c.pair(Asm.fadd, Reg.xmm0, Reg.xmm0, out.size)
+                c.jump(done)
+                c.mark(normal)
+                c.pair(Asm.int_to_float, Reg.xmm0, Reg.rax, out.size)
+                c.mark(done)
+            } else {
+                c.pair(Asm.int_to_float, Reg.xmm0, Reg.rax, out.size)
+            }
+        }
+        store_float(c, out, Reg.xmm0)
+        return out
+    }
+    if !wrapping {
+        out.bounds = range_of(x.bounds, m.typ(x.typ))
+    }
+    load(c, x, Reg.rax)
+    store(c, out)
+    return out
+}
+
+func try_convert(@borrow_mut m Model, @borrow_mut c Code, x Value, typ int64) Result<Value> {
+    if x.form == Form.enumeration {
+        number := shape(m, x, m.typ(x.typ).elem)
+        return try_convert(m, c, number, typ)
+    }
+    if m.typ(typ).numeric() && x.form == Form.real {
+        return checked_truncate(m, c, x, typ)
+    }
+    if !m.typ(typ).numeric() || !m.typ(x.typ).numeric() {
+        return_err "try_from expects an integer target and numeric input"
+    }
+    t := m.result(typ, Mode.plain)?
+    out := c.temp(m, t)
+    fail := c.label()
+    end := c.label()
+    dst := payload(m, out)
+    load(c, x, Reg.rax)
+    if x.form != dst.form {
+        c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+        c.branch(Cond.negative, fail)
+    }
+    store(c, dst)
+    load(c, dst, Reg.rcx)
+    load(c, x, Reg.rax)
+    c.pair(Asm.cmp, Reg.rax, Reg.rcx, 8)
+    c.branch(Cond.unequal, fail)
+    constant(c, flag(m, out), 0)
+    c.jump(end)
+    c.mark(fail)
+    failure(m, c, out, "integer conversion out of range", 1)
+    c.mark(end)
+    return out
+}

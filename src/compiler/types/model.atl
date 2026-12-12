@@ -1,20 +1,22 @@
-from compiler.syntax.tree import Syntax, Op
+from compiler.abi.layout import writer_size, aligned, failure_size, list_size, view_size
+from compiler.syntax.scope import lookup
+from compiler.syntax.tree import Syntax, Op, Node
 
-enum Form {
+enum Form: uint8 {
     empty, boolean, signed_number, unsigned_number, real, text, decimal,
-    record, object, enumeration, result, optional, array, slice, list, error
+    record, resource, object, contract, enumeration, result, optional, array, slice, list, error, writer, arena, thread, shared
 }
 
-enum Mode {
+enum Mode: uint8 {
     plain, owner, read, write
 }
 
 struct Type {
-    var form Form
     var size, align int64
-    var decl, elem, count int64
+    var decl, elem, count, parent int64
+    var form Form
     var mode Mode
-    var immutable bool
+    var immutable, subclassed, needs_init, needs_drop bool
 
     @readonly
     func numeric() bool {
@@ -22,10 +24,26 @@ struct Type {
     }
 
     @readonly
+    func optional_ref() bool {
+        return this.form == Form.optional && this.mode == Mode.read
+    }
+
+    @readonly
+    func can_view() bool {
+        switch this.form {
+            case Form.record, Form.resource, Form.object, Form.contract:
+                return true
+        }
+        return false
+    }
+
+    @readonly
     func plain() bool {
         switch this.form {
+            case Form.optional:
+                return this.mode == Mode.plain
             case Form.boolean, Form.signed_number, Form.unsigned_number, Form.real,
-                 Form.decimal, Form.record, Form.enumeration, Form.optional, Form.array:
+                 Form.decimal, Form.record, Form.enumeration, Form.array:
                 return true
         }
         return false
@@ -42,11 +60,16 @@ struct Type {
     }
 
     @readonly
+    func resource() bool {
+        return this.form == Form.resource || this.form == Form.object || this.form == Form.list || this.form == Form.text || this.form == Form.arena || this.form == Form.shared
+    }
+
+    @readonly
     func ownership() Mode {
-        if this.form == Form.object || this.form == Form.list || this.form == Form.result {
+        if this.form == Form.result || this.form == Form.thread || (this.resource() && this.form != Form.text) {
             return Mode.owner
         }
-        if this.form == Form.slice {
+        if this.form == Form.slice || this.form == Form.contract || this.form == Form.writer || this.optional_ref() {
             return Mode.read
         }
         return Mode.plain
@@ -54,22 +77,12 @@ struct Type {
 }
 
 struct Info {
-    var typ int64
+    var typ, offset, receiver, size int64
+    var origin, dependency int64
+    var calls, limit, expansion, effect int64
     var mode Mode
-    var offset int64
-    var receiver int64
-    var size int64
-    var origin int64
-    var dependency int64
-    var retained, immutable bool
-    var calls, limit int64
-    var heap, checked, stale, external, live bool
-}
-
-@inline @noheap
-func aligned(n, alignment int64) int64 {
-    mask := alignment.wrap_sub(1)
-    return n.wrap_add(mask) & ~mask
+    var retained, immutable, immediate, pooled bool
+    var heap, checked, verified_pure, verified_worker, worker, stale, external, live, readonly bool
 }
 
 func access(tree Syntax, attrs int64, fallback Mode) Mode {
@@ -89,43 +102,58 @@ class Model {
     @readonly @borrow var tree Syntax
     var types List<Type>
     var details List<Info>
-    var instances List<int64>
+    var functions, instances, records List<int64>
+    var contracts, tables List<int64>
+    var prepared, layout_depth int64
+    var preparing bool
     var active, shift int64
-    var external bool
+    var external, runtime bool
     var boolean, i8, i16, i32, i64 int64
     var u8, u16, u32, u64 int64
-    var f32, f64, text, decimal, error_type int64
+    var f32, f64, text, decimal, error_type, writer, arena int64
 
     @depends(tree)
     func new(tree Syntax) Result {
         this.tree = tree
-        this.types = List<Type>.new().return_err()
+        this.types = List<Type>.new()?
         @on_error defer this.types.destroy()
-        this.details = List<Info>.new(tree.nodes.len).return_err()
+        this.details = List<Info>.new(tree.nodes.len)?
         @on_error defer this.details.destroy()
-        this.instances = List<int64>.new().return_err()
+        this.instances = List<int64>.new()?
         @on_error defer this.instances.destroy()
-        for n in tree.nodes {
-            this.details.append(Info{}).return_err()
-        }
-        this.types.append(Type{align: 1}).return_err()
-        this.boolean = this.primitive(Form.boolean, 1).return_err()
-        this.i8 = this.primitive(Form.signed_number, 1).return_err()
-        this.i16 = this.primitive(Form.signed_number, 2).return_err()
-        this.i32 = this.primitive(Form.signed_number, 4).return_err()
-        this.i64 = this.primitive(Form.signed_number, 8).return_err()
-        this.u8 = this.primitive(Form.unsigned_number, 1).return_err()
-        this.u16 = this.primitive(Form.unsigned_number, 2).return_err()
-        this.u32 = this.primitive(Form.unsigned_number, 4).return_err()
-        this.u64 = this.primitive(Form.unsigned_number, 8).return_err()
-        this.f32 = this.primitive(Form.real, 4).return_err()
-        this.f64 = this.primitive(Form.real, 8).return_err()
-        this.text = this.primitive(Form.text, 16).return_err()
-        this.decimal = this.primitive(Form.decimal, 16).return_err()
-        this.error_type = this.primitive(Form.error, 40).return_err()
+        this.functions = List<int64>.new()?
+        @on_error defer this.functions.destroy()
+        this.records = List<int64>.new()?
+        @on_error defer this.records.destroy()
+        this.contracts = List<int64>.new()?
+        @on_error defer this.contracts.destroy()
+        this.tables = List<int64>.new()?
+        @on_error defer this.tables.destroy()
+        this.details.resize(tree.nodes.len)?
+        this.types.append(Type{align: 1})?
+        this.boolean = this.primitive(Form.boolean, 1)?
+        this.i8 = this.primitive(Form.signed_number, 1)?
+        this.i16 = this.primitive(Form.signed_number, 2)?
+        this.i32 = this.primitive(Form.signed_number, 4)?
+        this.i64 = this.primitive(Form.signed_number, 8)?
+        this.u8 = this.primitive(Form.unsigned_number, 1)?
+        this.u16 = this.primitive(Form.unsigned_number, 2)?
+        this.u32 = this.primitive(Form.unsigned_number, 4)?
+        this.u64 = this.primitive(Form.unsigned_number, 8)?
+        this.f32 = this.primitive(Form.real, 4)?
+        this.f64 = this.primitive(Form.real, 8)?
+        this.text = this.primitive(Form.text, view_size)?
+        this.decimal = this.primitive(Form.decimal, 16)?
+        this.error_type = this.primitive(Form.error, failure_size)?
+        this.writer = this.primitive(Form.writer, writer_size)?
+        this.arena = this.primitive(Form.arena, list_size)?
     }
 
     func destroy() {
+        this.tables.destroy()
+        this.contracts.destroy()
+        this.records.destroy()
+        this.functions.destroy()
         this.instances.destroy()
         this.details.destroy()
         this.types.destroy()
@@ -133,7 +161,7 @@ class Model {
 
     func define(t Type) Result<int64> {
         id := this.types.len
-        this.types.append(t).return_err()
+        this.types.append(t)?
         return id
     }
 
@@ -176,6 +204,10 @@ class Model {
                 return this.decimal
             case "Error":
                 return this.error_type
+            case "Arena":
+                return this.arena
+            case "ReprWriter":
+                return this.writer
         }
         return 0
     }
@@ -191,6 +223,11 @@ class Model {
             return id
         }
         return this.info(id).origin
+    }
+
+    @readonly
+    func node(id int64) Node {
+        return this.tree.node(this.original(id))
     }
 
     @readonly
@@ -222,8 +259,33 @@ class Model {
 
     @readonly
     func field(t int64, name string) int64 {
-        decl := this.tree.node(this.typ(t).decl)
-        return this.tree.find(decl.left, name)
+        current := t
+        for current {
+            info := this.typ(current)
+            instance := info.decl
+            decl := this.original(instance)
+            member := lookup(this.tree, decl, name)
+            if member {
+                return member.wrap_add(instance.wrap_sub(decl))
+            }
+            if name == "new" || name == "destroy" {
+                break
+            }
+            current = info.parent
+        }
+        return 0
+    }
+
+    @readonly
+    func derives(t, target int64) bool {
+        current := t
+        for current {
+            if current == target {
+                return true
+            }
+            current = this.typ(current).parent
+        }
+        return false
     }
 
     func compound(form Form, elem, count int64, mode Mode) Result<int64> {
@@ -239,7 +301,7 @@ class Model {
         inner := this.typ(elem)
         t := Type{form: form, elem: elem, count: count, mode: mode, align: 8, immutable: immutable}
         if form == Form.list || form == Form.array || form == Form.slice {
-            resource := inner.form == Form.text || inner.form == Form.object || inner.form == Form.list
+            resource := inner.resource()
             if !(inner.plain() && mode == Mode.plain) && !(resource && ((form == Form.list && mode == Mode.owner) || (form == Form.slice && mode == Mode.read))) {
                 return_err "expected plain elements, owning List elements or borrowed slice elements"
             }
@@ -247,21 +309,32 @@ class Model {
         switch form {
             case Form.result:
                 t.count = inner.size
-                if t.count < 40 {
-                    t.count = 40
+                if t.count < failure_size {
+                    t.count = failure_size
                 }
                 t.size = aligned(t.count.wrap_add(1), 8)
             case Form.optional:
-                t.count = inner.size
-                t.align = inner.align
-                t.size = aligned(t.count.wrap_add(1), t.align)
+                if t.optional_ref() {
+                    // The data pointer itself indicates presence. Interface
+                    // views carry a second word for the method table.
+                    t.size = inner.form == Form.contract ? int64(16) : int64(8)
+                } else {
+                    t.count = inner.size
+                    t.align = inner.align
+                    t.size = aligned(t.count.wrap_add(1), t.align)
+                }
             case Form.list:
-                t.size = 24
-            case Form.slice:
-                t.size = 16
+                t.size = list_size
+            case Form.shared:
+                if inner.form != Form.object || mode != Mode.owner {
+                    return_err "Shared requires an owning class type"
+                }
+                t.size = 8
+            case Form.thread, Form.slice:
+                t.size = view_size
             case Form.array:
                 t.align = inner.align
-                t.size = inner.size.try_mul(count).return_err()
+                t.size = inner.size.try_mul(count)?
                 if !count || t.size > 1048576 {
                     return_err "invalid fixed array size"
                 }

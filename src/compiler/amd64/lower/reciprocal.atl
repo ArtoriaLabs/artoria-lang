@@ -1,0 +1,109 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, fits_imm32
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import load
+from compiler.analysis.bindings import Value
+from compiler.types.model import Form
+
+@private
+struct Reciprocal {
+    var factor uint64
+    var shift int64
+    var average bool
+}
+
+// Granlund and Montgomery, Division by Invariant Integers using Multiplication.
+// Compute ceil(2^(64+k) / d) by long division, k = floor(log2(d)). All
+// source integers are already extended to 64 bits at the machine boundary.
+// Powers of two have been handled separately, so the remainder cannot be 0.
+@private
+func reciprocal(d uint64, full_width bool) Reciprocal {
+    var k int64
+    var rem uint64 = 1
+    for rem <= (d >> 1) {
+        rem = rem << 1
+        k = k.wrap_add(1)
+    }
+    power := rem
+    var m uint64
+    for bit in 0..64 {
+        carry := rem >> 63
+        rem = rem << 1
+        m = m << 1
+        if carry || rem >= d {
+            rem = rem.wrap_sub(d)
+            m = m | 1
+        }
+    }
+    // The rounding error multiplied by the largest input must stay below
+    // one unit in the dividend. A full-width unsigned input can need a
+    // 65th multiplier bit, implemented by averaging with the dividend.
+    if full_width && d.wrap_sub(rem) > power {
+        m = m << 1
+        if rem >= d.wrap_sub(rem) {
+            m = m | 1
+        }
+        return Reciprocal{factor: m.wrap_add(1), shift: k, average: true}
+    }
+    m = m.wrap_add(1)
+    for k && !(m & 1) {
+        m = m >> 1
+        k = k.wrap_sub(1)
+    }
+    return Reciprocal{factor: m, shift: k}
+}
+
+// Use the high product. A negative input needs a unit correction because
+// arithmetic right shift rounds down and ATL division truncates toward zero.
+func divide_constant(@borrow_mut c Code, @borrow x, y Value, remainder bool) {
+    signed := x.form == Form.signed_number
+    negative := signed && y.bits < 0
+    divisor := negative ? int64(0).wrap_sub(y.bits) : y.bits
+    may_negative := signed && (!x.bounds.known || int64.wrap(x.bounds.lo) < 0)
+    full_width := !signed && x.size == 8 && (!x.bounds.known || (x.bounds.hi >> 63) != 0)
+    magic := reciprocal(uint64.wrap(divisor), full_width)
+    load(c, x, Reg.rax)
+    if may_negative || magic.average || remainder {
+        c.pair(Asm.mov, Reg.r8, Reg.rax, 8)
+    }
+    c.immediate(Asm.mov, Reg.rcx, int64.wrap(magic.factor), 8)
+    if may_negative {
+        c.unary(Asm.imul, Reg.rcx, 8)
+        if magic.factor >> 63 {
+            c.pair(Asm.add, Reg.rdx, Reg.r8, 8)
+        }
+        if magic.shift {
+            c.immediate(Asm.sar, Reg.rdx, magic.shift, 8)
+        }
+        c.pair(Asm.mov, Reg.rax, Reg.r8, 8)
+        c.immediate(Asm.shr, Reg.rax, 63, 8)
+        c.pair(Asm.add, Reg.rdx, Reg.rax, 8)
+    } else {
+        c.unary(Asm.mul, Reg.rcx, 8)
+        if magic.average {
+            // hi + ((x - hi) >> 1) avoids overflow in (x + hi) / 2.
+            c.pair(Asm.mov, Reg.rax, Reg.r8, 8)
+            c.pair(Asm.sub, Reg.rax, Reg.rdx, 8)
+            c.immediate(Asm.shr, Reg.rax, 1, 8)
+            c.pair(Asm.add, Reg.rdx, Reg.rax, 8)
+        }
+        if magic.shift {
+            c.immediate(Asm.shr, Reg.rdx, magic.shift, 8)
+        }
+    }
+    if remainder {
+        if fits_imm32(divisor) {
+            c.immediate(Asm.imul, Reg.rdx, divisor, 8)
+        } else {
+            c.immediate(Asm.mov, Reg.rcx, divisor, 8)
+            c.pair(Asm.imul, Reg.rdx, Reg.rcx, 8)
+        }
+        c.pair(Asm.mov, Reg.rax, Reg.r8, 8)
+        c.pair(Asm.sub, Reg.rax, Reg.rdx, 8)
+    } else {
+        c.pair(Asm.mov, Reg.rax, Reg.rdx, 8)
+        if negative {
+            c.unary(Asm.neg, Reg.rax, 8)
+        }
+    }
+}

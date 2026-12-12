@@ -1,0 +1,328 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.arithmetic import checked, arithmetic
+from compiler.amd64.lower.collections import length
+from compiler.amd64.lower.comparisons import truth
+from compiler.amd64.lower.conversions import convert, try_convert
+from compiler.amd64.lower.floats import bitcast, unary_float
+from compiler.amd64.lower.literals import site, text_constant
+from compiler.amd64.lower.machine import constant, load, address, branch_nonzero, invoke, word
+from compiler.amd64.lower.values import preserve, present, begin_result, native_result
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.flow import local_id
+from compiler.analysis.loans import writable
+from compiler.lower.builtin.memory import raw_call
+from compiler.lower.builtin.shared import adopt, shared_method
+from compiler.lower.builtin.system import system_call, hash_call
+from compiler.lower.builtin.threads import start_thread, join_thread
+from compiler.lower.call.arguments import arity, exact, direct_call
+from compiler.lower.call.constructors import new_arena, construct
+from compiler.lower.call.inference import function_id
+from compiler.lower.collections.bytes import byte_order
+from compiler.lower.collections.indexing import read_at, Read
+from compiler.lower.collections.operations import new_list, collection
+from compiler.lower.ownership import consume, destroy
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.format import write_parts, display
+from compiler.lower.value.optional import conditional_access
+from compiler.lower.value.results import result_method, error_match
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Form, Mode, Model
+from compiler.types.resolve import named_type, resolve_type
+
+func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64) Result<Value> {
+    token := m.tree.node(target).token
+    fn := function_id(m, c, target, args)?
+    if fn {
+        return direct_call(m, c, fn, Value{}, args)
+    }
+    typ := m.builtin(m.tree.text(token))
+    if typ {
+        arity(m, token, args, 1)?
+        if typ == m.decimal {
+            start := c.args.len
+            out := begin_result(m, c, typ, Mode.plain)?
+            text := exact(m, c, args, m.text)?
+            c.push(text.ref())?
+            return native_result(m, c, out, "atl_decimal_parse", start)
+        }
+        var hint int64
+        operand := m.tree.node(args)
+        if operand.op == Op.literal || (operand.op == Op.prefix && m.tree.node(operand.left).op == Op.literal) {
+            hint = typ
+        }
+        x := eval(m, c, args, hint)?
+        return convert(m, c, x, typ, false)
+    }
+    switch m.tree.text(token) {
+        case "move":
+            arity(m, token, args, 1)?
+            v := eval(m, c, args, 0)?
+            consume(m, c, v)?
+            v.local = 0
+            v.temporary = false
+            v.pending = false
+            return v
+        case "len":
+            arity(m, token, args, 1)?
+            v := eval(m, c, args, 0)?
+            return length(m, c, v)
+        case "println", "print", "eprintln":
+            c.effect = token
+            newline := m.tree.text(token) != "print"
+            error_output := m.tree.text(token) == "eprintln"
+            display(m, c, args, newline, error_output)?
+            return Value{}
+        case "assert":
+            c.effect = token
+            extra := m.tree.node(args).next
+            if !args || m.tree.node(extra).next {
+                return_err m.tree.error_at(token, "assert expects a condition and optional literal message")
+            }
+            test := eval(m, c, args, 0)?
+            condition := truth(m, c, test)?
+            ok := c.label()
+            branch_nonzero(c, condition, ok)
+            var msg Value
+            if extra {
+                if m.tree.node(extra).op != Op.literal {
+                    return_err m.tree.error_at(token, "expected a literal assertion message")
+                }
+                msg = exact(m, c, extra, m.text)?
+            } else {
+                msg = text_constant(m, c, "assertion failed")
+            }
+            address(c, msg, Reg.rcx)
+            location := site(m, c)
+            load(c, location, Reg.rdx)
+            c.native("atl_assert_fail")
+            c.mark(ok)
+            return Value{}
+    }
+    return_err m.tree.error_at(token, f"unknown function {m.tree.text(token)}")
+}
+
+func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut missing int64) Result<Value> {
+    // Only the built-in get can branch straight to the fallback. A user
+    // method named get is a normal call with its own return type.
+    absent := missing
+    missing = 0
+    callee := m.tree.node(n.left)
+    args := n.right
+    if callee.op == Op.name {
+        return named_call(m, c, n.left, args)
+    }
+    if callee.op == Op.generic {
+        target := m.tree.node(callee.left)
+        if target.op == Op.member && m.tree.text(m.tree.node(target.left).token) == "raw" && m.runtime {
+            return raw_call(m, c, target.token, callee.right, args)
+        }
+        if target.op == Op.member && m.tree.text(target.token) == "read_le" {
+            x := eval(m, c, target.left, 0)?
+            return byte_order(m, c, x, target.token, callee.right, args)
+        }
+        fn := function_id(m, c, n.left, args)?
+        return direct_call(m, c, fn, Value{}, args)
+    }
+    if callee.op != Op.member {
+        return_err m.tree.error_at(callee.token, "expected a method")
+    }
+    if m.tree.text(callee.third) == "?." {
+        return conditional_access(m, c, callee, args, true)
+    }
+    operand := m.tree.node(callee.left)
+    if operand.op == Op.generic && m.tree.text(m.tree.node(operand.left).token) == "List" {
+        if m.tree.text(callee.token) != "new" || m.tree.node(operand.right).next || m.tree.node(args).next {
+            return_err m.tree.error_at(callee.token, "List<T>.new takes an optional capacity")
+        }
+        elem := resolve_type(m, operand.right)?
+        item := m.local_info(operand.right)
+        t := m.qualified(Form.list, elem, 0, item.mode, item.immutable)?
+        return new_list(m, c, t, args)
+    }
+    if operand.op == Op.generic {
+        typ := resolve_type(m, callee.left)?
+        return static_call(m, c, typ, callee.token, args)
+    }
+    if operand.op == Op.name && !local_id(m, c.flow, m.tree.text(operand.token)) {
+        if m.runtime && m.tree.text(operand.token) == "raw" {
+            return raw_call(m, c, callee.token, 0, args)
+        }
+        if m.tree.text(operand.token) == "Thread" && m.tree.text(callee.token) == "start" {
+            return start_thread(m, c, callee.token, args)
+        }
+        if m.tree.text(operand.token) == "hash" {
+            return hash_call(m, c, callee.token, args)
+        }
+        if m.tree.text(operand.token) == "os" {
+            return system_call(m, c, callee.token, args)
+        }
+        if m.tree.text(operand.token) == "math" {
+            arity(m, callee.token, args, 1)?
+            arg := eval(m, c, args, m.f64)?
+            symbol := m.tree.text(callee.token)
+            if (symbol == "abs" || symbol == "sqrt") && arg.form == Form.real {
+                return unary_float(m, c, arg, symbol)
+            }
+            if arg.typ != m.f64 {
+                return_err m.tree.error_at(callee.token, "expected a float64")
+            }
+            switch symbol {
+                case "sin", "cos", "tan", "floor", "ceil", "round", "log", "exp":
+                    out := c.temp(m, m.f64)
+                    start := c.args.len
+                    c.push(arg)?
+                    invoke(c, f"atl_{symbol}", 0, start, out)?
+                    return out
+                default:
+                    return_err m.tree.error_at(callee.token, "unknown math function")
+            }
+        }
+        typ := named_type(m, operand.token)
+        if m.typ(typ).form == Form.real && m.tree.text(callee.token) == "parse" {
+            arity(m, callee.token, args, 1)?
+            start := c.args.len
+            out := begin_result(m, c, typ, Mode.plain)?
+            text := exact(m, c, args, m.text)?
+            c.push(text.ref())?
+            c.push(word(m.typ(typ).size))?
+            return native_result(m, c, out, "atl_float_parse", start)
+        }
+        if m.typ(typ).form == Form.real && m.tree.text(callee.token) == "from_bits" {
+            arity(m, callee.token, args, 1)?
+            word_type := typ == m.f32 ? m.u32 : m.u64
+            bits := exact(m, c, args, word_type)?
+            return bitcast(m, c, bits, typ)
+        }
+        if typ && m.tree.text(callee.token) == "wrap" {
+            arity(m, callee.token, args, 1)?
+            arg := eval(m, c, args, 0)?
+            return convert(m, c, arg, typ, true)
+        }
+        if typ && m.tree.text(callee.token) == "try_from" {
+            arity(m, callee.token, args, 1)?
+            arg := eval(m, c, args, 0)?
+            return try_convert(m, c, arg, typ)
+        }
+        if typ {
+            return static_call(m, c, typ, callee.token, args)
+        }
+    }
+    receiver := eval(m, c, callee.left, 0)?
+    x := present(m, c, receiver)
+    if absent && m.tree.text(callee.token) == "get" && collection_type(x.form) {
+        missing = absent
+        return read_at(m, c, x, callee.token, args, Read.fallback, absent)
+    }
+    return method(m, c, x, callee, args)
+}
+
+func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Result<Value> {
+    if m.typ(typ).form == Form.shared {
+        return adopt(m, c, typ, token, args)
+    }
+    if m.tree.text(token) == "new" {
+        if typ == m.arena {
+            return new_arena(m, c, token, args)
+        }
+        return construct(m, c, typ, args, Value{})
+    }
+    fn := m.field(typ, m.tree.text(token))
+    if m.node(fn).op != Op.function || !m.tree.has(m.node(fn).attrs, "static") {
+        return_err m.tree.error_at(token, "unknown static method")
+    }
+    return direct_call(m, c, fn, Value{}, args)
+}
+
+func collection_type(form Form) bool {
+    return form == Form.text || form == Form.array || form == Form.slice || form == Form.list
+}
+
+func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args int64) Result<Value> {
+    if x.form == Form.shared {
+        return shared_method(m, c, x, callee.token, args)
+    }
+    if x.form == Form.thread {
+        return join_thread(m, c, x, callee.token, args)
+    }
+    if m.tree.text(callee.token) == "destroy" {
+        arity(m, callee.token, args, 0)?
+        consume(m, c, x)?
+        destroy(m, c, x)?
+        return Value{}
+    }
+    switch x.form {
+        case Form.arena:
+            if m.tree.text(callee.token) == "reset" {
+                arity(m, callee.token, args, 0)?
+                writable(m, c.flow, x)?
+                constant(c, x.part(8, 8), 0)
+                return Value{}
+            }
+        case Form.writer:
+            if m.tree.text(callee.token) == "write" {
+                writable(m, c.flow, x)?
+                write_parts(m, c, x, args, false)?
+                return Value{}
+            }
+        case Form.result:
+            return result_method(m, c, x, callee.token, args)
+        case Form.error:
+            if m.tree.text(callee.token) == "is_err_of" {
+                arity(m, callee.token, args, 1)?
+                return error_match(m, c, x, args)
+            }
+            if m.tree.text(callee.token) != "error" || args {
+                return_err m.tree.error_at(callee.token, "expected error()")
+            }
+            v := shape(m, x, m.text)
+            v.mode = Mode.read
+            return v
+        case Form.text, Form.list, Form.array, Form.slice:
+            if m.tree.text(callee.token) == "get" {
+                return read_at(m, c, x, callee.token, args, Read.optional, 0)
+            }
+            if m.tree.text(callee.token) == "write_le" || m.tree.text(callee.token) == "append_le" {
+                return byte_order(m, c, x, callee.token, 0, args)
+            }
+            return collection(m, c, x, callee.token, args)
+        case Form.real:
+            if m.tree.text(callee.token) != "bits" || args {
+                return_err m.tree.error_at(callee.token, "expected bits()")
+            }
+            return bitcast(m, c, x, x.size == 4 ? m.u32 : m.u64)
+        case Form.signed_number, Form.unsigned_number:
+            arity(m, callee.token, args, 1)?
+            x = preserve(m, c, x, args)
+            y := exact(m, c, args, x.typ)?
+            switch m.tree.text(callee.token) {
+                case "wrap_add", "wrap_sub", "wrap_mul":
+                    return arithmetic(m, c, x, y, m.tree.text(callee.token))
+            }
+            return checked(m, c, x, y, callee.token)
+        case Form.decimal:
+            arity(m, callee.token, args, 1)?
+            x = preserve(m, c, x, args)
+            y := exact(m, c, args, m.decimal)?
+            start := c.args.len
+            out := begin_result(m, c, m.decimal, Mode.plain)?
+            c.push(x.ref())?
+            c.push(y.ref())?
+            switch m.tree.text(callee.token) {
+                case "try_add":
+                    return native_result(m, c, out, "atl_decimal_add", start)
+                case "try_sub":
+                    return native_result(m, c, out, "atl_decimal_sub", start)
+                case "try_mul":
+                    return native_result(m, c, out, "atl_decimal_mul", start)
+                case "try_div":
+                    return native_result(m, c, out, "atl_decimal_div", start)
+            }
+        case Form.object, Form.record, Form.resource, Form.contract, Form.enumeration:
+            fn := m.field(x.typ, m.tree.text(callee.token))
+            if m.node(fn).op == Op.function && !m.tree.has(m.node(fn).attrs, "static") && m.tree.text(callee.token) != "new" {
+                return direct_call(m, c, fn, x, args)
+            }
+    }
+    return_err m.tree.error_at(callee.token, f"unknown method {m.tree.text(callee.token)}")
+}

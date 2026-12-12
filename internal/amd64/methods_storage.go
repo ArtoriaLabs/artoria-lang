@@ -152,13 +152,13 @@ func (e *emitter) copy(ins ir.Inst) {
 	size := dst.Type.Size
 	if size > 64 {
 		e.line("lea rcx, %s", e.mem(dst, "r11"))
-		e.line("mov r8d, %d", size)
 		if ins.Op == ir.Zero {
-			e.line("xor edx, edx")
-			e.line("call memset")
+			e.line("mov edx, %d", size)
+			e.line("call atl_zero")
 		} else {
+			e.line("mov r8d, %d", size)
 			e.line("lea rdx, %s", e.mem(src, "r10"))
-			e.line("call memmove")
+			e.line("call atl_move")
 		}
 
 		return

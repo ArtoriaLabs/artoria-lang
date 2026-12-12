@@ -1,0 +1,192 @@
+from compiler.amd64.code import Code
+from compiler.analysis.flow import local_id
+from compiler.lower.value.names import aggregate_type
+from compiler.syntax.lexer import Kind
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Op, Node
+from compiler.types.generics import Evidence, instantiate, explicit_types
+from compiler.types.model import Form, Model, Info
+from compiler.types.resolve import resolve_type
+
+// This pass only looks up types. Normal argument lowering still runs once,
+// left to right, and checks conversions, range, ownership and borrow rules.
+func known_type(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<Evidence> {
+    n := m.tree.node(id)
+    switch n.op {
+        case Op.literal:
+            switch m.tree.token(n.token).kind {
+                case Kind.integer, Kind.character:
+                    return Evidence{typ: m.i32, literal: true}
+                case Kind.floating:
+                    return Evidence{typ: m.f64, literal: true}
+            }
+        case Op.name:
+            name := m.tree.text(n.token)
+            if name == "true" || name == "false" {
+                return Evidence{typ: m.boolean}
+            }
+            if name == "this" {
+                return Evidence{typ: c.receiver.typ}
+            }
+            local := local_id(m, c.flow, name)
+            if local {
+                item := c.flow.locals[local.wrap_sub(1)]?
+                return Evidence{typ: item.value.typ}
+            }
+            if c.receiver.form == Form.enumeration && m.tree.node(m.field(c.receiver.typ, name)).op == Op.enum_member {
+                return Evidence{typ: c.receiver.typ}
+            }
+            return Evidence{typ: m.info(resolve_name(m.tree, c.file, name)).typ}
+        case Op.generic:
+            typ := resolve_type(m, id)?
+            return Evidence{typ: typ}
+        case Op.composite:
+            typ := aggregate_type(m, c, n)?
+            return Evidence{typ: typ}
+        case Op.member:
+            owner := known_type(m, c, n.left)?
+            member := m.tree.text(n.token)
+            field := m.field(owner.typ, member)
+            if field {
+                return Evidence{typ: m.info(field).typ}
+            }
+            if member == "len" || member == "capacity" || member == "used" {
+                return Evidence{typ: m.i64}
+            }
+        case Op.call:
+            target := m.tree.node(n.left)
+            if target.op == Op.member {
+                return known_type(m, c, n.left)
+            }
+            if target.op == Op.name {
+                label := m.tree.text(target.token)
+                if label == "len" {
+                    return Evidence{typ: m.i64}
+                }
+                typ := m.builtin(label)
+                if typ {
+                    return Evidence{typ: typ}
+                }
+            }
+            fn := function_id(m, c, n.left, n.right)?
+            return Evidence{typ: m.info(fn).typ}
+        case Op.index:
+            container := known_type(m, c, n.left)?
+            t := m.typ(container.typ)
+            if t.form == Form.list || t.form == Form.array || t.form == Form.slice {
+                typ := m.result(t.elem, t.mode)?
+                return Evidence{typ: typ}
+            }
+        case Op.propagate:
+            result := known_type(m, c, n.left)?
+            if m.typ(result.typ).form == Form.result {
+                return Evidence{typ: m.typ(result.typ).elem}
+            }
+        case Op.prefix, Op.binary:
+            switch m.tree.text(n.token) {
+                case "==", "!=", "<", ">", "<=", ">=", "&&", "||", "!":
+                    return Evidence{typ: m.boolean}
+                case "+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>", "~":
+                    return known_type(m, c, n.left)
+            }
+    }
+    return Evidence{}
+}
+
+func collect(m Model, first, ref int64, source Evidence, @borrow_mut types List<Evidence>) Result {
+    var actual Evidence = source
+    pattern := m.tree.node(ref)
+    for pattern.left {
+        t := m.typ(actual.typ)
+        if pattern.op == Op.nullable_type && t.form != Form.optional {
+            pattern = m.tree.node(pattern.left)
+            continue
+        }
+        if t.decl && t.decl >= m.tree.nodes.len {
+            param := m.node(t.decl).right
+            arg := pattern.left
+            for param && arg {
+                item := m.param_info(t.decl, param)
+                collect(m, first, arg, Evidence{typ: item.typ}, types)?
+                param = m.tree.node(param).next
+                arg = m.tree.node(arg).next
+            }
+            return
+        }
+        if !t.elem || m.tree.node(pattern.left).next {
+            return
+        }
+        actual.typ = t.elem
+        pattern = m.tree.node(pattern.left)
+    }
+    if !actual.typ {
+        return
+    }
+    param := first
+    var index int64
+    for m.tree.node(param).op == Op.type_param {
+        if m.tree.text(m.tree.node(param).token) == m.tree.text(pattern.token) {
+            old := types[index]?
+            if !old.typ || (old.literal && (!actual.literal || actual.typ == m.f64)) {
+                types.set(index, actual)?
+            }
+            return
+        }
+        param = m.tree.node(param).next
+        index = index.wrap_add(1)
+    }
+}
+
+func infer(@borrow_mut m Model, @borrow_mut c Code, fn, args int64, @borrow_mut types List<Evidence>) Result {
+    first := m.tree.node(fn).left
+    param := first
+    for m.tree.node(param).op == Op.type_param {
+        types.append(Evidence{})?
+        param = m.tree.node(param).next
+    }
+    arg := args
+    for arg && param {
+        actual := known_type(m, c, arg)?
+        collect(m, first, m.tree.node(param).left, actual, types)?
+        param = m.tree.node(param).next
+        arg = m.tree.node(arg).next
+    }
+    if param || arg {
+        return_err m.tree.error_at(m.tree.node(fn).token, "wrong argument count")
+    }
+}
+
+// Nested generic calls can supply the type of an outer argument. Save the
+// chosen instance on this occurrence, scoped to the current specialization.
+func function_id(@borrow_mut m Model, @borrow_mut c Code, target, args int64) Result<int64> {
+    callee := m.tree.node(target)
+    var name Node = callee
+    if callee.op == Op.generic {
+        name = m.tree.node(callee.left)
+    }
+    if name.op != Op.name {
+        return_err m.tree.error_at(name.token, "expected a named function")
+    }
+    fn := resolve_name(m.tree, c.file, m.tree.text(name.token))
+    decl := m.tree.node(fn)
+    if decl.op != Op.function || m.tree.node(decl.left).op != Op.type_param {
+        if callee.op == Op.generic {
+            return_err m.tree.error_at(name.token, "expected a generic function")
+        }
+        return fn
+    }
+    cached := m.local_info(target).origin
+    if cached {
+        return cached
+    }
+    types := List<Evidence>.new()?
+    defer types.destroy()
+    if callee.op == Op.generic {
+        explicit_types(m, callee.right, types)?
+    } else {
+        infer(m, c, fn, args, types)?
+    }
+    id := instantiate(m, fn, name.token, types)?
+    m.details.set(target.wrap_add(m.shift), Info{origin: id})?
+    return id
+}

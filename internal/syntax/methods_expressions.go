@@ -1,5 +1,25 @@
 package syntax
 
+// Left-associative and postfix chains grow the tree without recursing in
+// the parser. Bound the resulting tree too, before any recursive visitors.
+func (e *Expr) checked() *Expr {
+	height := 0
+	for _, child := range [...]*Expr{e.Left, e.Right, e.Other} {
+		if child != nil {
+			height = max(height, child.height)
+		}
+	}
+	for _, child := range e.Args {
+		height = max(height, child.height)
+	}
+	e.height = height + 1
+	if e.height > 256 {
+		e.Fail("expression nesting limit exceeded")
+	}
+
+	return e
+}
+
 func (p *parser) expr() *Expr {
 	p.enter()
 	defer p.leave()
@@ -7,22 +27,22 @@ func (p *parser) expr() *Expr {
 	left := p.binary(1)
 	if p.match("?") {
 		if p.match("return") {
-			return &Expr{
+			return (&Expr{
 				Pos:  left.Pos,
 				Op:   "? return",
 				Left: left,
-			}
+			}).checked()
 		}
 
 		yes := p.expr()
 		p.expect(":")
-		return &Expr{
+		return (&Expr{
 			Pos:   left.Pos,
 			Op:    "?",
 			Left:  left,
 			Right: yes,
 			Other: p.expr(),
-		}
+		}).checked()
 	}
 
 	return left
@@ -39,11 +59,20 @@ func (p *parser) binary(min int) *Expr {
 		p.index++
 		p.lines()
 		if op.Text == "is" || op.Text == "as" {
+			// A following ? starts a conditional, not a nullable type.
+			name := p.name()
+			target := &Type{
+				Pos:  name.Pos,
+				Name: name.Text,
+			}
+			if p.at("<") {
+				target.Args = p.typeArgs()
+			}
 			left = &Expr{
 				Pos:  op.Pos,
 				Op:   op.Text,
 				Left: left,
-				Type: p.typ(),
+				Type: target,
 			}
 		} else {
 			left = &Expr{
@@ -53,6 +82,7 @@ func (p *parser) binary(min int) *Expr {
 				Right: p.binary(prec + 1),
 			}
 		}
+		left.checked()
 	}
 }
 
@@ -61,12 +91,12 @@ func (p *parser) unary() *Expr {
 	defer p.leave()
 	op := p.peek()
 	if p.match("!") || p.match("-") || p.match("+") || p.match("~") {
-		return &Expr{
+		return (&Expr{
 			Pos:  op.Pos,
 			Op:   "unary",
 			Text: op.Text,
 			Left: p.unary(),
-		}
+		}).checked()
 	}
 
 	left := p.primary()
@@ -91,6 +121,13 @@ func (p *parser) unary() *Expr {
 				Left: left,
 				Text: p.name().Text,
 			}
+		case p.at("?") && p.propagation():
+			p.index++
+			left = &Expr{
+				Pos:  t.Pos,
+				Op:   "propagate",
+				Left: left,
+			}
 		case p.match("["):
 			idx := p.expr()
 			p.expect("]")
@@ -111,7 +148,32 @@ func (p *parser) unary() *Expr {
 		default:
 			return left
 		}
+		left.checked()
 	}
+}
+
+// A postfix '?' ends an operand. A following expression or 'return'
+// instead selects the conditional or early-success form.
+func (p *parser) propagation() bool {
+	next := p.tokens[p.index+1]
+	if next.Kind == Newline || next.Kind == EOF || next.Kind == FormatEnd {
+		return true
+	}
+
+	if next.Kind != Punct {
+		return false
+	}
+
+	switch next.Text {
+	case ")", "]", "}", "{", ",", ";", ":", "?":
+		return true
+	case "+", "-":
+		// Preserve "ok ? -1 : 1". Attach the postfix operator to the operand.
+		prev := p.tokens[p.index-1]
+		return prev.Line == p.peek().Line && prev.Column+len(prev.Text) == p.peek().Column
+	}
+
+	return precedence(next.Text) > 0
 }
 
 // A comparison may also start with '<'. Restrict lookahead to adjacent type
@@ -188,7 +250,7 @@ func (p *parser) composite(typ *Type) *Expr {
 	}
 	p.lines()
 	p.expect("}")
-	return e
+	return e.checked()
 }
 
 func (p *parser) primary() *Expr {
@@ -235,5 +297,5 @@ func (p *parser) primary() *Expr {
 	default:
 		t.Fail("expected expression, got %q", t.Text)
 	}
-	return e
+	return e.checked()
 }

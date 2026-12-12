@@ -22,10 +22,12 @@ type Artifact struct {
 }
 
 type toolchain struct {
-	gcc      string
-	cache    string
-	runtime  string
-	identity string
+	assembler string
+	linker    string
+	system    string
+	cache     string
+	runtime   string
+	identity  string
 }
 
 type dependencies struct {

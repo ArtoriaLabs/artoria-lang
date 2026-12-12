@@ -4,6 +4,7 @@ package compiler
 import (
 	"math/big"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -12,6 +13,7 @@ type Options struct {
 	Release bool
 	Test    bool
 	Library bool
+	Runtime bool
 }
 
 type kind uint8
@@ -30,7 +32,7 @@ type typ struct {
 	elem   spec
 	length int
 	record *record
-	limits interval
+	limits numbers.Interval
 }
 
 type compositeKey struct {
@@ -39,23 +41,22 @@ type compositeKey struct {
 	length int
 }
 
-type interval struct {
-	lo, hi  *big.Int
-	nonzero bool
-}
-
 type program struct {
-	options    Options
-	output     *ir.Program
-	files      []*file
-	primitives map[string]*typ
-	composites map[compositeKey]*typ
-	functions  []*function
-	records    []*record
-	globals    []*global
-	instances  map[string]*function
-	tests      []*function
-	main       *function
+	options            Options
+	output             *ir.Program
+	files              []*file
+	primitives         map[string]*typ
+	composites         map[compositeKey]*typ
+	functions          []*function
+	records            []*record
+	globals            []*global
+	instances          map[string]*function
+	specializedRecords map[string]*record
+	layoutDepth        int
+	prepared           int
+	preparing          bool
+	tests              []*function
+	main               *function
 }
 
 type file struct {
@@ -74,21 +75,31 @@ type symbol struct {
 
 type field struct {
 	spec
+	owner  *record
 	decl   syntax.Field
 	offset int
 }
 
 type record struct {
-	file      *file
-	decl      *syntax.Decl
-	typ       *typ
-	fields    map[string]*field
-	members   map[string]*big.Int
-	ordered   []*field
-	methods   map[string]*function
-	statics   map[string]*global
-	storage   ir.Type
-	resolving bool
+	parent     *record
+	subclassed bool
+	needsInit  bool
+	needsDrop  bool
+	id         int
+	tables     map[*typ]ir.Value
+	castIndex  string
+	file       *file
+	decl       *syntax.Decl
+	typ        *typ
+	fields     map[string]*field
+	members    map[string]*big.Int
+	ordered    []*field
+	methods    map[string]*function
+	statics    map[string]*global
+	storage    ir.Type
+	resolving  bool
+	generics   map[string]*typ
+	arguments  []*typ
 }
 
 type global struct {
@@ -113,6 +124,9 @@ type function struct {
 	params     []parameter
 	result     spec
 	dependency string
+	pooled     bool
+	effect     string
+	worker     bool
 	generics   map[string]*typ
 	code       *ir.Func
 }

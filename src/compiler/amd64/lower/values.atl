@@ -1,0 +1,137 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Inst, Args, Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.literals import site, text_constant
+from compiler.amd64.lower.machine import load, store, address, constant, invoke
+from compiler.analysis.bindings import Local, Value, shape
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Form, Mode
+
+func indirect(@borrow_mut c Code, v Value) Value {
+    slot := c.allocate(8)
+    load(c, v, Reg.rax)
+    store(c, slot)
+    slot.indirect = true
+    return slot
+}
+
+func unwrapped(m Model, @borrow_mut c Code, @borrow v Value) Value {
+    t := m.typ(v.typ)
+    if !t.optional_ref() {
+        return payload(m, v)
+    }
+    inner := shape(m, v, t.elem)
+    inner.mode = v.mode
+    if inner.form == Form.record || inner.form == Form.resource {
+        pointer := indirect(c, v.part(0, 8))
+        inner.slot = pointer.slot
+        inner.offset = 0
+        inner.global_id = 0
+        inner.indirect = true
+    }
+    return inner
+}
+
+func present(m Model, @borrow_mut c Code, @borrow v Value) Value {
+    if v.form == Form.optional && v.local {
+        local := c.flow.locals.get(v.local.wrap_sub(1)) ?? Local{}
+        if local.tag == 1 {
+            inner := unwrapped(m, c, v)
+            if !m.typ(v.typ).optional_ref() {
+                inner.readonly = true
+            }
+            return inner
+        }
+    }
+    return v
+}
+
+func preserve(m Model, @borrow_mut c Code, @borrow x Value, next int64) Value {
+    if x.immediate || (!x.local && !x.indirect && x.global_id <= 0) {
+        return x
+    }
+    n := m.tree.node(next)
+    if n.stable {
+        return x
+    }
+    if n.op == Op.call && m.tree.node(n.right).stable {
+        callee := m.tree.node(n.left)
+        if callee.op == Op.name {
+            name := m.tree.text(callee.token)
+            if m.builtin(name) && !resolve_name(m.tree, c.file, name) {
+                return x
+            }
+        }
+    }
+    return snapshot(m, c, x)
+}
+
+func snapshot(m Model, @borrow_mut c Code, @borrow v Value) Value {
+    out := c.temp(m, v.typ)
+    copy(c, out, v)
+    out.mode = v.mode
+    out.readonly = v.readonly
+    out.immutable = v.immutable
+    out.bounds = v.bounds
+    out.literal = v.literal
+    return out
+}
+
+func flag(m Model, @borrow v Value) Value {
+    if m.typ(v.typ).optional_ref() {
+        return v.part(0, 8)
+    }
+    return v.part(m.typ(v.typ).count, 1)
+}
+
+func payload(m Model, @borrow v Value) Value {
+    t := m.typ(v.typ)
+    inner := shape(m, v, t.elem)
+    inner.mode = t.mode
+    inner.immutable = t.immutable
+    inner.pending = false
+    return inner
+}
+
+func error_value(m Model, @borrow_mut c Code, dst Value, message Value, code int64, owned bool) {
+    address(c, dst, Reg.rcx)
+    address(c, message, Reg.rdx)
+    location := site(m, c)
+    load(c, location, Reg.r8)
+    c.immediate(Asm.mov, Reg.r9, code, 4)
+    if owned {
+        c.emit(Inst{op: Asm.mov, args: Args.clear, src: Reg.rsp, value: 32, target: 1, width: 8})
+    } else {
+        c.emit(Inst{op: Asm.mov, args: Args.clear, src: Reg.rsp, value: 32, target: 0, width: 8})
+    }
+    if c.outgoing < 40 {
+        c.outgoing = 40
+    }
+    c.call("atl_error")
+    constant(c, flag(m, dst), 1)
+}
+
+func failure(m Model, @borrow_mut c Code, dst Value, message string, code int64) {
+    msg := text_constant(m, c, message)
+    error_value(m, c, dst, msg, code, false)
+}
+
+func native_result(m Model, @borrow_mut c Code, out Value, name string, start int64) Result<Value> {
+    invoke(c, name, 0, start, flag(m, out))?
+    return out
+}
+
+func begin_result(@borrow_mut m Model, @borrow_mut c Code, elem int64, mode Mode) Result<Value> {
+    t := m.result(elem, mode)?
+    out := c.temp(m, t)
+    pass_result(m, c, out)?
+    return out
+}
+
+func pass_result(m Model, @borrow_mut c Code, @borrow out Value) Result {
+    c.push(out.buffer())?
+    location := site(m, c)
+    c.push(location)?
+}

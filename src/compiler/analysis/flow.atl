@@ -1,24 +1,43 @@
 from compiler.analysis.bindings import Local, Loan, Value
-from compiler.analysis.loans import last_use
+from compiler.analysis.names import Names
 from compiler.syntax.names import reserved
-from compiler.types.model import Model, Form
+from compiler.types.model import Model, Form, Mode
 
-class Flow {
+// The prefix through this entry cannot have a live alias past 'through'.
+// Lifetime extensions change this bound, never the branch-local facts.
+struct Window {
+    var index, through int64
+}
+
+struct Flow {
     var fn, step, handler, pending, returning int64
+    var base_local, depth int64
     var constructor bool
     var mutations int64
     var locals, paths List<Local>
     var loans List<Loan>
+    var names Names
+    var owners List<int64>
+    var aliases List<Window>
 
     func new() Result {
-        this.locals = List<Local>.new().return_err()
+        this.locals = List<Local>.new()?
         @on_error defer this.locals.destroy()
-        this.paths = List<Local>.new().return_err()
+        this.paths = List<Local>.new()?
         @on_error defer this.paths.destroy()
-        this.loans = List<Loan>.new().return_err()
+        this.loans = List<Loan>.new()?
+        @on_error defer this.loans.destroy()
+        this.names = Names.new()?
+        @on_error defer this.names.destroy()
+        this.owners = List<int64>.new()?
+        @on_error defer this.owners.destroy()
+        this.aliases = List<Window>.new()?
     }
 
     func destroy() {
+        this.aliases.destroy()
+        this.owners.destroy()
+        this.names.destroy()
         this.loans.destroy()
         this.paths.destroy()
         this.locals.destroy()
@@ -29,24 +48,76 @@ class Flow {
         this.locals.clear()
         this.paths.clear()
         this.loans.clear()
+        this.names.clear()
+        this.owners.clear()
+        this.aliases.clear()
         this.step = 0
         this.handler = 0
         this.returning = 0
         this.pending = 0
+        this.base_local = 0
+        this.depth = 0
         this.constructor = false
     }
 
-    func transfer_return(v Value) Result {
+    // These indexes describe declarations. Branches can replace local
+    // facts, but introduce and remove their own bindings within their scope.
+    func add(@borrow local Local) Result {
+        index := this.locals.len
+        if local.field || local.value.mode == Mode.owner {
+            this.owners.append(index)?
+        }
+        if local.value.source.id || local.value.depends.id {
+            end := local.last
+            if local.value.depends.id {
+                end = 0x7fffffffffffffff
+            }
+            if this.aliases.len {
+                previous := this.aliases[this.aliases.len - 1]?
+                if previous.through > end {
+                    end = previous.through
+                }
+            }
+            this.aliases.append(Window{index: index, through: end})?
+        }
+        return this.locals.append(local)
+    }
+
+    func extend_loan(index int64) {
+        for @borrow_mut span in this.aliases {
+            if span.index >= index {
+                span.through = 0x7fffffffffffffff
+            }
+        }
+    }
+
+    func leave(mark int64) Result {
+        if mark == this.locals.len {
+            return
+        }
+        for this.owners.len && this.owners[this.owners.len - 1]? >= mark {
+            _ = this.owners.pop()?
+        }
+        for this.aliases.len && (this.aliases[this.aliases.len - 1]?).index >= mark {
+            _ = this.aliases.pop()?
+        }
+        this.locals.truncate(mark)?
+    }
+
+    func disarm_error_cleanup(v Value) Result {
         if v.local && v.form != Form.result {
             i := v.local.wrap_sub(1)
-            local := this.locals[i].return_err()
+            local := this.locals[i]?
             local.on_error = false
-            this.locals.set(i, local).return_err()
+            this.locals.set(i, local)?
         }
     }
 }
 
 func local_id(m Model, flow Flow, name string) int64 {
+    if flow.names.indexed() {
+        return flow.names.lookup(m.tree, flow.locals, name)
+    }
     n := flow.locals.len
     for n {
         n = n.wrap_sub(1)
@@ -68,8 +139,11 @@ func bind(m Model, @borrow_mut flow Flow, token int64, v Value) Result {
     var value Value = v
     value.local = flow.locals.len.wrap_add(1)
     local := Local{token: token, value: value, parameter: !flow.step}
-    if value.source.id {
-        local.last = last_use(m, flow, token)
+    if !flow.names.indexed() && (value.source.id || flow.locals.len >= 8) {
+        flow.names.prepare(m, flow.fn, flow.locals)?
     }
-    return flow.locals.append(local)
+    if flow.names.indexed() {
+        local.last = flow.names.declare(m.tree, token, value.local)?
+    }
+    return flow.add(local)
 }

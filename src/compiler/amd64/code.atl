@@ -1,13 +1,17 @@
-from compiler.amd64.constants import Constants
-from compiler.amd64.frame import Frame, Slot, Transfer, Action
-from compiler.amd64.registers import Reg
+from compiler.amd64.frame.allocation import Frame, Slot, Transfer, Action
+from compiler.amd64.ir.constants import Constants
+from compiler.amd64.ir.instructions import Asm, Args, Inst, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.ir.unit import Unit
+from compiler.amd64.optimize.templates import Templates
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.flow import Flow
 from compiler.types.model import Form, Model
+from std.strings import starts_with
 
 struct Cleanup {
     var active, item Value
-    var on_error, drop bool
+    var on_error, drop, parent bool
     var fn, first, count int64
 }
 
@@ -17,41 +21,48 @@ struct Branches {
 }
 
 class Code {
-    var output, body List<uint8>
+    var unit Unit
+    var body List<Inst>
     var flow Flow
     var args, temps, saved List<Value>
     var cleanups List<Cleanup>
     var calls List<int64>
     var frame Frame
     var constants Constants
+    var templates Templates
+    var collecting bool
+    var budget int64
     var outgoing, serial, next_slot int64
     var file, done int64
     var receiver, ret, hidden Value
     var defer_stack Value
     var branches Branches
     var debug, checking bool
+    var effect int64
     var failed, heap, external bool
 
     func new() Result {
-        this.constants = Constants.new().return_err()
+        this.templates = Templates.new()?
+        @on_error defer this.templates.destroy()
+        this.constants = Constants.new()?
         @on_error defer this.constants.destroy()
-        this.frame = Frame.new().return_err()
+        this.frame = Frame.new()?
         @on_error defer this.frame.destroy()
-        this.output = List<uint8>.new(16384).return_err()
-        @on_error defer this.output.destroy()
-        this.body = List<uint8>.new(4096).return_err()
+        this.unit = Unit.new()?
+        @on_error defer this.unit.destroy()
+        this.body = List<Inst>.new(128)?
         @on_error defer this.body.destroy()
-        this.flow = Flow.new().return_err()
+        this.flow = Flow.new()?
         @on_error defer this.flow.destroy()
-        this.args = List<Value>.new().return_err()
+        this.args = List<Value>.new()?
         @on_error defer this.args.destroy()
-        this.temps = List<Value>.new().return_err()
+        this.temps = List<Value>.new()?
         @on_error defer this.temps.destroy()
-        this.saved = List<Value>.new().return_err()
+        this.saved = List<Value>.new()?
         @on_error defer this.saved.destroy()
-        this.cleanups = List<Cleanup>.new().return_err()
+        this.cleanups = List<Cleanup>.new()?
         @on_error defer this.cleanups.destroy()
-        this.calls = List<int64>.new().return_err()
+        this.calls = List<int64>.new()?
     }
 
     func destroy() {
@@ -62,9 +73,10 @@ class Code {
         this.args.destroy()
         this.flow.destroy()
         this.body.destroy()
-        this.output.destroy()
+        this.unit.destroy()
         this.frame.destroy()
         this.constants.destroy()
+        this.templates.destroy()
     }
 
     func reset(fn, file int64) {
@@ -78,10 +90,12 @@ class Code {
         this.frame.reset()
         this.next_slot = 0
         this.outgoing = 32
+        this.budget = 2048
         this.ret = Value{}
         this.hidden = Value{}
         this.receiver = Value{}
         this.defer_stack = Value{}
+        this.effect = 0
         this.heap = false
         this.external = false
         this.branches = Branches{}
@@ -108,7 +122,7 @@ class Code {
         return Value{slot: this.next_slot, size: size, form: Form.unsigned_number}
     }
 
-    func transfer(action Action, v Value, reg Reg) {
+    func transfer(action Action, @borrow v Value, reg Reg) {
         if this.checking || this.failed {
             return
         }
@@ -116,10 +130,24 @@ class Code {
             this.failed = true
             return
         }
+        // Immediates can replace a literal entirely. Only keep descriptors
+        // that reach a machine operand in a live function.
+        if v.global_id < 0 {
+            recorded := this.constants.use(this.flow.fn, int64(0).wrap_sub(v.global_id))
+            if recorded.is_error() {
+                recorded.ignore_error()
+                this.failed = true
+                return
+            }
+        }
         use := Transfer{
             at: this.body.len, action: action, reg: reg, cycle: this.frame.cycle,
             slot: v.slot, global_id: v.global_id, offset: v.offset, width: v.size,
-            signed: v.form == Form.signed_number, indirect: v.indirect,
+            signed: v.form == Form.signed_number || v.signed_enum, indirect: v.indirect,
+        }
+        if action == Action.commit {
+            use.action = Action.write
+            use.final = !this.debug
         }
         added := this.frame.moves.append(use)
         if added.is_error() {
@@ -133,22 +161,55 @@ class Code {
         return shape(m, place, typ)
     }
 
-    // Defer a buffer failure until the function boundary. No partial
-    // translation is published by the driver on that path.
-    func raw(text string) {
+    // Report storage failures at the function boundary. A failed instruction
+    // stream never reaches the encoder.
+    func emit(ins Inst) {
         if this.failed || this.checking {
             return
         }
-        written := this.body.extend(text)
-        if written.is_error() {
+        added := this.body.append(ins)
+        if added.is_error() {
+            added.ignore_error()
             this.failed = true
-            written.ignore_error()
         }
     }
 
-    func line(text string) {
-        this.raw(text)
-        this.raw("\n")
+    func pair(op Asm, dst, src Reg, width int64) {
+        this.emit(Inst{op: op, dst: dst, src: src, width: uint8.wrap(width)})
+    }
+
+    func unary(op Asm, dst Reg, width int64) {
+        this.emit(Inst{op: op, args: Args.single, dst: dst, width: uint8.wrap(width)})
+    }
+
+    func immediate(op Asm, dst Reg, value, width int64) {
+        this.emit(Inst{op: op, args: Args.immediate, dst: dst, value: value, width: uint8.wrap(width)})
+    }
+
+    func read(op Asm, dst, pointer Reg, offset, width int64) {
+        this.emit(Inst{
+            op: op, args: Args.load, dst: dst, src: pointer, value: offset, width: uint8.wrap(width),
+        })
+    }
+
+    func write(op Asm, pointer Reg, offset int64, src Reg, width int64) {
+        this.emit(Inst{
+            op: op, args: Args.store, dst: src, src: pointer, value: offset, width: uint8.wrap(width),
+        })
+    }
+
+    func call(name string) {
+        if this.failed || this.checking {
+            return
+        }
+        id := this.unit.named(name)
+        if id.is_error() {
+            id.ignore_error()
+            this.failed = true
+            return
+        }
+        op := starts_with(name, "__imp_") ? Asm.import_call : Asm.call
+        this.emit(Inst{op: op, value: id.value})
     }
 
     func direct(fn int64) {
@@ -157,39 +218,41 @@ class Code {
             this.failed = true
             edge.ignore_error()
         }
-        this.line(f"call atl_f{fn}")
+        this.emit(Inst{op: Asm.direct, value: fn})
     }
 
     func native(name string) {
         switch name {
-            case "atl_error", "atl_error_drop", "atl_matches", "atl_text_drop", "atl_list_drop",
-                "atl_text_cmp", "atl_decimal_cmp", "atl_decimal_parse", "atl_decimal_add",
-                "atl_decimal_sub", "atl_decimal_mul", "atl_decimal_div", "atl_arg_count", "atl_monotonic_ns",
-                "memset", "memmove", "free", "sin", "cos", "tan", "sqrt", "floor",
-                "ceil", "round", "log", "exp", "fabs":
+            case "atl_thread_join", "atl_shared_retain", "atl_shared_release",
+                "atl_error", "atl_error_drop", "atl_matches", "atl_text_drop", "atl_list_drop",
+                "atl_list_take",
+                "atl_text_equal", "atl_text_cmp", "atl_decimal_cmp", "atl_decimal_parse", "atl_float_parse", "atl_decimal_add",
+                "atl_decimal_sub", "atl_decimal_mul", "atl_decimal_div", "atl_monotonic_ns",
+                "atl_free", "atl_sin", "atl_cos", "atl_tan", "atl_floor", "atl_ceil",
+                "atl_round", "atl_log", "atl_exp":
             default:
                 this.heap = true
         }
-        this.line(f"call {name}")
+        this.call(name)
     }
 
     func mark(label int64) {
-        this.line(f".L{label}:")
+        this.emit(Inst{op: Asm.label, value: label})
     }
 
     func jump(label int64) {
-        this.line(f"jmp .L{label}")
+        this.emit(Inst{op: Asm.jump, value: label})
     }
 
-    func flush() Result {
-        if this.failed {
-            return_err "out of memory while writing assembly"
-        }
-        this.output.extend(this.body).return_err()
-        this.body.clear()
+    func branch(cc Cond, label int64) {
+        this.emit(Inst{op: Asm.branch, cc: cc, value: label})
     }
 
-    func push(v Value) Result {
-        this.args.append(v).return_err()
+    func set_if(cc Cond, dst Reg) {
+        this.emit(Inst{op: Asm.set_if, cc: cc, dst: dst})
+    }
+
+    func push(@borrow v Value) Result {
+        this.args.append(v)?
     }
 }

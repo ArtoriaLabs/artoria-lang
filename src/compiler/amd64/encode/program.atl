@@ -1,0 +1,113 @@
+from compiler.amd64.dwarf.info import begin, procedure, finish
+from compiler.amd64.dwarf.lines import Rows
+from compiler.amd64.encode.branches import Jump, emit_branch, patch_branches
+from compiler.amd64.encode.integer import integer
+from compiler.amd64.encode.unwind import record, unwind
+from compiler.amd64.encode.vector import sse
+from compiler.amd64.ir.instructions import Args, Asm
+from compiler.amd64.ir.unit import Unit
+from compiler.link.object import Object, Part, Relocation, Fix
+from compiler.types.model import Model
+
+@private
+func reference(@borrow_mut obj Object, symbol int64) Result {
+    return obj.fixups.append(Relocation{
+        part: Part.code, kind: Fix.relative, offset: obj.code.len - 4, target: symbol,
+    })
+}
+
+@private
+func encode_call(@borrow_mut obj Object, op Asm, symbol int64) Result {
+    if op == Asm.import_call {
+        obj.code.append_le(uint16(0x15ff))?
+    } else {
+        obj.code.append(0xe8)?
+    }
+    obj.code.append_le(int32(0))?
+    return reference(obj, symbol)
+}
+
+func encode(m Model, @borrow_mut u Unit, last_label int64, debug bool) Result {
+    var high int64
+    if debug {
+        high = begin(u.obj, m.tree)?
+    }
+    split := m.runtime && !debug
+    if split {
+        for item in u.storage {
+            size := item.literal ? item.size.wrap_add(17) : int64(item.size)
+            u.obj.fragment(item.symbol, size, item.align, 0)?
+        }
+    }
+    labels := List<int64>.new(last_label.wrap_add(1))?
+    defer labels.destroy()
+    labels.resize(last_label.wrap_add(1))?
+    jumps := List<Jump>.new()?
+    defer jumps.destroy()
+    slots := List<uint16>.new(32)?
+    defer slots.destroy()
+    xdata := u.obj.define(".xdata", Part.unwind, 0, false)?
+    u.obj.code.reserve(u.instructions.len.wrap_mul(4))?
+    for proc in u.procedures {
+        jumps.clear()
+        slots.clear()
+        for u.obj.code.len & 15 {
+            u.obj.code.append(0xcc)?
+        }
+        first := u.obj.code.len
+        def := u.obj.symbols[proc.symbol]?
+        def.part = Part.code
+        def.value = first
+        u.obj.symbols.set(proc.symbol, def)?
+        var rows Rows
+        var prologue int64
+        for i in proc.start..proc.end {
+            ins := u.instructions[i]?
+            switch ins.op {
+                case Asm.omit:
+                    continue
+                case Asm.location:
+                    pos := m.tree.token(ins.value)
+                    rows.emit(u.obj, ins.target.wrap_add(1), int64(pos.line), int64(pos.column))?
+                case Asm.label:
+                    labels.set(ins.value, u.obj.code.len.wrap_add(1))?
+                case Asm.jump, Asm.branch:
+                    emit_branch(u.obj.code, jumps, ins, labels[ins.value]?)?
+                case Asm.direct:
+                    target := u.symbol(ins.value)?
+                    encode_call(u.obj, ins.op, target)?
+                case Asm.call, Asm.import_call:
+                    encode_call(u.obj, ins.op, ins.value)?
+                case Asm.save_reg, Asm.save_vector, Asm.alloc_stack:
+                    record(slots, ins, u.obj.code.len.wrap_sub(first))?
+                case Asm.end_prologue:
+                    prologue = u.obj.code.len.wrap_sub(first)
+                default:
+                    if uint8(ins.op) >= uint8(Asm.movaps) {
+                        sse(u.obj.code, ins)?
+                    } else {
+                        integer(u.obj.code, ins)?
+                    }
+                    if ins.target && (ins.args == Args.load || ins.args == Args.store) {
+                        target := u.symbol(ins.target)?
+                        reference(u.obj, target)?
+                    }
+            }
+        }
+        patch_branches(u.obj.code, labels, jumps, first)?
+        if split {
+            record_id := slots.len ? u.obj.unwind.len.wrap_add(1) : int64(0)
+            u.obj.fragment(proc.symbol, u.obj.code.len.wrap_sub(first), 16, record_id)?
+        }
+        unwind(u.obj, slots, xdata, first, prologue)?
+        if debug {
+            rows.end(u.obj)?
+            if proc.fn {
+                procedure(u.obj, m, proc.fn, first)?
+            }
+        }
+    }
+    if debug {
+        finish(u.obj, high)?
+    }
+}

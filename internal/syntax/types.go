@@ -103,6 +103,7 @@ type Expr struct {
 	Types              []*Type
 	Names              []string
 	Type               *Type
+	height             int
 }
 
 type lexer struct {

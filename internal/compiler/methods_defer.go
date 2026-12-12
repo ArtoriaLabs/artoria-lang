@@ -22,15 +22,43 @@ func (b *builder) schedule(s *syntax.Stmt) {
 	}
 
 	target := call.Left
-	if target.Op == "." && target.Text == "destroy" {
-		b.arity("destroy", call.Args, 0)
-		v := b.eval(target.Left, nil)
+	if target.Op == "." &&
+		(target.Text == "destroy" || target.Text == "join_discard" || target.Text == "release") {
+		b.arity(target.Text, call.Args, 0)
+		var v value
+		if b.base != nil && target.Left.Op == "name" && target.Left.Text == "base" {
+			v = b.read(b.base)
+		} else {
+			v = b.eval(target.Left, nil)
+		}
+
 		if v.binding == nil || v.mode != owned || v.payload {
 			s.Fail("deferred destruction requires a named owner")
 		}
 
 		sym := v.binding
-		if sym.depends != nil && !sym.depends.global {
+		if (sym.typ.kind == shared) != (target.Text == "release") {
+			s.Fail("use release() for a shared handle")
+		}
+
+		joining := sym.typ.kind == thread
+		if joining != (target.Text == "join_discard") {
+			s.Fail("use join_discard() for a thread and destroy() for other owners")
+		}
+
+		if joining {
+			if d.onError && b.loop != nil {
+				s.Fail("join the worker within the iteration before leaving the loop")
+			}
+
+			if !d.onError && sym.depends != nil && b.level > 1 {
+				s.Fail("a deferred join cannot outlive a borrowed input's scope")
+			}
+		} else {
+			b.checkJoinOrder(sym)
+		}
+
+		if !joining && sym.depends != nil && !sym.depends.global {
 			root := sym.depends
 			for root.parent != nil {
 				root = root.parent
@@ -41,7 +69,11 @@ func (b *builder) schedule(s *syntax.Stmt) {
 		}
 
 		f := b.state[sym]
-		if f.deferred || f.onError || f.locked {
+		if f.locked {
+			s.Fail("a previously deferred call still needs %s", sym.name)
+		}
+
+		if f.deferred || f.onError {
 			s.Fail("cleanup already scheduled for %s", sym.name)
 		}
 
@@ -49,16 +81,20 @@ func (b *builder) schedule(s *syntax.Stmt) {
 			s.Fail("cannot repeatedly destroy an owner from outside the loop")
 		}
 
-		if repeated {
+		if repeated && !(joining && d.onError) {
 			v.loc = b.snapshotToSlot(v.loc)
 			d.captures = append(d.captures, v.loc)
-			f.locked = v.typ.kind == list
+			f.locked = v.typ.kind == list || v.typ.kind == resource
 		}
 		f.deferred = !d.onError
 		f.onError = d.onError
 		b.state[sym] = f
 		start := len(b.code.Code)
-		b.destroy(v)
+		if joining {
+			b.discardThread(v)
+		} else {
+			b.destroy(v)
+		}
 		d.code = append(d.code, b.code.Code[start:]...)
 		b.code.Code = b.code.Code[:start]
 	} else {
@@ -71,7 +107,11 @@ func (b *builder) schedule(s *syntax.Stmt) {
 			s.Fail("deferred call must name an ATL function")
 		}
 
-		fn := b.instantiate(sym, target.Types)
+		fn := b.instantiate(sym, target, call.Args)
+		if fn.decl.Attrs.Has("extern") {
+			b.effect(fn.name)
+		}
+
 		if fn.result.typ != voidType {
 			s.Fail("a deferred function cannot return a value")
 		}

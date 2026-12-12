@@ -1,0 +1,186 @@
+from compiler.link.object import Object, Part, Fix, Relocation, Symbol
+from std.numbers import parse_int64
+from std.strings import index_byte
+
+// COFF section and symbol names occupy eight bytes, or reference a
+// NUL-terminated spelling in the string table after the symbol records.
+@private
+func inline_name(data string, at int64) Result<@borrow(data) string> {
+    text := data.slice(at, at.wrap_add(8))?
+    return text.slice(0, index_byte(text, 0) ?? 8)
+}
+
+@private
+func name_at(data string, at, strings int64) Result<@borrow(data) string> {
+    if data.read_le<uint32>(at)? {
+        return inline_name(data, at)
+    }
+    index := int64(data.read_le<uint32>(at.wrap_add(4))?)
+    return table_name(data, strings, index)
+}
+
+@private
+func table_name(data string, strings, index int64) Result<@borrow(data) string> {
+    start := strings.wrap_add(index)
+    text := data.slice(start, data.len)?
+    count := index_byte(text, 0) ?? -1
+    if index < 4 || count < 0 {
+        return_err "invalid COFF name"
+    }
+    return text.slice(0, count)
+}
+
+@private
+func section_name(data string, at int64) Result<@borrow(data) string> {
+    name := inline_name(data, at)?
+    if (name.get(0) ?? 0) != '/' {
+        return name
+    }
+    offset := parse_int64(name.slice(1, name.len)?)?
+    symbols := int64(data.read_le<uint32>(8)?)
+    count := int64(data.read_le<uint32>(12)?)
+    return table_name(data, symbols.wrap_add(count.wrap_mul(18)), offset)
+}
+
+@private
+func section(@borrow_mut obj Object, data string, at int64) Result<Part> {
+    name := section_name(data, at)?
+    size := int64(data.read_le<uint32>(at.wrap_add(16))?)
+    offset := int64(data.read_le<uint32>(at.wrap_add(20))?)
+    if name == ".bss" {
+        obj.zeroed = size
+        return Part.zeroed
+    }
+    content := data.slice(offset, offset.wrap_add(size))?
+    switch name {
+        case ".text":
+            obj.code.extend(content)?
+            return Part.code
+        case ".rdata":
+            obj.constants.extend(content)?
+            return Part.constants
+        case ".data":
+            obj.variables.extend(content)?
+            return Part.variables
+        case ".pdata":
+            if size % 12 != 0 {
+                return_err "invalid procedure table size"
+            }
+            obj.procedures.extend(content)?
+            return Part.procedures
+        case ".xdata":
+            obj.unwind.extend(content)?
+            return Part.unwind
+        case ".atlmap":
+            if size & 15 {
+                return_err "invalid ATL fragment table"
+            }
+            obj.fragments.extend(content)?
+            return Part.fragments
+        case ".debug_abbrev":
+            obj.abbrev.extend(content)?
+            return Part.abbrev
+        case ".debug_info":
+            obj.info.extend(content)?
+            return Part.info
+        case ".debug_line":
+            obj.lines.extend(content)?
+            return Part.lines
+        case ".atldll":
+            obj.libraries.extend(content)?
+            return Part.libraries
+    }
+    return_err f"unsupported ATL object section {name}"
+}
+
+@private
+func relocations(@borrow_mut obj Object, data string, part Part, at int64) Result {
+    position := int64(data.read_le<uint32>(at.wrap_add(24))?)
+    count := int64(data.read_le<uint16>(at.wrap_add(32))?)
+    if count == 65535 && (data.read_le<uint32>(at.wrap_add(36))? & 0x01000000) != 0 {
+        count = int64(data.read_le<uint32>(position)?).wrap_sub(1)
+        position = position.wrap_add(10)
+    }
+    if count < 0 || count.wrap_mul(10) > data.len.wrap_sub(position) {
+        return_err "invalid COFF relocations"
+    }
+    for i in int64(0)..count {
+        offset := int64(data.read_le<uint32>(position)?)
+        target := int64(data.read_le<uint32>(position.wrap_add(4))?)
+        tag := data.read_le<uint16>(position.wrap_add(8))?
+        var kind Fix
+        switch tag {
+            case 1:
+                kind = Fix.absolute
+            case 3:
+                kind = Fix.image
+            case 4:
+                kind = Fix.relative
+            case 11:
+                kind = Fix.section
+            default:
+                return_err f"unsupported AMD64 relocation {tag}"
+        }
+        obj.fixups.append(Relocation{part: part, kind: kind, offset: offset, target: target})?
+        position = position.wrap_add(10)
+    }
+}
+
+// Auxiliary records occupy indices in the same symbol namespace. Placeholder
+// entries keep relocation targets valid without a second index mapping.
+@private
+func symbols(@borrow_mut obj Object, data string, parts List<Part>) Result {
+    at := int64(data.read_le<uint32>(8)?)
+    count := int64(data.read_le<uint32>(12)?)
+    strings := at.wrap_add(count.wrap_mul(18))
+    if strings > data.len {
+        return_err "invalid COFF symbol table"
+    }
+    obj.symbols.reserve(count)?
+    for obj.symbols.len < count {
+        section_number := data.read_le<int16>(at.wrap_add(12))?
+        value := int64(data.read_le<uint32>(at.wrap_add(8))?)
+        storage := data[at.wrap_add(16)]?
+        extra := int64(data[at.wrap_add(17)]?)
+        if section_number < 0 {
+            obj.symbols.append(Symbol{})?
+        } else {
+            part := parts[int64(section_number)]?
+            if storage == 2 || (obj.info.len && part == Part.code) {
+                name := name_at(data, at, strings)?
+                _ = obj.define(name, part, value, storage == 2)?
+            } else {
+                obj.symbols.append(Symbol{part: part, value: value})?
+            }
+        }
+        for i in int64(0)..extra {
+            obj.symbols.append(Symbol{})?
+        }
+        at = at.wrap_add(extra.wrap_add(1).wrap_mul(18))
+    }
+}
+
+func read_object(data string) Result<@owned Object> {
+    if data.read_le<uint16>(0)? != 0x8664 || data.read_le<uint16>(16)? != 0 {
+        return_err "expected Windows AMD64 COFF object"
+    }
+    obj := Object.new()?
+    @on_error defer obj.destroy()
+    count := int64(data.read_le<uint16>(2)?)
+    parts := List<Part>.new(count.wrap_add(1))?
+    defer parts.destroy()
+    parts.append(Part.absent)?
+    for i in int64(0)..count {
+        at := i.wrap_mul(40).wrap_add(20)
+        part := section(obj, data, at)?
+        for previous in parts {
+            if previous == part {
+                return_err f"duplicate COFF section {part.name()}"
+            }
+        }
+        parts.append(part)?
+        relocations(obj, data, part, at)?
+    }
+    symbols(obj, data, parts)?
+    return obj
+}

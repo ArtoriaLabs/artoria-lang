@@ -1,25 +1,27 @@
 from compiler.amd64.code import Code
-from compiler.amd64.machine import store_float, load, store, copy, constant
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg, float_arg, arg_reg
+from compiler.amd64.lower.machine import store_float, load, store, constant
+from compiler.amd64.lower.values import flag
+from compiler.amd64.optimize.inline import capture
 from compiler.amd64.program import finish, location
-from compiler.amd64.registers import float_arg, Reg, reg_name, arg_reg
-from compiler.amd64.values import flag
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.flow import bind
 from compiler.analysis.state import check_exit
-from compiler.lower.cleanup import cleanup
-from compiler.lower.control import sequence
-from compiler.lower.storage import bind_fields
+from compiler.lower.flow.bindings import bind_fields
+from compiler.lower.flow.cleanup import cleanup
+from compiler.lower.flow.statements import sequence
 from compiler.types.model import Model, Form, Mode
 
 func incoming(@borrow_mut c Code, i int64, v Value) {
     if i >= 4 {
         displacement := i.wrap_mul(8).wrap_add(16)
-        c.line(f"mov rax, [rbp+{displacement}]")
+        c.read(Asm.mov, Reg.rax, Reg.rbp, displacement, 8)
     } else if v.form == Form.real {
         store_float(c, v, float_arg(i))
         return
     } else {
-        c.line(f"mov rax, {reg_name(arg_reg(i), 8)}")
+        c.pair(Asm.mov, Reg.rax, arg_reg(i), 8)
     }
     store(c, v)
 }
@@ -41,8 +43,14 @@ func parameter(m Model, @borrow_mut c Code, i, typ int64, mode Mode) Value {
 }
 
 func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
-    fn := m.tree.node(m.original(id))
+    origin := m.original(id)
+    fn := m.tree.node(origin)
     info := m.info(id)
+    m.shift = id.wrap_sub(origin)
+    m.active = 0
+    if m.shift {
+        m.active = info.receiver ? m.original(m.typ(info.receiver).decl) : origin
+    }
     c.reset(id, m.tree.file_of(fn.token))
     info.calls = c.calls.len
     location(m, c, fn.token)
@@ -53,17 +61,26 @@ func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
         i = i.wrap_add(1)
     }
     if info.typ {
-        c.ret = c.temp(m, info.typ)
+        if c.hidden.size {
+            // Each call reserves a fresh destination disjoint from its inputs.
+            c.ret = shape(m, c.hidden, info.typ)
+            c.ret.indirect = true
+        } else {
+            c.ret = c.temp(m, info.typ)
+        }
         c.ret.mode = info.mode
         c.ret.immutable = info.immutable
     }
     if info.receiver && !m.tree.has(fn.attrs, "static") {
         mode := Mode.write
-        if m.tree.has(fn.attrs, "readonly") {
+        if m.typ(info.receiver).form == Form.enumeration {
+            mode = Mode.plain
+        } else if info.readonly {
             mode = Mode.read
         }
         c.receiver = parameter(m, c, i, info.receiver, mode)
         c.receiver.receiver = true
+        c.receiver.readonly = mode == Mode.plain
         i = i.wrap_add(1)
     }
     param := m.first_param(id)
@@ -72,15 +89,16 @@ func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
         v := parameter(m, c, i, arg.typ, arg.mode)
         v.immutable = arg.immutable
         v.readonly = m.tree.has(m.tree.node(param).attrs, "readonly")
-        bind(m, c.flow, m.tree.node(param).token, v).return_err()
+        bind(m, c.flow, m.tree.node(param).token, v)?
         i = i.wrap_add(1)
         param = m.tree.node(param).next
     }
+    header := c.body.len
     if c.receiver.receiver && (m.tree.text(fn.token) == "new" || m.tree.text(fn.token) == "destroy") {
         c.flow.constructor = m.tree.text(fn.token) == "new"
-        bind_fields(m, c).return_err()
+        bind_fields(m, c)?
     }
-    open := sequence(m, c, m.tree.node(fn.third).left).return_err()
+    open := sequence(m, c, m.tree.node(fn.third).left)?
     if open && info.typ {
         t := m.typ(info.typ)
         if t.form != Form.result || t.elem {
@@ -89,35 +107,36 @@ func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
         constant(c, flag(m, c.ret), 0)
     }
     if open {
-        check_exit(m, c.flow, false).return_err()
+        check_exit(m, c.flow, false)?
     }
     c.mark(c.done)
-    cleanup(m, c).return_err()
-    if c.hidden.size {
-        var dst Value = c.hidden
-        dst.indirect = true
-        dst.size = c.ret.size
-        copy(c, dst, c.ret)
-        load(c, c.hidden, Reg.rax)
-    } else if c.ret.typ {
-        if c.ret.form == Form.real {
-            load(c, c.ret, Reg.xmm0)
-        } else {
-            load(c, c.ret, Reg.rax)
-        }
+    cleanup(m, c)?
+    if c.ret.typ {
+        result := c.hidden.size ? c.hidden : c.ret
+        reg := result.form == Form.real ? Reg.xmm0 : Reg.rax
+        load(c, result, reg)
     }
     if c.failed {
         return_err m.tree.error_at(fn.token, "could not emit a machine operand")
     }
+    info.worker = m.info(id).worker
     info.limit = c.calls.len
+    info.effect = c.effect
     info.heap = c.heap
     info.external = c.external
-    m.details.set(id, info).return_err()
+    if c.collecting {
+        info.expansion = capture(c, i, header)?
+    }
+    m.details.set(id, info)?
     if c.checking {
         return
     }
-    if c.debug {
-        c.output.extend(f".set atl_{id}_{m.tree.text(fn.token)}, atl_f{id}\n").return_err()
+    cold := m.tree.has(fn.attrs, "cold")
+    if m.tree.has(fn.attrs, "export") {
+        return finish(c, id, m.tree.text(fn.token), true, cold)
     }
-    return finish(c, f"atl_f{id}")
+    if c.debug {
+        return finish(c, id, f"atl_{id}_{m.tree.text(fn.token)}", false, cold)
+    }
+    return finish(c, id, f"atl_f{id}", false, cold)
 }

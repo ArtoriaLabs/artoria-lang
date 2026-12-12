@@ -11,7 +11,7 @@ func (s spec) String() string {
 	prefix := ""
 	if s.mode == owned && s.typ.kind != result && s.typ.kind != list {
 		prefix = "@owned "
-	} else if s.mode == borrow && s.typ.kind != slice {
+	} else if s.mode == borrow && s.typ.kind != slice && s.typ.kind != contract {
 		prefix = "@borrow "
 	} else if s.mode == mutable {
 		prefix = "@borrow_mut "
@@ -28,9 +28,23 @@ func (t *typ) scalar() bool {
 	return t.kind == integer || t.kind == floating || t.kind == boolean || t.kind == enumeration
 }
 
+func (t *typ) resource() bool {
+	return t.kind == resource || t.kind == class || t.kind == list || t.kind == arena ||
+		t.kind == shared ||
+		t.kind == text
+}
+
 func (t *typ) plainData() bool {
 	return t.scalar() || t.kind == decimal || t.kind == structure || t.kind == array ||
-		t.kind == nullable
+		t.kind == nullable && !t.optionalRef()
+}
+
+func (t *typ) optionalRef() bool {
+	return t.kind == nullable && t.elem.mode == borrow
+}
+
+func (t *typ) canView() bool {
+	return t.kind == structure || t.kind == resource || t.kind == class || t.kind == contract
 }
 
 func (t *typ) tag() int {
@@ -46,6 +60,10 @@ func (t *typ) payload(v ir.Value) ir.Value {
 }
 
 func (t *typ) flag(v ir.Value) ir.Value {
+	if t.optionalRef() {
+		return v.At(0, ir.Pointer)
+	}
+
 	return v.At(t.tag(), ir.Byte)
 }
 
@@ -78,12 +96,25 @@ func (p *program) composite(k kind, elem spec, n int) *typ {
 	case slice:
 		t.name = "[]" + elem.String()
 		t.layout = ir.Text
+	case shared:
+		t.name = "Shared<" + elem.String() + ">"
+		t.layout = ir.Aggregate(8, 8)
+	case thread:
+		t.name = "Thread<" + elem.typ.name + ">"
+		t.layout = ir.Aggregate(16, 8)
 	case list:
 		t.name = "List<" + elem.String() + ">"
 		t.layout = ir.Aggregate(24, 8)
 	case nullable:
-		t.name = elem.String() + "?"
-		t.layout = ir.Aggregate(t.tag()+1, layout.Align)
+		t.name = elem.typ.name + "?"
+		if t.optionalRef() {
+			t.layout = ir.Aggregate(8, 8)
+			if elem.typ.kind == contract {
+				t.layout = ir.Aggregate(16, 8)
+			}
+		} else {
+			t.layout = ir.Aggregate(t.tag()+1, layout.Align)
+		}
 	}
 	p.composites[key] = t
 	return t
@@ -126,6 +157,16 @@ func (p *program) resolve(f *file, ref *syntax.Type, vars map[string]*typ) spec 
 				}
 			}
 			t = p.resultType(elem)
+		case "Shared":
+			if len(ref.Args) != 1 {
+				ref.Fail("Shared expects one class type")
+			}
+
+			elem := p.resolve(f, ref.Args[0], vars)
+			if elem.typ.kind != class || elem.mode != owned {
+				ref.Fail("Shared requires an owning class type")
+			}
+			t = p.composite(shared, elem, 0)
 		case "array", "[]", "List":
 			if len(ref.Args) != 1 {
 				ref.Fail("expected one element type")
@@ -137,9 +178,9 @@ func (p *program) resolve(f *file, ref *syntax.Type, vars map[string]*typ) spec 
 				"[]":    slice,
 				"List":  list,
 			}[ref.Name]
-			resource := elem.typ.kind == class || elem.typ.kind == list || elem.typ == stringType
+			owns := elem.typ.resource()
 			if !(elem.typ.plainData() && elem.mode == plain ||
-				resource && (k == list && elem.mode == owned || k == slice && elem.mode == borrow)) {
+				owns && (k == list && elem.mode == owned || k == slice && elem.mode == borrow)) {
 				ref.Fail(
 					"expected plain elements, owning List elements or borrowed slice elements, got %s",
 					elem,
@@ -158,23 +199,24 @@ func (p *program) resolve(f *file, ref *syntax.Type, vars map[string]*typ) spec 
 				ref.Fail("unknown type %q", ref.Name)
 			}
 
-			if len(ref.Args) > 0 {
-				ref.Fail("%s does not take type arguments", ref.Name)
-			}
-			t = sym.record.typ
-			if t.kind == structure {
-				p.layout(sym.record)
+			r := p.recordInstance(sym, ref, f, vars)
+			t = r.typ
+			if t.kind == structure || t.kind == resource {
+				p.layout(r)
 			}
 		}
 	}
 
 	if ref.Nullable {
-		if !t.plainData() && t.kind != text && t.kind != class {
+		elem := spec{
+			typ: t,
+		}
+		if t.canView() && (t.kind != structure || access(ref.Attrs) != plain) {
+			elem.mode = borrow
+		} else if !t.plainData() && t.kind != text {
 			ref.Fail("unsupported nullable type %s", t.name)
 		}
-		t = p.composite(nullable, spec{
-			typ: t,
-		}, 0)
+		t = p.composite(nullable, elem, 0)
 	}
 
 	s := valueSpec(t)
@@ -182,7 +224,7 @@ func (p *program) resolve(f *file, ref *syntax.Type, vars map[string]*typ) spec 
 		s.mode = a
 	}
 	s.immutable = ref.Attrs.Has("immutable")
-	if s.mode == owned && t.kind != class && t.kind != text && t.kind != result && t.kind != list {
+	if s.mode == owned && !t.resource() && t.kind != result {
 		ref.Fail("%s is not an owning type", t.name)
 	}
 
@@ -198,7 +240,22 @@ func (p *program) layout(r *record) {
 		r.decl.Fail("recursive inline layout of %s", r.typ.name)
 	}
 	r.resolving = true
+	p.layoutDepth++
+	if p.layoutDepth > 256 {
+		r.decl.Fail("record nesting limit exceeded")
+	}
+
 	size, align := 0, 1
+	if r.parent != nil {
+		p.layout(r.parent)
+		size, align = r.parent.storage.Size, r.parent.storage.Align
+		r.needsInit = r.parent.needsInit
+		r.needsDrop = r.parent.needsDrop
+	} else if r.subclassed {
+		// One dynamic type ID in the root. Unrelated classes have no header.
+		size, align = 8, 8
+	}
+
 	for _, v := range r.decl.Fields {
 		checkName(v.Pos, v.Name)
 		checkAttrs(v.Attrs, "readonly private static owned borrow")
@@ -223,24 +280,27 @@ func (p *program) layout(r *record) {
 			v.Fail("declare a field type and initialize it in a literal or constructor")
 		}
 
-		s := p.resolve(r.file, v.Type, nil)
+		s := p.resolve(r.file, v.Type, r.generics)
 		s = mergeMode(v.Pos, s, v.Attrs)
 
 		if s.mode == owned {
-			if r.typ.kind != class ||
-				(s.typ.kind != class && s.typ != stringType && s.typ.kind != list) {
-				v.Fail("only classes can own strings, lists or other classes")
+			r.needsInit = true
+			r.needsDrop = true
+			if !r.typ.resource() || !s.typ.resource() {
+				v.Fail("owning fields need a class or a struct with new and destroy")
 			}
 		} else if s.mode == borrow {
-			if r.typ.kind != class || !v.Attrs.Has("readonly") ||
+			r.needsInit = true
+			if !r.typ.resource() || !v.Attrs.Has("readonly") ||
 				s.typ.kind != class && s.typ != stringType {
-				v.Fail("borrowed fields require a readonly string or class field in a class")
+				v.Fail("borrowed fields require a readonly string or class field in an owner")
 			}
 		} else if s.mode != plain || !s.typ.plainData() && s.typ != stringType {
 			v.Fail("field %s must be a value, an owner or static string", v.Name)
 		}
 		size = ir.Align(size, s.typ.layout.Align)
 		field := &field{
+			owner:  r,
 			spec:   s,
 			decl:   v,
 			offset: size,
@@ -254,8 +314,9 @@ func (p *program) layout(r *record) {
 		}
 	}
 	r.storage = ir.Aggregate(size, align)
-	if r.typ.kind == structure {
+	if r.typ.kind == structure || r.typ.kind == resource {
 		r.typ.layout = r.storage
 	}
 	r.resolving = false
+	p.layoutDepth--
 }

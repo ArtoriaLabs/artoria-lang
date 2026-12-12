@@ -1,32 +1,13 @@
 from compiler.analysis.bindings import Local, Loan, Storage, Value
 from compiler.analysis.flow import Flow
 from compiler.analysis.ranges import Interval
-from compiler.syntax.tree import Op
 from compiler.types.model import Model, Mode, Form
 
-// Name uses are recorded on the syntax nodes. Keep a borrow made outside a
-// loop alive through its back edge, even if the last textual use comes early.
-func last_use(m Model, flow Flow, token int64) int64 {
-    fn := m.tree.node(m.original(flow.fn))
-    body := m.tree.node(fn.third)
-    last := token
-    name := m.tree.text(token)
-    for i in body.right..fn.third {
-        n := m.tree.node(i)
-        if n.op == Op.name && n.token > last && m.tree.text(n.token) == name {
-            last = n.token
-        }
-        if n.op == Op.loop && token < n.token && last >= n.token {
-            stop := m.tree.node(n.right).third
-            if stop > last {
-                last = stop
-            }
-        }
-    }
-    return last
+func access_place(m Model, flow Flow, @borrow v Value, write bool) Result {
+    return check_access(m, flow, v, write, false)
 }
 
-func access_place(m Model, flow Flow, v Value, write bool) Result {
+func check_access(m Model, flow Flow, @borrow v Value, write, allocating bool) Result {
     root := v.origin()
     if !root.id {
         return
@@ -38,12 +19,28 @@ func access_place(m Model, flow Flow, v Value, write bool) Result {
             }
         }
     }
-    for alias in flow.locals {
+    count := flow.aliases.len
+    for count {
+        count = count.wrap_sub(1)
+        span := flow.aliases[count]?
+        if span.through < flow.step {
+            break
+        }
+        alias := flow.locals[span.index]?
         if alias.dead {
             continue
         }
-        if write && root.overlaps(alias.value.depends) {
-            return_err m.tree.error_at(flow.step, f"storage must remain valid for {m.tree.text(alias.token)}")
+        if root.overlaps(alias.value.depends) {
+            t := m.typ(alias.value.typ)
+            if t.form == Form.result {
+                t = m.typ(t.elem)
+            }
+            if t.form == Form.thread && (write || t.mode == Mode.write) {
+                return_err m.tree.error_at(flow.step, f"cannot access storage until {m.tree.text(alias.token)} has joined")
+            }
+            if write && !allocating {
+                return_err m.tree.error_at(flow.step, f"storage must remain valid for {m.tree.text(alias.token)}")
+            }
         }
         if alias.value.local == v.local || alias.value.local == v.via || !alias.value.source.overlaps(root) {
             continue
@@ -57,39 +54,64 @@ func access_place(m Model, flow Flow, v Value, write bool) Result {
     }
 }
 
-func writable(m Model, flow Flow, v Value) Result {
+func writable(m Model, flow Flow, @borrow v Value) Result {
     if v.readonly || v.immutable || v.mode == Mode.read || !v.origin().id {
         return_err m.tree.error_at(flow.step, "mutable access needs writable storage")
     }
-    if v.local && flow.locals[v.local.wrap_sub(1)].return_err().locked {
+    root := v.origin()
+    if root.id > 0 && (flow.locals[root.id.wrap_sub(1)]?).locked {
         return_err m.tree.error_at(flow.step, "storage is still used by defer")
     }
     return access_place(m, flow, v, true)
 }
 
-func reserve(m Model, @borrow_mut flow Flow, v Value, write bool, start int64) Result {
+func require_base(m Model, flow Flow) Result {
+    if flow.base_local {
+        parent := flow.locals[flow.base_local.wrap_sub(1)]?
+        if parent.dead && (m.typ(parent.value.typ).needs_init || !flow.constructor || parent.tag < 0) {
+            return_err m.tree.error_at(flow.step, "base is uninitialized or destroyed")
+        }
+    }
+}
+
+func require_complete(m Model, flow Flow, @borrow v Value) Result {
+    if v.receiver {
+        require_base(m, flow)?
+        for local in flow.locals {
+            if local.field && local.dead && local.value.local != flow.base_local {
+                return_err m.tree.error_at(flow.step, "cannot borrow this with an unavailable field")
+            }
+        }
+    }
+}
+
+func reserve(m Model, @borrow_mut flow Flow, @borrow v Value, write bool, start int64) Result {
+    require_complete(m, flow, v)?
     if write {
-        writable(m, flow, v).return_err()
-        invalidate(flow, v).return_err()
+        writable(m, flow, v)?
+        invalidate(flow, v)?
     }
     root := v.origin()
     if root.id {
         for i in start..flow.loans.len {
-            earlier := flow.loans[i].return_err()
+            earlier := flow.loans[i]?
             if earlier.exclusive && earlier.source.overlaps(root) {
                 return_err m.tree.error_at(flow.step, "conflicting argument borrows")
             }
         }
-        flow.loans.append(Loan{source: root, exclusive: write}).return_err()
+        flow.loans.append(Loan{source: root, exclusive: write})?
     }
 }
 
 func lock(@borrow_mut flow Flow, root Storage) Result {
     if root.id > 0 {
         i := root.id.wrap_sub(1)
-        local := flow.locals[i].return_err()
+        local := flow.locals[i]?
         local.locked = true
-        flow.locals.set(i, local).return_err()
+        if local.value.source.id {
+            flow.extend_loan(i)
+        }
+        flow.locals.set(i, local)?
     }
 }
 
@@ -108,7 +130,10 @@ func dependency(m Model, flow Flow, source Storage) bool {
     return false
 }
 
-func check_return(m Model, flow Flow, v, dst Value) Result {
+func check_return(m Model, flow Flow, @borrow v, dst Value) Result {
+    if v.pooled != m.info(flow.fn).pooled {
+        return_err m.tree.error_at(flow.step, "arena allocation must match the returned owner's @allocator contract")
+    }
     if v.depends.id && (!m.info(flow.fn).retained || !dependency(m, flow, v.depends)) {
         return_err m.tree.error_at(flow.step, "return would erase a retained dependency")
     }
@@ -125,6 +150,9 @@ func check_return(m Model, flow Flow, v, dst Value) Result {
         return
     }
     if dst.mode == Mode.read || dst.form == Form.text {
+        if v.literal && m.typ(v.typ).optional_ref() {
+            return
+        }
         if v.mode == Mode.plain && v.form == Form.text && !v.source.id {
             return
         }
@@ -136,14 +164,14 @@ func check_return(m Model, flow Flow, v, dst Value) Result {
     }
 }
 
-func invalidate(@borrow_mut flow Flow, v Value) Result {
+func invalidate(@borrow_mut flow Flow, @borrow v Value) Result {
     root := v.origin()
     if root.id > 0 {
         flow.mutations = flow.mutations.wrap_add(1)
         index := root.id.wrap_sub(1)
-        local := flow.locals[index].return_err()
+        local := flow.locals[index]?
         local.value.bounds = Interval{}
         local.tag = 0
-        flow.locals.set(index, local).return_err()
+        flow.locals.set(index, local)?
     }
 }

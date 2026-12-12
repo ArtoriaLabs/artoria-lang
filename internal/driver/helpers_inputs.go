@@ -51,10 +51,8 @@ func reuse(key string, in *project.Input) (Artifact, bool) {
 func remember(key string, g *project.Graph, cacheTest bool) {
 	deps := dependencies{
 		Digest:    g.Digest,
+		Files:     g.Inputs,
 		CacheTest: cacheTest,
-	}
-	for _, file := range g.Files {
-		deps.Files = append(deps.Files, file.Path)
 	}
 
 	output, err := os.CreateTemp(filepath.Dir(key), "deps-*")

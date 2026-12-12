@@ -12,12 +12,17 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 		case "sin", "cos", "tan", "sqrt", "floor", "ceil", "round", "log", "exp", "abs":
 			b.arity(name, args, 1)
 			v := b.eval(args[0], doubleType)
-			b.require(v, doubleType)
-			if name == "abs" {
-				name = "fabs"
+			if v.typ.kind == floating && (name == "sqrt" || name == "abs") {
+				op := ir.Sqrt
+				if name == "abs" {
+					op = ir.Abs
+				}
+
+				return makeValue(v.typ, b.op(op, v.typ.layout, v.loc, ir.Value{}))
 			}
 
-			return makeValue(doubleType, b.call(name, doubleType.layout, v.loc))
+			b.require(v, doubleType)
+			return makeValue(doubleType, b.call("atl_"+name, doubleType.layout, v.loc))
 		}
 	case "hash":
 		if name == "sha256" {
@@ -31,6 +36,12 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 		}
 	case "os":
 		b.code.ExternalInput = true
+		switch name {
+		case "read_text", "is_file", "absolute", "list_files", "monotonic_ns", "run_command":
+			// External input, but no unsynchronized runtime state.
+		default:
+			b.effect("os." + name)
+		}
 		switch name {
 		case "monotonic_ns":
 			b.arity(name, args, 0)

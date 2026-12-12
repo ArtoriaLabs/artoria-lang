@@ -5,7 +5,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"time"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/amd64"
@@ -101,81 +100,6 @@ func (c Config) Build(entry, action string) (Artifact, error) {
 
 	remember(key, g, cacheTest)
 	return a, nil
-}
-
-func (tc *toolchain) run(args ...string) error {
-	cmd := exec.Command(tc.gcc, args...)
-	if data, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("gcc: %w\n%s", err, data)
-	}
-
-	return nil
-}
-
-func (tc *toolchain) link(asm, dest string, release bool, mark func(string)) error {
-	dir, err := os.MkdirTemp(tc.cache, "build-")
-	if err != nil {
-		return err
-	}
-
-	defer os.RemoveAll(dir)
-	if !exists(tc.runtime) {
-		src, err := runtimeSources(dir)
-		if err != nil {
-			return err
-		}
-
-		object := filepath.Join(dir, "runtime.o")
-		err = tc.run(
-			"-c",
-			"-O2",
-			"-std=gnu11",
-			"-Wall",
-			"-Wextra",
-			"-Werror",
-			"-ffunction-sections",
-			"-fdata-sections",
-			src,
-			"-o",
-			object,
-		)
-		if err != nil {
-			return err
-		}
-
-		if err = publish(object, tc.runtime); err != nil {
-			return err
-		}
-
-		mark("runtime")
-	}
-
-	source := filepath.Join(dir, "program.s")
-	exe := filepath.Join(dir, "program.exe")
-	if err = os.WriteFile(source, []byte(asm), 0644); err != nil {
-		return err
-	}
-
-	args := []string{
-		"-m64",
-		"-municode",
-		"-static",
-		"-Wl,--gc-sections,--no-insert-timestamp,--stack,33554432",
-		"-o",
-		exe,
-	}
-	if release {
-		args = append(args, "-s")
-	} else {
-		args = append(args, "-Wa,--gdwarf-4")
-	}
-	args = append(args, source, tc.runtime, "-lbcrypt")
-	if err = tc.run(args...); err != nil {
-		return err
-	}
-
-	mark("assemble/link")
-	return publish(exe, dest)
 }
 
 func (a Artifact) Execute(

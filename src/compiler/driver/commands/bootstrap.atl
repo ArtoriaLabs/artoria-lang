@@ -1,0 +1,167 @@
+from compiler.driver.commands.link import link_objects
+from compiler.driver.options import Options
+from compiler.driver.project.modules import Project
+from compiler.driver.timing import timer, Timer
+from compiler.driver.translate import translate
+from compiler.syntax.directives import Symbols
+from compiler.syntax.tree import Syntax
+from std.files import discard, make_dirs, copy_file, write_atomic
+from std.process import Command
+from std.strings import ends_with
+
+@private
+func object(path, standard string, runtime bool) Result<@owned string> {
+    symbols := Symbols.new(false)?
+    defer symbols.destroy()
+    symbols.runtime = runtime
+    tree := Syntax.new()?
+    defer tree.destroy()
+    project := Project.new(path)?
+    defer project.destroy()
+    var watch Timer
+    var external bool
+    return translate(tree, watch, "obj", path, standard, "", project, symbols, external)
+}
+
+@private
+func source(root, component string) @owned string {
+    return f"{root}\\src\\{component}\\main.atl"
+}
+
+@private
+func runtime_object(root string) Result<@owned string> {
+    path := source(root, "runtime")
+    defer path.destroy()
+    return object(path, f"{root}\\stdlib", true)
+}
+
+@private
+func check_exit(line string) Result {
+    status := os.run_command(line)?
+    if status {
+        return_err f"bootstrap stage 3 exited with {status}"
+    }
+}
+
+@private
+func compile_command(tool, source, output, standard string, runtime bool) Result<Command> {
+    cmd := Command.new(tool)?
+    @on_error defer cmd.destroy()
+    cmd.arg("obj")?
+    if runtime {
+        cmd.arg("-runtime")?
+    }
+    cmd.arg(source)?
+    cmd.arg(output)?
+    cmd.arg(standard)?
+    return cmd
+}
+
+@private
+func verify(path, expected, label string) Result {
+    actual := os.read_text(path)?
+    defer actual.destroy()
+    if actual != expected {
+        return_err f"stage 2 and 3 {label} differ"
+    }
+}
+
+// Build in memory, then let the new compiler rebuild everything through
+// its public object and linker commands. Neither path uses the build cache.
+@private
+func build(root, destination string, flags Options) Result {
+    watch := timer(flags)
+    standard := f"{root}\\stdlib"
+    defer standard.destroy()
+    compiler := source(root, "compiler")
+    defer compiler.destroy()
+    runtime := source(root, "runtime")
+    defer runtime.destroy()
+    worker := Thread.start(runtime_object, root)?
+    @on_error defer worker.join_discard()
+    app := object(compiler, standard, false)?
+    defer app.destroy()
+    rt := worker.join()?
+    defer rt.destroy()
+    program := link_objects(app, rt)?
+    defer program.destroy()
+    make_dirs(destination)?
+    stage := os.temp_file_in(destination)?
+    defer stage.destroy()
+    defer discard(stage)
+    os.write_text(stage, program)?
+    watch.mark("stage 2")
+
+    next := os.temp_file_in(destination)?
+    defer next.destroy()
+    defer discard(next)
+    lib := os.temp_file_in(destination)?
+    defer lib.destroy()
+    defer discard(lib)
+    runtime_cmd := compile_command(stage, runtime, lib, standard, true)?
+    defer runtime_cmd.destroy()
+    compiler_cmd := compile_command(stage, compiler, next, standard, false)?
+    defer compiler_cmd.destroy()
+    child := Thread.start(check_exit, runtime_cmd.command_line())?
+    @on_error defer child.join_discard()
+    check_exit(compiler_cmd.command_line())?
+    child.join()?
+    verify(next, app, "compiler objects")?
+    verify(lib, rt, "runtime objects")?
+    binary := f"{stage}.exe"
+    defer binary.destroy()
+    if os.is_file(binary)? {
+        return_err f"temporary path already exists: {binary}"
+    }
+    defer discard(binary)
+    cmd := Command.new(stage)?
+    defer cmd.destroy()
+    cmd.arg("link")?
+    cmd.arg(next)?
+    cmd.arg(lib)?
+    cmd.arg(binary)?
+    check_exit(cmd.command_line())?
+    verify(binary, program, "executables")?
+    watch.mark("stage 3")
+
+    target := f"{destination}\\atlc.exe"
+    defer target.destroy()
+    current := os.program_path()?
+    defer current.destroy()
+    if target == current {
+        running := os.read_text(current)?
+        defer running.destroy()
+        if running != program {
+            return_err "cannot overwrite the running compiler, use -o with a different directory"
+        }
+    }
+    files := os.list_files(standard)?
+    defer files.destroy()
+    make_dirs(f"{destination}\\stdlib")?
+    for name in files {
+        if ends_with(name, ".atl") {
+            copy_file(f"{standard}\\{name}", f"{destination}\\stdlib\\{name}")?
+        }
+    }
+    write_atomic(f"{destination}\\runtime.o", rt)?
+    if target != current {
+        write_atomic(target, program)?
+    }
+    println(f"verified identical stage 2 and 3 compiler objects, runtime objects and executables: {target}")
+}
+
+@private
+func directory(arg int64, fallback string) Result<@owned string> {
+    if !arg {
+        return os.absolute(fallback)
+    }
+    return os.absolute(os.arg(arg)?)
+}
+
+func bootstrap(flags Options) Result {
+    root := directory(flags.input, ".")?
+    defer root.destroy()
+    dest := directory(flags.output, ".local-build\\native")?
+    defer dest.destroy()
+    return build(root, dest, flags)
+}

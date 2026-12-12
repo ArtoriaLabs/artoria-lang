@@ -146,3 +146,37 @@ func (e *emitter) convert(ins ir.Inst) {
 	}
 	e.saveInt(ins.Dst, "rax")
 }
+
+func (e *emitter) bitcast(ins ir.Inst) {
+	op, reg := "movq", "rax"
+	if ins.X.Type.Size == 4 {
+		op, reg = "movd", "eax"
+	}
+
+	if ins.X.Type.Kind == ir.Float {
+		e.loadFloat(ins.X, "xmm0")
+		e.line("%s %s, xmm0", op, reg)
+		e.saveInt(ins.Dst, "rax")
+		return
+	}
+
+	e.loadInt(ins.X, "rax")
+	e.line("%s xmm0, %s", op, reg)
+	e.saveFloat(ins.Dst, "xmm0")
+}
+
+func (e *emitter) unaryFloat(ins ir.Inst) {
+	e.loadFloat(ins.X, "xmm0")
+	if ins.Op == ir.Sqrt {
+		e.line("sqrt%s xmm0, xmm0", precision(ins.X.Type))
+	} else {
+		e.line("pcmpeqd xmm1, xmm1")
+		if ins.X.Type.Size == 4 {
+			e.line("psrld xmm1, 1")
+		} else {
+			e.line("psrlq xmm1, 1")
+		}
+		e.line("andps xmm0, xmm1")
+	}
+	e.saveFloat(ins.Dst, "xmm0")
+}

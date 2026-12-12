@@ -231,41 +231,13 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		b.setError(v, "index out of bounds", errBounds)
 		b.mark(end)
 		return v
-	case "append", "reserve":
-		b.arity(name, args, 1)
+	case "append", "append_reserved", "insert", "remove", "swap_remove", "reserve", "resize":
 		if x.typ.kind != list {
 			b.pos.Fail("%s requires a List", name)
 		}
 		b.writable(x)
 		defer b.protect(x)()
-		width := ir.Int(x.typ.elem.typ.layout.Size)
-		if name == "reserve" {
-			capacity := b.indexArg(args[0])
-			return b.runtimeResult(
-				valueSpec(voidType),
-				"atl_reserve",
-				b.address(x.loc),
-				capacity,
-				width,
-			)
-		}
-
-		item := b.elementArgument(x.typ.elem, args[0])
-		result := b.runtimeResult(
-			valueSpec(voidType),
-			"atl_append",
-			b.address(x.loc),
-			b.address(item.loc),
-			width,
-		)
-		if x.typ.elem.mode == owned {
-			ok := b.label()
-			b.branch(ir.Unless, result.typ.flag(result.loc), ok)
-			b.destroy(item)
-			b.mark(ok)
-		}
-
-		return result
+		return b.changeList(x, name, args)
 	}
 	b.pos.Fail("unknown collection method %s", name)
 	return noValue()

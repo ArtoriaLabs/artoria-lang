@@ -1,0 +1,233 @@
+from compiler.abi.layout import aligned
+from compiler.amd64.code import Code, Cleanup
+from compiler.amd64.ir.instructions import Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.machine import address, load, store, constant, branch_zero
+from compiler.amd64.lower.values import snapshot, flag
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import lock
+from compiler.lower.builtin.threads import discard_thread
+from compiler.lower.call.inference import function_id
+from compiler.lower.call.targets import invoke_symbol
+from compiler.lower.flow.inheritance import destroy_base, base_owner
+from compiler.lower.ownership import destroy
+from compiler.lower.value.expressions import eval
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Model, Form, Mode
+
+// Actions registered before the first loop need only one active byte. After
+// that point all sites share the same dynamic stack to preserve LIFO order.
+func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
+    call := m.tree.node(n.left)
+    fn := m.tree.node(call.left)
+    if call.op != Op.call {
+        return_err m.tree.error_at(n.token, "expected deferred call")
+    }
+    action := Cleanup{first: c.saved.len, on_error: m.tree.has(n.attrs, "on_error")}
+    if action.on_error && c.ret.form != Form.result {
+        return_err m.tree.error_at(n.token, "@on_error requires a Result return type")
+    }
+    if c.branches.end && !c.defer_stack.slot {
+        c.defer_stack = c.allocate(24)
+    }
+    joining := m.tree.text(fn.token) == "join_discard"
+    releasing := m.tree.text(fn.token) == "release"
+    if fn.op == Op.member && (joining || releasing || m.tree.text(fn.token) == "destroy") {
+        target := m.tree.node(fn.left)
+        action.parent = c.flow.base_local && target.op == Op.name && m.tree.text(target.token) == "base"
+        item := action.parent ? base_owner(m, c)? : eval(m, c, fn.left, 0)?
+        if call.right || item.mode != Mode.owner {
+            return_err m.tree.error_at(n.token, "deferred destroy needs an owner")
+        }
+        if !item.local || (c.flow.locals[item.local.wrap_sub(1)]?).value.typ != item.typ {
+            return_err m.tree.error_at(n.token, "deferred destruction requires a named owner")
+        }
+        if releasing != (item.form == Form.shared) {
+            return_err m.tree.error_at(n.token, "use release() for a shared handle")
+        }
+        if joining != (item.form == Form.thread) {
+            return_err m.tree.error_at(n.token, "use join_discard() for a thread and destroy() for other owners")
+        }
+        if joining {
+            if action.on_error && c.branches.end {
+                return_err m.tree.error_at(n.token, "join the worker within the iteration before leaving the loop")
+            }
+            if !action.on_error && item.depends.id && c.flow.depth > 1 {
+                return_err m.tree.error_at(n.token, "a deferred join cannot outlive a borrowed input's scope")
+            }
+        } else {
+            check_join_order(m, c, item)?
+            lock(c.flow, item.depends)?
+        }
+        action.item = item
+        action.drop = true
+        if item.local {
+            index := item.local.wrap_sub(1)
+            local := c.flow.locals[index]?
+            if local.locked {
+                return_err m.tree.error_at(n.token, "a previously deferred call still needs this owner")
+            }
+            if local.deferred || local.on_error || item.local <= c.branches.outer {
+                return_err m.tree.error_at(n.token, "duplicate or repeated deferred cleanup")
+            }
+            local.deferred = !action.on_error
+            local.on_error = action.on_error
+            if c.defer_stack.slot && (item.form == Form.list || item.form == Form.resource) {
+                local.locked = true
+                if local.value.source.id {
+                    c.flow.extend_loan(index)
+                }
+            }
+            c.flow.locals.set(index, local)?
+        }
+        if c.defer_stack.slot && !(joining && action.on_error) {
+            action.item = snapshot(m, c, item)
+            action.item.pooled = item.pooled
+            c.saved.append(action.item)?
+        }
+    } else {
+        action.fn = function_id(m, c, call.left, call.right)?
+        if m.node(action.fn).op != Op.function || m.info(action.fn).typ {
+            return_err m.tree.error_at(n.token, "defer requires a named function returning nothing")
+        }
+        param := m.first_param(action.fn)
+        arg := call.right
+        for arg && param {
+            info := m.param_info(action.fn, param)
+            v := eval(m, c, arg, info.typ)?
+            if v.typ != info.typ || v.temporary || info.mode == Mode.owner || info.mode == Mode.write {
+                return_err m.tree.error_at(n.token, "defer needs a stable argument of the parameter type")
+            }
+            if info.mode == Mode.read {
+                lock(c.flow, v.origin())?
+            }
+            saved := snapshot(m, c, v)
+            saved.reference = m.typ(v.typ).aggregate() || (info.mode == Mode.read && v.form != Form.object)
+            c.saved.append(saved)?
+            param = m.tree.node(param).next
+            arg = m.tree.node(arg).next
+        }
+        if param || arg {
+            return_err m.tree.error_at(n.token, "invalid deferred arguments")
+        }
+    }
+    action.count = c.saved.len.wrap_sub(action.first)
+    if c.defer_stack.slot {
+        push(c, action)?
+    } else {
+        action.active = c.allocate(1)
+        constant(c, action.active, 1)
+    }
+    c.cleanups.append(action)?
+}
+
+func captures(@borrow_mut c Code, action Cleanup, record Value, save bool) Result {
+    var offset int64 = 8
+    for i in int64(0)..action.count {
+        v := c.saved[action.first.wrap_add(i)]?
+        v.reference = false
+        field := record.part(offset, v.size)
+        if save {
+            copy(c, field, v)
+        } else {
+            copy(c, v, field)
+        }
+        offset = offset.wrap_add(aligned(v.size, 8))
+    }
+}
+
+func push(@borrow_mut c Code, action Cleanup) Result {
+    var size int64 = 8
+    for i in int64(0)..action.count {
+        v := c.saved[action.first.wrap_add(i)]?
+        size = size.wrap_add(aligned(v.size, 8))
+    }
+    stack := c.defer_stack
+    address(c, stack, Reg.rcx)
+    c.immediate(Asm.mov, Reg.rdx, size, 8)
+    c.immediate(Asm.mov, Reg.r8, c.cleanups.len, 8)
+    c.native("atl_defer_push")
+    record := c.allocate(8)
+    store(c, record)
+    record.indirect = true
+    captures(c, action, record, true)?
+}
+
+func perform(m Model, @borrow_mut c Code, action Cleanup, skip int64) Result {
+    if action.on_error {
+        branch_zero(c, flag(m, c.ret), skip)
+    }
+    if action.parent {
+        return destroy_base(m, c, action.item)
+    }
+    if action.drop {
+        if action.item.form == Form.thread {
+            return discard_thread(m, c, action.item)
+        }
+        destroy(m, c, action.item)?
+        return
+    }
+    start := c.args.len
+    for i in int64(0)..action.count {
+        v := c.saved[action.first.wrap_add(i)]?
+        c.push(v)?
+    }
+    invoke_symbol(m, c, action.fn, start, Value{})?
+}
+
+func cleanup(m Model, @borrow_mut c Code) Result {
+    index := c.cleanups.len
+    stack := c.defer_stack
+    if stack.slot {
+        next := c.label()
+        done := c.label()
+        record := c.allocate(8)
+        c.frame.begin_cycle()?
+        c.mark(next)
+        address(c, stack, Reg.rcx)
+        c.call("atl_defer_pop")
+        store(c, record)
+        branch_zero(c, record, done)
+        record.indirect = true
+        load(c, record, Reg.rax)
+        for index {
+            action := c.cleanups[index.wrap_sub(1)]?
+            if action.active.slot {
+                break
+            }
+            index = index.wrap_sub(1)
+            skip := c.label()
+            c.immediate(Asm.cmp, Reg.rax, index, 8)
+            c.branch(Cond.unequal, skip)
+            captures(c, action, record, false)?
+            perform(m, c, action, next)?
+            c.jump(next)
+            c.mark(skip)
+        }
+        c.frame.end_cycle()?
+        c.mark(done)
+        address(c, stack, Reg.rcx)
+        c.call("atl_list_drop")
+    }
+    for index {
+        index = index.wrap_sub(1)
+        action := c.cleanups[index]?
+        skip := c.label()
+        branch_zero(c, action.active, skip)
+        perform(m, c, action, skip)?
+        c.mark(skip)
+    }
+}
+
+// A later deferred destroy runs first. Every borrowed input must survive
+// until its corresponding join, including along failed exits.
+@private
+func check_join_order(m Model, c Code, @borrow owner Value) Result {
+    for span in c.flow.aliases {
+        local := c.flow.locals[span.index]?
+        if !local.dead && (local.deferred || local.on_error) && local.value.form == Form.thread && local.value.depends.overlaps(owner.origin()) {
+            return_err m.tree.error_at(c.flow.step, f"defer destruction before deferring the join of {m.tree.text(local.token)}")
+        }
+    }
+}

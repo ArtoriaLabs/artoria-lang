@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"maps"
+	"math/big"
 	"strings"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
@@ -30,6 +31,10 @@ func (b *builder) statement(s *syntax.Stmt) bool {
 	case "block":
 		return b.block(s.Body)
 	case "expr":
+		if b.base != nil && b.baseStatement(s.Left) {
+			return true
+		}
+
 		v := b.eval(s.Left, nil)
 		if v.typ.kind == result {
 			s.Fail("unhandled Result, propagate, inspect or explicitly ignore the error")
@@ -53,10 +58,12 @@ func (b *builder) statement(s *syntax.Stmt) bool {
 
 func (b *builder) declareLocal(s *syntax.Stmt) {
 	checkName(s.Pos, s.Name)
-	checkAttrs(s.Attrs, "borrow borrow_mut owned readonly")
+	checkAttrs(s.Attrs, "borrow borrow_mut owned readonly allocator")
 	declared := b.resolve(b.file, s.Type, b.genericTypes())
 	var v value
-	if s.Right == nil {
+	if a := s.Attrs.Get("allocator"); a != nil {
+		v = b.allocate(s, a)
+	} else if s.Right == nil {
 		if s.Op == "const" || s.Type == nil || declared.mode != plain ||
 			!declared.typ.plainData() && declared.typ != stringType {
 			s.Fail("initializer required for %s", s.Name)
@@ -112,6 +119,7 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 	switch declared.mode {
 	case owned:
 		sym.depends = v.depends
+		sym.pooled = v.pooled
 		if v.mode != owned {
 			s.Fail("expected owned initializer for %s", s.Name)
 		}
@@ -141,6 +149,8 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 		if (explicit != plain || declared.mode == mutable) && (v.binding != nil || v.source != nil) &&
 			v.typ.kind != class &&
 			v.typ.kind != slice &&
+			v.typ.kind != contract &&
+			!v.typ.optionalRef() &&
 			v.typ.kind != text {
 			sym.loc = v.loc
 		}
@@ -172,6 +182,15 @@ func (b *builder) assign(s *syntax.Stmt) {
 	}
 
 	if s.Op == "=" && s.Left.Op == "name" {
+		if s.Left.Text == "_" {
+			v := b.eval(s.Right, nil)
+			if v.mode == owned || !v.typ.plainData() {
+				s.Fail("_ can discard only a plain value, handle errors and owners explicitly")
+			}
+
+			return
+		}
+
 		sym := b.lookup(s.Left.Text)
 		if sym.mode == owned && b.state[sym].dead && !sym.readonly {
 			v := b.eval(s.Right, sym.typ)
@@ -280,9 +299,20 @@ func (b *builder) refine(e *syntax.Expr, yes bool) {
 		return
 	}
 
-	if e.Op == "name" && yes {
+	if e.Op == "name" {
 		s := b.locals[e.Text]
-		if s != nil && s.typ.kind == nullable && s.mode != mutable {
+		if s != nil && s.typ.kind == integer && s.mode == plain && s.source == nil {
+			op := "=="
+			if yes {
+				op = "!="
+			}
+
+			f := b.state[s]
+			f.bounds = f.bounds.Refine(op, new(big.Int))
+			b.state[s] = f
+		}
+
+		if yes && s != nil && s.typ.kind == nullable && (s.mode != mutable || s.typ.optionalRef()) {
 			f := b.state[s]
 			f.tag = 1
 			b.state[s] = f
@@ -296,7 +326,7 @@ func (b *builder) refine(e *syntax.Expr, yes bool) {
 	}
 
 	s := b.locals[e.Left.Text]
-	if s == nil || s.mode == mutable || s.source != nil {
+	if s == nil || !s.typ.optionalRef() && (s.mode == mutable || s.source != nil) {
 		return
 	}
 
@@ -313,17 +343,8 @@ func (b *builder) refine(e *syntax.Expr, yes bool) {
 		}[op]
 	}
 
-	if s.typ.kind == integer {
-		n := e.Right
-		negative := n.Op == "unary" && n.Text == "-"
-		if negative {
-			n = n.Left
-		}
-
-		if n.Op == "integer" {
-			v := literalNumber(n, s.typ, negative)
-			f.bounds = f.bounds.refine(op, v.bounds.lo)
-		}
+	if n, ok := b.comparisons[e]; ok && s.typ.kind == integer && s.mode == plain {
+		f.bounds = f.bounds.Constrain(op, n)
 	}
 
 	if s.typ.kind == nullable && e.Right.Op == "name" && e.Right.Text == "null" {

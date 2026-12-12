@@ -5,6 +5,7 @@ import (
 	"debug/pe"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/compiler"
@@ -64,8 +65,27 @@ func TestNativePrograms(t *testing.T) {
 			if release && len(image.Symbols) != 0 || !release && image.Section(".debug_line") == nil {
 				t.Fatalf("unexpected debug information in %s", entry)
 			}
+			checkImports(t, image)
 			image.Close()
 			execute(t, a, true)
+		}
+	}
+}
+
+// Check the executable's real import table, including imports pulled in
+// transitively by startup code and numeric builtins.
+func checkImports(t *testing.T, image *pe.File) {
+	t.Helper()
+	symbols, err := image.ImportedSymbols()
+	if err != nil || len(symbols) == 0 {
+		t.Fatal("reading Windows imports", err)
+	}
+	for _, symbol := range symbols {
+		_, library, _ := strings.Cut(symbol, ":")
+		switch strings.ToLower(library) {
+		case "kernel32.dll", "bcrypt.dll":
+		default:
+			t.Fatalf("unexpected runtime import %s", symbol)
 		}
 	}
 }

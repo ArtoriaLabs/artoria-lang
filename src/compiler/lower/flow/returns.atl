@@ -1,0 +1,100 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.casts import coerce
+from compiler.amd64.lower.machine import constant, branch_zero
+from compiler.amd64.lower.values import flag, payload
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import check_return
+from compiler.analysis.state import (
+    save,
+    restore,
+    result_subject,
+    refine,
+    replacing,
+    check_exit,
+    check_scope,
+)
+from compiler.lower.ownership import consume, release, release_errors
+from compiler.lower.value.expressions import eval, condition
+from compiler.lower.value.results import raise_error
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Model, Form, Mode
+
+func conditional_return(@borrow_mut m Model, @borrow_mut c Code, n Node, expr Node) Result {
+    test := condition(m, c, expr.left)?
+    other := c.label()
+    branch_zero(c, test, other)
+    before := save(c.flow.locals)?
+    defer before.destroy()
+    refine(m, c.flow, expr.left, true)?
+    id := result_subject(m, c.flow, expr.left)
+    alternate := m.tree.node(expr.third)
+    if id && alternate.op == Op.name && m.tree.text(c.flow.locals[id.wrap_sub(1)].return_err().token) == m.tree.text(alternate.token) {
+        if m.tree.text(m.tree.node(m.tree.node(expr.left).left).token) == "is_err_of" {
+            replacing(c.flow, id)?
+        }
+    }
+    var arm Node = n
+    arm.left = expr.right
+    return_value(m, c, arm)?
+    c.mark(other)
+    restore(c.flow, before)?
+    refine(m, c.flow, expr.left, false)?
+    arm.left = expr.third
+    return return_value(m, c, arm)
+}
+
+func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
+    ret := c.ret
+    if n.op == Op.returned && m.tree.node(n.left).op == Op.choice {
+        return conditional_return(m, c, n, m.tree.node(n.left))
+    }
+    if n.op == Op.failed {
+        if ret.form != Form.result {
+            return_err m.tree.error_at(n.token, "return_err requires Result")
+        }
+        raise_error(m, c, ret, n.left)?
+    } else if !n.left && c.flow.handler {
+        local := c.flow.locals[c.flow.handler.wrap_sub(1)]?
+        if local.value.typ != ret.typ {
+            return_err m.tree.error_at(n.token, "incompatible Result in switch_err")
+        }
+        consume(m, c, local.value)?
+        copy(c, ret, local.value)
+    } else {
+        var dst Value = ret
+        if ret.form == Form.result {
+            dst = payload(m, ret)
+            constant(c, flag(m, ret), 0)
+        }
+        if n.left {
+            c.flow.returning = n.left
+            x := eval(m, c, n.left, dst.typ)?
+            c.flow.returning = 0
+            if ret.form == Form.result && x.typ == ret.typ {
+                dst = ret
+                if c.flow.constructor {
+                    check_scope(m, c.flow, 0, true, true)?
+                }
+            }
+            if !dst.typ && x.typ {
+                return_err m.tree.error_at(n.token, "unexpected return value")
+            }
+            v := coerce(m, c, x, dst.typ, n.token)?
+            check_return(m, c.flow, v, dst)?
+            if dst.mode == Mode.owner {
+                c.flow.disarm_error_cleanup(v)?
+                consume(m, c, v)?
+            }
+            if dst.size {
+                copy(c, dst, v)
+            }
+        } else if dst.typ {
+            return_err m.tree.error_at(n.token, "expected return value")
+        }
+    }
+    check_exit(m, c.flow, n.op == Op.failed)?
+    release_errors(c)
+    release(c, 0)?
+    c.jump(c.done)
+}

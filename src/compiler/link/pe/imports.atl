@@ -1,0 +1,106 @@
+from compiler.abi.layout import aligned
+from compiler.link.names import Names
+from compiler.link.object import Object, Part
+from compiler.link.pe.image import Image, directory, put32
+from std.strings import index_byte
+
+@private
+struct Import {
+    var module, start, end int64
+}
+
+@private
+func next_name(text string, start int64) Result<@borrow(text) string> {
+    tail := text.slice(start, text.len)?
+    end := index_byte(tail, 0) ?? -1
+    if end <= 0 {
+        return_err "invalid DLL declaration in ATL object"
+    }
+    return tail.slice(0, end)
+}
+
+@private
+func module_id(@borrow_mut modules List<@owned string>, name string) Result<int64> {
+    for i, item in modules {
+        if name == item {
+            return i
+        }
+    }
+    index := modules.len
+    modules.append(name.clone()?)?
+    return index
+}
+
+@private
+func parse(data string, needed Names, @borrow_mut modules List<@owned string>, @borrow_mut imports List<Import>) Result {
+    var pos int64
+    for pos < data.len && data[pos]? {
+        provider := next_name(data, pos)?
+        pos = pos.wrap_add(provider.len).wrap_add(1)
+        name := next_name(data, pos)?
+        end := pos.wrap_add(name.len)
+        if needed.find(f"__imp_{name}")? {
+            module := module_id(modules, provider)?
+            imports.append(Import{module: module, start: pos, end: end})?
+        }
+        pos = end.wrap_add(1)
+    }
+}
+
+// The loader overwrites the address table with pointers. Keep a second,
+// immutable lookup table so the symbolic imports remain available.
+func write_imports(@borrow_mut image Image, @borrow_mut out List<uint8>, @borrow_mut names Names, lib Object) Result {
+    needed := Names.new()?
+    defer needed.destroy()
+    for item in lib.symbols {
+        if item.part == Part.absent && item.external {
+            needed.define(lib.name(item)?, 1)?
+        }
+    }
+    metadata := lib.libraries.text()
+    modules := List<@owned string>.new()?
+    defer modules.destroy()
+    imports := List<Import>.new()?
+    defer imports.destroy()
+    parse(metadata, needed, modules, imports)?
+    if !imports.len {
+        return_err "runtime object has no DLL declarations"
+    }
+    descriptors := modules.len.wrap_add(1).wrap_mul(20)
+    table_size := imports.len.wrap_add(modules.len).wrap_mul(8)
+    lookup := aligned(descriptors, 8)
+    addresses := lookup.wrap_add(table_size)
+    out.resize(image.file.wrap_add(addresses).wrap_add(table_size))?
+    directory(out, 1, image.rva, descriptors)?
+    directory(out, 12, image.rva.wrap_add(addresses), table_size)?
+    var cursor int64
+    for i, module in modules {
+        header := image.file.wrap_add(i.wrap_mul(20))
+        name_rva := image.rva.wrap_add(out.len.wrap_sub(image.file))
+        put32(out, header, image.rva.wrap_add(lookup).wrap_add(cursor))?
+        put32(out, header.wrap_add(12), name_rva)?
+        put32(out, header.wrap_add(16), image.rva.wrap_add(addresses).wrap_add(cursor))?
+        out.extend(module)?
+        out.append(0)?
+        for item in imports {
+            if item.module != i {
+                continue
+            }
+            if out.len & 1 {
+                out.append(0)?
+            }
+            hint := image.rva.wrap_add(out.len.wrap_sub(image.file))
+            proc := metadata.slice(item.start, item.end)?
+            out.append_le(uint16(0))?
+            out.extend(proc)?
+            out.append(0)?
+            address := addresses.wrap_add(cursor)
+            put32(out, image.file.wrap_add(lookup).wrap_add(cursor), hint)?
+            put32(out, image.file.wrap_add(address), hint)?
+            names.define(f"__imp_{proc}", image.rva.wrap_add(address))?
+            cursor = cursor.wrap_add(8)
+        }
+        cursor = cursor.wrap_add(8)
+    }
+    return image.commit(out, ".idata", 0xc0000040, 0)
+}

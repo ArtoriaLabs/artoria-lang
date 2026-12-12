@@ -14,35 +14,17 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 	p := &program{
 		options: options,
 		output: &ir.Program{
-			Release: options.Release,
+			Release:  options.Release,
+			Dispatch: make(map[string]*ir.Dispatch),
 		},
-		primitives: builtins(),
-		composites: make(map[compositeKey]*typ),
-		instances:  make(map[string]*function),
+		primitives:         builtins(),
+		composites:         make(map[compositeKey]*typ),
+		instances:          make(map[string]*function),
+		specializedRecords: make(map[string]*record),
 	}
 	p.declare(g)
-	for _, r := range p.records {
-		p.layout(r)
-	}
-	for _, r := range p.records {
-		for _, d := range r.decl.Methods {
-			if r.methods[d.Name] != nil || r.fields[d.Name] != nil || r.members[d.Name] != nil ||
-				r.statics[d.Name] != nil {
-				d.Fail("duplicate member %q", d.Name)
-			}
-			r.methods[d.Name] = p.signature(r.file, d, r, nil)
-		}
-		for _, field := range r.ordered {
-			if field.mode == borrow &&
-				(r.methods["new"] == nil || r.methods["new"].dependency == "") {
-				field.decl.Fail("a borrowed field requires a constructor with @depends(parameter)")
-			}
-
-			if field.mode == owned && (r.methods["new"] == nil || r.methods["destroy"] == nil) {
-				field.decl.Fail("an owning class needs explicit new and destroy methods")
-			}
-		}
-	}
+	p.linkParents()
+	p.prepareRecords()
 	for _, file := range p.files {
 		for _, d := range file.source.Decls {
 			sym := file.symbols[d.Name]
@@ -54,10 +36,14 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 	p.entry()
 	// Instantiations append concrete functions while callers are lowered.
 	for i := 0; i < len(p.functions); i++ {
-		p.lower(p.functions[i])
+		fn := p.functions[i]
+		if p.output.Dispatch[fn.name] == nil {
+			p.lower(fn)
+		}
 	}
 	p.checkEffects()
 	if !options.Library {
+		p.castIndexes()
 		p.output.Optimize()
 	}
 
@@ -67,8 +53,8 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 func mergeMode(pos syntax.Pos, s spec, attrs syntax.Attrs) spec {
 	m := access(attrs)
 	if m != plain {
-		if s.mode != plain && s.mode != m && s.typ.kind != class && s.typ.kind != slice &&
-			s.typ.kind != list {
+		if s.mode != plain && s.mode != m && !s.typ.resource() && s.typ.kind != slice &&
+			s.typ.kind != contract && s.typ.kind != reprWriter && !s.typ.optionalRef() {
 			pos.Fail("conflicting modes for %s", s)
 		}
 		s.mode = m
@@ -79,9 +65,6 @@ func mergeMode(pos syntax.Pos, s spec, attrs syntax.Attrs) spec {
 
 func newRecord(p *program, f *file, d *syntax.Decl) *record {
 	checkAttrs(d.Attrs, "private")
-	if len(d.Params) != 0 || len(d.Bases) != 0 || d.Kind == "interface" {
-		d.Fail("generic records, inheritance and interfaces are not supported yet")
-	}
 
 	r := &record{
 		file:    f,
@@ -95,9 +78,32 @@ func newRecord(p *program, f *file, d *syntax.Decl) *record {
 		kind:   structure,
 		record: r,
 	}
+	if d.Kind == "interface" {
+		if len(d.Fields) != 0 || len(d.Bases) != 0 || len(d.Params) != 0 || len(d.Methods) == 0 {
+			d.Fail("an interface must declare one or more method signatures only")
+		}
+		r.typ.kind = contract
+		r.typ.layout = ir.Aggregate(16, 8)
+	}
+
 	if d.Kind == "class" {
 		r.typ.kind = class
 		r.typ.layout = ir.Pointer
+	}
+
+	if d.Kind == "struct" {
+		var constructor, destructor bool
+		for _, method := range d.Methods {
+			constructor = constructor || method.Name == "new"
+			destructor = destructor || method.Name == "destroy"
+		}
+		if constructor != destructor {
+			d.Fail("owning structs require both new and destroy")
+		}
+
+		if destructor {
+			r.typ.kind = resource
+		}
 	}
 
 	if d.Kind == "enum" {

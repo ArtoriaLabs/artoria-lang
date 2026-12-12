@@ -1,0 +1,167 @@
+from compiler.abi.layout import failure_size
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.literals import site
+from compiler.amd64.lower.machine import address, load, store, constant, branch_zero
+from compiler.amd64.lower.values import error_value, failure, flag, payload
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.state import check_exit
+from compiler.lower.call.arguments import arity, exact
+from compiler.lower.call.targets import invoke_symbol
+from compiler.lower.ownership import consume, drop_temps, release_errors
+from compiler.lower.value.expressions import eval
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Op
+from compiler.types.model import Form, Mode, Model
+
+func error_code(m Model, args int64) Result<int64> {
+    target := m.tree.node(args)
+    operand := m.tree.node(target.left)
+    if target.op != Op.member || operand.op != Op.name || m.tree.text(operand.token) != "errors" {
+        return_err m.tree.error_at(target.token, "expected an error identity")
+    }
+    switch m.tree.text(target.token) {
+        case "Overflow":
+            return 1
+        case "DivisionByZero":
+            return 2
+        case "Bounds":
+            return 3
+        case "OutOfMemory":
+            return 4
+        case "Invalid":
+            return 5
+        case "Inexact":
+            return 6
+        case "NotFound":
+            return 7
+        case "IO":
+            return 8
+        case "EmptyFile":
+            return 9
+    }
+    return_err m.tree.error_at(target.token, "unknown error identity")
+}
+
+func raise_error(@borrow_mut m Model, @borrow_mut c Code, ret Value, expr int64) Result {
+    root := m.tree.node(expr)
+    id := root.op == Op.call ? root.left : expr
+    target := m.tree.node(id)
+    left := m.tree.node(target.left)
+    var code int64
+    var argument int64 = expr
+    if target.op == Op.member && left.op == Op.name && m.tree.text(left.token) == "errors" {
+        code = error_code(m, id)?
+        if root.op != Op.call {
+            failure(m, c, ret, m.tree.text(target.token), code)
+            return
+        }
+        arity(m, target.token, root.right, 1)?
+        argument = root.right
+    }
+    message := eval(m, c, argument, m.text)?
+    if message.form != Form.text || message.mode == Mode.read {
+        return_err m.tree.error_at(root.token, "expected an owned or static message")
+    }
+    if message.mode == Mode.owner {
+        consume(m, c, message)?
+    }
+    error_value(m, c, ret, message, code, message.mode == Mode.owner)
+}
+
+func error_match(m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
+    code := error_code(m, args)?
+    out := c.temp(m, m.boolean)
+    address(c, x, Reg.rcx)
+    if x.form == Form.error {
+        c.immediate(Asm.mov, Reg.rdx, 1, 4)
+    } else {
+        load(c, flag(m, x), Reg.rdx)
+    }
+    c.immediate(Asm.mov, Reg.r8, code, 4)
+    c.call("atl_matches")
+    store(c, out)
+    return out
+}
+
+func observe_error(m Model, @borrow_mut c Code, x Value, id int64) Result {
+    name := m.tree.node(id)
+    fn := resolve_name(m.tree, c.file, m.tree.text(name.token))
+    decl := m.tree.node(fn)
+    param := m.tree.node(decl.left)
+    if name.op != Op.name || decl.op != Op.function || m.info(fn).typ ||
+        param.op != Op.parameter || param.next || m.info(decl.left).typ != m.error_type {
+        return_err m.tree.error_at(name.token, "on_error requires a function taking Error and returning nothing")
+    }
+    success := c.label()
+    branch_zero(c, flag(m, x), success)
+    start := c.args.len
+    c.push(x.ref())?
+    invoke_symbol(m, c, fn, start, Value{})?
+    c.mark(success)
+}
+
+func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    switch m.tree.text(token) {
+        case "is_error", "ignore_error":
+            arity(m, token, args, 0)?
+        case "on_error", "is_err_of":
+            arity(m, token, args, 1)?
+        case "return_err":
+            if args && (m.tree.node(args).next || m.tree.node(args).op != Op.literal) {
+                return_err m.tree.error_at(token, "return_err takes one optional literal context")
+            }
+    }
+    if !x.local && (m.tree.text(token) == "is_error" || m.tree.text(token) == "is_err_of") {
+        return_err m.tree.error_at(token, "bind the Result before inspecting it")
+    }
+    switch m.tree.text(token) {
+        case "on_error":
+            observe_error(m, c, x, args)?
+            return x
+        case "is_error":
+            return shape(m, flag(m, x), m.boolean)
+        case "is_err_of":
+            return error_match(m, c, x, args)
+        case "ignore_error":
+            if m.typ(x.typ).mode == Mode.owner && (!x.local || c.flow.locals[x.local.wrap_sub(1)].return_err().tag != -1) {
+                return_err m.tree.error_at(token, "cannot discard an owned success value")
+            }
+            consume(m, c, x)?
+            ok := c.label()
+            branch_zero(c, flag(m, x), ok)
+            address(c, x, Reg.rcx)
+            c.call("atl_error_drop")
+            c.mark(ok)
+            return Value{}
+        case "?", "return_err":
+            result := c.ret
+            if result.form != Form.result {
+                return_err m.tree.error_at(token, "error propagation requires Result")
+            }
+            consume(m, c, x)?
+            ok := c.label()
+            branch_zero(c, flag(m, x), ok)
+            copy(c, result.part(0, failure_size), x.part(0, failure_size))
+            if args {
+                context := exact(m, c, args, m.text)?
+                address(c, result, Reg.rcx)
+                address(c, context, Reg.rdx)
+                location := site(m, c)
+                load(c, location, Reg.r8)
+                c.native("atl_wrap")
+            }
+            constant(c, flag(m, result), 1)
+            check_exit(m, c.flow, true)?
+            release_errors(c)
+            drop_temps(c, 0)
+            c.jump(c.done)
+            c.mark(ok)
+            value := payload(m, x)
+            value.local = 0
+            return value
+    }
+    return_err m.tree.error_at(token, "unknown Result method")
+}

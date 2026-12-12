@@ -47,82 +47,11 @@ func literalNumber(e *syntax.Expr, t *typ, negative bool) value {
 	}
 
 	n, ok := new(big.Int).SetString(s, 0)
-	if !ok || !t.limits.contains(n) {
+	if !ok || !t.limits.Contains(n) {
 		e.Fail("literal %s does not fit %s", s, t.name)
 	}
 
 	return intValue(t, n)
-}
-
-func smaller(x, y *big.Int) *big.Int {
-	if x.Cmp(y) < 0 {
-		return x
-	}
-
-	return y
-}
-
-func larger(x, y *big.Int) *big.Int {
-	if x.Cmp(y) > 0 {
-		return x
-	}
-
-	return y
-}
-
-func foldInt(op ir.Op, a, b *big.Int) *big.Int {
-	n := new(big.Int)
-	switch op {
-	case ir.Add:
-		return n.Add(a, b)
-	case ir.Sub:
-		return n.Sub(a, b)
-	case ir.Mul:
-		return n.Mul(a, b)
-	case ir.Div:
-		return n.Quo(a, b)
-	case ir.Mod:
-		return n.Rem(a, b)
-	case ir.And:
-		return n.And(a, b)
-	case ir.Or:
-		return n.Or(a, b)
-	case ir.Xor:
-		return n.Xor(a, b)
-	case ir.Shl:
-		return n.Lsh(a, uint(b.Uint64()))
-	case ir.Shr:
-		return n.Rsh(a, uint(b.Uint64()))
-	}
-	panic("invalid fold operator")
-}
-
-func wrapped(n *big.Int, t *typ) *big.Int {
-	span := new(big.Int).Lsh(big.NewInt(1), uint(8*t.layout.Size))
-	out := new(big.Int).Mod(n, span)
-	if out.Cmp(t.limits.hi) > 0 {
-		out.Sub(out, span)
-	}
-
-	return out
-}
-
-func comparison(op ir.Op, order int) bool {
-	switch op {
-	case ir.Eq:
-		return order == 0
-	case ir.Ne:
-		return order != 0
-	case ir.Lt:
-		return order < 0
-	case ir.Le:
-		return order <= 0
-	case ir.Gt:
-		return order > 0
-	case ir.Ge:
-		return order >= 0
-	}
-	panic("invalid comparison")
 }
 
 func enumLiteral(expr *syntax.Expr, backing *typ) *big.Int {
@@ -136,5 +65,5 @@ func enumLiteral(expr *syntax.Expr, backing *typ) *big.Int {
 		expr.Fail("expected an integer literal for an enum member")
 	}
 
-	return literalNumber(expr, backing, negative).bounds.lo
+	return literalNumber(expr, backing, negative).bounds.Lo
 }

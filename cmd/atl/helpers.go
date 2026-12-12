@@ -39,6 +39,15 @@ func run(args []string) int {
 			config.Defines = append(config.Defines, s)
 			return nil
 		})
+		if action == "asm" || action == "check" {
+			flags.BoolVar(
+				&config.Options.Runtime,
+				"runtime",
+				false,
+				"compile the freestanding runtime",
+			)
+		}
+
 		if action == "build" {
 			flags.StringVar(&output, "o", "", "destination executable")
 		}
@@ -81,7 +90,10 @@ func run(args []string) int {
 			return 1
 		}
 
-		fmt.Printf("verified identical stage 2 and 3 assembly and executables: %s\n", target)
+		fmt.Printf(
+			"verified identical stage 2 and 3 compiler objects, runtime objects and executables: %s\n",
+			target,
+		)
 		return 0
 	}
 

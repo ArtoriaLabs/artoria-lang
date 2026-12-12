@@ -1,0 +1,162 @@
+from compiler.abi.layout import aligned
+from compiler.link.coff.strings import add_name, write_names
+from compiler.link.object import Object, Symbol, Part
+
+@private
+func flags(part Part) uint32 {
+    if part.debug() {
+        return 0x42100040
+    }
+    switch part {
+        case Part.code:
+            return 0x60500020
+        case Part.variables:
+            return 0xc0400040
+        case Part.zeroed:
+            return 0xc0400080
+        case Part.constants:
+            return 0x40400040
+        case Part.fragments:
+            return 0x42300840
+        case Part.libraries:
+            return 0x40100040
+    }
+    return 0x40300040
+}
+
+@private
+func fixed(@borrow_mut out List<uint8>, at int64, text string) Result {
+    for i, byte in text {
+        out.set(at.wrap_add(i), byte)?
+    }
+}
+
+@private
+func section(@borrow_mut out, names List<uint8>, obj Object, part Part, indices List<int64>) Result {
+    header := int64(part).wrap_mul(40).wrap_sub(20)
+    if part.name().len > 8 {
+        pos := add_name(names, part.name())?
+        fixed(out, header, f"/{pos}")?
+    } else {
+        fixed(out, header, part.name())?
+    }
+    attributes := flags(part)
+    raw := obj.bytes(part)
+    size := part == Part.zeroed ? obj.zeroed : raw.len
+    out.write_le(header.wrap_add(16), uint32.wrap(size))?
+    if raw.len {
+        out.resize(aligned(out.len, 4))?
+        out.write_le(header.wrap_add(20), uint32.wrap(out.len))?
+        position := out.len
+        out.extend(raw)?
+        if part == Part.fragments {
+            // Local symbols removed by reachability change COFF indices.
+            for i in int64(0)..raw.len / 16 {
+                at := i.wrap_mul(16)
+                symbol := int64(raw.read_le<uint32>(at)?)
+                out.write_le(position.wrap_add(at), uint32.wrap(indices[symbol]?))?
+            }
+        }
+    }
+    var count int64
+    for fix in obj.fixups {
+        if fix.part == part {
+            count = count.wrap_add(1)
+        }
+    }
+    if count {
+        out.write_le(header.wrap_add(24), uint32.wrap(out.len))?
+        // Extended relocation counts include the initial count record.
+        if count >= 65535 {
+            attributes = attributes | 0x01000000
+            out.append_le(uint32.wrap(count.wrap_add(1)))?
+            out.resize(out.len.wrap_add(6))?
+            count = 65535
+        }
+        out.write_le(header.wrap_add(32), uint16.wrap(count))?
+        for fix in obj.fixups {
+            if fix.part == part {
+                out.append_le(uint32.wrap(fix.offset))?
+                out.append_le(uint32.wrap(indices[fix.target]?))?
+                out.append_le(uint16(fix.kind))?
+            }
+        }
+    }
+    return out.write_le(header.wrap_add(36), attributes)
+}
+
+@private
+func present(sym Symbol) bool {
+    return sym.part != Part.absent || sym.external
+}
+
+@private
+func symbols(@borrow_mut out, names List<uint8>, obj Object, count int64) Result {
+    start := out.len
+    out.write_le(8, uint32.wrap(start))?
+    out.write_le(12, uint32.wrap(count))?
+    out.resize(start.wrap_add(count.wrap_mul(18)))?
+    at := start
+    for sym in obj.symbols {
+        if !present(sym) {
+            continue
+        }
+        name := obj.name(sym)?
+        if name.len <= 8 {
+            fixed(out, at, name)?
+        } else {
+            offset := add_name(names, name)?
+            out.write_le(at.wrap_add(4), uint32.wrap(offset))?
+        }
+        out.write_le(at.wrap_add(8), uint32.wrap(sym.value))?
+        out.write_le(at.wrap_add(12), uint16(sym.part))?
+        out.set(at.wrap_add(16), sym.external ? uint8(2) : uint8(3))?
+        at = at.wrap_add(18)
+    }
+    return write_names(out, names)
+}
+
+func write_object(obj Object) Result<@owned string> {
+    indices := List<int64>.new(obj.symbols.len)?
+    defer indices.destroy()
+    var count int64
+    for sym in obj.symbols {
+        indices.append_reserved(count)?
+        if present(sym) {
+            count = count.wrap_add(1)
+        }
+    }
+    out := List<uint8>.new(obj.code.len.wrap_add(obj.constants.len))?
+    @on_error defer out.destroy()
+    names := List<uint8>.new()?
+    defer names.destroy()
+    sections := int64(Part.libraries)
+    if obj.info.len {
+        sections = int64(Part.lines)
+    } else if obj.fragments.len {
+        sections = int64(Part.fragments)
+    }
+    out.resize(int64(20).wrap_add(sections.wrap_mul(40)))?
+    out.write_le(0, uint16(0x8664))?
+    out.write_le(2, uint16.wrap(sections))?
+    section(out, names, obj, Part.code, indices)?
+    section(out, names, obj, Part.constants, indices)?
+    section(out, names, obj, Part.variables, indices)?
+    section(out, names, obj, Part.zeroed, indices)?
+    section(out, names, obj, Part.unwind, indices)?
+    section(out, names, obj, Part.procedures, indices)?
+    section(out, names, obj, Part.libraries, indices)?
+    if sections >= int64(Part.fragments) {
+        section(out, names, obj, Part.fragments, indices)?
+    }
+    if obj.info.len {
+        section(out, names, obj, Part.abbrev, indices)?
+        section(out, names, obj, Part.info, indices)?
+        section(out, names, obj, Part.lines, indices)?
+    }
+    symbols(out, names, obj, count)?
+    if out.len > 0x7fffffff {
+        return_err "object exceeds two gigabytes"
+    }
+    return out.take_string()
+}

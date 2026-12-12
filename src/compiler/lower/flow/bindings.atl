@@ -1,0 +1,238 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.arithmetic import arithmetic
+from compiler.amd64.lower.blocks import copy, zero
+from compiler.amd64.lower.casts import coerce
+from compiler.amd64.lower.machine import branch_nonzero
+from compiler.amd64.lower.values import preserve, flag, indirect
+from compiler.analysis.bindings import shape, Value, Local
+from compiler.analysis.flow import bind
+from compiler.analysis.loans import require_complete, invalidate, writable, dependency
+from compiler.analysis.ranges import Interval
+from compiler.analysis.state import join, save
+from compiler.lower.call.constructors import allocate
+from compiler.lower.ownership import consume, release
+from compiler.lower.value.expressions import eval
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Model, Form, Mode, access
+from compiler.types.resolve import resolve_type
+
+func declare_local(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
+    t := resolve_type(m, n.left)?
+    var v Value
+    before := c.next_slot
+    allocator := m.tree.attr(n.attrs, "allocator")
+    if n.right || allocator {
+        var x Value
+        if allocator {
+            x = allocate(m, c, n.right, allocator)?
+        } else {
+            x = eval(m, c, n.right, t)?
+        }
+        v = coerce(m, c, x, t, n.token)?
+        t = v.typ
+    }
+    if !t {
+        return_err m.tree.error_at(n.token, "cannot declare a void local")
+    }
+    var out Value
+    placed := v.fresh(before)
+    if placed {
+        out = shape(m, Value{slot: v.slot}, t)
+    } else {
+        out = c.temp(m, t)
+    }
+    immutable := m.local_info(n.left).immutable || v.immutable
+    if n.right {
+        mode := v.mode
+        if n.left {
+            mode = m.local_info(n.left).mode
+        } else if m.typ(t).plain() {
+            mode = Mode.plain
+        }
+        out.mode = access(m.tree, n.attrs, mode)
+        if out.mode == Mode.write && immutable {
+            return_err m.tree.error_at(n.token, "cannot mutably borrow immutable data")
+        }
+        if out.mode == Mode.owner {
+            if v.local {
+                return_err m.tree.error_at(n.token, "use move to transfer an owner")
+            }
+            if v.transient && v.form == Form.result {
+                return_err m.tree.error_at(n.token, "result would outlive a temporary")
+            }
+            consume(m, c, v)?
+            out.depends = v.depends
+            out.pooled = v.pooled
+            out.source = v.source
+        } else if out.mode == Mode.read || out.mode == Mode.write {
+            require_complete(m, c.flow, v)?
+            if v.temporary || v.transient || (v.mode == Mode.owner && !v.local) {
+                return_err m.tree.error_at(n.token, "borrow would outlive a temporary")
+            }
+            if out.mode == Mode.write {
+                writable(m, c.flow, v)?
+                invalidate(c.flow, v)?
+            }
+            explicit := access(m.tree, n.attrs, Mode.plain) != Mode.plain || access(m.tree, m.tree.node(n.left).attrs, Mode.plain) != Mode.plain
+            if (explicit || out.mode == Mode.write) && v.origin().id && v.form != Form.object && v.form != Form.slice && v.form != Form.contract && v.form != Form.text && !m.typ(v.typ).optional_ref() {
+                mode = out.mode
+                out = v
+                out.mode = mode
+                out.receiver = false
+                placed = true
+            }
+            out.derive(v)
+        } else if v.mode == Mode.owner || v.transient || (v.mode != Mode.plain && !m.typ(t).plain()) {
+            return_err m.tree.error_at(n.token, "cannot copy an owner or borrowed storage")
+        }
+        if v.immediate && out.mode == Mode.plain && m.tree.has(n.attrs, "const") {
+            out.immediate = true
+            out.bits = v.bits
+        } else if !placed {
+            copy(c, out, v)
+        }
+    } else {
+        if out.mode != Mode.plain || m.local_info(n.left).mode != Mode.plain || m.tree.has(n.attrs, "const") || access(m.tree, n.attrs, Mode.plain) != Mode.plain {
+            return_err m.tree.error_at(n.token, "owner, borrow or constant requires an initializer")
+        }
+        zero(c, out)
+    }
+    if m.tree.has(n.attrs, "const") {
+        if !v.literal || v.mode != Mode.plain {
+            return_err m.tree.error_at(n.token, "const requires a constant initializer")
+        }
+        out.literal = true
+    }
+    // A writable alias can be changed through its source or a reborrow.
+    // Only a by-value binding retains a numeric proof.
+    out.bounds = out.mode == Mode.plain ? v.bounds : Interval{}
+    out.immutable = immutable
+    out.readonly = m.tree.has(n.attrs, "readonly") || m.tree.has(n.attrs, "const")
+    if out.form == Form.object && out.mode == Mode.owner {
+        out.readonly = false
+    }
+    bind(m, c.flow, n.token, out)?
+    if m.tree.node(n.right).op == Op.early_success {
+        id := c.flow.locals.len - 1
+        local := c.flow.locals[id]?
+        local.tag = -1
+        c.flow.locals.set(id, local)?
+    }
+}
+
+func assignment(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
+    lhs := m.tree.node(n.left)
+    if lhs.op == Op.name && m.tree.text(lhs.token) == "_" && m.tree.text(n.token) == "=" {
+        value := eval(m, c, n.right, 0)?
+        if value.mode == Mode.owner || !m.typ(value.typ).plain() {
+            return_err m.tree.error_at(n.token, "_ can discard only a plain value, handle errors and owners explicitly")
+        }
+        return
+    }
+    if c.flow.constructor && lhs.op == Op.member && m.tree.text(m.tree.node(lhs.left).token) == "this" {
+        for i in int64(0)..c.flow.locals.len {
+            local := c.flow.locals[i]?
+            if !local.field || local.value.local == c.flow.base_local || m.tree.text(local.token) != m.tree.text(lhs.token) {
+                continue
+            }
+            if !local.dead || m.tree.text(n.token) != "=" {
+                return_err m.tree.error_at(lhs.token, "cannot overwrite a live field")
+            }
+            actual := eval(m, c, n.right, local.value.typ)?
+            value := coerce(m, c, actual, local.value.typ, n.token)?
+            if local.value.mode == Mode.owner {
+                if value.immutable && !local.value.immutable {
+                    return_err m.tree.error_at(n.token, "cannot discard @immutable in field initializer")
+                }
+                if value.depends.id || value.local {
+                    return_err m.tree.error_at(n.token, "expected an unbound owner without dependencies")
+                }
+                consume(m, c, value)?
+            } else if value.temporary || value.transient || !dependency(m, c.flow, value.origin()) {
+                return_err m.tree.error_at(n.token, "borrowed field needs its @depends source")
+            }
+            copy(c, local.value, value)
+            local.dead = false
+            c.flow.locals.set(i, local)?
+            return
+        }
+    }
+    if lhs.op != Op.name && lhs.op != Op.member {
+        return_err m.tree.error_at(n.token, "expected a writable local or field")
+    }
+    target := eval(m, c, n.left, 0)?
+    if target.readonly || target.mode == Mode.read || target.mode == Mode.owner {
+        return_err m.tree.error_at(n.token, "assignment to readonly storage")
+    }
+    writable(m, c.flow, target)?
+    compound := m.tree.text(n.token) != "="
+    if m.tree.text(n.token) == "??=" {
+        end := c.label()
+        if target.form != Form.optional || m.typ(target.typ).optional_ref() {
+            return_err m.tree.error_at(n.token, "??= requires plain nullable storage")
+        }
+        branch_nonzero(c, flag(m, target), end)
+        skip := save(c.flow.locals)?
+        defer skip.destroy()
+        x := eval(m, c, n.right, m.typ(target.typ).elem)?
+        value := coerce(m, c, x, target.typ, n.token)?
+        copy(c, target, value)
+        release(c, 0)?
+        c.mark(end)
+        return join(m, c.flow, skip)
+    }
+    var previous Value
+    if compound {
+        previous = preserve(m, c, target, n.right)
+    }
+    x := eval(m, c, n.right, target.typ)?
+    value := coerce(m, c, x, target.typ, n.token)?
+    if value.mode == Mode.owner || value.transient || (value.mode != Mode.plain && !m.typ(value.typ).plain()) {
+        return_err m.tree.error_at(n.token, "assignment would copy owned or borrowed storage")
+    }
+    if compound {
+        symbol := m.tree.text(n.token).slice(0, 1)?
+        value = arithmetic(m, c, previous, value, symbol)?
+    }
+    copy(c, target, value)
+    if target.local {
+        i := target.local.wrap_sub(1)
+        local := c.flow.locals[i]?
+        if local.value.mode == Mode.plain {
+            local.value.bounds = value.bounds
+        }
+        local.tag = 0
+        c.flow.locals.set(i, local)?
+    }
+}
+
+func bind_fields(m Model, @borrow_mut c Code) Result {
+    record := m.typ(c.receiver.typ).decl
+    member := m.node(record).left
+    parent := m.typ(c.receiver.typ).parent
+    if parent {
+        v := shape(m, c.receiver, parent)
+        v.local = c.flow.locals.len.wrap_add(1)
+        c.flow.base_local = v.local
+        token := m.tree.node(member).token
+        c.flow.add(Local{field: member, token: token, value: v, dead: c.flow.constructor})?
+    }
+    for member {
+        n := m.tree.node(member)
+        id := member.wrap_add(m.shift)
+        info := m.info(id)
+        if n.op == Op.field && (info.mode == Mode.owner || (c.flow.constructor && info.mode == Mode.read)) {
+            storage := c.receiver
+            if c.receiver.form == Form.object {
+                storage = indirect(c, c.receiver)
+            }
+            v := shape(m, storage.part(info.offset, 0), info.typ)
+            v.receiver = false
+            v.mode = info.mode
+            v.immutable = info.immutable
+            v.local = c.flow.locals.len.wrap_add(1)
+            c.flow.add(Local{field: id, token: n.token, value: v, dead: c.flow.constructor})?
+        }
+        member = n.next
+    }
+}

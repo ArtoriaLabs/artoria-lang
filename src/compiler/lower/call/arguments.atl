@@ -1,0 +1,158 @@
+from compiler.amd64.code import Code
+from compiler.amd64.lower.casts import coerce
+from compiler.amd64.lower.values import snapshot
+from compiler.amd64.optimize.inline import expand
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import reserve
+from compiler.lower.call.targets import invoke_symbol
+from compiler.lower.ownership import consume
+from compiler.lower.value.expressions import eval
+from compiler.syntax.tree import Op
+from compiler.types.diagnostics import mismatch
+from compiler.types.model import Form, Mode, Model
+
+func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
+    decl := m.node(fn)
+    if decl.op != Op.function {
+        return_err m.tree.error_at(decl.token, "not a function")
+    }
+    if m.tree.has(decl.attrs, "private") && m.tree.file_of(decl.token) != c.file {
+        return_err m.tree.error_at(decl.token, "method is private")
+    }
+    info := m.info(fn)
+    out := c.temp(m, info.typ)
+    out.mode = info.mode
+    out.immutable = info.immutable
+    if m.typ(info.typ).aggregate() {
+        c.push(out.buffer())?
+    }
+    mark := c.flow.loans.len
+    var source Value
+    if receiver.typ {
+        if receiver.form != Form.enumeration && m.tree.text(decl.token) != "new" {
+            write := !info.readonly
+            reserve(m, c.flow, receiver, write, mark)?
+        }
+        if info.dependency && m.tree.text(info.dependency) == "this" {
+            source = receiver
+        }
+        if receiver.form == Form.enumeration {
+            this_value := snapshot(m, c, receiver)
+            c.push(this_value)?
+        } else if receiver.form == Form.object {
+            c.push(receiver)?
+        } else {
+            c.push(receiver.ref())?
+        }
+    }
+    param := m.first_param(fn)
+    arg := args
+    first := c.args.len
+    for param && arg {
+        spec := m.param_info(fn, param)
+        token := m.tree.node(arg).token
+        before := c.next_slot
+        actual := eval(m, c, arg, spec.typ)?
+        v := coerce(m, c, actual, spec.typ, token)?
+        switch spec.mode {
+            case Mode.owner:
+                if v.immutable && !spec.immutable {
+                    return_err m.tree.error_at(token, "cannot discard @immutable in argument")
+                }
+                if v.mode != Mode.owner || v.local || v.depends.id {
+                    return_err m.tree.error_at(token, "expected an unbound owner, use move")
+                }
+            case Mode.read, Mode.write:
+                if v.mode == Mode.owner && !v.local && !v.temporary {
+                    return_err m.tree.error_at(token, "bind the owner before borrowing it")
+                }
+                reserve(m, c.flow, v, spec.mode == Mode.write, mark)?
+                if info.dependency && m.tree.text(info.dependency) == m.tree.text(m.tree.node(param).token) {
+                    source = v
+                }
+                v.reference = v.form != Form.object
+            case Mode.plain:
+                if v.mode == Mode.owner || (v.mode != Mode.plain && !m.typ(v.typ).plain()) {
+                    return_err m.tree.error_at(token, "cannot pass owned or borrowed storage by value")
+                }
+                if (m.typ(v.typ).aggregate() && !v.fresh(before)) || (m.tree.node(arg).next && (v.local || v.indirect || v.global_id > 0)) {
+                    v = snapshot(m, c, v)
+                }
+        }
+        if m.typ(v.typ).aggregate() {
+            v.reference = true
+            v.by_value = spec.mode == Mode.plain || spec.mode == Mode.owner
+        }
+        c.push(v)?
+        param = m.tree.node(param).next
+        arg = m.tree.node(arg).next
+    }
+    if param || arg {
+        return_err m.tree.error_at(decl.token, "wrong argument count")
+    }
+    c.flow.loans.truncate(mark)?
+    // Delay ownership transfer until all potentially failing arguments are evaluated.
+    param = m.first_param(fn)
+    for i in first..c.args.len {
+        if m.param_info(fn, param).mode == Mode.owner {
+            v := c.args[i]?
+            consume(m, c, v)?
+        }
+        param = m.tree.node(param).next
+    }
+    if info.dependency && !(source.mode == Mode.plain && source.form == Form.text && !source.source.id) {
+        if info.retained {
+            if source.temporary || source.transient {
+                return_err m.tree.error_at(c.flow.step, "cannot retain a temporary borrow")
+            }
+            out.depends = source.origin()
+            out.pooled = info.pooled
+        } else {
+            out.derive(source)
+        }
+    }
+    return out
+}
+
+func direct_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
+    start := c.args.len
+    out := prepare_call(m, c, fn, receiver, args)?
+    var dst Value = out
+    if m.typ(out.typ).aggregate() {
+        dst = Value{}
+    }
+    info := m.info(fn)
+    if info.expansion && !c.collecting && expand(c, info, start, dst)? {
+        return out
+    }
+    invoke_symbol(m, c, fn, start, dst)?
+    return out
+}
+
+func arity(m Model, token, args int64, expected int32) Result {
+    var count int32
+    id := args
+    for id {
+        count = count.wrap_add(1)
+        id = m.tree.node(id).next
+    }
+    if count != expected {
+        return_err m.tree.error_at(token, f"{m.tree.text(token)} expects {expected} arguments, got {count}")
+    }
+}
+
+func exact(@borrow_mut m Model, @borrow_mut c Code, id, typ int64) Result<Value> {
+    v := eval(m, c, id, typ)?
+    if v.typ != typ {
+        return_err mismatch(m, m.tree.node(id).token, typ, v.typ)?
+    }
+    return v
+}
+
+func index_arg(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<Value> {
+    v := eval(m, c, id, m.i64)?
+    if !m.typ(v.typ).numeric() || v.typ == m.u64 {
+        return_err m.tree.error_at(m.tree.node(id).token, "expected an index representable as int64")
+    }
+    return v
+}

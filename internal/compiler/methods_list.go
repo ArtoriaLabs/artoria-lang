@@ -58,3 +58,86 @@ func (b *builder) pop(x value) value {
 	b.mark(end)
 	return out
 }
+
+func (b *builder) changeList(x value, name string, args []*syntax.Expr) value {
+	if name == "insert" {
+		b.arity(name, args, 2)
+	} else {
+		b.arity(name, args, 1)
+	}
+
+	elem := x.typ.elem
+	width := ir.Int(elem.typ.layout.Size)
+	listAddr := b.address(x.loc)
+	switch name {
+	case "remove", "swap_remove":
+		index := b.indexArg(args[0])
+		swap := booleanValue(name == "swap_remove")
+		return b.runtimeResult(elem, "atl_list_take", listAddr, index, width, swap.loc)
+	case "resize":
+		if elem.mode != plain || !elem.typ.plainData() {
+			b.pos.Fail("resize requires a list of plain values")
+		}
+
+		n := b.indexArg(args[0])
+		return b.runtimeResult(valueSpec(voidType), "atl_resize", listAddr, n, width)
+	case "reserve":
+		capacity := b.indexArg(args[0])
+		return b.runtimeResult(valueSpec(voidType), "atl_reserve", listAddr, capacity, width)
+	}
+
+	var index ir.Value
+	if name == "insert" {
+		index = b.snapshot(b.indexArg(args[0]))
+	}
+
+	item := b.elementArgument(elem, args[len(args)-1])
+	var out value
+	switch name {
+	case "append_reserved":
+		out = b.appendReserved(x, item)
+	case "insert":
+		out = b.runtimeResult(
+			valueSpec(voidType),
+			"atl_list_insert",
+			listAddr,
+			index,
+			b.address(item.loc),
+			width,
+		)
+	default:
+		out = b.runtimeResult(
+			valueSpec(voidType),
+			"atl_append",
+			listAddr,
+			b.address(item.loc),
+			width,
+		)
+	}
+
+	if elem.mode == owned {
+		ok := b.label()
+		b.branch(ir.Unless, out.typ.flag(out.loc), ok)
+		b.destroy(item)
+		b.mark(ok)
+	}
+
+	return out
+}
+
+func (b *builder) appendReserved(x, item value) value {
+	out := b.newResult(valueSpec(voidType))
+	count := x.loc.At(8, ir.I64)
+	capacity := x.loc.At(16, ir.I64)
+	full, end := b.label(), b.label()
+	b.branch(ir.If, b.op(ir.Ge, ir.Byte, count, capacity), full)
+	dst := b.element(x.loc.At(0, ir.Pointer), count, item.typ)
+	b.copy(dst, item.loc)
+	b.copy(count, b.op(ir.Add, ir.I64, count, ir.Int(1)))
+	b.zero(out.typ.flag(out.loc))
+	b.jump(end)
+	b.mark(full)
+	b.setError(out, "list capacity exceeded", errBounds)
+	b.mark(end)
+	return out
+}

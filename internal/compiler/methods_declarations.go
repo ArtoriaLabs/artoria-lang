@@ -16,12 +16,15 @@ func (p *program) declare(g *project.Graph) {
 			symbols: make(map[string]*symbol),
 			prefix:  fmt.Sprintf("atl_%d_", i),
 		}
+		if p.options.Runtime {
+			f.prefix = fmt.Sprintf("rt_%d_", i)
+		}
 		files[src] = f
 		p.files = append(p.files, f)
 		for _, d := range src.Decls {
 			checkName(d.Pos, d.Name)
 			if f.symbols[d.Name] != nil || p.primitives[d.Name] != nil || d.Name == "Result" ||
-				d.Name == "List" {
+				d.Name == "List" || d.Name == "Thread" || d.Name == "Shared" {
 				d.Fail("duplicate or reserved declaration %q", d.Name)
 			}
 
@@ -30,9 +33,20 @@ func (p *program) declare(g *project.Graph) {
 				decl: d,
 			}
 			f.symbols[d.Name] = sym
+			p.checkTypeParams(d)
 			switch d.Kind {
 			case "func":
-				checkAttrs(d.Attrs, "private inline cold test noheap depends")
+				allowed := "private inline cold test noheap pure depends allocator"
+				if p.options.Runtime {
+					allowed += " extern export"
+				}
+				checkAttrs(d.Attrs, allowed)
+				if d.Attrs.Has("extern") || d.Attrs.Has("export") {
+					if len(d.Params) != 0 || d.Attrs.Has("extern") && d.Attrs.Has("export") {
+						d.Fail("invalid runtime symbol declaration")
+					}
+				}
+
 				if d.Attrs.Has("test") && len(d.Params) > 0 {
 					d.Fail("tests may not have type parameters")
 				}
@@ -41,7 +55,9 @@ func (p *program) declare(g *project.Graph) {
 				sym.global = p.addGlobal(f, d, "")
 			default:
 				sym.record = newRecord(p, f, d)
-				p.records = append(p.records, sym.record)
+				if len(d.Params) == 0 {
+					p.records = append(p.records, sym.record)
+				}
 			}
 		}
 	}
@@ -55,7 +71,7 @@ func (p *program) declare(g *project.Graph) {
 				}
 				checkName(name.Pos, name.Alias)
 				if f.symbols[name.Alias] != nil || p.primitives[name.Alias] != nil ||
-					name.Alias == "List" ||
+					name.Alias == "List" || name.Alias == "Thread" || name.Alias == "Shared" ||
 					name.Alias == "Result" {
 					name.Fail("duplicate imported name %q", name.Alias)
 				}
@@ -75,11 +91,15 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 	if d.Attrs.Has("inline") && d.Attrs.Has("cold") {
 		d.Fail("choose either @inline or @cold")
 	}
-	fn.name = fmt.Sprintf("%sf%d_%s", f.prefix, len(p.functions), d.Name)
 	fn.result = p.resolve(f, d.Type, types)
 	seen := make(map[string]bool)
 	if r != nil {
-		checkAttrs(d.Attrs, "private static readonly inline cold noheap depends")
+		if r.typ.kind == contract {
+			checkAttrs(d.Attrs, "readonly noheap pure depends allocator")
+		} else {
+			checkAttrs(d.Attrs, "private static readonly inline cold noheap pure depends allocator")
+		}
+
 		if len(d.Params) > 0 {
 			d.Fail("generic methods are not supported yet")
 		}
@@ -89,7 +109,7 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 				typ:  r.typ,
 				mode: mutable,
 			}
-			if d.Attrs.Has("readonly") {
+			if d.Attrs.Has("readonly") || d.Attrs.Has("pure") {
 				s.mode = borrow
 			}
 
@@ -106,8 +126,9 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 		}
 		switch d.Name {
 		case "new", "destroy":
-			if r.typ.kind != class || d.Attrs.Has("static") || d.Attrs.Has("readonly") {
-				d.Fail("%s must be a mutable class method", d.Name)
+			if !r.typ.resource() || d.Attrs.Has("static") || d.Attrs.Has("readonly") ||
+				d.Attrs.Has("pure") {
+				d.Fail("%s must be a mutable owner method", d.Name)
 			}
 
 			if d.Name == "destroy" && (len(d.Args) != 0 || d.Type != nil) {
@@ -129,21 +150,33 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 		}
 		seen[arg.Name] = true
 		s := p.resolve(f, arg.Type, types)
-		if (s.typ.kind == text || s.typ.kind == class || s.typ.kind == list || s.typ.kind == slice) &&
+		if (s.typ.resource() || s.typ.kind == slice || s.typ.kind == failure) &&
 			access(arg.Type.Attrs) == plain &&
 			access(arg.Attrs) == plain {
 			s.mode = borrow
 		}
 		s = mergeMode(arg.Pos, s, arg.Attrs)
+		if d.Attrs.Has("pure") && (s.mode == owned || s.mode == mutable) {
+			arg.Fail("@pure functions require plain or readonly parameters")
+		}
+
 		if r != nil && d.Name == "new" && s.mode == owned {
 			arg.Fail("constructors cannot take owners before allocation succeeds")
 		}
 
-		if s.typ.kind == result && s.mode != owned || s.typ.kind == failure {
+		if s.typ.kind == reprWriter && s.mode != mutable {
+			arg.Fail("ReprWriter requires @borrow_mut")
+		}
+
+		if s.typ.kind == failure && s.mode != borrow {
+			arg.Fail("Error requires a readonly borrow")
+		}
+
+		if s.typ.kind == result && s.mode != owned {
 			arg.Fail("pass an owned Result or its checked payload")
 		}
 
-		if s.mode == owned && s.typ.kind != text && s.typ.kind != class && s.typ.kind != list &&
+		if s.mode == owned && !s.typ.resource() &&
 			s.typ.kind != result {
 			arg.Fail("%s is not an owning type", s.typ.name)
 		}
@@ -169,8 +202,8 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 
 	if payload.mode == mutable ||
 		payload.mode == borrow && payload.typ.kind != text && payload.typ.kind != slice &&
-			payload.typ.kind != class {
-		d.Fail("only readonly string, slice and class borrows may be returned")
+			payload.typ.kind != class && payload.typ.kind != contract && !payload.typ.optionalRef() {
+		d.Fail("only readonly string, slice, interface and class borrows may be returned")
 	}
 
 	if ret != nil {
@@ -187,14 +220,29 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 			a.Fail("@depends requires one parameter and cannot be combined with a borrowed return")
 		}
 
-		if !(r != nil && d.Name == "new") && (payload.mode != owned || payload.typ.kind != class) {
+		if !(r != nil && d.Name == "new") &&
+			(payload.mode != owned || payload.typ.kind != class && payload.typ.kind != resource) {
 			a.Fail("@depends requires a constructor or a returned owner")
 		}
 		fn.dependency = a.Args[0]
 	}
 
+	if a := d.Attrs.Get("allocator"); a != nil {
+		if len(a.Args) != 1 || !seen[a.Args[0]] || fn.dependency != "" || payload.mode != owned ||
+			payload.typ.kind != class {
+			a.Fail("@allocator requires one Arena parameter and a returned class owner")
+		}
+		fn.dependency = a.Args[0]
+		fn.pooled = true
+	}
+
 	if fn.dependency != "" {
 		for _, param := range fn.params {
+			if fn.pooled && param.name == fn.dependency &&
+				(param.typ != arenaType || param.mode != mutable) {
+				d.Fail("@allocator requires a @borrow_mut Arena parameter")
+			}
+
 			if param.name == fn.dependency && param.mode != borrow && param.mode != mutable {
 				d.Fail("dependency %s must be a borrowed parameter", param.name)
 			}
@@ -213,11 +261,39 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 	if r == nil && f == p.files[0] && d.Name == "main" {
 		p.main = fn
 	}
+
+	fn.name = fmt.Sprintf("%sf%d_%s", f.prefix, len(p.functions), d.Name)
+	if d.Attrs.Has("extern") || d.Attrs.Has("export") {
+		fn.name = d.Name
+		if fn.result.typ != voidType && !fn.result.typ.scalar() {
+			d.Fail("use a pointer or scalar for the native return value")
+		}
+	}
+
+	if a := d.Attrs.Get("extern"); a != nil {
+		if d.Attrs.Has("pure") || d.Attrs.Has("noheap") {
+			d.Fail("cannot verify effects of an external function")
+		}
+
+		if len(a.Args) > 1 {
+			a.Fail("@extern accepts at most one DLL name")
+		}
+
+		if len(a.Args) == 1 {
+			if p.output.Imports == nil {
+				p.output.Imports = make(map[string]string)
+			}
+			p.output.Imports[fn.name] = a.Args[0]
+		}
+
+		return fn
+	}
 	fn.code = &ir.Func{
-		Name:   fn.name,
-		Pos:    d.Pos,
-		Inline: d.Attrs.Has("inline"),
-		Cold:   d.Attrs.Has("cold"),
+		Exported: d.Attrs.Has("export"),
+		Name:     fn.name,
+		Pos:      d.Pos,
+		Inline:   d.Attrs.Has("inline"),
+		Cold:     d.Attrs.Has("cold"),
 	}
 	p.functions = append(p.functions, fn)
 	return fn

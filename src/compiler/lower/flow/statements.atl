@@ -1,0 +1,332 @@
+from compiler.amd64.code import Code, Branches
+from compiler.amd64.frame.allocation import Action
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.collections import length, data, element, element_type
+from compiler.amd64.lower.comparisons import compare
+from compiler.amd64.lower.machine import branch_at_end, load, constant, branch_zero, branch_nonzero
+from compiler.amd64.lower.values import snapshot
+from compiler.amd64.program import location
+from compiler.analysis.bindings import shape, Value, Local
+from compiler.analysis.flow import bind
+from compiler.analysis.indexes import bind_index, range_source
+from compiler.analysis.loans import writable
+from compiler.analysis.loops import begin_loop, record_path, restore_path
+from compiler.analysis.ranges import singleton, induction
+from compiler.analysis.state import save, restore, refine, join, replacing, check_scope
+from compiler.lower.flow.bindings import declare_local, assignment
+from compiler.lower.flow.cleanup import defer_call
+from compiler.lower.flow.inheritance import base_statement
+from compiler.lower.flow.returns import return_value
+from compiler.lower.ownership import release
+from compiler.lower.value.expressions import condition, eval
+from compiler.lower.value.results import error_match
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Model, Mode, Form
+
+func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    other := c.label()
+    end := c.label()
+    value := condition(m, c, n.left)?
+    branch_zero(c, value, other)
+    before := save(c.flow.locals)?
+    defer before.destroy()
+    refine(m, c.flow, n.left, true)?
+    yes := sequence(m, c, m.tree.node(n.right).left)?
+    if yes {
+        c.jump(end)
+    }
+    c.mark(other)
+    after := save(c.flow.locals)?
+    defer after.destroy()
+    restore(c.flow, before)?
+    refine(m, c.flow, n.left, false)?
+    var no bool = true
+    if n.third {
+        no = statement(m, c, n.third)?
+    }
+    if yes && !no {
+        restore(c.flow, after)?
+    } else if yes {
+        join(m, c.flow, after)?
+    }
+    c.mark(end)
+    return yes || no
+}
+
+func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    mark := c.flow.locals.len
+    entry := c.flow.paths.len
+    previous := c.branches
+    start := c.label()
+    next := c.label()
+    end := c.label()
+    c.branches = Branches{next: next, end: end, outer: mark, entry: entry}
+    var index Value
+    if n.third {
+        item := m.tree.node(n.third)
+        source := m.tree.node(n.left)
+        if source.op == Op.binary && m.tree.text(source.token) == ".." {
+            begin := eval(m, c, source.left, 0)?
+            if !m.typ(begin.typ).numeric() || item.third || m.tree.has(item.attrs, "borrow_mut") {
+                return_err m.tree.error_at(n.token, "a range takes one readonly integer")
+            }
+            index = snapshot(m, c, begin)
+            limit := eval(m, c, source.right, index.typ)?
+            if index.typ != limit.typ {
+                return_err m.tree.error_at(n.token, "range endpoints have different types")
+            }
+            stop := limit.immediate ? limit : snapshot(m, c, limit)
+            index.bounds = induction(begin.bounds, limit.bounds, m.typ(index.typ))
+            index.mode = Mode.plain
+            begin_loop(c.flow)?
+            c.frame.begin_cycle()?
+            c.mark(start)
+            branch_at_end(c, index, stop, end)
+            collection := range_source(m, c.flow, source.right)?
+            bind_index(m, c.flow, item.token, index, collection)?
+        } else {
+            x := eval(m, c, n.left, 0)?
+            if x.temporary || x.transient || (x.mode == Mode.owner && !x.local) {
+                return_err m.tree.error_at(n.token, "bind the collection before iterating")
+            }
+            count := length(m, c, x)?
+            size := count.immediate ? count : snapshot(m, c, count)
+            ptr := data(x)
+            if x.form == Form.text && (x.indirect || x.global_id > 0) {
+                // Walk the bytes of the original string, even if a call
+                // replaces its global descriptor during iteration.
+                ptr = snapshot(m, c, shape(m, ptr, m.u64))
+            }
+            index = c.temp(m, m.i64)
+            constant(c, index, 0)
+            begin_loop(c.flow)?
+            c.frame.begin_cycle()?
+            c.mark(start)
+            branch_at_end(c, index, size, end)
+            v := element(m, c, ptr, index, element_type(m, x))
+            v.derive(x)
+            v.mode = Mode.read
+            v.immutable = m.typ(x.typ).immutable
+            if m.tree.has(item.attrs, "borrow_mut") {
+                writable(m, c.flow, x)?
+                if x.form == Form.text || m.typ(x.typ).mode == Mode.read || v.form == Form.text || v.immutable {
+                    return_err m.tree.error_at(n.token, "cannot mutate readonly elements")
+                }
+                v.mode = Mode.write
+            }
+            bind(m, c.flow, item.token, v)?
+            i := c.flow.locals.len - 1
+            binding := c.flow.locals[i]?
+            binding.iteration = true
+            c.flow.extend_loan(i)
+            c.flow.locals.set(i, binding)?
+            if item.third {
+                index.bounds = induction(singleton(0), count.bounds, m.typ(m.i64))
+                // Iteration holds a loan even if the element is never read.
+                collection := source.op == Op.name ? x.local : int64(0)
+                bind_index(m, c.flow, item.third, index, collection)?
+            }
+        }
+        record_path(m, c.flow, entry, mark, false)?
+    } else {
+        begin_loop(c.flow)?
+        c.frame.begin_cycle()?
+        c.mark(start)
+        if n.left {
+            test := condition(m, c, n.left)?
+            branch_zero(c, test, end)
+            record_path(m, c.flow, entry, mark, true)?
+            refine(m, c.flow, n.left, true)?
+        }
+    }
+    open := sequence(m, c, m.tree.node(n.right).left)?
+    if open {
+        record_path(m, c.flow, entry, mark, true)?
+    }
+    c.mark(next)
+    if index.size {
+        load(c, index, Reg.rax)
+        c.unary(Asm.inc, Reg.rax, 8)
+        c.transfer(Action.commit, index, Reg.rax)
+    }
+    c.jump(start)
+    c.frame.end_cycle()?
+    c.mark(end)
+    exits := c.branches.has_break
+    c.branches = previous
+    c.flow.leave(mark)?
+    if n.left {
+        restore_path(m, c.flow, entry, mark, false)?
+        if !n.third {
+            refine(m, c.flow, n.left, false)?
+        }
+    }
+    if exits {
+        restore_path(m, c.flow, entry.wrap_add(mark), mark, n.left != 0)?
+    }
+    c.flow.paths.truncate(entry)?
+    return exits || n.left != 0
+}
+
+func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    input := eval(m, c, n.left, 0)?
+    errors := m.tree.text(n.token) == "switch_err"
+    if errors {
+        if input.form != Form.result || !input.local {
+            return_err m.tree.error_at(n.token, "switch_err requires a named Result")
+        }
+    } else if input.temporary || (input.form != Form.text && m.typ(input.typ).aggregate()) {
+        return_err m.tree.error_at(n.token, "switch expects a stable string or scalar")
+    }
+    subject := snapshot(m, c, input)
+    before := save(c.flow.locals)?
+    defer before.destroy()
+    after := List<Local>.new(c.flow.locals.len)?
+    defer after.destroy()
+    end := c.label()
+    var default_arm int64
+    var open bool
+    outer := c.flow.handler
+    arm := n.right
+    for arm {
+        item := m.tree.node(arm)
+        if !item.left {
+            if default_arm {
+                return_err m.tree.error_at(item.token, "duplicate default arm")
+            }
+            default_arm = arm
+            arm = item.next
+            continue
+        }
+        body := c.label()
+        next := c.label()
+        label := item.left
+        for label {
+            var matched Value
+            if errors {
+                matched = error_match(m, c, subject, label)?
+            } else {
+                target := eval(m, c, label, subject.typ)?
+                if target.typ != subject.typ {
+                    return_err m.tree.error_at(item.token, "incompatible switch case")
+                }
+                matched = compare(m, c, subject, target, "==")
+            }
+            branch_nonzero(c, matched, body)
+            label = m.tree.node(label).next
+        }
+        c.jump(next)
+        c.mark(body)
+        if errors {
+            c.flow.handler = input.local
+            replacing(c.flow, input.local)?
+        }
+        if sequence(m, c, item.right)? {
+            if errors && !c.flow.locals[input.local.wrap_sub(1)].return_err().dead {
+                return_err m.tree.error_at(item.token, "unhandled error in switch arm")
+            }
+            if open {
+                join(m, c.flow, after)?
+                after.clear()
+            }
+            after.extend(c.flow.locals)?
+            open = true
+            c.jump(end)
+        }
+        restore(c.flow, before)?
+        c.mark(next)
+        arm = item.next
+    }
+    if errors && !default_arm {
+        return_err m.tree.error_at(n.token, "switch_err needs a default arm")
+    }
+    var fallback bool = true
+    if default_arm {
+        fallback = sequence(m, c, m.tree.node(default_arm).right)?
+    }
+    if open && fallback {
+        join(m, c.flow, after)?
+    } else if open {
+        restore(c.flow, after)?
+    }
+    c.flow.handler = outer
+    c.mark(end)
+    return open || fallback
+}
+
+func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
+    n := m.tree.node(id)
+    c.flow.step = n.token
+    location(m, c, n.token)
+    switch n.op {
+        case Op.variable:
+            declare_local(m, c, n)?
+        case Op.assign:
+            assignment(m, c, n)?
+        case Op.returned, Op.failed:
+            return_value(m, c, n)?
+            return false
+        case Op.conditional:
+            return branch(m, c, n)
+        case Op.loop:
+            return loop(m, c, n)
+        case Op.jump:
+            if !c.branches.end {
+                return_err m.tree.error_at(n.token, "jump outside loop")
+            }
+            check_scope(m, c.flow, c.branches.outer, false, false)?
+            if m.tree.text(n.token) == "break" {
+                slot := c.branches.entry.wrap_add(c.branches.outer)
+                record_path(m, c.flow, slot, c.branches.outer, c.branches.has_break)?
+                c.branches.has_break = true
+                c.jump(c.branches.end)
+            } else {
+                record_path(m, c.flow, c.branches.entry, c.branches.outer, true)?
+                c.jump(c.branches.next)
+            }
+            return false
+        case Op.block:
+            return sequence(m, c, n.left)
+        case Op.deferred:
+            defer_call(m, c, n)?
+        case Op.dispatch:
+            return dispatch(m, c, n)
+        case Op.statement:
+            if c.flow.base_local && base_statement(m, c, n.left)? {
+                release(c, 0)?
+                return true
+            }
+            value := eval(m, c, n.left, 0)?
+            if value.typ {
+                return_err m.tree.error_at(n.token, "unused expression value")
+            }
+        default:
+            return_err m.tree.error_at(n.token, "unknown statement")
+    }
+    release(c, 0)?
+    return true
+}
+
+func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool> {
+    mark := c.flow.locals.len
+    c.flow.depth = c.flow.depth.wrap_add(1)
+    id := first
+    var open bool = true
+    for id {
+        if !open {
+            return_err m.tree.error_at(m.tree.node(id).token, "unreachable statement")
+        }
+        open = statement(m, c, id)?
+        if c.flow.pending {
+            return_err m.tree.error_at(m.tree.node(id).token, "temporary owner requires cleanup or transfer")
+        }
+        id = m.tree.node(id).next
+    }
+    if open {
+        check_scope(m, c.flow, mark, false, false)?
+    }
+    c.flow.leave(mark)?
+    c.flow.depth = c.flow.depth.wrap_sub(1)
+    return open
+}

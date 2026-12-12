@@ -1,0 +1,178 @@
+from compiler.amd64.encode.operands import prefix, modrm, operand, register, fits_byte
+from compiler.amd64.ir.instructions import fits_imm32, Inst, Asm, Args
+from compiler.amd64.ir.registers import number
+
+@private
+func move_immediate(@borrow_mut out List<uint8>, ins Inst) Result {
+    dst := number(ins.dst)
+    // A 32-bit register write clears the high half for free.
+    if ins.width == 4 || (ins.value >= 0 && ins.value <= 0xffffffff) {
+        prefix(out, 4, 0, register(ins.dst))?
+        out.append(0xb8 | (dst & 7))?
+        return out.append_le(uint32.wrap(ins.value))
+    }
+    if fits_imm32(ins.value) {
+        modrm(out, 0xc7, 0, register(ins.dst), 8)?
+        return out.append_le(int32.wrap(ins.value))
+    }
+    prefix(out, 8, 0, register(ins.dst))?
+    out.append(0xb8 | (dst & 7))?
+    return out.append_le(ins.value)
+}
+
+@private
+func move_value(@borrow_mut out List<uint8>, ins Inst) Result {
+    dst := number(ins.dst)
+    width := ins.width
+    switch ins.args {
+        case Args.immediate:
+            return move_immediate(out, ins)
+        case Args.clear:
+            if width == 1 {
+                modrm(out, 0xc6, 0, operand(ins), 1)?
+                return out.append(uint8.wrap(ins.target))
+            }
+            modrm(out, 0xc7, 0, operand(ins), width)?
+            return out.append_le(int32.wrap(ins.target))
+        case Args.store:
+            op := width == 1 ? uint16(0x88) : uint16(0x89)
+            return modrm(out, op, dst, operand(ins), width)
+        case Args.load:
+            op := width == 1 ? uint16(0x8a) : uint16(0x8b)
+            return modrm(out, op, dst, operand(ins), width)
+    }
+    return modrm(out, 0x89, number(ins.src), register(ins.dst), width)
+}
+
+@private
+func arithmetic(@borrow_mut out List<uint8>, ins Inst, digit uint8) Result {
+    if ins.args == Args.immediate {
+        small := fits_byte(ins.value)
+        op := small ? uint16(0x83) : uint16(0x81)
+        if ins.op == Asm.imul {
+            digit = number(ins.dst)
+            op = small ? uint16(0x6b) : uint16(0x69)
+        }
+        modrm(out, op, digit, register(ins.dst), ins.width)?
+        if small {
+            return out.append(uint8.wrap(ins.value))
+        }
+        if !fits_imm32(ins.value) {
+            return_err "AMD64 arithmetic immediate exceeds 32 bits"
+        }
+        return out.append_le(int32.wrap(ins.value))
+    }
+    op := uint16(digit) << 3
+    if ins.width != 1 {
+        op = op | 1
+    }
+    return modrm(out, op, number(ins.src), register(ins.dst), ins.width)
+}
+
+@private
+func group(@borrow_mut out List<uint8>, ins Inst, digit uint8) Result {
+    op := ins.width == 1 ? uint16(0xf6) : uint16(0xf7)
+    return modrm(out, op, digit, register(ins.dst), ins.width)
+}
+
+@private
+func shift(@borrow_mut out List<uint8>, ins Inst, digit uint8) Result {
+    if ins.args == Args.pair {
+        return modrm(out, 0xd3, digit, register(ins.dst), ins.width)
+    }
+    if ins.value == 1 {
+        return modrm(out, 0xd1, digit, register(ins.dst), ins.width)
+    }
+    modrm(out, 0xc1, digit, register(ins.dst), ins.width)?
+    return out.append(uint8.wrap(ins.value))
+}
+
+func integer(@borrow_mut out List<uint8>, ins Inst) Result {
+    dst := number(ins.dst)
+    switch ins.op {
+        case Asm.dispatch:
+            return modrm(out, 0xff, 2, operand(ins), 4)
+        case Asm.push, Asm.pop:
+            prefix(out, 0, 0, register(ins.dst))?
+            op := ins.op == Asm.push ? uint8(0x50) : uint8(0x58)
+            return out.append(op | (dst & 7))
+        case Asm.repeat_copy:
+            return out.append_le(uint16(0xa4f3))
+        case Asm.repeat_fill:
+            return out.append_le(uint16(0xaaf3))
+        case Asm.fetch_add:
+            out.append(0xf0)?
+            return modrm(out, 0x0fc1, dst, operand(ins), ins.width)
+        case Asm.scan_reverse:
+            return modrm(out, 0x0fbd, dst, operand(ins), ins.width)
+        case Asm.ret:
+            return out.append(0xc3)
+        case Asm.cqo:
+            return out.append_le(uint16(0x9948))
+        case Asm.mov:
+            return move_value(out, ins)
+        case Asm.lea:
+            return modrm(out, 0x8d, dst, operand(ins), 8)
+        case Asm.movsx, Asm.movzx:
+            if ins.width == 4 {
+                return modrm(out, 0x63, dst, operand(ins), 8)
+            }
+            op := ins.op == Asm.movsx ? uint16(0x0fbe) : uint16(0x0fb6)
+            if ins.width == 2 {
+                op = op | 1
+            }
+            return modrm(out, op, dst, operand(ins), 8)
+        case Asm.set_if:
+            return modrm(out, 0x0f90 | uint16(uint8(ins.cc)), 0, register(ins.dst), 1)
+        case Asm.test:
+            op := ins.width == 1 ? uint16(0x84) : uint16(0x85)
+            if ins.args == Args.load {
+                return modrm(out, op, dst, operand(ins), ins.width)
+            }
+            return modrm(out, op, number(ins.src), register(ins.dst), ins.width)
+        case Asm.add:
+            return arithmetic(out, ins, 0)
+        case Asm.bit_or:
+            return arithmetic(out, ins, 1)
+        case Asm.bit_and:
+            return arithmetic(out, ins, 4)
+        case Asm.sub:
+            return arithmetic(out, ins, 5)
+        case Asm.bit_xor:
+            return arithmetic(out, ins, 6)
+        case Asm.cmp:
+            return arithmetic(out, ins, 7)
+        case Asm.inc:
+            return modrm(out, 0xff, 0, register(ins.dst), ins.width)
+        case Asm.dec:
+            return modrm(out, 0xff, 1, register(ins.dst), ins.width)
+        case Asm.invert:
+            return group(out, ins, 2)
+        case Asm.neg:
+            return group(out, ins, 3)
+        case Asm.mul:
+            return group(out, ins, 4)
+        case Asm.imul:
+            if ins.args == Args.single {
+                return group(out, ins, 5)
+            }
+            if ins.args == Args.immediate {
+                return arithmetic(out, ins, 0)
+            }
+            return modrm(out, 0x0faf, dst, operand(ins), ins.width)
+        case Asm.div:
+            return group(out, ins, 6)
+        case Asm.idiv:
+            return group(out, ins, 7)
+        case Asm.shl:
+            return shift(out, ins, 4)
+        case Asm.shr:
+            return shift(out, ins, 5)
+        case Asm.sar:
+            return shift(out, ins, 7)
+        case Asm.btc:
+            modrm(out, 0x0fba, 7, register(ins.dst), ins.width)?
+            return out.append(uint8.wrap(ins.value))
+    }
+    return_err f"unsupported AMD64 instruction {uint8(ins.op)}"
+}

@@ -3,6 +3,7 @@ package compiler
 import (
 	"math/big"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 )
 
@@ -32,9 +33,9 @@ func intValue(t *typ, n *big.Int) value {
 	if n.Sign() < 0 {
 		v.loc.Bits = uint64(n.Int64())
 	}
-	v.bounds = interval{
-		lo: n,
-		hi: n,
+	v.bounds = numbers.Interval{
+		Lo: n,
+		Hi: n,
 	}
 	return v
 }
@@ -45,4 +46,12 @@ func expected(t *typ) *typ {
 	}
 
 	return t
+}
+
+func functionAddress(fn *function) ir.Value {
+	return ir.Value{
+		Symbol:  fn.name,
+		Address: true,
+		Type:    ir.Pointer,
+	}
 }

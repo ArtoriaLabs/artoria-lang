@@ -9,7 +9,7 @@ import (
 
 func (p *program) entry() {
 	code := &ir.Func{
-		Name: "wmain",
+		Name: "atl_entry",
 	}
 	b := &builder{
 		program: p,
@@ -19,12 +19,22 @@ func (p *program) entry() {
 		state:   make(flow),
 	}
 	p.output.Funcs = append(p.output.Funcs, code)
-	argc := code.Param("argc", ir.I32)
-	argv := code.Param("argv", ir.Pointer)
-	b.invoke("atl_start", argc, argv)
+	if p.options.Runtime {
+		code.Name = "atl_runtime_init"
+	} else {
+		b.invoke("atl_runtime_init")
+		b.invoke("atl_start")
+	}
 	for _, g := range p.globals {
 		b.initGlobal(g)
 	}
+	if p.options.Runtime {
+		b.emit(ir.Inst{
+			Op: ir.Return,
+		})
+		return
+	}
+
 	status := b.temp(ir.I32)
 	b.zero(status)
 	start := syntax.Pos{
@@ -68,9 +78,9 @@ func (p *program) entry() {
 			b.report(status, v)
 		}
 	}
+	b.invoke("atl_exit", status)
 	b.emit(ir.Inst{
 		Op: ir.Return,
-		X:  status,
 	})
 }
 
@@ -92,6 +102,11 @@ func (b *builder) initGlobal(g *global) {
 	b.file = g.file
 	b.pos = d.Pos
 	s := b.resolve(b.file, d.Type, nil)
+	if d.Init != nil && d.Init.Op == "literal" {
+		b.staticAggregate(g, s)
+		return
+	}
+
 	var v value
 	if d.Init != nil {
 		v = b.eval(d.Init, s.typ)
@@ -148,9 +163,8 @@ func (p *program) lower(fn *function) {
 	var out ir.Value
 	if t.layout.Kind == ir.Block {
 		out = code.Param("out", ir.Pointer)
-	}
-
-	if t != voidType {
+		b.ret = out.Deref(t.layout)
+	} else if t != voidType {
 		b.ret = code.Local("return", t.layout)
 	}
 	for _, arg := range fn.params {
@@ -188,7 +202,6 @@ func (p *program) lower(fn *function) {
 	b.mark(b.exit)
 	b.cleanup()
 	if out.Valid() {
-		b.copy(out.Deref(t.layout), b.ret)
 		b.emit(ir.Inst{
 			Op: ir.Return,
 			X:  out,
@@ -240,45 +253,11 @@ func (b *builder) genericTypes() map[string]*typ {
 	return b.fn.generics
 }
 
-func (b *builder) instantiate(sym *symbol, refs []*syntax.Type) *function {
-	d := sym.decl
-	if len(refs) != len(d.Params) {
-		b.pos.Fail("%s expects %d type arguments", d.Name, len(d.Params))
-	}
-
-	if len(refs) == 0 {
-		return sym.fn
-	}
-
-	types := make(map[string]*typ)
-	var actual []*typ
-	for i, ref := range refs {
-		s := b.resolve(b.file, ref, b.genericTypes())
-		if s.mode != plain || !s.typ.plainData() || s.immutable {
-			ref.Fail("generic parameters require plain values")
-		}
-		types[d.Params[i]] = s.typ
-		actual = append(actual, s.typ)
-	}
-	key := specialization(d, actual)
-	if f := b.instances[key]; f != nil {
-		return f
-	}
-
-	if len(b.instances) >= 4096 {
-		b.pos.Fail("generic specialization limit exceeded")
-	}
-
-	fn := b.signature(sym.file, d, nil, types)
-	b.instances[key] = fn
-	return fn
-}
-
 func (b *builder) require(v value, t *typ) {
 	if v.typ != t {
 		message := fmt.Sprintf("expected %s, got %s", t.name, v.spec)
 		if v.typ.kind == result {
-			message += " (handle the Result or use .return_err())"
+			message += " (handle the Result or propagate with ?)"
 		}
 		b.pos.Fail("%s", message)
 	}

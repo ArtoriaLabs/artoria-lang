@@ -1,0 +1,101 @@
+from compiler.amd64.code import Code
+from compiler.amd64.frame.allocation import Action, Slot, Transfer
+from compiler.amd64.ir.instructions import Asm, Inst, Args
+from compiler.amd64.ir.registers import Reg, vector
+from compiler.amd64.optimize.operands import update_register
+
+@private
+func vector_copy(@borrow_mut out List<Inst>, @borrow use Transfer, slot Reg) Result {
+    src := slot
+    dst := use.reg
+    if use.action == Action.write {
+        src = use.reg
+        dst = slot
+    }
+    if vector(src) && vector(dst) {
+        return out.append(Inst{op: Asm.movaps, dst: dst, src: src, width: 16})
+    }
+    out.append(Inst{op: Asm.mov_bits, dst: dst, src: src, width: uint8.wrap(use.width)})?
+    if use.signed && use.width == 4 && !vector(dst) {
+        out.append(Inst{op: Asm.movsx, dst: dst, src: dst, width: 4})?
+    }
+}
+
+@private
+func load_op(@borrow use Transfer) Asm {
+    if use.action == Action.address || use.action == Action.buffer {
+        return Asm.lea
+    }
+    if use.action == Action.write || use.width == 8 {
+        return Asm.mov
+    }
+    if use.signed {
+        return Asm.movsx
+    }
+    return use.width == 4 ? Asm.mov : Asm.movzx
+}
+
+@private
+func transfer(@borrow_mut out List<Inst>, @borrow slot Slot, @borrow use Transfer) Result {
+    width := uint8.wrap(use.width)
+    if !use.indirect && !use.global_id && !slot.pinned {
+        if !slot.used {
+            return
+        }
+        if slot.reg != Reg.memory {
+            if slot.reg == use.reg && (use.action == Action.write || use.width == 8 || vector(slot.reg)) {
+                return
+            }
+            if use.final && update_register(out, slot.reg, use.reg, width)? {
+                return
+            }
+            if vector(slot.reg) || vector(use.reg) {
+                return vector_copy(out, use, slot.reg)
+            }
+            if use.action == Action.write {
+                return out.append(Inst{op: Asm.mov, dst: slot.reg, src: use.reg, width: 8})
+            }
+            return out.append(Inst{op: load_op(use), dst: use.reg, src: slot.reg, width: width})
+        }
+    }
+    ins := Inst{
+        op: load_op(use), args: Args.load, dst: use.reg, src: Reg.rbp, width: width,
+        value: use.offset, target: use.global_id,
+    }
+    if use.action == Action.write {
+        ins.args = Args.store
+    } else if use.action == Action.address || use.action == Action.buffer {
+        ins.width = 8
+    }
+    if vector(use.reg) {
+        ins.op = Asm.mov_float
+    }
+    if use.indirect {
+        ins.src = slot.reg
+        if ins.src == Reg.memory {
+            out.append(Inst{
+                op: Asm.mov, args: Args.load, dst: Reg.r11, src: Reg.rbp,
+                value: int64(0).wrap_sub(slot.offset), width: 8,
+            })?
+            ins.src = Reg.r11
+        }
+    } else if !use.global_id {
+        ins.value = use.offset.wrap_sub(slot.offset)
+    }
+    return out.append(ins)
+}
+
+// Transfers retain logical slot indices until interval allocation finishes.
+// Merge them into the instruction stream in a single forward pass.
+func render(@borrow_mut c Code) Result {
+    var position int64
+    for use in c.frame.moves {
+        if use.at > position {
+            c.unit.instructions.extend(c.body.slice(position, use.at)?)?
+            position = use.at
+        }
+        transfer(c.unit.instructions, c.frame.place(use.slot), use)?
+    }
+    c.unit.instructions.extend(c.body.slice(position, c.body.len)?)?
+    c.body.clear()
+}

@@ -1,0 +1,111 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.casts import set_identity
+from compiler.amd64.lower.machine import invoke, load
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import check_return, writable
+from compiler.lower.call.arguments import prepare_call
+from compiler.lower.ownership import consume
+from compiler.lower.value.results import result_method
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Form
+
+func base_owner(m Model, c Code) Result<Value> {
+    item := c.flow.locals[c.flow.base_local.wrap_sub(1)]?
+    if item.dead {
+        return_err m.tree.error_at(c.flow.step, "base is uninitialized or destroyed")
+    }
+    return item.value
+}
+
+// The parent occupies the prefix of this allocation. Destruction here ends
+// its lifetime, but only the outermost owner releases the allocation.
+func destroy_base(m Model, @borrow_mut c Code, item Value) Result {
+    fn := m.field(item.typ, "destroy")
+    if !fn {
+        return
+    }
+    decl := m.node(fn)
+    if m.tree.has(decl.attrs, "private") && m.tree.file_of(decl.token) != c.file {
+        return_err m.tree.error_at(c.flow.step, "base.destroy is private")
+    }
+    set_identity(c, item, item.typ)
+    load(c, item, Reg.rcx)
+    c.direct(fn)
+    set_identity(c, item, c.receiver.typ)
+}
+
+// Fallible construction is a statement so ownership can be committed only
+// on the success edge. The failure edge still sees the parent as unavailable.
+func base_statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
+    expr := m.tree.node(id)
+    call := expr
+    var forward int64
+    var context int64
+    if expr.op == Op.propagate {
+        forward = expr.token
+        call = m.tree.node(expr.left)
+    } else if expr.op == Op.call {
+        method := m.tree.node(expr.left)
+        if method.op == Op.member && m.tree.text(method.token) == "return_err" {
+            forward = method.token
+            context = expr.right
+            call = m.tree.node(method.left)
+        }
+    }
+    if call.op != Op.call {
+        return false
+    }
+    fn := m.tree.node(call.left)
+    target := m.tree.node(fn.left)
+    if fn.op != Op.member || target.op != Op.name || m.tree.text(target.token) != "base" {
+        return false
+    }
+    index := c.flow.base_local.wrap_sub(1)
+    item := c.flow.locals[index]?
+    name := m.tree.text(fn.token)
+    if name == "destroy" {
+        if call.right || forward {
+            return_err m.tree.error_at(fn.token, "expected base.destroy()")
+        }
+        owner := base_owner(m, c)?
+        consume(m, c, owner)?
+        destroy_base(m, c, owner)?
+        item.dead = true
+        item.tag = -1
+        c.flow.locals.set(index, item)?
+        return true
+    }
+    if name != "new" {
+        return false
+    }
+    if !c.flow.constructor || !item.dead || item.tag < 0 {
+        return_err m.tree.error_at(fn.token, "base.new is only valid once in a derived constructor")
+    }
+    parent := item.value.typ
+    ctor := m.field(parent, "new")
+    if forward && !m.info(ctor).typ {
+        return_err m.tree.error_at(forward, "base.new does not return a Result")
+    }
+    if ctor {
+        writable(m, c.flow, c.receiver)?
+        start := c.args.len
+        result := prepare_call(m, c, ctor, item.value, call.right)?
+        check_return(m, c.flow, result, c.ret)?
+        // During base construction, a checked cast cannot expose the child.
+        set_identity(c, item.value, parent)
+        invoke(c, "", ctor, start, Value{})?
+        set_identity(c, item.value, c.receiver.typ)
+        if result.form == Form.result {
+            if !forward {
+                return_err m.tree.error_at(fn.token, "propagate a fallible parent constructor with base.new(...)?")
+            }
+            _ = result_method(m, c, result, forward, context)?
+        }
+    } else if call.right {
+        return_err m.tree.error_at(fn.token, "default base constructor takes no arguments")
+    }
+    item.dead = false
+    c.flow.locals.set(index, item)?
+    return true
+}

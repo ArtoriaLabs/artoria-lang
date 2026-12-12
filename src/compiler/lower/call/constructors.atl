@@ -1,0 +1,160 @@
+from compiler.abi.layout import failure_size
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import zero, copy
+from compiler.amd64.lower.casts import set_identity
+from compiler.amd64.lower.machine import (
+    address,
+    load,
+    store,
+    constant,
+    branch_zero,
+    branch_nonzero,
+    invoke,
+    word,
+)
+from compiler.amd64.lower.values import flag, payload, failure, begin_result, native_result
+from compiler.analysis.bindings import Value
+from compiler.analysis.flow import local_id
+from compiler.analysis.loans import reserve, check_access
+from compiler.lower.call.arguments import arity, prepare_call, index_arg
+from compiler.lower.value.names import lookup
+from compiler.lower.value.results import result_method
+from compiler.syntax.tree import Op
+from compiler.types.model import Form, Mode, Model
+from compiler.types.resolve import named_type, resolve_type
+
+func new_arena(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value> {
+    arity(m, token, args, 1)?
+    size := index_arg(m, c, args)?
+    start := c.args.len
+    result := begin_result(m, c, m.arena, Mode.owner)?
+    c.push(size)?
+    c.push(word(1))?
+    return native_result(m, c, result, "atl_list_new", start)
+}
+
+// Select storage for exactly one direct constructor. Keep its arena live and
+// immovable while arguments are evaluated. A nested constructor is independent.
+func allocate(@borrow_mut m Model, @borrow_mut c Code, id, attr int64) Result<Value> {
+    selection := m.tree.node(attr)
+    name := m.tree.node(selection.left)
+    if !selection.left || name.next || !local_id(m, c.flow, m.tree.text(name.token)) {
+        return_err m.tree.error_at(selection.token, "@allocator must name one local Arena")
+    }
+    pool := lookup(m, c, name.token, m.arena)?
+    if pool.typ != m.arena || pool.mode == Mode.read || pool.immutable || pool.readonly {
+        return_err m.tree.error_at(selection.token, "@allocator requires a mutable Arena")
+    }
+    check_access(m, c.flow, pool, true, true)?
+    call := m.tree.node(id)
+    var forward int64
+    var context int64
+    if call.op == Op.propagate {
+        forward = call.token
+        call = m.tree.node(call.left)
+    } else if call.op == Op.call {
+        method := m.tree.node(call.left)
+        if method.op == Op.member && m.tree.text(method.token) == "return_err" {
+            forward = method.token
+            context = call.right
+            call = m.tree.node(method.left)
+        }
+    }
+    callee := m.tree.node(call.left)
+    if call.op != Op.call || callee.op != Op.member || m.tree.text(callee.token) != "new" {
+        return_err m.tree.error_at(selection.token, "@allocator requires a direct Class.new(...) initializer")
+    }
+    target := m.tree.node(callee.left)
+    var typ int64
+    if target.op == Op.generic {
+        typ = resolve_type(m, callee.left)?
+    } else if target.op == Op.name && !local_id(m, c.flow, m.tree.text(target.token)) {
+        typ = named_type(m, target.token)
+    }
+    if m.typ(typ).form != Form.object {
+        return_err m.tree.error_at(selection.token, "@allocator requires a class constructor")
+    }
+    mark := c.flow.loans.len
+    reserve(m, c.flow, pool, false, mark)?
+    result := construct(m, c, typ, call.right, pool)?
+    c.flow.loans.truncate(mark)?
+    if forward {
+        return result_method(m, c, result, forward, context)
+    }
+    return result
+}
+
+func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64, @borrow pool Value) Result<Value> {
+    object := m.typ(typ).form == Form.object
+    if !object && m.typ(typ).form != Form.resource {
+        return_err m.tree.error_at(c.flow.step, "use a literal for a plain struct")
+    }
+    ctor := m.field(typ, "new")
+    t := m.result(typ, Mode.owner)?
+    result := c.temp(m, t)
+    storage := payload(m, result)
+    start := c.args.len
+    var returned Value
+    if ctor {
+        returned = prepare_call(m, c, ctor, storage, args)?
+        result.depends = returned.depends
+    } else if args {
+        return_err m.tree.error_at(c.flow.step, "default constructor takes no arguments")
+    }
+    var checkpoint Value
+    end := c.label()
+    if object {
+        size := m.info(m.typ(typ).decl).size
+        if pool.typ {
+            if returned.depends.id {
+                return_err m.tree.error_at(c.flow.step, "an arena object cannot retain a second source dependency")
+            }
+            result.depends = pool.origin()
+            result.pooled = true
+            if returned.form == Form.result {
+                checkpoint = c.allocate(8)
+                load(c, pool.part(8, 8), Reg.rax)
+                store(c, checkpoint)
+            }
+            address(c, pool, Reg.rcx)
+            c.immediate(Asm.mov, Reg.rdx, size, 8)
+            c.call("atl_arena_alloc")
+        } else {
+            c.immediate(Asm.mov, Reg.rcx, size, 8)
+            c.native("atl_alloc_object")
+        }
+        store(c, storage)
+        ok := c.label()
+        branch_nonzero(c, storage, ok)
+        failure(m, c, result, "out of memory", 4)
+        c.jump(end)
+        c.mark(ok)
+        if m.typ(typ).subclassed || m.typ(typ).parent {
+            set_identity(c, storage, typ)
+        }
+    } else {
+        zero(c, storage)
+    }
+    if ctor {
+        invoke(c, "", ctor, start, Value{})?
+        if returned.form == Form.result {
+            ready := c.label()
+            branch_zero(c, flag(m, returned), ready)
+            if pool.typ {
+                copy(c, pool.part(8, 8), checkpoint)
+            } else if object {
+                load(c, storage, Reg.rcx)
+                c.call("atl_free")
+            }
+            copy(c, result.part(0, failure_size), returned.part(0, failure_size))
+            constant(c, flag(m, result), 1)
+            c.jump(end)
+            c.mark(ready)
+        }
+    }
+    constant(c, flag(m, result), 0)
+    c.mark(end)
+    return result
+}

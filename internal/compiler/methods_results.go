@@ -68,6 +68,7 @@ func (b *builder) resultMember(v value, name string) value {
 			binding:  v.binding,
 			payload:  true,
 			depends:  v.depends,
+			pooled:   v.pooled,
 			readonly: true,
 			bounds:   v.typ.elem.typ.limits,
 		}
@@ -82,17 +83,26 @@ func (b *builder) errorMatch(v value, target *syntax.Expr) ir.Value {
 		target.Fail("expected an error identity such as errors.Overflow")
 	}
 
+	failed := ir.Imm(ir.Byte, 1)
+	if v.typ.kind == result {
+		failed = v.typ.flag(v.loc)
+	}
+
 	return b.call(
 		"atl_matches",
 		ir.Byte,
 		b.address(v.loc),
-		v.typ.flag(v.loc),
+		failed,
 		ir.Int(errorsByName[target.Text]),
 	)
 }
 
 func (b *builder) resultMethod(v value, name string, args []*syntax.Expr) value {
 	switch name {
+	case "on_error":
+		b.arity(name, args, 1)
+		b.observeError(v, args[0])
+		return v
 	case "is_error", "is_err_of":
 		if v.binding == nil {
 			b.pos.Fail("bind the Result before inspecting it")
@@ -136,12 +146,33 @@ func (b *builder) resultMethod(v value, name string, args []*syntax.Expr) value 
 			loc:       v.typ.payload(v.loc),
 			source:    v.source,
 			depends:   v.depends,
+			pooled:    v.pooled,
 			bounds:    s.typ.limits,
 			ephemeral: v.ephemeral,
 		}
 	}
 	b.pos.Fail("unknown Result method %q", name)
 	return noValue()
+}
+
+func (b *builder) observeError(v value, name *syntax.Expr) {
+	sym := b.file.symbols[name.Text]
+	if name.Op != "name" || len(name.Types) != 0 || sym == nil || sym.fn == nil {
+		name.Fail("on_error expects a named function")
+	}
+
+	fn := sym.fn
+	if fn.result.typ != voidType || len(fn.params) != 1 || fn.params[0].typ != errorType ||
+		fn.params[0].mode != borrow {
+		name.Fail("on_error requires a function taking Error and returning nothing")
+	}
+
+	ok := b.label()
+	b.branch(ir.Unless, v.typ.flag(v.loc), ok)
+	b.callATL(fn, []ir.Value{
+		b.address(v.loc),
+	})
+	b.mark(ok)
 }
 
 func (b *builder) exitWith(failed bool) {
@@ -181,7 +212,31 @@ func (b *builder) finish(failed bool) {
 }
 
 func (b *builder) returnError(expr *syntax.Expr) {
-	b.returningResult()
+	t := b.returningResult()
+	code := 0
+	target := expr
+	if expr.Op == "call" {
+		target = expr.Left
+	}
+
+	if target.Op == "." && target.Left.Op == "name" && target.Left.Text == "errors" {
+		code = errorsByName[target.Text]
+		if code == 0 {
+			target.Fail("unknown error identity %s", target.Text)
+		}
+
+		if expr.Op != "call" {
+			b.setError(value{
+				spec: valueSpec(t),
+				loc:  b.ret,
+			}, target.Text, code)
+			b.exitWith(true)
+			return
+		}
+		b.arity(target.Text, expr.Args, 1)
+		expr = expr.Args[0]
+	}
+
 	v := b.eval(expr, stringType)
 	b.require(v, stringType)
 	own := 0
@@ -191,7 +246,7 @@ func (b *builder) returnError(expr *syntax.Expr) {
 	} else if !v.literal {
 		expr.Fail("return_err requires static text or an owned message, use an f-string")
 	}
-	b.invoke("atl_error", b.address(b.ret), b.address(v.loc), b.site(), ir.Int(0), ir.Int(own))
+	b.invoke("atl_error", b.address(b.ret), b.address(v.loc), b.site(), ir.Int(code), ir.Int(own))
 	b.finish(true)
 }
 
@@ -233,6 +288,9 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 		if tag == 0 && b.fn.receiver != nil && b.fn.decl.Name == "new" {
 			// A forwarded Result can be either exit. On failure the caller
 			// frees the outer allocation without running the destructor.
+			if b.base != nil {
+				b.obligation(b.base, b.state[b.base], true)
+			}
 			for _, field := range b.fieldOwners {
 				b.obligation(field, b.state[field], true)
 			}
@@ -294,8 +352,12 @@ func (b *builder) checkDependency(v value) {
 }
 
 func (b *builder) checkRetained(v value) {
+	if v.pooled != b.fn.pooled {
+		b.pos.Fail("arena allocation must match the returned owner's @allocator contract")
+	}
+
 	if v.depends != nil &&
-		(!b.fn.decl.Attrs.Has("depends") || v.depends != b.locals[b.fn.dependency]) {
+		((!b.fn.pooled && !b.fn.decl.Attrs.Has("depends")) || v.depends != b.locals[b.fn.dependency]) {
 		b.pos.Fail(
 			"return would erase a dependency on %s, declare @depends(parameter)",
 			v.depends.name,

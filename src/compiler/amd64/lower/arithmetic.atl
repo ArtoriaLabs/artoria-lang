@@ -1,0 +1,187 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import fits_imm32, Inst, Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.comparisons import comparison, compare, load_floats
+from compiler.amd64.lower.machine import store_float, load, store, constant, branch_nonzero
+from compiler.amd64.lower.reciprocal import divide_constant
+from compiler.amd64.lower.strength import power_of_two
+from compiler.amd64.lower.values import flag, payload, failure
+from compiler.analysis.bindings import Value
+from compiler.analysis.constants import fold_comparison, fold_integer, integer_constant
+from compiler.analysis.proofs import prove
+from compiler.analysis.ranges import Interval
+from compiler.types.diagnostics import mismatch
+from compiler.types.model import Model, Form, Mode
+
+func arithmetic(m Model, @borrow_mut c Code, x, y Value, op string) Result<Value> {
+    if x.typ != y.typ {
+        return_err mismatch(m, c.flow.step, x.typ, y.typ)?
+    }
+    if comparison(op) {
+        if (m.typ(x.typ).aggregate() && x.form != Form.text && x.form != Form.decimal) || x.form == Form.object || (x.form == Form.boolean && op != "==" && op != "!=") {
+            return_err m.tree.error_at(c.flow.step, "incompatible comparison")
+        }
+        if x.immediate && y.immediate && m.typ(x.typ).numeric() {
+            return fold_comparison(m, uint64.wrap(x.bits), uint64.wrap(y.bits), x.form == Form.signed_number, op)
+        }
+        return compare(m, c, x, y, op)
+    }
+    if x.form == Form.real {
+        out := c.temp(m, x.typ)
+        load_floats(c, x, y)
+        switch op {
+            case "+":
+                c.pair(Asm.fadd, Reg.xmm0, Reg.xmm1, x.size)
+            case "-":
+                c.pair(Asm.fsub, Reg.xmm0, Reg.xmm1, x.size)
+            case "*":
+                c.pair(Asm.fmul, Reg.xmm0, Reg.xmm1, x.size)
+            case "/":
+                c.pair(Asm.fdiv, Reg.xmm0, Reg.xmm1, x.size)
+            default:
+                return_err "invalid floating-point operator"
+        }
+        store_float(c, out, Reg.xmm0)
+        return out
+    }
+    if !m.typ(x.typ).numeric() {
+        return_err f"invalid integer operation {op}"
+    }
+    var bounds Interval
+    if op != "wrap_add" && op != "wrap_sub" && op != "wrap_mul" {
+        proof := prove(m.typ(x.typ), x.bounds, y.bounds, op)
+        if proof.is_error() {
+            msg := m.tree.error_at(c.flow.step, proof.error.error())
+            proof.ignore_error()
+            return_err msg
+        }
+        bounds = proof.value
+    }
+    if x.immediate && y.immediate {
+        n := fold_integer(uint64.wrap(x.bits), uint64.wrap(y.bits), x.form == Form.signed_number, op)?
+        return integer_constant(m, x.typ, n)
+    }
+    out := c.temp(m, x.typ)
+    out.bounds = bounds
+    if !c.checking && !c.debug && y.immediate && power_of_two(c, x, y, op) {
+        store(c, out)
+        return out
+    }
+    if op == "/" || op == "%" {
+        if !c.checking && !c.debug && y.immediate {
+            divide_constant(c, x, y, op == "%")
+        } else {
+            load(c, y, Reg.rcx)
+            load(c, x, Reg.rax)
+            divide(c, x.form == Form.signed_number, op == "%")
+        }
+    } else {
+        operation := integer_op(op, x.form == Form.signed_number)?
+        if y.immediate && fits_imm32(y.bits) {
+            load(c, x, Reg.rax)
+            c.immediate(operation, Reg.rax, y.bits, 8)
+        } else {
+            load(c, y, Reg.rcx)
+            load(c, x, Reg.rax)
+            c.pair(operation, Reg.rax, Reg.rcx, 8)
+        }
+    }
+    store(c, out)
+    return out
+}
+
+@private
+func integer_op(op string, signed bool) Result<Asm> {
+    switch op {
+        case "+", "wrap_add":
+            return Asm.add
+        case "-", "wrap_sub":
+            return Asm.sub
+        case "*", "wrap_mul":
+            return Asm.imul
+        case "&":
+            return Asm.bit_and
+        case "|":
+            return Asm.bit_or
+        case "^":
+            return Asm.bit_xor
+        case "<<":
+            return Asm.shl
+        case ">>":
+            return signed ? Asm.sar : Asm.shr
+    }
+    return_err f"unsupported arithmetic {op}"
+}
+
+func divide(@borrow_mut c Code, signed, remainder bool) {
+    if signed {
+        c.emit(Inst{op: Asm.cqo})
+        c.unary(Asm.idiv, Reg.rcx, 8)
+    } else {
+        c.pair(Asm.bit_xor, Reg.rdx, Reg.rdx, 4)
+        c.unary(Asm.div, Reg.rcx, 8)
+    }
+    if remainder {
+        c.pair(Asm.mov, Reg.rax, Reg.rdx, 8)
+    }
+}
+
+func checked(@borrow_mut m Model, @borrow_mut c Code, x, y Value, token int64) Result<Value> {
+    if x.typ != y.typ || !m.typ(x.typ).numeric() {
+        return_err "checked arithmetic expects two integers of the same type"
+    }
+    t := m.result(x.typ, Mode.plain)?
+    op := m.tree.text(token)
+    out := c.temp(m, t)
+    fail := c.label()
+    end := c.label()
+    signed := x.form == Form.signed_number
+    if op == "try_div" || op == "try_mod" {
+        valid := c.label()
+        branch_nonzero(c, y, valid)
+        failure(m, c, out, "division by zero", 2)
+        c.jump(end)
+        c.mark(valid)
+    }
+    load(c, y, Reg.rcx)
+    load(c, x, Reg.rax)
+    switch op {
+        case "try_add", "try_sub":
+            operation := op == "try_add" ? Asm.add : Asm.sub
+            c.pair(operation, Reg.rax, Reg.rcx, x.size)
+            if signed {
+                c.branch(Cond.overflow, fail)
+            } else {
+                c.branch(Cond.below, fail)
+            }
+        case "try_mul":
+            if signed && x.size != 1 {
+                c.pair(Asm.imul, Reg.rax, Reg.rcx, x.size)
+            } else {
+                operation := signed ? Asm.imul : Asm.mul
+                c.unary(operation, Reg.rcx, x.size)
+            }
+            c.branch(Cond.overflow, fail)
+        case "try_div", "try_mod":
+            if signed {
+                safe := c.label()
+                c.immediate(Asm.cmp, Reg.rcx, -1, 8)
+                c.branch(Cond.unequal, safe)
+                c.immediate(Asm.mov, Reg.rdx, -1, 8)
+                c.immediate(Asm.shl, Reg.rdx, x.size.wrap_mul(8).wrap_sub(1), 8)
+                c.pair(Asm.cmp, Reg.rax, Reg.rdx, 8)
+                c.branch(Cond.equal, fail)
+                c.mark(safe)
+            }
+            divide(c, signed, op == "try_mod")
+        default:
+            return_err f"unknown numeric operation {op}"
+    }
+    store(c, payload(m, out))
+    constant(c, flag(m, out), 0)
+    c.jump(end)
+    c.mark(fail)
+    failure(m, c, out, "integer overflow", 1)
+    c.mark(end)
+    return out
+}

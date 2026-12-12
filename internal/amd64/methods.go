@@ -24,14 +24,32 @@ func (e *emitter) label(n ir.Label) string {
 }
 
 func (e *emitter) global(g ir.Data) {
-	if !g.Text {
+	if !g.Text && g.Bytes == "" && g.References == nil {
 		e.line(".lcomm %s, %d, %d", g.Name, g.Type.Size, g.Type.Align)
 		return
 	}
-	e.line(".section .rdata,\"dr\"")
-	e.line(".balign 8")
+
+	if g.Text || g.ReadOnly {
+		e.line(".section .rdata,\"dr\"")
+	} else {
+		e.line(".data")
+	}
+	e.line(".balign %d", g.Type.Align)
 	e.line("%s:", g.Name)
-	e.line(".quad %s+16, %d", g.Name, len(g.Bytes))
+	if g.References != nil {
+		e.line(".quad %d", g.Header)
+		for _, symbol := range g.References {
+			if symbol == "" {
+				symbol = "0"
+			}
+			e.line(".quad %s", symbol)
+		}
+		return
+	}
+
+	if g.Text {
+		e.line(".quad %s+16, %d", g.Name, len(g.Bytes))
+	}
 	for i := 0; i < len(g.Bytes); i++ {
 		if i%32 == 0 {
 			e.WriteString("\t.byte ")
@@ -43,7 +61,9 @@ func (e *emitter) global(g ir.Data) {
 			e.WriteByte('\n')
 		}
 	}
-	e.line(".byte 0")
+	if g.Text {
+		e.line(".byte 0")
+	}
 }
 
 func (e *emitter) position(p syntax.Pos) {
@@ -76,7 +96,7 @@ func (e *emitter) function(f *ir.Func) {
 	if fr.size > 0 {
 		if fr.size >= 4096 {
 			e.line("mov eax, %d", fr.size)
-			e.line("call ___chkstk_ms")
+			e.line("call atl_probe_stack")
 			e.line("sub rsp, rax")
 		} else {
 			e.line("sub rsp, %d", fr.size)
@@ -158,6 +178,10 @@ func (e *emitter) instruction(ins ir.Inst) {
 		e.copy(ins)
 	case ir.Convert:
 		e.convert(ins)
+	case ir.Bitcast:
+		e.bitcast(ins)
+	case ir.Abs, ir.Sqrt:
+		e.unaryFloat(ins)
 	default:
 		if ins.X.Type.Kind == ir.Float {
 			e.floating(ins)
@@ -185,7 +209,23 @@ func (e *emitter) call(ins ir.Inst) {
 			e.line("mov %s, rax", memory("rsp", 8*i))
 		}
 	}
-	e.line("call %s", ins.Func)
+	if ins.X.Valid() {
+		// The worker's only argument follows its hidden Result pointer.
+		// Floating-point parameters use XMM1 in this position.
+		e.loadInt(ins.X, "r11")
+		e.line("movq xmm1, rdx")
+		e.line("call r11")
+	} else if slot := e.program.Dispatch[ins.Func]; slot != nil {
+		reg := argRegs[slot.Receiver]
+		e.line("mov r11, [%s+8]", reg)
+		e.line("mov %s, [%s]", reg, reg)
+		e.line("call QWORD PTR [r11+%d]", slot.Offset)
+	} else if e.program.Imports[ins.Func] != "" {
+		e.line("call [rip+__imp_%s]", ins.Func)
+	} else {
+		e.line("call %s", ins.Func)
+	}
+
 	if ins.Dst.Type.Kind == ir.Float {
 		e.saveFloat(ins.Dst, "xmm0")
 	} else if ins.Dst.Valid() {

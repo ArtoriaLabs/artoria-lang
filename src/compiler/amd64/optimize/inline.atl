@@ -1,0 +1,103 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import load, store, store_float
+from compiler.amd64.optimize.templates import Template
+from compiler.analysis.bindings import Value
+from compiler.types.model import Info, Form
+
+// Functions with independent loop intervals or defer state need their own
+// frame. The remaining templates have a fixed instruction and transfer cost.
+func capture(@borrow_mut c Code, parameters, header int64) Result<int64> {
+    cost := c.body.len.wrap_add(c.frame.moves.len)
+    if cost > 128 || c.frame.cycles.len || c.cleanups.len || c.defer_stack.slot {
+        return 0
+    }
+    item := Template{
+        first: c.templates.instructions.len, offset: c.templates.moves.len,
+        slots: c.templates.slots.len, count: c.frame.slots.len,
+        parameters: parameters, header: header, outgoing: c.outgoing, cost: cost,
+        label: c.done, labels: c.serial.wrap_sub(c.done).wrap_add(1),
+    }
+    c.templates.instructions.extend(c.body.slice(header, c.body.len)?)?
+    c.templates.moves.extend(c.frame.moves)?
+    c.templates.slots.extend(c.frame.slots)?
+    item.limit = c.templates.instructions.len
+    item.end = c.templates.moves.len
+    c.templates.items.append(item)?
+    return c.templates.items.len
+}
+
+@private
+func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64) Result {
+    if c.args.len.wrap_sub(first) != item.parameters {
+        return_err "inline argument count mismatch"
+    }
+    for i in int64(0)..item.parameters {
+        param := c.templates.moves[item.offset.wrap_add(i)]?
+        dst := Value{slot: slots.wrap_add(param.slot), size: param.width}
+        arg := c.args[first.wrap_add(i)]?
+        if arg.form == Form.real && !arg.reference {
+            load(c, arg, Reg.xmm0)
+            store_float(c, dst, Reg.xmm0)
+        } else {
+            load(c, arg, Reg.rax)
+            store(c, dst)
+        }
+    }
+    c.args.truncate(first)?
+}
+
+func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Value) Result<bool> {
+    item := c.templates.items[info.expansion.wrap_sub(1)]?
+    if item.cost > c.budget {
+        return false
+    }
+    c.budget = c.budget.wrap_sub(item.cost)
+    slots := c.next_slot
+    c.frame.slots.extend(c.templates.slots.slice(item.slots, item.slots.wrap_add(item.count))?)?
+    c.next_slot = c.next_slot.wrap_add(item.count)
+    arguments(c, item, start, slots)?
+
+    // Every copied branch, slot and transfer is local to this invocation.
+    distance := c.serial.wrap_add(1).wrap_sub(item.label)
+    c.serial = c.serial.wrap_add(item.labels)
+    offset := c.body.len.wrap_sub(item.header)
+    for i in item.first..item.limit {
+        ins := c.templates.instructions[i]?
+        if ins.op == Asm.branch || ins.op == Asm.jump || ins.op == Asm.label {
+            ins.value = ins.value.wrap_add(distance)
+        }
+        c.body.append(ins)?
+    }
+    for i in item.offset.wrap_add(item.parameters)..item.end {
+        use := c.templates.moves[i]?
+        use.at = use.at.wrap_add(offset)
+        use.cycle = c.frame.cycle
+        if use.slot {
+            use.slot = use.slot.wrap_add(slots)
+        }
+        if use.global_id < 0 {
+            c.constants.use(c.flow.fn, int64(0).wrap_sub(use.global_id))?
+        }
+        c.frame.moves.append(use)?
+    }
+    if item.outgoing > c.outgoing {
+        c.outgoing = item.outgoing
+    }
+    if info.effect {
+        c.effect = info.effect
+    }
+    c.heap = c.heap || info.heap
+    c.external = c.external || info.external
+    for edge in info.calls..info.limit {
+        target := c.calls[edge]?
+        c.calls.append(target)?
+    }
+    if dst.form == Form.real {
+        store_float(c, dst, Reg.xmm0)
+    } else if dst.size {
+        store(c, dst)
+    }
+    return true
+}

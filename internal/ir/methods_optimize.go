@@ -17,6 +17,21 @@ func (p *Program) Optimize() {
 	live := map[string]bool{
 		work[0].Name: true,
 	}
+	for _, f := range p.Funcs {
+		if f.Exported && !live[f.Name] {
+			work = append(work, f)
+			live[f.Name] = true
+		}
+	}
+	visit := func(name string) {
+		if name == "" || live[name] {
+			return
+		}
+		live[name] = true
+		if callee := originals[name]; callee != nil {
+			work = append(work, callee)
+		}
+	}
 	for i := 0; i < len(work); i++ {
 		f := work[i]
 		f.inlineCalls(inline)
@@ -24,27 +39,21 @@ func (p *Program) Optimize() {
 		p.ExternalInput = p.ExternalInput || f.ExternalInput
 		for _, ins := range f.Code {
 			if ins.Op == Call {
-				if callee := originals[ins.Func]; callee != nil && !live[ins.Func] {
-					live[ins.Func] = true
-					work = append(work, callee)
+				if dispatch := p.Dispatch[ins.Func]; dispatch != nil {
+					for _, target := range dispatch.Targets {
+						visit(target)
+					}
+				} else {
+					visit(ins.Func)
 				}
 			}
 
-			if ins.X.Symbol != "" {
-				live[ins.X.Symbol] = true
-			}
-
-			if ins.Y.Symbol != "" {
-				live[ins.Y.Symbol] = true
-			}
-
-			if ins.Dst.Symbol != "" {
-				live[ins.Dst.Symbol] = true
-			}
+			// A callback can be reachable solely through its address.
+			visit(ins.X.Symbol)
+			visit(ins.Y.Symbol)
+			visit(ins.Dst.Symbol)
 			for _, v := range ins.Args {
-				if v.Symbol != "" {
-					live[v.Symbol] = true
-				}
+				visit(v.Symbol)
 			}
 		}
 	}
@@ -59,7 +68,21 @@ func (p *Program) Optimize() {
 			p.Funcs = append(p.Funcs, f)
 		}
 	}
+	// Live dynamic cast indexes reference the method tables of every
+	// implementation, even when no static conversion mentions that pair.
+	for _, g := range p.Globals {
+		if g.TypeIndex && live[g.Name] {
+			for _, name := range g.References {
+				live[name] = true
+			}
+		}
+	}
 	p.Globals = slices.DeleteFunc(p.Globals, func(g Data) bool {
+		for i, name := range g.References {
+			if !live[name] {
+				g.References[i] = ""
+			}
+		}
 		return !live[g.Name]
 	})
 }

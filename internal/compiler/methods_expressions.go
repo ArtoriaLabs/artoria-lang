@@ -4,6 +4,7 @@ import (
 	"maps"
 	"math/big"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -40,6 +41,8 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 		return b.format(e)
 	case "name":
 		switch e.Text {
+		case "base":
+			return b.baseReceiver()
 		case "true", "false":
 			return booleanValue(e.Text == "true")
 		case "null":
@@ -49,6 +52,7 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 
 			v := makeValue(want, b.temp(want.layout))
 			b.zero(v.loc)
+			v.literal = true
 			return v
 		}
 		if b.locals[e.Text] == nil && b.fn != nil && b.fn.receiver != nil {
@@ -58,12 +62,14 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 		}
 
 		return b.read(b.lookup(e.Text))
+	case "is", "as":
+		return b.checkedCast(e)
 	case "literal":
 		return b.literal(e)
 	case ".":
 		return b.member(e)
 	case "?.":
-		return b.optionalMember(e)
+		return b.optionalMember(e, nil)
 	case "call":
 		return b.invokeExpr(e)
 	case "index":
@@ -77,6 +83,13 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 		return b.ternary(e, want)
 	case "??":
 		return b.fallback(e, want)
+	case "propagate":
+		v := b.eval(e.Left, nil)
+		if v.typ.kind != result {
+			e.Fail("postfix ? requires a Result")
+		}
+
+		return b.resultMethod(v, "return_err", nil)
 	case "? return":
 		t := b.returningResult()
 		v := b.eval(e.Left, t)
@@ -102,7 +115,8 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 	x := b.eval(e.Left, want)
 	if x.typ.kind == nullable && (op == ir.Eq || op == ir.Ne) && e.Right.Op == "name" &&
 		e.Right.Text == "null" {
-		return makeValue(boolType, b.op(op, ir.Byte, x.typ.flag(x.loc), ir.Imm(ir.Byte, 0)))
+		flag := x.typ.flag(x.loc)
+		return makeValue(boolType, b.op(op, ir.Byte, flag, ir.Imm(flag.Type, 0)))
 	}
 
 	if x.typ.kind == result {
@@ -113,7 +127,15 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 		defer b.protect(x)()
 	}
 
+	mutations := b.mutations
 	y := b.present(b.eval(e.Right, x.typ))
+	if b.mutations == mutations && op >= ir.Eq && e.Left.Op == "name" && y.typ.kind == integer {
+		if b.comparisons == nil {
+			b.comparisons = make(map[*syntax.Expr]numbers.Interval)
+		}
+		b.comparisons[e] = y.bounds
+	}
+
 	return b.binaryOp(op, x, y)
 }
 
@@ -129,6 +151,10 @@ func (b *builder) truth(v value) ir.Value {
 	case array:
 		return booleanValue(t.length > 0).loc
 	case nullable:
+		if t.optionalRef() {
+			return b.op(ir.Ne, ir.Byte, t.flag(v.loc), ir.Imm(ir.Pointer, 0))
+		}
+
 		out := b.temp(ir.Byte)
 		b.zero(out)
 		end := b.label()
@@ -205,9 +231,10 @@ func (b *builder) ternary(e *syntax.Expr, want *typ) value {
 
 func (b *builder) present(v value) value {
 	if v.typ.kind == nullable && v.binding != nil && b.state[v.binding].tag == 1 {
-		v.loc = v.typ.payload(v.loc)
-		v.typ = v.typ.elem.typ
-		v.bounds = v.typ.limits
+		if v.typ.optionalRef() {
+			return b.unwrapped(v)
+		}
+		v = b.unwrapped(v)
 		v.readonly = true
 	}
 
@@ -219,7 +246,25 @@ func (b *builder) coerce(v value, t *typ) value {
 		return v
 	}
 
+	if t.kind == contract {
+		v = b.present(v)
+		if v.typ == t {
+			return v
+		}
+
+		return b.interfaceView(v, t)
+	}
+
+	if t.optionalRef() && t.elem.typ.kind == class && v.typ.kind == class &&
+		v.typ.record.derives(t.elem.typ.record) {
+		return b.castView(v, t.elem.typ, false)
+	}
+
 	if t.kind == nullable && t.elem.typ == v.typ {
+		if t.optionalRef() {
+			return b.castView(v, v.typ, false)
+		}
+
 		if v.mode != plain || v.ephemeral {
 			b.pos.Fail("nullable storage requires a plain value")
 		}
@@ -230,6 +275,19 @@ func (b *builder) coerce(v value, t *typ) value {
 		return makeValue(t, dst)
 	}
 	v = b.present(v)
+	if t.kind == class && v.typ.kind == class && v.typ != t && v.typ.record.derives(t.record) {
+		b.requireComplete(v)
+		if v.ephemeral || v.origin() == nil || v.mode == owned && v.binding == nil {
+			b.pos.Fail("bind the receiver before borrowing it as %s", t.name)
+		}
+		v.typ = t
+		if v.mode == owned {
+			v.mode = mutable
+			if v.immutable || v.readonly {
+				v.mode = borrow
+			}
+		}
+	}
 	b.require(v, t)
 	return v
 }
@@ -237,8 +295,8 @@ func (b *builder) coerce(v value, t *typ) value {
 func (b *builder) fallback(e *syntax.Expr, want *typ) value {
 	base := len(b.temps)
 	v := b.eval(e.Left, nil)
-	if v.typ.kind != nullable {
-		e.Fail("?? requires a nullable value")
+	if v.typ.kind != nullable || v.typ.optionalRef() {
+		e.Fail("?? requires a plain nullable value")
 	}
 
 	t := v.typ.elem.typ
@@ -263,8 +321,8 @@ func (b *builder) fallback(e *syntax.Expr, want *typ) value {
 
 func (b *builder) assignAbsent(s *syntax.Stmt, dst value) {
 	t := dst.typ
-	if t.kind != nullable {
-		s.Fail("??= requires nullable storage")
+	if t.kind != nullable || t.optionalRef() {
+		s.Fail("??= requires plain nullable storage")
 	}
 
 	end := b.label()
@@ -277,13 +335,19 @@ func (b *builder) assignAbsent(s *syntax.Stmt, dst value) {
 	b.state = b.join(skip, b.state)
 }
 
+func (b *builder) sizeField(v value, offset int) value {
+	n := makeValue(longType, b.snapshot(v.loc.At(offset, ir.I64)))
+	n.bounds = numbers.Size()
+	return n
+}
+
 func (b *builder) length(v value) value {
 	if v.typ.kind == array {
 		return intValue(longType, big.NewInt(int64(v.typ.length)))
 	}
 	switch v.typ.kind {
 	case list, slice, text:
-		return makeValue(longType, b.snapshot(v.loc.At(8, ir.I64)))
+		return b.sizeField(v, 8)
 	}
 	b.pos.Fail("%s has no length", v.typ.name)
 	return noValue()

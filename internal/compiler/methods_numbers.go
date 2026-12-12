@@ -4,6 +4,7 @@ import (
 	"math/big"
 	"strings"
 
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler/numbers"
 	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
 )
@@ -35,6 +36,11 @@ func (b *builder) unary(e *syntax.Expr, want *typ) value {
 			e.Fail("expected an integer")
 		}
 
+		if x.loc.IsConst() {
+			n := new(big.Int).Not(x.bounds.Lo)
+			return intValue(x.typ, numbers.Wrap(n, x.typ.layout, x.typ.limits))
+		}
+
 		return makeValue(x.typ, b.op(ir.Not, x.typ.layout, x.loc, ir.Value{}))
 	}
 	panic("invalid unary operator")
@@ -46,16 +52,16 @@ func (b *builder) integerOp(op ir.Op, x, y value, wrap bool) value {
 	switch op {
 	case ir.Add, ir.Sub, ir.Mul:
 		if !wrap {
-			bounds = x.bounds.compute(op, y.bounds)
-			if !bounds.fits(t) {
+			bounds = x.bounds.Compute(op, y.bounds)
+			if !bounds.Fits(t.limits) {
 				name := []string{"add", "sub", "mul"}[op-ir.Add]
 				b.pos.Fail("%s overflow possible, use .try_%s() or .wrap_%s()", t.name, name, name)
 			}
 		}
 	case ir.Div, ir.Mod:
-		if !y.bounds.excludesZero() ||
-			t.layout.Kind == ir.Signed && x.bounds.contains(t.limits.lo) &&
-				y.bounds.contains(big.NewInt(-1)) {
+		if !y.bounds.ExcludesZero() ||
+			t.layout.Kind == ir.Signed && x.bounds.Contains(t.limits.Lo) &&
+				y.bounds.Contains(big.NewInt(-1)) {
 			name := "div"
 			if op == ir.Mod {
 				name = "mod"
@@ -63,20 +69,17 @@ func (b *builder) integerOp(op ir.Op, x, y value, wrap bool) value {
 			b.pos.Fail("division may fail, use .try_%s()", name)
 		}
 	case ir.Shl, ir.Shr:
-		if y.bounds.lo.Sign() < 0 || y.bounds.hi.Cmp(big.NewInt(int64(t.layout.Size*8))) >= 0 {
+		if y.bounds.Lo.Sign() < 0 || y.bounds.Hi.Cmp(big.NewInt(int64(t.layout.Size*8))) >= 0 {
 			b.pos.Fail("shift must be between 0 and %d", t.layout.Size*8-1)
 		}
-	case ir.And:
-		if y.bounds.lo.Sign() >= 0 {
-			bounds = interval{
-				lo: big.NewInt(0),
-				hi: y.bounds.hi,
-			}
-		}
 	}
+	if op == ir.Div || op == ir.Mod || op == ir.Shr || op == ir.And {
+		bounds = x.bounds.Reduce(op, y.bounds, t.limits)
+	}
+
 	if x.loc.IsConst() && y.loc.IsConst() {
-		n := foldInt(op, x.bounds.lo, y.bounds.lo)
-		return intValue(t, wrapped(n, t))
+		n := numbers.Fold(op, x.bounds.Lo, y.bounds.Lo)
+		return intValue(t, numbers.Wrap(n, t.layout, t.limits))
 	}
 
 	v := makeValue(t, b.op(op, t.layout, x.loc, y.loc))
@@ -88,6 +91,15 @@ func (b *builder) binaryOp(op ir.Op, x, y value) value {
 	b.require(y, x.typ)
 	t := x.typ
 	if op >= ir.Eq {
+		if t == stringType && (op == ir.Eq || op == ir.Ne) {
+			equal := b.call("atl_text_equal", ir.Byte, b.address(x.loc), b.address(y.loc))
+			if op == ir.Ne {
+				equal = b.op(ir.Eq, ir.Byte, equal, ir.Imm(ir.Byte, 0))
+			}
+
+			return makeValue(boolType, equal)
+		}
+
 		if t == stringType || t == decimalType {
 			name := "atl_text_cmp"
 			if t == decimalType {
@@ -103,7 +115,7 @@ func (b *builder) binaryOp(op ir.Op, x, y value) value {
 		}
 
 		if x.loc.IsConst() && y.loc.IsConst() && t.kind == integer {
-			return booleanValue(comparison(op, x.bounds.lo.Cmp(y.bounds.lo)))
+			return booleanValue(numbers.Comparison(op, x.bounds.Lo.Cmp(y.bounds.Lo)))
 		}
 
 		return makeValue(boolType, b.op(op, ir.Byte, x.loc, y.loc))
@@ -167,7 +179,7 @@ func (b *builder) numberMethod(name string, x value, args []*syntax.Expr) value 
 			safe := b.label()
 			b.branch(
 				ir.Unless,
-				b.op(ir.Eq, ir.Byte, x.loc, intValue(x.typ, x.typ.limits.lo).loc),
+				b.op(ir.Eq, ir.Byte, x.loc, intValue(x.typ, x.typ.limits.Lo).loc),
 				safe,
 			)
 			b.branch(ir.If, b.op(ir.Eq, ir.Byte, y.loc, intValue(y.typ, big.NewInt(-1)).loc), fail)
@@ -221,6 +233,10 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 		return makeValue(t, b.cast(x.loc, t.layout))
 	}
 
+	if name == "try_from" && t.kind == integer && x.typ.kind == floating {
+		return b.checkedTruncate(x, t)
+	}
+
 	if t.kind != integer || x.typ.kind != integer {
 		b.pos.Fail("cannot convert %s to %s", x.typ.name, t.name)
 	}
@@ -229,12 +245,12 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 		v := b.newResult(valueSpec(t))
 		fail, end := b.label(), b.label()
 		limits := t.limits
-		if x.bounds.lo.Cmp(limits.lo) < 0 {
-			b.branch(ir.If, b.op(ir.Lt, ir.Byte, x.loc, intValue(x.typ, limits.lo).loc), fail)
+		if x.bounds.Lo.Cmp(limits.Lo) < 0 {
+			b.branch(ir.If, b.op(ir.Lt, ir.Byte, x.loc, intValue(x.typ, limits.Lo).loc), fail)
 		}
 
-		if x.bounds.hi.Cmp(limits.hi) > 0 {
-			b.branch(ir.If, b.op(ir.Gt, ir.Byte, x.loc, intValue(x.typ, limits.hi).loc), fail)
+		if x.bounds.Hi.Cmp(limits.Hi) > 0 {
+			b.branch(ir.If, b.op(ir.Gt, ir.Byte, x.loc, intValue(x.typ, limits.Hi).loc), fail)
 		}
 		b.copy(v.typ.payload(v.loc), b.cast(x.loc, t.layout))
 		b.zero(v.typ.flag(v.loc))
@@ -245,12 +261,12 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 		return v
 	}
 
-	if name != "wrap" && !x.bounds.fits(t) {
+	if name != "wrap" && !x.bounds.Fits(t.limits) {
 		b.pos.Fail("conversion may lose data, use %s.try_from() or %s.wrap()", t.name, t.name)
 	}
 
 	if x.loc.IsConst() {
-		return intValue(t, wrapped(x.bounds.lo, t))
+		return intValue(t, numbers.Wrap(x.bounds.Lo, t.layout, t.limits))
 	}
 
 	v := makeValue(t, b.cast(x.loc, t.layout))
@@ -259,4 +275,12 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 	}
 
 	return v
+}
+
+func (b *builder) floatWord(t *typ) *typ {
+	if t.layout.Size == 4 {
+		return b.primitives["uint32"]
+	}
+
+	return b.primitives["uint64"]
 }

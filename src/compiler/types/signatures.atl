@@ -15,18 +15,18 @@ func check_parameters(m Model, fn Node) Result {
         if param.op == Op.type_param && (m.builtin(name) || name == "Result" || name == "List") {
             return_err m.tree.error_at(param.token, "type parameter shadows a builtin type")
         }
-        validate(m.tree, param.attrs, Site.parameter).return_err()
+        validate(m.tree, param.attrs, Site.parameter)?
         id = param.next
     }
 }
 
 func parameter_type(@borrow_mut m Model, id int64, constructor bool) Result {
     param := m.tree.node(id)
-    typ := resolve_type(m, param.left).return_err()
+    typ := resolve_type(m, param.left)?
     spec := m.local_info(param.left)
     form := m.typ(typ).form
     type_attrs := m.tree.node(param.left).attrs
-    if form == Form.object || form == Form.list || form == Form.text || form == Form.slice {
+    if m.typ(typ).resource() || form == Form.slice || form == Form.error {
         spec.mode = access(m.tree, type_attrs, Mode.read)
     }
     mode := access(m.tree, param.attrs, spec.mode)
@@ -36,35 +36,65 @@ func parameter_type(@borrow_mut m Model, id int64, constructor bool) Result {
     if constructor && mode == Mode.owner {
         return_err m.tree.error_at(param.token, "constructors cannot take ownership of arguments")
     }
-    if form == Form.error || (form == Form.result && mode != Mode.owner) {
+    if form == Form.writer && mode != Mode.write {
+        return_err m.tree.error_at(param.token, "ReprWriter requires @borrow_mut")
+    }
+    if form == Form.error && mode != Mode.read {
+        return_err m.tree.error_at(param.token, "Error requires a readonly borrow")
+    }
+    if form == Form.result && mode != Mode.owner {
         return_err m.tree.error_at(param.token, "pass an owned Result or its checked payload")
     }
-    if mode == Mode.owner && form != Form.object && form != Form.list && form != Form.text && form != Form.result {
+    if mode == Mode.owner && !m.typ(typ).resource() && form != Form.result {
         return_err m.tree.error_at(param.token, "expected an owning type")
     }
     if mode == Mode.write && (form == Form.text || spec.immutable) {
         return_err m.tree.error_at(param.token, "cannot mutably borrow immutable data")
     }
     spec.mode = mode
-    m.details.set(id.wrap_add(m.shift), spec).return_err()
+    m.details.set(id.wrap_add(m.shift), spec)?
 }
 
 func signature(@borrow_mut m Model, id, receiver int64) Result {
     fn := m.tree.node(id)
-    validate(m.tree, fn.attrs, receiver ? Site.method : Site.function).return_err()
-    check_parameters(m, fn).return_err()
+    site := receiver ? Site.method : Site.function
+    if m.typ(receiver).form == Form.contract {
+        site = Site.contract
+    }
+    validate(m.tree, fn.attrs, site)?
+    pure := m.tree.has(fn.attrs, "pure")
+    foreign := m.tree.has(fn.attrs, "extern")
+    if foreign && (pure || m.tree.has(fn.attrs, "noheap")) {
+        return_err m.tree.error_at(fn.token, "cannot verify effects of an external function")
+    }
+    exported := m.tree.has(fn.attrs, "export")
+    if foreign || exported {
+        if !m.runtime || (foreign && exported) || m.tree.node(fn.left).op == Op.type_param {
+            return_err m.tree.error_at(fn.token, "invalid runtime symbol declaration")
+        }
+    }
+    check_parameters(m, fn)?
     test := m.tree.has(fn.attrs, "test")
-    if m.tree.node(fn.left).op == Op.type_param && !m.active {
+    if m.tree.node(fn.left).op == Op.type_param && (receiver || !m.active) {
         if receiver || test || m.tree.text(fn.token) == "main" {
             return_err m.tree.error_at(fn.token, "expected an ordinary generic function")
         }
         return
     }
-    t := resolve_type(m, fn.right).return_err()
+    t := resolve_type(m, fn.right)?
     ret := m.typ(t)
     info := m.local_info(fn.right)
     info.receiver = receiver
     info.origin = id
+    info.readonly = pure || m.tree.has(fn.attrs, "readonly")
+    info.heap = foreign && (m.tree.node(m.tree.attr(fn.attrs, "extern")).left || !no_heap_primitive(m.tree.text(fn.token)))
+    if foreign {
+        info.effect = fn.token
+    }
+    info.external = foreign
+    if (foreign || exported) && (ret.aggregate() || ret.form == Form.object) {
+        return_err m.tree.error_at(fn.token, "use a pointer or scalar for the native return value")
+    }
     is_static := m.tree.has(fn.attrs, "static")
     name := m.tree.text(fn.token)
     constructor := receiver && name == "new"
@@ -73,8 +103,8 @@ func signature(@borrow_mut m Model, id, receiver int64) Result {
         return_err m.tree.error_at(fn.token, "test must take no parameters and return nothing or Result")
     }
     if constructor || (receiver && name == "destroy") {
-        if m.typ(receiver).form != Form.object || is_static || m.tree.has(fn.attrs, "readonly") {
-            return_err m.tree.error_at(fn.token, f"{name} must be a mutable class method")
+        if !m.typ(receiver).resource() || is_static || info.readonly {
+            return_err m.tree.error_at(fn.token, f"{name} must be a mutable owner method")
         }
         if name == "destroy" && (fn.left || t) {
             return_err m.tree.error_at(fn.token, "destroy takes no parameters and cannot fail")
@@ -85,7 +115,11 @@ func signature(@borrow_mut m Model, id, receiver int64) Result {
     }
     arg := m.first_param(id)
     for arg {
-        parameter_type(m, arg, constructor).return_err()
+        parameter_type(m, arg, constructor)?
+        mode := m.local_info(arg).mode
+        if pure && (mode == Mode.write || mode == Mode.owner) {
+            return_err m.tree.error_at(m.tree.node(arg).token, "@pure functions require plain or readonly parameters")
+        }
         arg = m.tree.node(arg).next
     }
 
@@ -98,17 +132,26 @@ func signature(@borrow_mut m Model, id, receiver int64) Result {
     }
     spec := m.local_info(success)
     form := m.typ(spec.typ).form
-    if spec.mode == Mode.write || (spec.mode == Mode.read && form != Form.text && form != Form.slice && form != Form.object) {
-        return_err m.tree.error_at(fn.token, "only readonly string, slice and class borrows may be returned")
+    if spec.mode == Mode.write || (spec.mode == Mode.read && form != Form.text && form != Form.slice && form != Form.contract && form != Form.object && !m.typ(spec.typ).optional_ref()) {
+        return_err m.tree.error_at(fn.token, "only readonly string, slice, interface and class borrows may be returned")
     }
     attr := m.tree.attr(m.tree.node(success).attrs, "borrow")
     depends := m.tree.attr(fn.attrs, "depends")
     if depends {
-        if attr || (!constructor && !(spec.mode == Mode.owner && form == Form.object)) {
+        if attr || (!constructor && !(spec.mode == Mode.owner && (form == Form.object || form == Form.resource))) {
             return_err m.tree.error_at(fn.token, "@depends requires a constructor or returned owner")
         }
         info.retained = true
         attr = depends
+    }
+    allocator := m.tree.attr(fn.attrs, "allocator")
+    if allocator {
+        if attr || spec.mode != Mode.owner || form != Form.object {
+            return_err m.tree.error_at(fn.token, "@allocator requires a returned class owner")
+        }
+        info.pooled = true
+        info.retained = true
+        attr = allocator
     }
     if attr {
         binding := m.tree.node(attr).left
@@ -121,11 +164,29 @@ func signature(@borrow_mut m Model, id, receiver int64) Result {
             if origin != "this" || !receiver || is_static || info.retained {
                 source := m.tree.find(m.first_param(id), origin)
                 mode := m.local_info(source).mode
+                if info.pooled && (m.local_info(source).typ != m.arena || mode != Mode.write) {
+                    return_err m.tree.error_at(fn.token, "@allocator requires a @borrow_mut Arena parameter")
+                }
                 if !source || (mode != Mode.read && mode != Mode.write) {
                     return_err m.tree.error_at(fn.token, "dependency must name a borrowed parameter")
                 }
             }
         }
     }
-    m.details.set(id.wrap_add(m.shift), info).return_err()
+    instance := id.wrap_add(m.shift)
+    m.details.set(instance, info)?
+    if fn.third {
+        m.functions.append(instance)?
+    }
+}
+
+// The compiler emits these bodies in amd64.platform, outside the ATL
+// function graph. Arbitrary DLL imports retain unknown allocation effects.
+@private
+func no_heap_primitive(name string) bool {
+    switch name {
+        case "atl_fetch_add", "atl_move", "atl_zero", "atl_mul_wide", "atl_div_wide", "atl_leading_zeros":
+            return true
+    }
+    return false
 }

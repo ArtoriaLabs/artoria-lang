@@ -162,4 +162,61 @@ func read() int32 {
 	write(t, root, "lib.atl", "@inline func read() int32 { return os.arg_count().wrap_add(42) }")
 	run(true, false)
 	run(true, false)
+	// An otherwise deterministic test can observe external state during cleanup.
+	write(t, root, "lib.atl", `func audit() {
+    _ = os.monotonic_ns()
+}
+func read() int32 {
+    defer audit()
+    return 42
+}
+`)
+	run(true, false)
+	run(true, false)
+
+	// A manifest-only change in a dependency can redirect a transitive
+	// import. The first target imports the entry module, closing the cycle.
+	for _, folder := range []string{"shared 计数", "v1", "v2"} {
+		if err := os.Mkdir(filepath.Join(root, folder), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(t, root, "atl.mod", "module project\nrequire \"./shared 计数\" as api")
+	write(t, root, "lib.atl", `from api.client import query
+func read() int32 {
+    return query()
+}
+`)
+	requirement := "module library\nrequire ../v1 as api"
+	manifest := write(t, root, "shared 计数/atl.mod", requirement)
+	write(t, root, "shared 计数/client.atl", `from api.data import value
+func query() int32 {
+    return value()
+}
+`)
+	write(t, root, "v1/atl.mod", "module data\nrequire ../ as app")
+	write(t, root, "v1/data.atl", `from app.suite import constant
+func value() int32 {
+    return constant()
+}
+`)
+	write(t, root, "v2/atl.mod", "module data")
+	write(t, root, "v2/data.atl", "func value() int32 { return 41 }")
+	run(true, false)
+	run(true, true)
+	before, err = os.Stat(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	write(t, root, "shared 计数/atl.mod", strings.Replace(requirement, "v1", "v2", 1))
+	if err := os.Chtimes(manifest, before.ModTime(), before.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+
+	run(false, false)
+	write(t, root, "v2/data.atl", "func value() int32 { return 42 }")
+	run(true, false)
+	run(true, true)
 }
