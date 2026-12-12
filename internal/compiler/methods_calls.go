@@ -135,6 +135,13 @@ func (b *builder) invokeExpr(e *syntax.Expr) value {
 func (b *builder) userCall(fn *function, receiver *value, args []*syntax.Expr) value {
 	params, source, ephemeral := b.arguments(fn, receiver, args)
 	out := b.callATL(fn, params)
+	if fn.decl.Attrs.Has("depends") {
+		if ephemeral {
+			b.pos.Fail("returned owner would depend on a temporary")
+		}
+		out.depends = source
+		return out
+	}
 	out.source = source
 	out.ephemeral = ephemeral
 	return out
@@ -171,6 +178,10 @@ func (b *builder) arguments(
 		arg := v.loc
 		switch param.mode {
 		case owned:
+			if v.depends != nil {
+				b.pos.Fail("cannot pass an owner with a retained dependency")
+			}
+
 			if v.immutable && !param.immutable {
 				b.pos.Fail("cannot discard @immutable")
 			}
@@ -199,6 +210,13 @@ func (b *builder) arguments(
 			}
 
 			if root := v.origin(); root != nil {
+				// A reserved mutable argument may be read to compute a later
+				// value argument, but cannot alias another borrow at the call.
+				for _, earlier := range b.loans[start:] {
+					if earlier.mutable && earlier.source.overlaps(root) {
+						b.pos.Fail("conflicting argument borrows of %q", root.name)
+					}
+				}
 				b.loans = append(b.loans, loan{
 					root,
 					param.mode == mutable,

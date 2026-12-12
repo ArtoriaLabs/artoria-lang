@@ -207,6 +207,11 @@ func (b *builder) bind(sym *binding, f fact) {
 	}
 	sym.level = b.level
 	sym.lastUse = b.uses[sym.name]
+	for _, loop := range b.repeats {
+		if b.step < loop.start && sym.lastUse >= loop.start && sym.lastUse < loop.end {
+			sym.lastUse = loop.end
+		}
+	}
 	b.locals[sym.name] = sym
 	b.state[sym] = f
 }

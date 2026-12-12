@@ -13,6 +13,30 @@ import (
 // as a successful safety check. The same contracts hold with optimization on.
 func TestContracts(t *testing.T) {
 	cases := map[string]string{
+		"retained dependency across move": `class View {
+			@readonly @borrow var text string
+			@depends(input) func new(input string) { this.text = input }
+		}
+		func f() Result {
+			text := f"abc"
+			result := View.new(text)
+			if result.is_error() {
+				text.destroy()
+				result.ignore_error()
+				return
+			}
+			view := move(result.value)
+			text.destroy()
+			view.destroy()
+		}`,
+		"constructor failure with live field": `class Store {
+			var bytes List<uint8>
+			func new() Result {
+				this.bytes = List<uint8>.new().return_err()
+				return_err "stop"
+			}
+			func destroy() { this.bytes.destroy() }
+		}`,
 		"transitive allocation": `func format(n int32) { s := f"{n}"; s.destroy() }
 		func through(n int32) { format(n) }
 		@noheap func f() { through(42) }`,

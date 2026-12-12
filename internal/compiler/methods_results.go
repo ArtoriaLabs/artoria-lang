@@ -67,6 +67,7 @@ func (b *builder) resultMember(v value, name string) value {
 			loc:      v.typ.payload(v.loc),
 			binding:  v.binding,
 			payload:  true,
+			depends:  v.depends,
 			readonly: true,
 			bounds:   v.typ.elem.typ.limits,
 		}
@@ -134,6 +135,7 @@ func (b *builder) resultMethod(v value, name string, args []*syntax.Expr) value 
 			spec:      s,
 			loc:       v.typ.payload(v.loc),
 			source:    v.source,
+			depends:   v.depends,
 			bounds:    s.typ.limits,
 			ephemeral: v.ephemeral,
 		}
@@ -238,6 +240,7 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 	}
 	v = b.coerce(v, s.typ)
 	if s.mode == owned {
+		b.checkRetained(v)
 		if v.binding != nil && b.state[v.binding].onError {
 			f := b.state[v.binding]
 			f.onError = false
@@ -261,6 +264,7 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 }
 
 func (b *builder) checkDependency(v value) {
+	b.checkRetained(v)
 	if v.typ.kind == result {
 		if v.source == nil && !v.ephemeral {
 			return
@@ -277,6 +281,16 @@ func (b *builder) checkDependency(v value) {
 		source.name != b.fn.dependency {
 		b.pos.Fail(
 			"returned borrow must refer to static storage or its declared @borrow(parameter) source",
+		)
+	}
+}
+
+func (b *builder) checkRetained(v value) {
+	if v.depends != nil &&
+		(!b.fn.decl.Attrs.Has("depends") || v.depends != b.locals[b.fn.dependency]) {
+		b.pos.Fail(
+			"return would erase a dependency on %s, declare @depends(parameter)",
+			v.depends.name,
 		)
 	}
 }

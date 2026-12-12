@@ -196,7 +196,7 @@ func (p *program) layout(r *record) {
 	size, align := 0, 1
 	for _, v := range r.decl.Fields {
 		checkName(v.Pos, v.Name)
-		checkAttrs(v.Attrs, "readonly private static owned")
+		checkAttrs(v.Attrs, "readonly private static owned borrow")
 		if r.fields[v.Name] != nil || r.statics[v.Name] != nil {
 			v.Fail("duplicate field %s", v.Name)
 		}
@@ -219,14 +219,17 @@ func (p *program) layout(r *record) {
 		}
 
 		s := p.resolve(r.file, v.Type, nil)
-		if v.Attrs.Has("owned") {
-			s.mode = owned
-		}
+		s = mergeMode(v.Pos, s, v.Attrs)
 
 		if s.mode == owned {
 			if r.typ.kind != class ||
 				(s.typ.kind != class && s.typ != stringType && s.typ.kind != list) {
 				v.Fail("only classes can own strings, lists or other classes")
+			}
+		} else if s.mode == borrow {
+			if r.typ.kind != class || !v.Attrs.Has("readonly") ||
+				s.typ.kind != class && s.typ != stringType {
+				v.Fail("borrowed fields require a readonly string or class field in a class")
 			}
 		} else if s.mode != plain || !s.typ.plainData() && s.typ != stringType {
 			v.Fail("field %s must be a value, an owner or static string", v.Name)

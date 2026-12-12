@@ -1,0 +1,269 @@
+from compiler.lexer import (Kind, Token, tokenize_at)
+
+// A zero index means no node. Siblings are linked by index so growing the
+// arena cannot invalidate links. Token indices point into the source buffer.
+enum Op {
+    absent, file, import_decl, import_name, attribute, type_param,
+    type_name, array_type, slice_type, nullable_type,
+    function, record, enumeration, enum_member, parameter, field,
+    variable, block, assign, conditional, loop, dispatch, arm,
+    deferred, returned, failed, jump, statement,
+    name, literal, format, composite, element, prefix, binary,
+    member, call, index, generic, choice, early_success
+}
+
+struct Node {
+    var op Op
+    var token, left, right, third int64
+    var attrs, next int64
+}
+
+struct Chain {
+    var head, tail int64
+}
+
+struct Unit {
+    var path_start, path_end int64
+    var first, root int64
+}
+
+class Syntax {
+    var bytes List<uint8>
+    var tokens List<Token>
+    var nodes List<Node>
+    var files List<Unit>
+    var cursor int64
+    var depth int32
+
+    func new() Result {
+        this.bytes = List<uint8>.new().return_err()
+        @on_error defer this.bytes.destroy()
+        this.tokens = List<Token>.new().return_err()
+        @on_error defer this.tokens.destroy()
+        this.nodes = List<Node>.new().return_err()
+        @on_error defer this.nodes.destroy()
+        this.files = List<Unit>.new().return_err()
+        @on_error defer this.files.destroy()
+        this.nodes.append(Node{}).return_err()
+    }
+
+    func destroy() {
+        this.files.destroy()
+        this.nodes.destroy()
+        this.tokens.destroy()
+        this.bytes.destroy()
+    }
+
+    func feed(path, input string) Result {
+        start := this.bytes.len
+        this.bytes.extend(path).return_err()
+        stop := this.bytes.len
+        this.bytes.extend(input).return_err()
+        this.cursor = this.tokens.len
+        this.files.append(Unit{path_start: start, path_end: stop, first: this.cursor}).return_err()
+        return tokenize_at(input, this.tokens, stop)
+    }
+
+    func enter() Result {
+        if this.depth >= 256 {
+            return_err "syntax nesting limit exceeded"
+        }
+        this.depth = this.depth.wrap_add(1)
+    }
+
+    func leave() {
+        this.depth = this.depth.wrap_sub(1)
+    }
+
+    @readonly
+    func node(id int64) Node {
+        return this.nodes.get(id) ?? Node{}
+    }
+
+    @readonly
+    func unit(index int64) Unit {
+        return this.files.get(index) ?? Unit{}
+    }
+
+    @readonly
+    func path(index int64) @borrow(this) string {
+        file := this.unit(index)
+        return this.span(file.path_start, file.path_end)
+    }
+
+    @readonly
+    func file_of(token int64) int64 {
+        var index int64
+        for i, file in this.files {
+            if file.first > token {
+                break
+            }
+            index = i
+        }
+        return index
+    }
+
+    @readonly
+    func attr(attrs int64, name string) int64 {
+        current := attrs
+        for current {
+            item := this.node(current)
+            if this.text(item.token) == name {
+                return current
+            }
+            current = item.next
+        }
+        return 0
+    }
+
+    @readonly
+    func has(attrs int64, name string) bool {
+        return this.attr(attrs, name) != 0
+    }
+
+    @readonly
+    func find(first int64, name string) int64 {
+        current := first
+        for current {
+            item := this.node(current)
+            if item.op != Op.import_decl && this.text(item.token) == name {
+                return current
+            }
+            current = item.next
+        }
+        return 0
+    }
+
+    @readonly
+    func resolve(file int64, name string) int64 {
+        start := this.node(this.unit(file).root).left
+        local := this.find(start, name)
+        if local {
+            return local
+        }
+        id := start
+        for id {
+            decl := this.node(id)
+            if decl.op != Op.import_decl {
+                break
+            }
+            item := decl.left
+            for item {
+                entry := this.node(item)
+                if this.text(entry.left) == name {
+                    target := this.node(this.unit(decl.third).root).left
+                    return this.find(target, this.text(entry.token))
+                }
+                item = entry.next
+            }
+            id = decl.next
+        }
+        return 0
+    }
+
+    @readonly
+    func token(index int64) Token {
+        return this.tokens.get(index) ?? Token{}
+    }
+
+    @readonly
+    func kind() Kind {
+        return this.token(this.cursor).kind
+    }
+
+    @readonly
+    func span(start, stop int64) @borrow(this) string {
+        view := this.bytes.text().slice(start, stop)
+        if view.is_error() {
+            view.ignore_error()
+            return ""
+        }
+        return view.value
+    }
+
+    @readonly
+    func text(index int64) @borrow(this) string {
+        t := this.token(index)
+        return this.span(t.start, t.end)
+    }
+
+    @readonly
+    func spelling() @borrow(this) string {
+        return this.text(this.cursor)
+    }
+
+    @readonly
+    func at(s string) bool {
+        return this.spelling() == s
+    }
+
+    @readonly
+    func error_at(index int64, description string) @owned string {
+        t := this.token(index)
+        path := this.path(this.file_of(index))
+        return f"{path}:{t.line}:{t.column}: {description}"
+    }
+
+    @readonly
+    func error(description string) @owned string {
+        return this.error_at(this.cursor, description)
+    }
+
+    func take() int64 {
+        i := this.cursor
+        this.cursor = i.wrap_add(1)
+        return i
+    }
+
+    func accept(s string) bool {
+        if !this.at(s) {
+            return false
+        }
+        this.cursor = this.cursor.wrap_add(1)
+        return true
+    }
+
+    func expect(s string) Result {
+        if !this.accept(s) {
+            return_err this.error(f"expected '{s}', got '{this.spelling()}'")
+        }
+    }
+
+    func name() Result<int64> {
+        if this.kind() != Kind.word {
+            return_err this.error("expected a name")
+        }
+        return this.take()
+    }
+
+    func lines() {
+        for this.kind() == Kind.newline {
+            this.cursor = this.cursor.wrap_add(1)
+        }
+    }
+
+    func end() Result {
+        if !this.accept(";") && this.kind() != Kind.newline && this.kind() != Kind.eof &&
+            !this.at("}") && !this.at(")") {
+            return_err this.error("expected newline or ';'")
+        }
+        this.lines()
+    }
+
+    func add(node Node) Result<int64> {
+        id := this.nodes.len
+        this.nodes.append(node).return_err()
+        return id
+    }
+
+    func link(@borrow_mut chain Chain, id int64) Result {
+        if chain.tail {
+            last := this.node(chain.tail)
+            last.next = id
+            this.nodes.set(chain.tail, last).return_err()
+        } else {
+            chain.head = id
+        }
+        chain.tail = id
+    }
+}

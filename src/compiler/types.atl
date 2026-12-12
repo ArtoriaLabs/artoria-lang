@@ -1,0 +1,194 @@
+from std.numbers import parse_int64
+from compiler.syntax import Op
+from compiler.model import (Model, Type, Info, Form, Mode, aligned, access)
+
+func named_type(m Model, token int64) int64 {
+    name := m.tree.text(token)
+    primitive := m.builtin(name)
+    if primitive {
+        return primitive
+    }
+    decl := m.tree.resolve(m.tree.file_of(token), name)
+    kind := m.tree.node(decl).op
+    if kind == Op.record || kind == Op.enumeration {
+        return m.info(decl).typ
+    }
+    return 0
+}
+
+func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
+    if !id {
+        return 0
+    }
+    known := m.info(id)
+    if known.typ {
+        return known.typ
+    }
+    n := m.tree.node(id)
+    var t int64
+    if n.op == Op.type_name {
+        t = named_type(m, n.token)
+        if t && m.typ(t).form == Form.record && !m.typ(t).size {
+            layout(m, m.typ(t).decl).return_err()
+        }
+    }
+    if !t {
+        elem := resolve_type(m, n.left).return_err()
+        mode := m.info(n.left).mode
+        if n.op == Op.array_type {
+            count := parse_int64(m.tree.text(n.token)).return_err()
+            t = m.compound(Form.array, elem, count, mode).return_err()
+        } else if n.op == Op.slice_type {
+            t = m.compound(Form.slice, elem, 0, mode).return_err()
+        } else if n.op == Op.nullable_type {
+            t = m.optional(elem).return_err()
+        } else if m.tree.text(n.token) == "Result" {
+            t = m.result(elem, mode).return_err()
+        } else if m.tree.text(n.token) == "List" && elem {
+            t = m.compound(Form.list, elem, 0, mode).return_err()
+        } else {
+            return_err m.tree.error_at(n.token, f"unknown type {m.tree.text(n.token)}")
+        }
+    }
+    mode := access(m.tree, n.attrs, m.typ(t).ownership())
+    m.details.set(id, Info{typ: t, mode: mode}).return_err()
+    return t
+}
+
+func signature(@borrow_mut m Model, id, receiver int64) Result {
+    fn := m.tree.node(id)
+    t := resolve_type(m, fn.right).return_err()
+    info := Info{typ: t, receiver: receiver, mode: m.info(fn.right).mode}
+    m.details.set(id, info).return_err()
+    arg := fn.left
+    for arg {
+        param := m.tree.node(arg)
+        if param.op == Op.type_param {
+            return_err m.tree.error_at(param.token, "generic function requires specialization")
+        }
+        typ := resolve_type(m, param.left).return_err()
+        mode := m.info(param.left).mode
+        form := m.typ(typ).form
+        if form == Form.object || form == Form.list || form == Form.text || form == Form.slice {
+            mode = access(m.tree, m.tree.node(param.left).attrs, Mode.read)
+        }
+        mode = access(m.tree, param.attrs, mode)
+        m.details.set(arg, Info{typ: typ, mode: mode}).return_err()
+        arg = param.next
+    }
+}
+
+func layout(@borrow_mut m Model, id int64) Result {
+    meta := m.info(id)
+    decl := m.tree.node(id)
+    if meta.size < 0 {
+        return_err m.tree.error_at(decl.token, "recursive inline record")
+    }
+    if meta.size {
+        return
+    }
+    meta.size = -1
+    m.details.set(id, meta).return_err()
+    member := decl.left
+    var size int64
+    var alignment int64 = 1
+    for member {
+        n := m.tree.node(member)
+        if n.op == Op.field {
+            typ := resolve_type(m, n.left).return_err()
+            field := m.typ(typ)
+            size = aligned(size, field.align)
+            mode := access(m.tree, n.attrs, m.info(n.left).mode)
+            info := Info{typ: typ, offset: size, mode: mode}
+            m.details.set(member, info).return_err()
+            size = size.try_add(field.size).return_err()
+            if field.align > alignment {
+                alignment = field.align
+            }
+        }
+        member = n.next
+    }
+    if !size {
+        size = 1
+    }
+    meta.size = aligned(size, alignment)
+    if meta.size > 1048576 {
+        return_err m.tree.error_at(decl.token, "record is larger than 1 MiB")
+    }
+    m.details.set(id, meta).return_err()
+    t := m.typ(meta.typ)
+    if t.form == Form.record {
+        t.size = meta.size
+        t.align = alignment
+        m.types.set(meta.typ, t).return_err()
+    }
+}
+
+func enum_values(@borrow_mut m Model, id, typ int64) Result {
+    current := m.tree.node(id).left
+    var value int64
+    for current {
+        m.details.set(current, Info{typ: typ, offset: value}).return_err()
+        value = value.wrap_add(1)
+        current = m.tree.node(current).next
+    }
+}
+
+func declare(@borrow_mut m Model) Result {
+    var id int64 = 1
+    for id < m.tree.nodes.len {
+        n := m.tree.node(id)
+        if n.op == Op.record || n.op == Op.enumeration {
+            t := Type{decl: id, form: Form.record}
+            if n.op == Op.enumeration {
+                t.form = Form.enumeration
+                t.size = 4
+                t.align = 4
+            } else if m.tree.text(n.third) == "class" {
+                t.form = Form.object
+                t.size = 8
+                t.align = 8
+            }
+            index := m.define(t).return_err()
+            m.details.set(id, Info{typ: index}).return_err()
+            if t.form == Form.enumeration {
+                enum_values(m, id, index).return_err()
+            }
+        }
+        id = id.wrap_add(1)
+    }
+}
+
+func prepare(@borrow_mut m Model) Result {
+    declare(m).return_err()
+    var index int64
+    for index < m.tree.files.len {
+        file := m.tree.unit(index)
+        id := m.tree.node(file.root).left
+        for id {
+            n := m.tree.node(id)
+            if n.op != Op.import_decl && m.tree.find(m.tree.node(file.root).left, m.tree.text(n.token)) != id {
+                return_err m.tree.error_at(n.token, "duplicate declaration")
+            }
+            switch n.op {
+                case Op.record:
+                    layout(m, id).return_err()
+                    member := n.left
+                    for member {
+                        child := m.tree.node(member)
+                        if child.op == Op.function {
+                            signature(m, member, m.info(id).typ).return_err()
+                        }
+                        member = child.next
+                    }
+                case Op.function:
+                    signature(m, id, 0).return_err()
+                case Op.variable:
+                    typ := resolve_type(m, n.left).return_err()
+                    m.details.set(id, Info{typ: typ}).return_err()
+            }
+            id = n.next
+        }
+        index = index.wrap_add(1)
+    }
+}

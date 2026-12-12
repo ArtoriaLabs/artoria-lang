@@ -1,0 +1,223 @@
+from compiler.lexer import Kind
+from compiler.syntax import (Syntax, Op, Node, Chain)
+from compiler.declarations import (parse_type, type_arguments)
+
+@noheap
+func precedence(op string) int32 {
+    switch op {
+        case "..":
+            return 1
+        case "??":
+            return 2
+        case "||":
+            return 3
+        case "&&":
+            return 4
+        case "==", "!=", "<", "<=", ">", ">=", "as", "is":
+            return 5
+        case "|":
+            return 6
+        case "^":
+            return 7
+        case "&":
+            return 8
+        case "<<", ">>":
+            return 9
+        case "+", "-":
+            return 10
+        case "*", "/", "%":
+            return 11
+    }
+    return 0
+}
+
+func generic_ahead(s Syntax) bool {
+    previous := s.token(s.cursor.wrap_sub(1))
+    if previous.end != s.token(s.cursor).start {
+        return false
+    }
+    var depth int32
+    i := s.cursor
+    for i < s.tokens.len {
+        t := s.token(i)
+        switch s.text(i) {
+            case "<":
+                depth = depth.wrap_add(1)
+            case ">":
+                depth = depth.wrap_sub(1)
+            case ">>":
+                depth = depth.wrap_sub(2)
+            case ",", "@", "[", "]", "?":
+            default:
+                if t.kind != Kind.word && t.kind != Kind.integer {
+                    return false
+                }
+        }
+        i = i.wrap_add(1)
+        if depth <= 0 {
+            next := s.text(i)
+            return !depth && (next == "(" || next == "." || next == "{")
+        }
+    }
+    return false
+}
+
+func composite(@borrow_mut s Syntax, t int64) Result<int64> {
+    start := s.cursor
+    s.expect("{").return_err()
+    s.lines()
+    var items Chain
+    for !s.at("}") {
+        var name int64
+        if s.kind() == Kind.word && s.text(s.cursor.wrap_add(1)) == ":" {
+            name = s.take()
+            s.expect(":").return_err()
+        }
+        value := expression(s, false).return_err()
+        item := s.add(Node{op: Op.element, token: name, left: value}).return_err()
+        s.link(items, item).return_err()
+        if !s.accept(",") {
+            break
+        }
+        s.lines()
+    }
+    s.lines()
+    s.expect("}").return_err()
+    return s.add(Node{op: Op.composite, token: start, left: t, right: items.head})
+}
+
+func arguments(@borrow_mut s Syntax) Result<int64> {
+    var args Chain
+    s.lines()
+    for !s.at(")") {
+        arg := expression(s, false).return_err()
+        s.link(args, arg).return_err()
+        if !s.accept(",") {
+            break
+        }
+        s.lines()
+    }
+    s.lines()
+    s.expect(")").return_err()
+    return args.head
+}
+
+func format_string(@borrow_mut s Syntax) Result<int64> {
+    start := s.take()
+    var parts Chain
+    for s.kind() != Kind.format_end {
+        var part int64
+        if s.kind() == Kind.fragment {
+            text := s.take()
+            part = s.add(Node{op: Op.literal, token: text}).return_err()
+        } else {
+            s.expect("{").return_err()
+            part = expression(s, false).return_err()
+            s.expect("}").return_err()
+        }
+        s.link(parts, part).return_err()
+    }
+    s.cursor = s.cursor.wrap_add(1)
+    return s.add(Node{op: Op.format, token: start, left: parts.head})
+}
+
+func primary(@borrow_mut s Syntax) Result<int64> {
+    if s.accept("(") {
+        inner := expression(s, false).return_err()
+        s.lines()
+        s.expect(")").return_err()
+        return inner
+    }
+    if s.at("[") {
+        t := parse_type(s).return_err()
+        return composite(s, t)
+    }
+    if s.kind() == Kind.format_start {
+        return format_string(s)
+    }
+    op := Op.literal
+    switch s.kind() {
+        case Kind.word:
+            op = Op.name
+        case Kind.integer, Kind.floating, Kind.string_lit, Kind.raw, Kind.character:
+        default:
+            return_err s.error(f"expected expression, got '{s.spelling()}'")
+    }
+    start := s.take()
+    return s.add(Node{op: op, token: start})
+}
+
+func unary(@borrow_mut s Syntax, condition bool) Result<int64> {
+    switch s.spelling() {
+        case "-", "+", "!", "~":
+            start := s.take()
+            s.enter().return_err()
+            child := unary(s, condition).return_err()
+            s.leave()
+            return s.add(Node{op: Op.prefix, token: start, left: child})
+    }
+    left := primary(s).return_err()
+    for {
+        if s.kind() == Kind.newline {
+            next := s.text(s.cursor.wrap_add(1))
+            if next != "." && next != "?." {
+                break
+            }
+            s.lines()
+        }
+        start := s.cursor
+        if s.accept("(") {
+            args := arguments(s).return_err()
+            left = s.add(Node{op: Op.call, token: start, left: left, right: args}).return_err()
+        } else if s.accept(".") || s.accept("?.") {
+            name := s.name().return_err()
+            left = s.add(Node{op: Op.member, token: name, left: left, third: start}).return_err()
+        } else if s.accept("[") {
+            index := expression(s, false).return_err()
+            s.expect("]").return_err()
+            left = s.add(Node{op: Op.index, token: start, left: left, right: index}).return_err()
+        } else if s.at("<") && generic_ahead(s) {
+            args := type_arguments(s).return_err()
+            left = s.add(Node{op: Op.generic, token: start, left: left, right: args}).return_err()
+        } else if !condition && s.at("{") && (s.node(left).op == Op.name || s.node(left).op == Op.generic) {
+            left = composite(s, left).return_err()
+        } else {
+            break
+        }
+    }
+    return left
+}
+
+func binary(@borrow_mut s Syntax, condition bool, minimum int32) Result<int64> {
+    left := unary(s, condition).return_err()
+    for {
+        level := precedence(s.spelling())
+        if level < minimum {
+            break
+        }
+        op := s.take()
+        s.lines()
+        right := binary(s, condition, level.wrap_add(1)).return_err()
+        left = s.add(Node{op: Op.binary, token: op, left: left, right: right}).return_err()
+    }
+    return left
+}
+
+func expression(@borrow_mut s Syntax, condition bool) Result<int64> {
+    s.enter().return_err()
+    s.lines()
+    left := binary(s, condition, 1).return_err()
+    if s.at("?") {
+        op := s.take()
+        if s.accept("return") {
+            left = s.add(Node{op: Op.early_success, token: op, left: left}).return_err()
+        } else {
+            yes := expression(s, condition).return_err()
+            s.expect(":").return_err()
+            no := expression(s, condition).return_err()
+            left = s.add(Node{op: Op.choice, token: op, left: left, right: yes, third: no}).return_err()
+        }
+    }
+    s.leave()
+    return left
+}

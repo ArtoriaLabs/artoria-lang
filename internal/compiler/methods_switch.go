@@ -23,6 +23,7 @@ func (b *builder) dispatch(s *syntax.Stmt) bool {
 		}
 		x = b.freeze(x)
 	}
+	b.releaseTemps()
 
 	end := b.label()
 	labels := make([]ir.Label, len(s.Arms))
@@ -57,7 +58,6 @@ func (b *builder) dispatch(s *syntax.Stmt) bool {
 		otherwise = end
 	}
 	b.jump(otherwise)
-	b.releaseTemps()
 	for i, arm := range s.Arms {
 		b.mark(labels[i])
 		b.state = maps.Clone(before)

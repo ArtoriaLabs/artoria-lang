@@ -32,7 +32,7 @@ func (p *program) declare(g *project.Graph) {
 			f.symbols[d.Name] = sym
 			switch d.Kind {
 			case "func":
-				checkAttrs(d.Attrs, "private inline cold test noheap")
+				checkAttrs(d.Attrs, "private inline cold test noheap depends")
 				if d.Attrs.Has("test") && len(d.Params) > 0 {
 					d.Fail("tests may not have type parameters")
 				}
@@ -77,7 +77,7 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 	fn.result = p.resolve(f, d.Type, types)
 	seen := make(map[string]bool)
 	if r != nil {
-		checkAttrs(d.Attrs, "private static readonly inline cold noheap")
+		checkAttrs(d.Attrs, "private static readonly inline cold noheap depends")
 		if len(d.Params) > 0 {
 			d.Fail("generic methods are not supported yet")
 		}
@@ -171,6 +171,25 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 				a.Fail("borrow must name one parameter or this")
 			}
 			fn.dependency = a.Args[0]
+		}
+	}
+
+	if a := d.Attrs.Get("depends"); a != nil {
+		if len(a.Args) != 1 || !seen[a.Args[0]] || fn.dependency != "" || a.Args[0] == "this" {
+			a.Fail("@depends requires one parameter and cannot be combined with a borrowed return")
+		}
+
+		if !(r != nil && d.Name == "new") && (payload.mode != owned || payload.typ.kind != class) {
+			a.Fail("@depends requires a constructor or a returned owner")
+		}
+		fn.dependency = a.Args[0]
+	}
+
+	if fn.dependency != "" {
+		for _, param := range fn.params {
+			if param.name == fn.dependency && param.mode != borrow && param.mode != mutable {
+				d.Fail("dependency %s must be a borrowed parameter", param.name)
+			}
 		}
 	}
 

@@ -131,6 +131,24 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 		b.writable(x)
 		b.zero(x.loc.At(8, ir.I64))
 		return noValue()
+	case "truncate":
+		b.arity(name, args, 1)
+		if x.typ.kind != list {
+			b.pos.Fail("truncate requires a List")
+		}
+		b.writable(x)
+		n := b.indexArg(args[0])
+		length := x.loc.At(8, ir.I64)
+		v := b.newResult(valueSpec(voidType))
+		fail, end := b.label(), b.label()
+		b.branch(ir.If, b.op(ir.Gt, ir.Byte, b.cast(n, ir.Word), b.cast(length, ir.Word)), fail)
+		b.copy(length, n)
+		b.zero(v.typ.flag(v.loc))
+		b.jump(end)
+		b.mark(fail)
+		b.setError(v, "invalid list length", errBounds)
+		b.mark(end)
+		return v
 	case "extend":
 		b.arity(name, args, 1)
 		if x.typ.kind != list {

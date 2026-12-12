@@ -164,6 +164,8 @@ func (b *builder) newClass(r *record, args []*syntax.Expr) value {
 
 	ctor := r.methods["new"]
 	var params []ir.Value
+	var source *binding
+	var ephemeral bool
 	if ctor != nil {
 		this := value{
 			spec: spec{
@@ -176,12 +178,16 @@ func (b *builder) newClass(r *record, args []*syntax.Expr) value {
 				global: true,
 			},
 		}
-		params, _, _ = b.arguments(ctor, &this, args)
+		params, source, ephemeral = b.arguments(ctor, &this, args)
+		if ephemeral {
+			b.pos.Fail("constructor would retain a temporary")
+		}
 	} else {
 		b.arity("new", args, 0)
 	}
 
 	out := b.newResult(valueSpec(r.typ))
+	out.depends = source
 	ptr := b.call("calloc", ir.Pointer, ir.Int(1), ir.Int(r.storage.Size))
 	allocated, end := b.label(), b.label()
 	b.branch(ir.If, ptr, allocated)

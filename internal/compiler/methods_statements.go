@@ -108,6 +108,7 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 	}
 	switch declared.mode {
 	case owned:
+		sym.depends = v.depends
 		if v.mode != owned {
 			s.Fail("expected owned initializer for %s", s.Name)
 		}
@@ -172,6 +173,9 @@ func (b *builder) assign(s *syntax.Stmt) {
 		if sym.mode == owned && b.state[sym].dead && !sym.readonly {
 			v := b.eval(s.Right, sym.typ)
 			b.require(v, sym.typ)
+			if v.depends != sym.depends || v.source != sym.source {
+				s.Fail("cannot change stored dependencies during reassignment")
+			}
 			b.transfer(v, false)
 			b.copy(sym.loc, v.loc)
 			b.state[sym] = fact{

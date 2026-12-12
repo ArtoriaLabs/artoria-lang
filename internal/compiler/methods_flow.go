@@ -23,11 +23,10 @@ func (b *builder) scan(body []*syntax.Stmt) {
 			b.scan(arm.Body)
 		}
 		if s.Op == "for" || s.Op == "while" {
-			for name, last := range b.uses {
-				if last >= b.last[s] {
-					b.uses[name] = b.step + 1
-				}
-			}
+			b.repeats = append(b.repeats, repetition{
+				b.last[s],
+				b.step,
+			})
 		}
 	}
 }
@@ -123,6 +122,14 @@ func (b *builder) join(left, right flow) flow {
 	out := maps.Clone(left)
 	for s, a := range left {
 		c := right[s]
+		if s.typ.kind == result && s.typ.elem.mode != owned && a.dead != c.dead {
+			// A known plain success has no remaining cleanup obligation.
+			if a.tag == 1 && c.dead || c.tag == 1 && a.dead {
+				a.dead = true
+				c.dead = true
+			}
+		}
+
 		if s.mode == owned &&
 			(a.dead != c.dead || a.deferred != c.deferred || a.onError != c.onError) {
 			b.pos.Fail("ownership of %q differs between paths", s.name)
@@ -177,11 +184,15 @@ func (b *builder) accessSource(s *binding, write bool) {
 
 	root := s.root()
 	for _, l := range b.loans {
-		if l.source.overlaps(root) && (write || l.mutable) {
+		if write && l.source.overlaps(root) {
 			b.pos.Fail("conflicting access to %q during borrow", root.name)
 		}
 	}
 	for alias, f := range b.state {
+		if write && alias.depends != nil && alias.depends.overlaps(root) && !f.dead {
+			b.pos.Fail("%s must remain valid while %s depends on it", root.name, alias.name)
+		}
+
 		if alias == s || alias.source == nil || !alias.root().overlaps(root) || f.dead ||
 			alias.lastUse < b.step && !f.locked && !alias.iteration {
 			continue
@@ -207,6 +218,7 @@ func (b *builder) read(s *binding) value {
 		spec:     s.spec,
 		loc:      s.loc,
 		binding:  s,
+		depends:  s.depends,
 		bounds:   f.bounds,
 		readonly: s.readonly || s.immutable || s.mode == borrow,
 	}

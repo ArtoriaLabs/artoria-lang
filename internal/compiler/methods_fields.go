@@ -16,7 +16,7 @@ func (b *builder) bindFields() {
 	self := b.locals["this"]
 	b.fieldOwners = make(map[*field]*binding)
 	for _, f := range receiver.ordered {
-		if f.mode != owned {
+		if f.mode != owned && !(name == "new" && f.mode == borrow) {
 			continue
 		}
 
@@ -58,7 +58,18 @@ func (b *builder) initializeField(s *syntax.Stmt) bool {
 	if v.immutable && !sym.immutable {
 		s.Fail("cannot discard @immutable")
 	}
-	b.transfer(v, false)
+
+	if sym.mode == borrow {
+		root := v.origin()
+		if v.ephemeral || root == nil || root != b.locals[b.fn.dependency] {
+			s.Fail("%s must borrow from the declared @depends source", sym.name)
+		}
+	} else {
+		if v.depends != nil {
+			s.Fail("owned field cannot erase an allocator or source dependency")
+		}
+		b.transfer(v, false)
+	}
 	b.copy(sym.loc, v.loc)
 	b.state[sym] = fact{}
 	return true

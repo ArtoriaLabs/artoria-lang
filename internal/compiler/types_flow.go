@@ -15,6 +15,7 @@ type binding struct {
 	level                   int
 	lastUse                 int
 	source                  *binding
+	depends                 *binding
 	parent                  *binding
 	field                   *field
 	constant                *value
@@ -38,6 +39,7 @@ type value struct {
 	bounds    interval
 	binding   *binding
 	source    *binding
+	depends   *binding
 	readonly  bool
 	payload   bool
 	ephemeral bool
@@ -79,6 +81,7 @@ type builder struct {
 	pending     map[int]syntax.Pos
 	nextOwner   int
 	uses        map[string]int
+	repeats     []repetition
 	step        int
 	last        map[*syntax.Stmt]int
 	handler     *binding
@@ -97,4 +100,8 @@ type loan struct {
 type fieldKey struct {
 	parent *binding
 	field  *field
+}
+
+type repetition struct {
+	start, end int
 }

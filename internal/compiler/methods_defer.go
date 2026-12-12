@@ -30,6 +30,16 @@ func (b *builder) schedule(s *syntax.Stmt) {
 		}
 
 		sym := v.binding
+		if sym.depends != nil && !sym.depends.global {
+			root := sym.depends
+			for root.parent != nil {
+				root = root.parent
+			}
+			f := b.state[root]
+			f.locked = true
+			b.state[root] = f
+		}
+
 		f := b.state[sym]
 		if f.deferred || f.onError || f.locked {
 			s.Fail("cleanup already scheduled for %s", sym.name)

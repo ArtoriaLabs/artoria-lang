@@ -32,6 +32,11 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 			r.methods[d.Name] = p.signature(r.file, d, r, nil)
 		}
 		for _, field := range r.ordered {
+			if field.mode == borrow &&
+				(r.methods["new"] == nil || r.methods["new"].dependency == "") {
+				field.decl.Fail("a borrowed field requires a constructor with @depends(parameter)")
+			}
+
 			if field.mode == owned && (r.methods["new"] == nil || r.methods["destroy"] == nil) {
 				field.decl.Fail("an owning class needs explicit new and destroy methods")
 			}
