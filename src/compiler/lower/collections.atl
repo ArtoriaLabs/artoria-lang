@@ -2,7 +2,8 @@ from compiler.amd64.code import Code
 from compiler.amd64.machine import address, load, store, copy, constant, word, zero
 from compiler.amd64.values import begin_result, native_result, flag, payload, failure, snapshot
 from compiler.analysis.bindings import Value, shape
-from compiler.analysis.loans import writable
+from compiler.analysis.loans import reserve, writable
+from compiler.lower.arguments import arity, index_arg
 from compiler.lower.expressions import eval
 from compiler.lower.storage import consume
 from compiler.types.model import Model, Form, Mode
@@ -91,11 +92,9 @@ func index_value(@borrow_mut m Model, @borrow_mut c Code, x, index Value, option
 }
 
 func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
-    start := eval(m, c, args, m.i64).return_err()
-    stop := eval(m, c, m.tree.node(args).next, m.i64).return_err()
-    if !m.typ(start.typ).numeric() || !m.typ(stop.typ).numeric() {
-        return_err "slice indices must be integers"
-    }
+    lo := index_arg(m, c, args).return_err()
+    start := snapshot(m, c, lo)
+    stop := index_arg(m, c, m.tree.node(args).next).return_err()
     elem := element_type(m, x)
     target := m.text
     if x.form != Form.text {
@@ -130,7 +129,7 @@ func new_list(@borrow_mut m Model, @borrow_mut c Code, typ, arg int64) Result<Va
     out := begin_result(m, c, typ, Mode.owner).return_err()
     var capacity Value
     if arg {
-        capacity = eval(m, c, arg, m.i64).return_err()
+        capacity = index_arg(m, c, arg).return_err()
     } else {
         capacity = word(c, 0)
     }
@@ -142,7 +141,7 @@ func new_list(@borrow_mut m Model, @borrow_mut c Code, typ, arg int64) Result<Va
 
 func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool) Result<Value> {
     count := length(m, c, x).return_err()
-    index := eval(m, c, args, m.i64).return_err()
+    index := index_arg(m, c, args).return_err()
     var item Value
     t := element_type(m, x)
     if !truncate {
@@ -157,7 +156,8 @@ func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate
     end := c.label()
     bounds(c, index, count, fail, truncate)
     if truncate {
-        copy(c, count, index)
+        load(c, index, "rax")
+        store(c, count)
     } else {
         operand := data(c, x)
         dst := element(m, c, operand, index, t)
@@ -172,21 +172,58 @@ func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate
 }
 
 func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    mark := c.flow.loans.len
+    switch m.tree.text(token) {
+        case "set", "slice":
+            arity(m, token, args, 2).return_err()
+        case "get", "append", "reserve", "extend", "truncate":
+            arity(m, token, args, 1).return_err()
+        default:
+            arity(m, token, args, 0).return_err()
+    }
+    if args {
+        switch m.tree.text(token) {
+            case "get", "slice":
+                reserve(m, c.flow, x, false, mark).return_err()
+            default:
+                reserve(m, c.flow, x, true, mark).return_err()
+        }
+    }
+    v := operation(m, c, x, token, args).return_err()
+    if args {
+        c.flow.loans.truncate(mark).return_err()
+    }
+    return v
+}
+
+func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
     elem := element_type(m, x)
     switch m.tree.text(token) {
         case "len":
             return length(m, c, x)
         case "get":
-            index := eval(m, c, args, m.i64).return_err()
+            if m.typ(elem).form == Form.optional {
+                return_err m.tree.error_at(token, "use checked indexing for nullable elements")
+            }
+            index := index_arg(m, c, args).return_err()
             return index_value(m, c, x, index, true)
         case "slice":
             return slice_value(m, c, x, args)
         case "clone":
+            if x.form != Form.text {
+                return_err m.tree.error_at(token, "clone expects a string")
+            }
             start := c.args.len
             out := begin_result(m, c, m.text, Mode.owner).return_err()
             c.push(x.ref()).return_err()
             return native_result(m, c, out, "atl_clone", start)
         case "view", "view_mut", "text", "bytes":
+            if m.tree.text(token) == "bytes" && x.form != Form.text {
+                return_err m.tree.error_at(token, "bytes expects a string")
+            }
+            if m.tree.text(token) == "text" && (elem != m.u8 || x.form == Form.text) {
+                return_err m.tree.error_at(token, "text expects a collection of bytes")
+            }
             t := m.text
             if m.tree.text(token) != "text" {
                 t = m.compound(Form.slice, elem, 0, Mode.plain).return_err()
@@ -207,6 +244,9 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
             copy(c, out.part(8, 8), n)
             return out
         case "take_string":
+            if x.form != Form.list || elem != m.u8 {
+                return_err m.tree.error_at(token, "take_string requires List<uint8>")
+            }
             if c.flow.returning && m.tree.node(m.tree.node(c.flow.returning).left).token == token {
                 c.flow.transfer_return(x).return_err()
             }
@@ -216,7 +256,9 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
             out.mode = Mode.owner
             return out
     }
-    writable(m, c.flow, x).return_err()
+    if !args {
+        writable(m, c.flow, x).return_err()
+    }
     if x.form == Form.text {
         return_err m.tree.error_at(token, "readonly collection")
     }
@@ -249,6 +291,9 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
             return native_result(m, c, out, "atl_append", start)
         case "extend":
             arg := eval(m, c, args, 0).return_err()
+            if arg.origin().overlaps(x.origin()) {
+                return_err m.tree.error_at(token, "cannot extend from the same storage")
+            }
             if element_type(m, arg) != elem {
                 return_err m.tree.error_at(token, "incompatible extend")
             }
@@ -259,7 +304,7 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
             c.push(width).return_err()
             return native_result(m, c, out, "atl_extend", start)
         case "reserve":
-            capacity := eval(m, c, args, m.i64).return_err()
+            capacity := index_arg(m, c, args).return_err()
             c.push(capacity).return_err()
             c.push(width).return_err()
             return native_result(m, c, out, "atl_reserve", start)

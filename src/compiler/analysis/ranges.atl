@@ -1,0 +1,198 @@
+from compiler.types.model import Form, Type
+
+// Endpoints are sign-extended or zero-extended to 64 bits. The proof uses
+// checked native operations, so an overflowing endpoint fails the proof.
+struct Interval {
+    var lo, hi uint64
+    var known, nonzero bool
+
+    @readonly
+    func contains(n uint64, signed bool) bool {
+        return !(this.nonzero && !n) && !less(n, this.lo, signed) && !less(this.hi, n, signed)
+    }
+
+    @readonly
+    func fits(signed bool, target Type) bool {
+        if !this.known || !target.numeric() {
+            return false
+        }
+        dst := limits(target)
+        if signed != (target.form == Form.signed_number) {
+            if (signed && int64.wrap(this.lo) < 0) || (!signed && int64.wrap(this.hi) < 0) {
+                return false
+            }
+        }
+        return dst.contains(this.lo, target.form == Form.signed_number) && dst.contains(this.hi, target.form == Form.signed_number)
+    }
+
+    @readonly
+    func union(other Interval, signed bool) Interval {
+        if !this.known || !other.known {
+            return Interval{}
+        }
+        var out Interval = this
+        if less(other.lo, out.lo, signed) {
+            out.lo = other.lo
+        }
+        if less(out.hi, other.hi, signed) {
+            out.hi = other.hi
+        }
+        out.nonzero = !this.contains(0, signed) && !other.contains(0, signed)
+        return out
+    }
+
+    @readonly
+    func narrow(n uint64, signed bool, op string) Interval {
+        var out Interval = this
+        if !out.contains(n, signed) {
+            return out
+        }
+        switch op {
+            case "==":
+                return singleton(n)
+            case "!=":
+                if n == out.lo && n != out.hi {
+                    out.lo = n.wrap_add(1)
+                } else if n == out.hi && n != out.lo {
+                    out.hi = n.wrap_sub(1)
+                }
+                if !n && out.lo != out.hi {
+                    out.nonzero = true
+                }
+            case "<":
+                if n != out.lo {
+                    out.hi = n.wrap_sub(1)
+                }
+            case "<=":
+                out.hi = n
+            case ">":
+                if n != out.hi {
+                    out.lo = n.wrap_add(1)
+                }
+            case ">=":
+                out.lo = n
+        }
+        return out
+    }
+}
+
+func singleton(n uint64) Interval {
+    return Interval{known: true, lo: n, hi: n}
+}
+
+func less(a, b uint64, signed bool) bool {
+    if signed {
+        return int64.wrap(a) < int64.wrap(b)
+    }
+    return a < b
+}
+
+func limits(t Type) Interval {
+    var max uint64
+    switch t.size {
+        case 1:
+            max = 255
+        case 2:
+            max = 65535
+        case 4:
+            max = 4294967295
+        case 8:
+            max = 18446744073709551615
+    }
+    if t.form == Form.signed_number {
+        max = max >> 1
+        return Interval{known: true, lo: ~max, hi: max}
+    }
+    return Interval{known: true, hi: max}
+}
+
+func range_of(known Interval, t Type) Interval {
+    if known.known {
+        return known
+    }
+    return limits(t)
+}
+
+func product(a, b uint64, signed bool) Result<uint64> {
+    if signed {
+        return uint64.wrap(int64.wrap(a).try_mul(int64.wrap(b)).return_err())
+    }
+    return a.try_mul(b)
+}
+
+func endpoints(a, b Interval, signed bool, op string) Result<Interval> {
+    out := Interval{known: true}
+    switch op {
+        case "+":
+            if signed {
+                out.lo = uint64.wrap(int64.wrap(a.lo).try_add(int64.wrap(b.lo)).return_err())
+                out.hi = uint64.wrap(int64.wrap(a.hi).try_add(int64.wrap(b.hi)).return_err())
+            } else {
+                out.lo = a.lo.try_add(b.lo).return_err()
+                out.hi = a.hi.try_add(b.hi).return_err()
+            }
+        case "-":
+            if signed {
+                out.lo = uint64.wrap(int64.wrap(a.lo).try_sub(int64.wrap(b.hi)).return_err())
+                out.hi = uint64.wrap(int64.wrap(a.hi).try_sub(int64.wrap(b.lo)).return_err())
+            } else {
+                out.lo = a.lo.try_sub(b.hi).return_err()
+                out.hi = a.hi.try_sub(b.lo).return_err()
+            }
+        case "*":
+            out = singleton(product(a.lo, b.lo, signed).return_err())
+            out = out.union(singleton(product(a.lo, b.hi, signed).return_err()), signed)
+            out = out.union(singleton(product(a.hi, b.lo, signed).return_err()), signed)
+            out = out.union(singleton(product(a.hi, b.hi, signed).return_err()), signed)
+    }
+    return out
+}
+
+func prove(t Type, left, right Interval, op string) Result<Interval> {
+    a := range_of(left, t)
+    b := range_of(right, t)
+    signed := t.form == Form.signed_number
+    switch op {
+        case "+", "-", "*":
+            result := endpoints(a, b, signed, op)
+            if result.is_error() {
+                result.ignore_error()
+                return_err "integer overflow possible, use a checked or wrapping operation"
+            }
+            if !result.value.fits(signed, t) {
+                return_err "integer overflow possible, use a checked or wrapping operation"
+            }
+            return result.value
+        case "/", "%":
+            if b.contains(0, signed) || (signed && a.lo == limits(t).lo && b.contains(uint64.wrap(-1), true)) {
+                return_err "division may fail, use try_div or try_mod"
+            }
+        case "<<", ">>":
+            if b.hi >= uint64.wrap(t.size.wrap_mul(8)) || (signed && int64.wrap(b.lo) < 0) {
+                return_err "shift count may exceed the integer width"
+            }
+        case "&":
+            if !signed || int64.wrap(b.lo) >= 0 {
+                return Interval{known: true, hi: b.hi}
+            }
+    }
+    return Interval{}
+}
+
+func invert(op string) @borrow string {
+    switch op {
+        case "==":
+            return "!="
+        case "!=":
+            return "=="
+        case "<":
+            return ">="
+        case "<=":
+            return ">"
+        case ">":
+            return "<="
+        case ">=":
+            return "<"
+    }
+    return ""
+}

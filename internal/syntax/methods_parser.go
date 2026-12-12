@@ -120,6 +120,7 @@ func (p *parser) file(path string) *File {
 			if !p.match(",") {
 				break
 			}
+
 			if grouped {
 				p.lines()
 				if p.at(")") {

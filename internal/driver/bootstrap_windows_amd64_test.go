@@ -63,6 +63,24 @@ func TestBootstrap(t *testing.T) {
 		},
 	}
 	tool := standalone(t, cfg)
+	rejected, err := filepath.Glob("../compiler/testdata/rejected/*.atl")
+	if err != nil || len(rejected) == 0 {
+		t.Fatal("negative corpus", err)
+	}
+	for _, path := range rejected {
+		t.Run(
+			filepath.Base(path),
+			func(t *testing.T) {
+				cmd := exec.Command(tool, "check", path)
+				output, err := cmd.CombinedOutput()
+				if err == nil || cmd.ProcessState.ExitCode() != 1 ||
+					!bytes.Contains(output, []byte(path+":")) {
+					t.Fatalf("expected a located rejection, got %v\n%s", err, output)
+				}
+			},
+		)
+	}
+
 	for _, pattern := range []string{"../../tests/*_test.atl", "../../examples/*/main.atl"} {
 		files, err := filepath.Glob(pattern)
 		if err != nil || len(files) == 0 {
@@ -106,12 +124,16 @@ func TestATLFrontend(t *testing.T) {
 
 	for _, root := range []string{"tests", "stdlib", "src/compiler", "examples"} {
 		var files []string
-		err := filepath.WalkDir(filepath.Join("../..", root), func(path string, entry fs.DirEntry, err error) error {
-			if err == nil && !entry.IsDir() && filepath.Ext(path) == ".atl" {
-				files = append(files, path)
-			}
-			return err
-		})
+		err := filepath.WalkDir(
+			filepath.Join("../..", root),
+			func(path string, entry fs.DirEntry, err error) error {
+				if err == nil && !entry.IsDir() && filepath.Ext(path) == ".atl" {
+					files = append(files, path)
+				}
+
+				return err
+			},
+		)
 		if err != nil || len(files) == 0 {
 			t.Fatal("corpus", root, err)
 		}
