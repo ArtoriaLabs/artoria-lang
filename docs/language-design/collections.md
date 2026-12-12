@@ -2,12 +2,13 @@
 
 ## Arrays, slices, and lists
 
-- `[N]T` is a fixed-length array with inline element slots, following struct storage
-  placement. The array itself requires no separate allocation; owning elements can
-  still have their own resource obligations. Its length cannot change.
-- `[]T` is a borrowed view of existing contiguous elements, represented by a storage
+- `T[N]` is a fixed-length array with inline element slots, following struct storage
+  placement. Its length cannot change.
+- `T[]` is a borrowed view of existing contiguous elements, represented by a storage
   reference and length. Creating a view does not allocate/copy elements, transfer
   their ownership, or authorize resizing. Access follows the applicable qualifiers.
+- Read suffixes left to right. `T?[]` holds nullable elements, `T[]?` is a nullable
+  view and `T?[]?` permits both. An empty view can still be present.
 - `List<T>` is a small inline owner of separately allocated growable element
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@noheap` code. It reports
@@ -45,7 +46,7 @@ Iteration:
   indexing retains its checked-access contract.
 
 ```plaintext
-func reset_positions(@borrow_mut positions []Position) {
+func reset_positions(@borrow_mut positions Position[]) {
     for @borrow_mut position in positions {
         position.x = 0
         position.y = 0

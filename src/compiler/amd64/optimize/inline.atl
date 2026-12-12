@@ -1,5 +1,6 @@
 from compiler.amd64.code import Code
-from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.frame.allocation import Transfer
+from compiler.amd64.ir.instructions import Asm, ColdRange
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.machine import load, store, store_float
 from compiler.amd64.optimize.templates import Template
@@ -8,20 +9,38 @@ from compiler.types.model import Info, Form
 
 // Functions with independent loop intervals or defer state need their own
 // frame. The remaining templates have a fixed instruction and transfer cost.
-func capture(@borrow_mut c Code, parameters, header int64) Result<int64> {
-    cost := c.body.len.wrap_add(c.frame.moves.len)
-    if cost > 128 || c.frame.cycles.len || c.cleanups.len || c.defer_stack.slot {
+func capture(@borrow_mut c Code, source Code) Result<int64> {
+    cost := source.body.len.wrap_add(source.frame.moves.len)
+    if cost > 128 || source.frame.cycles.len || source.cleanups.len || source.defer_stack.slot {
         return 0
     }
     item := Template{
         first: c.templates.instructions.len, offset: c.templates.moves.len,
-        slots: c.templates.slots.len, count: c.frame.slots.len,
-        parameters: parameters, header: header, outgoing: c.outgoing, cost: cost,
-        label: c.done, labels: c.serial.wrap_sub(c.done).wrap_add(1),
+        slots: c.templates.slots.len, count: source.frame.slots.len,
+        parameters: source.parameters, header: source.header, outgoing: source.outgoing, cost: cost,
+        label: source.done, labels: source.serial.wrap_sub(source.done).wrap_add(1),
     }
-    c.templates.instructions.extend(c.body.slice(header, c.body.len)?)?
-    c.templates.moves.extend(c.frame.moves)?
-    c.templates.slots.extend(c.frame.slots)?
+    // A candidate has a private lowering context. Only symbol and literal
+    // references have to be interned in the surrounding compilation unit.
+    for i in source.header..source.body.len {
+        ins := source.body[i]?
+        if ins.op == Asm.call || ins.op == Asm.import_call {
+            ins.value = c.unit.named(source.unit.name(ins.value)?)?
+        }
+        c.templates.instructions.append(ins)?
+    }
+    for transfer in source.frame.moves {
+        var use Transfer = transfer
+        if use.global_id < 0 {
+            text := source.constants.data(int64(0).wrap_sub(use.global_id))?
+            use.global_id = int64(0).wrap_sub(c.constants.intern(text)?)
+        }
+        c.templates.moves.append(use)?
+    }
+    item.cold_start = c.templates.cold.len
+    c.templates.cold.extend(source.cold)?
+    item.cold_end = c.templates.cold.len
+    c.templates.slots.extend(source.frame.slots)?
     item.limit = c.templates.instructions.len
     item.end = c.templates.moves.len
     c.templates.items.append(item)?
@@ -63,6 +82,16 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
     distance := c.serial.wrap_add(1).wrap_sub(item.label)
     c.serial = c.serial.wrap_add(item.labels)
     offset := c.body.len.wrap_sub(item.header)
+    if c.can_outline() && item.cold_start != item.cold_end {
+        moves := c.frame.moves.len.wrap_sub(item.parameters)
+        for i in item.cold_start..item.cold_end {
+            block := c.templates.cold[i]?
+            c.cold.append(ColdRange{
+                first: offset.wrap_add(block.first), limit: offset.wrap_add(block.limit),
+                moves: moves.wrap_add(block.moves), end: moves.wrap_add(block.end),
+            })?
+        }
+    }
     for i in item.first..item.limit {
         ins := c.templates.instructions[i]?
         if ins.op == Asm.branch || ins.op == Asm.jump || ins.op == Asm.label {
@@ -78,7 +107,7 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
             use.slot = use.slot.wrap_add(slots)
         }
         if use.global_id < 0 {
-            c.constants.use(c.flow.fn, int64(0).wrap_sub(use.global_id))?
+            c.constants.use(int64(0).wrap_sub(use.global_id))?
         }
         c.frame.moves.append(use)?
     }

@@ -24,8 +24,13 @@ struct Type {
     }
 
     @readonly
-    func optional_ref() bool {
+    func borrowed_optional() bool {
         return this.form == Form.optional && this.mode == Mode.read
+    }
+
+    @readonly
+    func optional_ref() bool {
+        return this.borrowed_optional() && !this.count
     }
 
     @readonly
@@ -69,7 +74,7 @@ struct Type {
         if this.form == Form.result || this.form == Form.thread || (this.resource() && this.form != Form.text) {
             return Mode.owner
         }
-        if this.form == Form.slice || this.form == Form.contract || this.form == Form.writer || this.optional_ref() {
+        if this.form == Form.slice || this.form == Form.contract || this.form == Form.writer || this.borrowed_optional() {
             return Mode.read
         }
         return Mode.plain
@@ -82,7 +87,7 @@ struct Info {
     var calls, limit, expansion, effect int64
     var mode Mode
     var retained, immutable, immediate, pooled bool
-    var heap, checked, verified_pure, verified_worker, worker, stale, external, live, readonly bool
+    var inline_candidate, heap, checked, verified_pure, verified_worker, worker, stale, external, live, readonly bool
 }
 
 func access(tree Syntax, attrs int64, fallback Mode) Mode {
@@ -98,9 +103,17 @@ func access(tree Syntax, attrs int64, fallback Mode) Mode {
     return fallback
 }
 
+// Only a handful of qualifications share any given element type.
+// Keep the links out of Type, which is copied often by lowering.
+@private
+struct Compounds {
+    var head, next int64
+}
+
 class Model {
     @readonly @borrow var tree Syntax
     var types List<Type>
+    @private var compounds List<Compounds>
     var details List<Info>
     var functions, instances, records List<int64>
     var contracts, tables List<int64>
@@ -117,6 +130,8 @@ class Model {
         this.tree = tree
         this.types = List<Type>.new()?
         @on_error defer this.types.destroy()
+        this.compounds = List<Compounds>.new()?
+        @on_error defer this.compounds.destroy()
         this.details = List<Info>.new(tree.nodes.len)?
         @on_error defer this.details.destroy()
         this.instances = List<int64>.new()?
@@ -130,7 +145,7 @@ class Model {
         this.tables = List<int64>.new()?
         @on_error defer this.tables.destroy()
         this.details.resize(tree.nodes.len)?
-        this.types.append(Type{align: 1})?
+        _ = this.define(Type{align: 1})?
         this.boolean = this.primitive(Form.boolean, 1)?
         this.i8 = this.primitive(Form.signed_number, 1)?
         this.i16 = this.primitive(Form.signed_number, 2)?
@@ -156,12 +171,14 @@ class Model {
         this.functions.destroy()
         this.instances.destroy()
         this.details.destroy()
+        this.compounds.destroy()
         this.types.destroy()
     }
 
     func define(t Type) Result<int64> {
         id := this.types.len
         this.types.append(t)?
+        this.compounds.append(Compounds{})?
         return id
     }
 
@@ -293,10 +310,15 @@ class Model {
     }
 
     func qualified(form Form, elem, count int64, mode Mode, immutable bool) Result<int64> {
-        for index, item in this.types {
-            if item.form == form && item.elem == elem && (form != Form.array || item.count == count) && item.mode == mode && item.immutable == immutable {
+        bucket := this.compounds[elem]?
+        index := bucket.head
+        for index {
+            item := this.typ(index)
+            if item.form == form && item.mode == mode && item.immutable == immutable &&
+                (form != Form.array || item.count == count) {
                 return index
             }
+            index = (this.compounds[index]?).next
         }
         inner := this.typ(elem)
         t := Type{form: form, elem: elem, count: count, mode: mode, align: 8, immutable: immutable}
@@ -314,7 +336,9 @@ class Model {
                 }
                 t.size = aligned(t.count.wrap_add(1), 8)
             case Form.optional:
-                if t.optional_ref() {
+                // An empty slice may have a null data pointer. A separate tag
+                // keeps an empty view distinct from an absent view.
+                if t.borrowed_optional() && inner.form != Form.slice {
                     // The data pointer itself indicates presence. Interface
                     // views carry a second word for the method table.
                     t.size = inner.form == Form.contract ? int64(16) : int64(8)
@@ -341,7 +365,12 @@ class Model {
             default:
                 return_err "invalid compound type"
         }
-        return this.define(t)
+        id := this.types.len
+        this.types.append(t)?
+        this.compounds.append(Compounds{next: bucket.head})?
+        bucket.head = id
+        this.compounds.set(elem, bucket)?
+        return id
     }
 
     func result(elem int64, mode Mode) Result<int64> {
