@@ -1,4 +1,6 @@
 from compiler.abi.layout import aligned
+from compiler.amd64.frame.scratch import Scratch
+from compiler.amd64.ir.instructions import Inst
 from compiler.amd64.ir.registers import Reg, saved_reg, saved_vector, vector
 
 enum Action: uint8 {
@@ -16,7 +18,7 @@ struct Transfer {
 struct Slot {
     var first, past, width, offset int64
     var reg Reg
-    var pinned, used, floating, escaped bool
+    var pinned, used, floating, escaped, across_call bool
 }
 
 struct Home {
@@ -24,7 +26,7 @@ struct Home {
 }
 
 struct Cycle {
-    var parent, slots, past int64
+    var parent, slots, past, end int64
 }
 
 // Record uses while lowering. Their order supplies sorted interval starts
@@ -64,10 +66,11 @@ struct Frame {
         this.cycle = this.cycles.len
     }
 
-    func end_cycle() Result {
+    func end_cycle(end int64) Result {
         i := this.cycle.wrap_sub(1)
         loop := this.cycles[i]?
         loop.past = this.moves.len
+        loop.end = end
         this.cycles.set(i, loop)?
         this.cycle = loop.parent
     }
@@ -80,9 +83,12 @@ struct Frame {
         this.slots.set(i, place)?
     }
 
-    func intervals() Result {
+    @private
+    func intervals(body List<Inst>, @borrow_mut scratch Scratch) Result {
         var prev Transfer
         for i, use in this.moves {
+            scratch.scan(body, use.at, i)?
+            scratch.exclude(use.reg)
             if use.global_id {
                 prev = use
                 continue
@@ -91,6 +97,8 @@ struct Frame {
             slot := this.slots[index]?
             if !slot.past {
                 slot.first = i
+            } else if scratch.crosses_call(slot.first) {
+                slot.across_call = true
             }
             // Adjacent store/read pairs with no intervening instructions
             // already have their result in a register, including a pointer
@@ -121,6 +129,9 @@ struct Frame {
                 if use.slot > loop.slots {
                     break
                 }
+                if scratch.call_before(loop.end) {
+                    slot.across_call = true
+                }
                 past = loop.past
                 outer = loop.parent
             }
@@ -129,10 +140,12 @@ struct Frame {
             }
             this.slots.set(index, slot)?
         }
+        scratch.prepare(body, this.moves.len)?
     }
 
-    func assign() Result {
-        this.intervals()?
+    func assign(body List<Inst>) Result {
+        var scratch Scratch
+        this.intervals(body, scratch)?
         var until int64[17]
         var homes Home[32]
         var vectors, saved, stack int64
@@ -150,6 +163,13 @@ struct Frame {
             }
             slot.reg = Reg.memory
             if !slot.pinned && slot.width <= 8 {
+                if !slot.across_call {
+                    slot.reg = scratch.acquire(i, slot.past, slot.floating)?
+                    if slot.reg != Reg.memory {
+                        this.slots.set(index, slot)?
+                        continue
+                    }
+                }
                 first := slot.floating ? int64(7) : int64(0)
                 limit := slot.floating ? until.len : int64(7)
                 for r in first..limit {
