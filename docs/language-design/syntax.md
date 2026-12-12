@@ -15,6 +15,11 @@ to the whole group.
   Use `var x, y int64` for zero values, or `var (...)` for a group with separate
   initializers. Redeclaration rules remain open;
   inference does not introduce an `int` type.
+- Trailing parameters can have literal, enum or null defaults, e.g.
+  `func save(path Path, sync bool = false)`. Write `save(file)` or
+  `save(file, sync: true)`. Positional arguments come first. Named arguments
+  can follow in any order. Evaluation follows the call's written order.
+  Names and defaults come from the declared signature, including interfaces.
 - A method chain may continue on the next line beginning with `.`.
 - Returning a value requires `return`; no implicit final-expression return.
   Functions without a return value can end without a `return` statement.

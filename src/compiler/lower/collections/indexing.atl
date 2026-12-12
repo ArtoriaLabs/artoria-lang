@@ -22,6 +22,70 @@ enum Read {
     checked, optional, propagate, fallback
 }
 
+// Resolve the location once. Index expressions may invoke user code, so
+// keep the descriptor live until the address has been calculated.
+@private
+func locate(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, arg, fail int64, @borrow_mut proven bool) Result<Value> {
+    start := c.flow.loans.len
+    reserve(m, c.flow, x, false, start)?
+    index := index_arg(m, c, arg)?
+    c.flow.loans.truncate(start)?
+    count := length(m, c, x)?
+    proven = within(index, count, false) || in_range(c.flow, index, x)?
+    if !proven {
+        if !fail {
+            return_err m.tree.error_at(m.tree.node(arg).token, "index may be out of bounds, use [index]? or handle .set()")
+        }
+        bounds(c, index, count, fail, false)
+    }
+    return element(m, c, data(x), index, element_type(m, x))
+}
+
+@private
+func propagate_bounds(m Model, @borrow_mut c Code, fail int64) Result {
+    end := c.label()
+    split := c.begin_failure(fail, end)
+    failure(m, c, c.ret, "index out of bounds", 3)
+    release_errors(c)
+    drop_temps(c, 0)
+    c.jump(c.done)
+    if split {
+        c.end_cold()?
+    }
+    c.mark(end)
+}
+
+func element_place(@borrow_mut m Model, @borrow_mut c Code, x Value, token, arg int64, checked, assignment bool) Result<Value> {
+    x = present(m, c, x)
+    container := m.typ(x.typ)
+    if x.form != Form.array && x.form != Form.list && x.form != Form.slice && x.form != Form.text {
+        return_err m.tree.error_at(token, "expected an array, list, slice or string")
+    }
+    var fail int64
+    if checked {
+        if c.ret.form != Form.result {
+            return_err m.tree.error_at(token, "error propagation requires Result")
+        }
+        fail = c.label()
+    }
+    var proven bool
+    item := locate(m, c, x, arg, fail, proven)?
+    if !proven {
+        check_exit(m, c.flow, true)?
+        propagate_bounds(m, c, fail)?
+    }
+    item.derive(x)
+    item.via = x.local ? x.local : x.via
+    item.immutable = container.immutable
+    item.readonly = x.readonly || x.immutable || x.mode == Mode.read || x.form == Form.text || container.mode == Mode.read
+    item.mode = container.mode
+    if !assignment && item.mode == Mode.owner {
+        // Borrowing a slot never grants ownership of its contents.
+        item.mode = item.readonly || item.form == Form.text ? Mode.read : Mode.write
+    }
+    return item
+}
+
 // The bounds branch is the only test required when the consumer immediately
 // propagates the error or supplies a default. Standalone reads still produce
 // a first-class Result or nullable value.
@@ -37,24 +101,15 @@ func read_at(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64
     } else if kind == Read.propagate && c.ret.form != Form.result {
         return_err m.tree.error_at(token, "error propagation requires Result")
     }
-    start := c.flow.loans.len
-    reserve(m, c.flow, x, false, start)?
-    index := index_arg(m, c, args)?
-    c.flow.loans.truncate(start)?
-    count := length(m, c, x)?
     var fail int64 = absent
     if !fail {
         fail = c.label()
     }
-    proven := within(index, count, false) || in_range(c.flow, index, x)?
+    var proven bool
+    item := locate(m, c, x, args, fail, proven)?
     if kind == Read.propagate {
         check_exit(m, c.flow, true)?
     }
-    if !proven {
-        bounds(c, index, count, fail, false)
-    }
-    operand := data(x)
-    item := element(m, c, operand, index, elem)
     mode := element_mode(m, x)
     immutable := m.typ(x.typ).immutable
     var out Value
@@ -80,6 +135,10 @@ func read_at(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64
     if proven || kind == Read.fallback {
         return out
     }
+    if kind == Read.propagate {
+        propagate_bounds(m, c, fail)?
+        return out
+    }
     end := c.label()
     if optional {
         c.jump(end)
@@ -89,18 +148,7 @@ func read_at(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64
         return out
     }
     split := c.begin_failure(fail, end)
-    if kind == Read.propagate {
-        failure(m, c, c.ret, "index out of bounds", 3)
-        release_errors(c)
-        drop_temps(c, 0)
-        c.jump(c.done)
-        if split {
-            c.end_cold()?
-        }
-        c.mark(end)
-    } else {
-        failure(m, c, out, "index out of bounds", 3)
-        c.end_failure(end, split)?
-    }
+    failure(m, c, out, "index out of bounds", 3)
+    c.end_failure(end, split)?
     return out
 }

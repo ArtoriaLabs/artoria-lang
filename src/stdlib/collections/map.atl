@@ -1,0 +1,232 @@
+from std.hash.fnv import fnv1a32
+
+@private
+struct Slot {
+    var hash, id uint32
+}
+
+@private @pure @noheap
+func hash_key<K>(key K) uint32 {
+    if K is string {
+        hash := fnv1a32(key)
+        return hash ^ (hash >> 16)
+    } else if K is bool {
+        return key ? 1 : 0
+    } else {
+        // Mix high bits into the low index bits for aligned or sequential IDs.
+        bits := uint64.wrap(key)
+        bits = (bits ^ (bits >> 30)).wrap_mul(0xbf58476d1ce4e5b9)
+        bits = (bits ^ (bits >> 27)).wrap_mul(0x94d049bb133111eb)
+        return uint32.wrap(bits ^ (bits >> 31))
+    }
+}
+
+@private
+func store_item<T>(@borrow_mut items List<@owned T>, value T) Result {
+    if T is string {
+        items.append_reserved(value.clone()?)?
+    } else {
+        items.append_reserved(value)?
+    }
+}
+
+@private @noheap
+func discard<T>(@borrow_mut items List<@owned T>, index int64) Result {
+    if T is string {
+        removed := items.swap_remove(index)?
+        removed.destroy()
+    } else {
+        _ = items.swap_remove(index)?
+    }
+}
+
+// The index stores one-based positions in two dense arrays. Growth only
+// rebuilds the index. Removal fills the gap with the last pair.
+struct Map<K, V> {
+    @private var slots List<Slot>
+    @private var names List<@owned K>
+    @private var items List<@owned V>
+
+    func new(capacity int64 = 0) Result {
+        this.names = List<@owned K>.new()?
+        @on_error defer this.names.destroy()
+        this.items = List<@owned V>.new()?
+        @on_error defer this.items.destroy()
+        this.slots = List<Slot>.new()?
+        @on_error defer this.slots.destroy()
+        if capacity {
+            this.reserve(capacity)?
+        }
+    }
+
+    func destroy() {
+        this.slots.destroy()
+        this.items.destroy()
+        this.names.destroy()
+    }
+
+    @pure @inline
+    func len() int64 {
+        return this.names.len
+    }
+
+    @pure @noheap
+    func keys() @borrow(this) K[] {
+        return this.names.view()
+    }
+
+    @pure @noheap
+    func values() @borrow(this) V[] {
+        return this.items.view()
+    }
+
+    @private @pure @noheap
+    func position(key K, hash uint32) Result<int64> {
+        mask := this.slots.len.wrap_sub(1)
+        i := int64(hash) & mask
+        for {
+            slot := this.slots[i]?
+            if !slot.id || (slot.hash == hash && this.names[int64(slot.id).wrap_sub(1)]? == key) {
+                return i
+            }
+            i = i.wrap_add(1) & mask
+        }
+    }
+
+    func reserve(count int64) Result {
+        if count < 0 || count > 4294967295 {
+            return_err "invalid map capacity"
+        }
+        size := this.slots.len
+        if count <= size.wrap_sub(size >> 2) {
+            return
+        }
+        if !size {
+            size = 8
+        }
+        for count > size.wrap_sub(size >> 2) {
+            size = size.try_mul(2)?
+        }
+        capacity := size.wrap_sub(size >> 2)
+        this.names.reserve(capacity)?
+        this.items.reserve(capacity)?
+        this.slots.resize(size)?
+        for @borrow_mut slot in this.slots {
+            slot = Slot{}
+        }
+        mask := size.wrap_sub(1)
+        for i, key in this.names {
+            hash := hash_key(key)
+            index := int64(hash) & mask
+            for (this.slots[index]?).id {
+                index = index.wrap_add(1) & mask
+            }
+            this.slots[index]? = Slot{hash: hash, id: uint32.wrap(i + 1)}
+        }
+    }
+
+    @pure @noheap
+    func find(key K) Result<int64?> {
+        if !this.names.len {
+            return null
+        }
+        index := this.position(key, hash_key(key))?
+        slot := this.slots[index]?
+        if !slot.id {
+            return null
+        }
+        return int64(slot.id).wrap_sub(1)
+    }
+
+    @pure @noheap
+    func get(key K) Result<@borrow(this) V> {
+        index := this.find(key)?
+        if index == null {
+            return_err errors.NotFound
+        }
+        return this.items[index]
+    }
+
+    func set(key K, value V) Result {
+        hash := hash_key(key)
+        size := this.slots.len
+        var index int64
+        if size {
+            index = this.position(key, hash)?
+            slot := this.slots[index]?
+            if slot.id {
+                at := int64(slot.id).wrap_sub(1)
+                if V is string {
+                    this.items[at]? = value.clone()?
+                } else {
+                    this.items[at]? = value
+                }
+                return
+            }
+        }
+        count := this.names.len.wrap_add(1)
+        this.reserve(count)?
+        if this.slots.len != size {
+            index = this.position(key, hash)?
+        }
+        store_item(this.names, key)?
+        added := store_item(this.items, value)
+        if added.is_error() {
+            this.names.truncate(this.items.len)?
+            return added
+        }
+        this.slots[index]? = Slot{hash: hash, id: uint32.wrap(count)}
+    }
+
+    // Shift a probe backward only when its search would cross the hole.
+    // A failed lookup can then stop at the first empty slot, even after churn.
+    @private @noheap
+    func erase(index int64) Result {
+        mask := this.slots.len.wrap_sub(1)
+        hole := index
+        i := index
+        for {
+            i = i.wrap_add(1) & mask
+            slot := this.slots[i]?
+            if !slot.id {
+                this.slots[hole]? = Slot{}
+                return
+            }
+            home := int64(slot.hash) & mask
+            if (i.wrap_sub(home) & mask) > (hole.wrap_sub(home) & mask) {
+                this.slots[hole]? = slot
+                hole = i
+            }
+        }
+    }
+
+    @noheap
+    func remove(key K) Result<bool> {
+        if !this.names.len {
+            return false
+        }
+        index := this.position(key, hash_key(key))?
+        slot := this.slots[index]?
+        if !slot.id {
+            return false
+        }
+        if int64(slot.id) != this.names.len {
+            @borrow last := this.names[this.names.len - 1]?
+            moved := this.position(last, hash_key(last))?
+            (this.slots[moved]?).id = slot.id
+        }
+        at := int64(slot.id).wrap_sub(1)
+        discard(this.names, at)?
+        discard(this.items, at)?
+        this.erase(index)?
+        return true
+    }
+
+    func clear() {
+        this.names.clear()
+        this.items.clear()
+        for @borrow_mut slot in this.slots {
+            slot = Slot{}
+        }
+    }
+}

@@ -2,15 +2,52 @@ from compiler.amd64.code import Code
 from compiler.amd64.lower.casts import coerce
 from compiler.amd64.lower.values import snapshot
 from compiler.amd64.optimize.inline import expand
-from compiler.analysis.bindings import Value
+from compiler.analysis.bindings import Value, shape
 from compiler.analysis.loans import reserve
+from compiler.analysis.ranges import singleton
+from compiler.lower.call.binding import Argument, Arguments
 from compiler.lower.call.inline import prepare_inline
 from compiler.lower.call.targets import invoke_symbol
 from compiler.lower.ownership import consume
 from compiler.lower.value.expressions import eval
+from compiler.lower.value.places import borrow_place
 from compiler.syntax.tree import Op
 from compiler.types.diagnostics import mismatch
 from compiler.types.model import Form, Mode, Model
+
+// Nested calls use the same stack. Reserve gaps only when the caller
+// explicitly supplies arguments out of declaration order.
+func put_argument(@borrow_mut values List<Value>, index int64, @borrow v Value) Result {
+    if index == values.len {
+        return values.append(v)
+    }
+    if index > values.len {
+        values.resize(index)?
+        return values.append(v)
+    }
+    values.set(index, v)?
+}
+
+func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow arg Argument, typ int64, mode Mode) Result<Value> {
+    token := m.tree.node(arg.expr).token
+    if arg.defaulted {
+        value := m.param_info(fn, arg.expr)
+        if value.immediate {
+            v := shape(m, Value{literal: true, immediate: true, bits: value.offset}, value.typ)
+            if v.form != Form.real {
+                v.bounds = singleton(uint64.wrap(v.bits))
+            }
+            return coerce(m, c, v, typ, token)
+        }
+    }
+    var actual Value
+    if mode == Mode.read || mode == Mode.write {
+        actual = borrow_place(m, c, arg.expr, typ)?
+    } else {
+        actual = eval(m, c, arg.expr, typ)?
+    }
+    return coerce(m, c, actual, typ, token)
+}
 
 func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
     decl := m.node(fn)
@@ -46,15 +83,17 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
             c.push(receiver.ref())?
         }
     }
-    param := m.first_param(fn)
-    arg := args
+    inputs := Arguments{param: m.first_param(fn), arg: args}
     first := c.args.len
-    for param && arg {
-        spec := m.param_info(fn, param)
-        token := m.tree.node(arg).token
+    for inputs.arg || inputs.param {
+        arg := inputs.next(m.tree, c.flow.step)?
+        if !arg.param {
+            break
+        }
+        spec := m.param_info(fn, arg.param)
+        token := m.tree.node(arg.expr).token
         before := c.next_slot
-        actual := eval(m, c, arg, spec.typ)?
-        v := coerce(m, c, actual, spec.typ, token)?
+        v := evaluate_argument(m, c, fn, arg, spec.typ, spec.mode)?
         switch spec.mode {
             case Mode.owner:
                 if v.immutable && !spec.immutable {
@@ -68,7 +107,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
                     return_err m.tree.error_at(token, "bind the owner before borrowing it")
                 }
                 reserve(m, c.flow, v, spec.mode == Mode.write, mark)?
-                if info.dependency && m.tree.text(info.dependency) == m.tree.text(m.tree.node(param).token) {
+                if info.dependency && m.tree.text(info.dependency) == m.tree.text(m.tree.node(arg.param).token) {
                     source = v
                 }
                 v.reference = v.form != Form.object
@@ -76,7 +115,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
                 if v.mode == Mode.owner || (v.mode != Mode.plain && !m.typ(v.typ).plain()) {
                     return_err m.tree.error_at(token, "cannot pass owned or borrowed storage by value")
                 }
-                if (m.typ(v.typ).aggregate() && !v.fresh(before)) || (m.tree.node(arg).next && (v.local || v.indirect || v.global_id > 0)) {
+                if (m.typ(v.typ).aggregate() && !v.fresh(before)) || (inputs.arg && (v.local || v.indirect || v.global_id > 0)) {
                     v = snapshot(m, c, v)
                 }
         }
@@ -84,16 +123,11 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
             v.reference = true
             v.by_value = spec.mode == Mode.plain || spec.mode == Mode.owner
         }
-        c.push(v)?
-        param = m.tree.node(param).next
-        arg = m.tree.node(arg).next
-    }
-    if param || arg {
-        return_err m.tree.error_at(decl.token, "wrong argument count")
+        put_argument(c.args, first.wrap_add(arg.slot), v)?
     }
     c.flow.loans.truncate(mark)?
     // Delay ownership transfer until all potentially failing arguments are evaluated.
-    param = m.first_param(fn)
+    param := m.first_param(fn)
     for i in first..c.args.len {
         if m.param_info(fn, param).mode == Mode.owner {
             v := c.args[i]?
