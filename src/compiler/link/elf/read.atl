@@ -1,0 +1,172 @@
+from compiler.link.elf.format import (
+    Kind, magic, section_size, symbol_size, relocation_size,
+)
+from compiler.link.object import Fix, Object, Part, Relocation, Symbol
+
+@private
+func name_at(table string, offset int64) Result<@borrow(table) string> {
+    text := table.drop(offset)
+    end := text.index_byte(0)
+    if end == null {
+        return_err "invalid ELF string table offset"
+    }
+    return text.prefix(end ?? 0)
+}
+
+@private
+func section(data, table string, index int64) Result<@borrow(data) string> {
+    at := index.wrap_mul(section_size)
+    offset := table.read_le<int64>(at.wrap_add(24))?
+    size := table.read_le<int64>(at.wrap_add(32))?
+    return data.slice(offset, offset.wrap_add(size))
+}
+
+@private
+func symbols(@borrow_mut obj Object, entries, strings string, parts List<Part>) Result {
+    if !entries || entries.len % symbol_size != 0 {
+        return_err "invalid ELF symbol table"
+    }
+    count := entries.len / symbol_size
+    obj.symbols.reserve(count)?
+    // Keep index zero reserved. All relocation and fragment indices can
+    // then be used directly, even when local and external symbols interleave.
+    obj.symbols.append_reserved(Symbol{})?
+    for index in int64(1)..count {
+        at := index.wrap_mul(symbol_size)
+        name := name_at(strings, int64(entries.read_le<uint32>(at)?))?
+        info := entries[at.wrap_add(4)]?
+        section_id := int64(entries.read_le<uint16>(at.wrap_add(6))?)
+        value := entries.read_le<int64>(at.wrap_add(8))?
+        part := parts[section_id]?
+        if section_id && part == Part.absent {
+            return_err "ELF symbol in an unsupported section"
+        }
+        _ = obj.define(name, part, value, (info >> 4) == 1)?
+    }
+}
+
+// Internally all object formats use the addend stored at the fixup site.
+@private
+func restore(@borrow_mut bytes List<uint8>, fix Relocation, value int64) Result {
+    switch fix.kind {
+        case Fix.absolute:
+            return bytes.write_le(fix.offset, value)
+        case Fix.relative:
+            return bytes.write_le(fix.offset, int32.try_from(value.wrap_add(4))?)
+        case Fix.section:
+            return bytes.write_le(fix.offset, uint32.try_from(value)?)
+    }
+    return_err "invalid ELF addend"
+}
+
+@private
+func relocations(@borrow_mut obj Object, part Part, data string) Result {
+    if data.len % relocation_size != 0 {
+        return_err "invalid ELF relocation section"
+    }
+    for i in int64(0)..data.len / relocation_size {
+        at := i.wrap_mul(relocation_size)
+        fix := Relocation{
+            part: part,
+            offset: data.read_le<int64>(at)?,
+            target: int64(data.read_le<uint32>(at.wrap_add(12))?),
+        }
+        if !fix.target || fix.target >= obj.symbols.len {
+            return_err "invalid ELF relocation symbol"
+        }
+        switch data.read_le<uint32>(at.wrap_add(8))? {
+            case 1:
+                fix.kind = Fix.absolute
+            case 2:
+                fix.kind = Fix.relative
+            case 10:
+                fix.kind = Fix.section
+            default:
+                return_err "unsupported AMD64 ELF relocation"
+        }
+        value := data.read_le<int64>(at.wrap_add(16))?
+        switch part {
+            case Part.code:
+                restore(obj.code, fix, value)?
+            case Part.variables:
+                restore(obj.variables, fix, value)?
+            case Part.constants:
+                restore(obj.constants, fix, value)?
+            case Part.info:
+                restore(obj.info, fix, value)?
+            case Part.lines:
+                restore(obj.lines, fix, value)?
+            default:
+                return_err "unsupported ELF relocation section"
+        }
+        obj.fixups.append(fix)?
+    }
+}
+
+@private
+func load(@borrow_mut obj Object, name string, kind uint32, data, headers string, index int64) Result<Part> {
+    if kind == uint32(Kind.zeroed) && name == ".bss" {
+        size := headers.read_le<int64>(index.wrap_mul(section_size).wrap_add(32))?
+        if size < 0 || size > 0x7fffffff {
+            return_err "invalid ELF BSS size"
+        }
+        obj.zeroed = size
+        return Part.zeroed
+    }
+    if kind != uint32(Kind.data) || name == ".pdata" || name == ".xdata" || name == ".atldll" {
+        return_err f"unsupported ELF section {name}"
+    }
+    return obj.load_section(name, section(data, headers, index)?)
+}
+
+func read_object(data string) Result<@owned Object> {
+    if !data.starts_with(magic) || data.read_le<uint16>(16)? != 1 ||
+        data.read_le<uint16>(18)? != 62 || int64(data.read_le<uint16>(58)?) != section_size {
+        return_err "expected a relocatable AMD64 ELF object"
+    }
+    first := data.read_le<int64>(40)?
+    count := int64(data.read_le<uint16>(60)?)
+    headers := data.slice(first, first.wrap_add(count.wrap_mul(section_size)))?
+    names := section(data, headers, int64(data.read_le<uint16>(62)?))?
+    obj := Object.new()?
+    @on_error defer obj.destroy()
+    parts := List<Part>.new(count)?
+    defer parts.destroy()
+    parts.resize(count)?
+    var symtab int64
+    for i in int64(1)..count {
+        at := i.wrap_mul(section_size)
+        kind := headers.read_le<uint32>(at.wrap_add(4))?
+        if kind == uint32(Kind.symbols) {
+            if symtab {
+                return_err "duplicate ELF symbol table"
+            }
+            symtab = i
+        } else if kind != uint32(Kind.strings) && kind != uint32(Kind.rela) {
+            name := name_at(names, int64(headers.read_le<uint32>(at)?))?
+            part := load(obj, name, kind, data, headers, i)?
+            for previous in parts {
+                if part == previous {
+                    return_err f"duplicate ELF section {name}"
+                }
+            }
+            parts.set(i, part)?
+        }
+    }
+    if !symtab {
+        return_err "missing ELF symbol table"
+    }
+    strings := int64(headers.read_le<uint32>(symtab.wrap_mul(section_size).wrap_add(40))?)
+    symbols(obj, section(data, headers, symtab)?, section(data, headers, strings)?, parts)?
+    for i in int64(1)..count {
+        at := i.wrap_mul(section_size)
+        if headers.read_le<uint32>(at.wrap_add(4))? == uint32(Kind.rela) {
+            target := int64(headers.read_le<uint32>(at.wrap_add(44))?)
+            if int64(headers.read_le<uint32>(at.wrap_add(40))?) != symtab {
+                return_err "invalid ELF relocation table link"
+            }
+            relocations(obj, parts[target]?, section(data, headers, i)?)?
+        }
+    }
+    return obj
+}
