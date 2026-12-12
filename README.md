@@ -3,7 +3,8 @@
 Artoria is a native language designed to be completely cross-platform. Its
 compiler, assembler, linker, runtime and [standard library](src/stdlib) are
 written in ATL. Windows AMD64 and Linux AMD64 can build and run the toolchain,
-including cross-compiling for each other.
+including cross-compiling for each other. The macOS AMD64 target produces
+Mach-O executables and toolchains. Native execution on a Mac is unverified.
 
 ## Build from source
 
@@ -31,6 +32,7 @@ sources and checks the results byte for byte. Keep the output directory together
 & $atl build -target linux-amd64 -o .local-build/numbers examples/numbers
 & $atl test -c -target linux -o .local-build/linux-tests tests
 & $atl bootstrap -target linux -o .local-build/linux
+& $atl build -target macos -o .local-build/numbers-mac examples/numbers
 ```
 
 `build` writes a standalone program. `test -c` writes one executable per test
@@ -51,11 +53,16 @@ selection. A new port needs no changes to the seed or a Go installation.
 ## Working on ATL
 
 - Run `./tests/toolchain/run.ps1` with PowerShell 7.3+ for release, debug,
-  rejection, cache, reachability and bootstrap checks. If present, GDB and
-  objdump also inspect the generated program.
+  rejection, cache, reachability and bootstrap checks. The suite uses GDB,
+  readelf and objdump when available.
 - `& $atl check src/compiler` checks all bodies in the import graph.
   `build` and `run` emit only reachable code. Release is the default.
 - Use `-timings` for compiler phases, `-force` to rerun cached tests, and
   `-target OS[-ARCH]` to select a target, e.g. `check -target linux src/compiler`.
+- `& $atl run benchmarks/hashing.atl` compares binary SHA-256 and BLAKE3
+  digests. Add `-D HEX` before the filename to include formatting.
+  `& $atl run benchmarks/cache.atl -- .local-tmp/graph` generates 8,321
+  sources in a fresh directory. Repeat `& $atl build -timings .local-tmp/graph`
+  to measure cache validation.
 - [Examples](examples) and [tests](tests) show current syntax.
   [Design notes](docs/language-design.md) include proposals.

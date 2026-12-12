@@ -1,6 +1,6 @@
 # Concurrency and embedded systems
 
-## Windows threads
+## Native threads
 
 ```atl
 job := Thread.start(checksum, bytes.view())?
@@ -19,7 +19,8 @@ value := job.join()?
   becomes inactive after a normal join. Join within a loop iteration.
 - Worker checks follow callees, including interface methods. Reading files
   is supported. Mutable globals and direct console output are excluded.
-- No scheduler or implicit join. Thread pools, mutexes and channels remain open.
+- `os.parallelism()` estimates available CPUs and returns at least one.
+  Thread pools, public mutexes and channels remain open.
 
 ## Embedded targets
 

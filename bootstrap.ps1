@@ -16,11 +16,16 @@ if (!$Seed) {
     if ($PSVersionTable.PSVersion -lt '7.4' -or !(Get-Command git -ErrorAction SilentlyContinue)) {
         throw 'Use PowerShell 7.4+ and Git, or pass -Seed with a release archive or compiler.'
     }
-    $tag = 'b92257e99cf8d3a2ef1441e21cdbfade347784628fabbc13afff425e068c58b0'
+    # The original archive was added in v0.0.1. Locate it even in a
+    # tagless clone and verify its contents before executing the seed.
+    $tag = git -C $PSScriptRoot log -1 --format=%H --diff-filter=A -- bootstrap/windows-amd64.zip
+    if (!$tag) {
+        throw 'Missing v0.0.1 history. Pass -Seed with the Windows AMD64 release archive.'
+    }
     $snapshot = Join-Path $work 'snapshot.zip'
     git -C $PSScriptRoot archive --format=zip $tag -- bootstrap/windows-amd64.zip src/runtime > $snapshot
     if ($LASTEXITCODE) {
-        throw 'Missing v0.0.1 history. Pass -Seed with the Windows AMD64 release archive.'
+        throw 'Could not extract the bootstrap snapshot.'
     }
     Expand-Archive -LiteralPath $snapshot -DestinationPath $work
     $runtime = Join-Path $work 'src/runtime'
