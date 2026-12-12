@@ -1,0 +1,131 @@
+from compiler.syntax.attributes import Site, validate
+from compiler.syntax.names import reserved
+from compiler.syntax.tree import Op, Node
+from compiler.types.model import Model, Form, Mode, access
+from compiler.types.resolve import resolve_type
+
+func check_parameters(m Model, fn Node) Result {
+    id := fn.left
+    for id {
+        param := m.tree.node(id)
+        name := m.tree.text(param.token)
+        if reserved(name) || m.tree.find(fn.left, name) != id {
+            return_err m.tree.error_at(param.token, f"duplicate or reserved parameter {name}")
+        }
+        if param.op == Op.type_param && (m.builtin(name) || name == "Result" || name == "List") {
+            return_err m.tree.error_at(param.token, "type parameter shadows a builtin type")
+        }
+        validate(m.tree, param.attrs, Site.parameter).return_err()
+        id = param.next
+    }
+}
+
+func parameter_type(@borrow_mut m Model, id int64, constructor bool) Result {
+    param := m.tree.node(id)
+    typ := resolve_type(m, param.left).return_err()
+    spec := m.local_info(param.left)
+    form := m.typ(typ).form
+    type_attrs := m.tree.node(param.left).attrs
+    if form == Form.object || form == Form.list || form == Form.text || form == Form.slice {
+        spec.mode = access(m.tree, type_attrs, Mode.read)
+    }
+    mode := access(m.tree, param.attrs, spec.mode)
+    if mode != spec.mode && access(m.tree, type_attrs, Mode.plain) != Mode.plain {
+        return_err m.tree.error_at(param.token, "conflicting parameter modes")
+    }
+    if constructor && mode == Mode.owner {
+        return_err m.tree.error_at(param.token, "constructors cannot take ownership of arguments")
+    }
+    if form == Form.error || (form == Form.result && mode != Mode.owner) {
+        return_err m.tree.error_at(param.token, "pass an owned Result or its checked payload")
+    }
+    if mode == Mode.owner && form != Form.object && form != Form.list && form != Form.text && form != Form.result {
+        return_err m.tree.error_at(param.token, "expected an owning type")
+    }
+    if mode == Mode.write && (form == Form.text || spec.immutable) {
+        return_err m.tree.error_at(param.token, "cannot mutably borrow immutable data")
+    }
+    spec.mode = mode
+    m.details.set(id.wrap_add(m.shift), spec).return_err()
+}
+
+func signature(@borrow_mut m Model, id, receiver int64) Result {
+    fn := m.tree.node(id)
+    validate(m.tree, fn.attrs, receiver ? Site.method : Site.function).return_err()
+    check_parameters(m, fn).return_err()
+    test := m.tree.has(fn.attrs, "test")
+    if m.tree.node(fn.left).op == Op.type_param && !m.active {
+        if receiver || test || m.tree.text(fn.token) == "main" {
+            return_err m.tree.error_at(fn.token, "expected an ordinary generic function")
+        }
+        return
+    }
+    t := resolve_type(m, fn.right).return_err()
+    ret := m.typ(t)
+    info := m.local_info(fn.right)
+    info.receiver = receiver
+    info.origin = id
+    is_static := m.tree.has(fn.attrs, "static")
+    name := m.tree.text(fn.token)
+    constructor := receiver && name == "new"
+    plain_return := !t || (ret.form == Form.result && !ret.elem)
+    if test && (fn.left || !plain_return) {
+        return_err m.tree.error_at(fn.token, "test must take no parameters and return nothing or Result")
+    }
+    if constructor || (receiver && name == "destroy") {
+        if m.typ(receiver).form != Form.object || is_static || m.tree.has(fn.attrs, "readonly") {
+            return_err m.tree.error_at(fn.token, f"{name} must be a mutable class method")
+        }
+        if name == "destroy" && (fn.left || t) {
+            return_err m.tree.error_at(fn.token, "destroy takes no parameters and cannot fail")
+        }
+        if !plain_return {
+            return_err m.tree.error_at(fn.token, "new must return nothing or plain Result")
+        }
+    }
+    arg := m.first_param(id)
+    for arg {
+        parameter_type(m, arg, constructor).return_err()
+        arg = m.tree.node(arg).next
+    }
+
+    success := fn.right
+    if ret.form == Form.result {
+        if info.mode != Mode.owner {
+            return_err m.tree.error_at(fn.token, "Result must transfer ownership")
+        }
+        success = m.tree.node(success).left
+    }
+    spec := m.local_info(success)
+    form := m.typ(spec.typ).form
+    if spec.mode == Mode.write || (spec.mode == Mode.read && form != Form.text && form != Form.slice && form != Form.object) {
+        return_err m.tree.error_at(fn.token, "only readonly string, slice and class borrows may be returned")
+    }
+    attr := m.tree.attr(m.tree.node(success).attrs, "borrow")
+    depends := m.tree.attr(fn.attrs, "depends")
+    if depends {
+        if attr || (!constructor && !(spec.mode == Mode.owner && form == Form.object)) {
+            return_err m.tree.error_at(fn.token, "@depends requires a constructor or returned owner")
+        }
+        info.retained = true
+        attr = depends
+    }
+    if attr {
+        binding := m.tree.node(attr).left
+        if m.tree.node(binding).next || (!binding && info.retained) {
+            return_err m.tree.error_at(fn.token, "expected one dependency")
+        }
+        info.dependency = m.tree.node(binding).token
+        if binding {
+            origin := m.tree.text(info.dependency)
+            if origin != "this" || !receiver || is_static || info.retained {
+                source := m.tree.find(m.first_param(id), origin)
+                mode := m.local_info(source).mode
+                if !source || (mode != Mode.read && mode != Mode.write) {
+                    return_err m.tree.error_at(fn.token, "dependency must name a borrowed parameter")
+                }
+            }
+        }
+    }
+    m.details.set(id.wrap_add(m.shift), info).return_err()
+}

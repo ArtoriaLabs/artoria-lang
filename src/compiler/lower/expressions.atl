@@ -2,6 +2,7 @@ from compiler.amd64.arithmetic import comparison, arithmetic, truth
 from compiler.amd64.code import Code
 from compiler.amd64.literals import literal
 from compiler.amd64.machine import load, store, constant, copy, zero, branch_zero, branch_nonzero
+from compiler.amd64.registers import Reg
 from compiler.amd64.values import present, snapshot, indirect, coerce, flag, payload
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.loans import reserve, check_return
@@ -11,10 +12,24 @@ from compiler.lower.arguments import index_arg
 from compiler.lower.calls import call
 from compiler.lower.collections import index_value, length
 from compiler.lower.format import format
+from compiler.lower.globals import global_value
 from compiler.lower.storage import lookup, release, consume, drop_temps, release_errors
 from compiler.syntax.tree import Node, Op
 from compiler.types.model import Info, Model, Form, Mode
 from compiler.types.resolve import named_type, resolve_type
+
+func field_id(m Model, c Code, typ, token int64, is_static bool) Result<int64> {
+    name := m.tree.text(token)
+    id := m.field(typ, name)
+    decl := m.tree.node(id)
+    if decl.op != Op.field || m.tree.has(decl.attrs, "static") != is_static {
+        return_err m.tree.error_at(token, f"unknown field {name}")
+    }
+    if m.tree.has(decl.attrs, "private") && m.tree.file_of(decl.token) != c.file {
+        return_err m.tree.error_at(token, f"field {name} is private")
+    }
+    return id
+}
 
 func composite(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
     operand := m.tree.node(n.left)
@@ -37,9 +52,9 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
         var field int64
         var offset int64
         if t.form == Form.record {
-            id := m.field(typ, m.tree.text(arg.token))
-            if m.tree.node(id).op != Op.field {
-                return_err m.tree.error_at(arg.token, "unknown field")
+            id := field_id(m, c, typ, arg.token, false).return_err()
+            if m.tree.find(n.right, m.tree.text(arg.token)) != item {
+                return_err m.tree.error_at(arg.token, "duplicate field initializer")
             }
             info := m.info(id)
             field = info.typ
@@ -53,6 +68,9 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
         }
         x := eval(m, c, arg.left, field).return_err()
         y := coerce(m, c, x, field, arg.token).return_err()
+        if y.mode == Mode.owner || y.transient || (y.mode != Mode.plain && !m.typ(y.typ).plain()) {
+            return_err m.tree.error_at(arg.token, "field would retain borrowed storage")
+        }
         copy(c, v.part(offset, y.size), y)
         item = arg.next
         index = index.wrap_add(1)
@@ -90,10 +108,7 @@ func member(m Model, @borrow_mut c Code, x Value, token int64) Result<Value> {
     if name == "len" && x.form != Form.record && x.form != Form.object {
         return length(m, c, x)
     }
-    id := m.field(x.typ, name)
-    if m.tree.node(id).op != Op.field {
-        return_err m.tree.error_at(token, f"unknown field {name}")
-    }
+    id := field_id(m, c, x.typ, token, false).return_err()
     if x.receiver {
         for local in c.flow.locals {
             if local.field == id {
@@ -118,12 +133,13 @@ func member(m Model, @borrow_mut c Code, x Value, token int64) Result<Value> {
     if info.mode == Mode.owner && !result.source.field {
         result.source.field = id
     }
-    result.readonly = x.readonly || x.mode == Mode.read
+    result.immutable = info.immutable
+    result.readonly = x.readonly || x.immutable || x.mode == Mode.read
     if m.tree.has(m.tree.node(id).attrs, "readonly") && !(c.flow.constructor && x.receiver) {
         result.readonly = true
     }
     if info.mode == Mode.owner {
-        result.mode = result.readonly || info.typ == m.text ? Mode.read : Mode.write
+        result.mode = result.readonly || info.immutable || info.typ == m.text ? Mode.read : Mode.write
     }
     return result
 }
@@ -138,8 +154,13 @@ func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value
                 return_err m.tree.error_at(n.token, "unknown enum value")
             }
             value := c.temp(m, typ)
+            value.literal = true
             constant(c, value, m.info(id).offset)
             return value
+        }
+        if typ {
+            id := field_id(m, c, typ, n.token, true).return_err()
+            return global_value(m, id, n.token)
         }
     }
     x := eval(m, c, n.left, 0).return_err()
@@ -174,7 +195,7 @@ func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Res
     if op == "!" {
         test := truth(m, c, x).return_err()
         value := c.temp(m, m.boolean)
-        load(c, test, "rax")
+        load(c, test, Reg.rax)
         c.line("test rax, rax")
         c.line("sete al")
         store(c, value)
@@ -184,7 +205,7 @@ func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Res
         return_err m.tree.error_at(n.token, "unary operation expects a number")
     }
     value := c.temp(m, x.typ)
-    load(c, x, "rax")
+    load(c, x, Reg.rax)
     if op == "-" {
         if x.form == Form.real {
             if x.size == 4 {
@@ -299,7 +320,7 @@ func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, id, expected int64)
                 return_err m.tree.error_at(n.token, "invalid null comparison")
             }
             out := c.temp(m, m.boolean)
-            load(c, flag(m, x), "rax")
+            load(c, flag(m, x), Reg.rax)
             if m.tree.text(n.token) == "==" {
                 c.line("xor eax, 1")
             }

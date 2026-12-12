@@ -23,7 +23,7 @@ func standalone(t *testing.T, cfg driver.Config) string {
 	}
 
 	next := filepath.Join(dir, "atlc 计数.exe")
-	cmd := exec.Command(stage, "build", "../../src/compiler/main.atl", next)
+	cmd := exec.Command(stage, "build", "-cache", t.TempDir(), "../../src/compiler", next)
 	if log, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("standalone rebuild failed: %v\n%s", err, log)
 	}
@@ -63,6 +63,10 @@ func TestBootstrap(t *testing.T) {
 		},
 	}
 	tool := standalone(t, cfg)
+	cache := t.TempDir()
+	t.Run("cache", func(t *testing.T) {
+		standaloneCache(t, tool)
+	})
 	rejected, err := filepath.Glob("../compiler/testdata/rejected/*.atl")
 	if err != nil || len(rejected) == 0 {
 		t.Fatal("negative corpus", err)
@@ -100,7 +104,7 @@ func TestBootstrap(t *testing.T) {
 				}
 
 				want := execute(t, a, true)
-				if got := runStandalone(t, tool, action, path); got != want {
+				if got := runStandalone(t, tool, action, "-cache", cache, path); got != want {
 					t.Fatalf("native output differs\nGo: %q\nATL: %q", want, got)
 				}
 			})

@@ -1,0 +1,144 @@
+from compiler.amd64.registers import Reg, saved_reg
+from compiler.types.model import aligned
+
+enum Action {
+    read, write, address
+}
+
+struct Transfer {
+    var at, slot, global_id, offset, width int64
+    var cycle int64
+    var action Action
+    var reg Reg
+    var indirect, signed bool
+}
+
+struct Slot {
+    var first, past, width, offset int64
+    var reg Reg
+    var pinned, used bool
+}
+
+struct Cycle {
+    var parent, slots, past int64
+}
+
+// Slot creation order already gives sorted interval starts. Record uses while
+// lowering. Assign locations after the final use, including cleanup, is known.
+class Frame {
+    var slots List<Slot>
+    var moves List<Transfer>
+    var cycles List<Cycle>
+    var cycle, bytes, saved int64
+
+    func new() Result {
+        this.slots = List<Slot>.new().return_err()
+        @on_error defer this.slots.destroy()
+        this.moves = List<Transfer>.new().return_err()
+        @on_error defer this.moves.destroy()
+        this.cycles = List<Cycle>.new().return_err()
+    }
+
+    func destroy() {
+        this.cycles.destroy()
+        this.moves.destroy()
+        this.slots.destroy()
+    }
+
+    func reset() {
+        this.slots.clear()
+        this.moves.clear()
+        this.cycles.clear()
+        this.cycle = 0
+        this.bytes = 0
+        this.saved = 0
+    }
+
+    func begin_cycle() Result {
+        this.cycles.append(Cycle{parent: this.cycle, slots: this.slots.len}).return_err()
+        this.cycle = this.cycles.len
+    }
+
+    func end_cycle() Result {
+        i := this.cycle.wrap_sub(1)
+        loop := this.cycles[i].return_err()
+        loop.past = this.moves.len
+        this.cycles.set(i, loop).return_err()
+        this.cycle = loop.parent
+    }
+
+    func pin(slot int64) Result {
+        i := slot.wrap_sub(1)
+        place := this.slots[i].return_err()
+        place.pinned = true
+        this.slots.set(i, place).return_err()
+    }
+
+    func intervals() Result {
+        for i, use in this.moves {
+            if use.global_id {
+                continue
+            }
+            index := use.slot.wrap_sub(1)
+            slot := this.slots[index].return_err()
+            if !use.indirect && (use.action == Action.address || use.offset || use.width != slot.width) {
+                slot.pinned = true
+            }
+            if use.action != Action.write || use.indirect {
+                slot.used = true
+            }
+            past := i.wrap_add(1)
+            // Only values allocated before the header survive its back edge.
+            outer := use.cycle
+            for outer {
+                loop := this.cycles[outer.wrap_sub(1)].return_err()
+                if use.slot > loop.slots {
+                    break
+                }
+                past = loop.past
+                outer = loop.parent
+            }
+            if past > slot.past {
+                slot.past = past
+            }
+            this.slots.set(index, slot).return_err()
+        }
+    }
+
+    func assign() Result {
+        this.intervals().return_err()
+        var until [7]int64
+        var saved int64
+        var stack int64
+        for @borrow_mut slot in this.slots {
+            if !slot.pinned && !slot.used {
+                continue
+            }
+            if !slot.pinned && slot.width <= 8 {
+                for i in int64(0)..until.len {
+                    if until[i].return_err() <= slot.first {
+                        slot.reg = saved_reg(i)
+                        until.set(i, slot.past).return_err()
+                        if i >= saved {
+                            saved = i.wrap_add(1)
+                        }
+                        break
+                    }
+                }
+            }
+            if slot.reg == Reg.memory {
+                stack = stack.wrap_add(aligned(slot.width, 8))
+                slot.offset = stack
+            }
+        }
+        this.saved = saved
+        this.bytes = stack
+    }
+
+    @readonly
+    func place(slot int64) Slot {
+        value := this.slots.get(slot.wrap_sub(1)) ?? Slot{}
+        value.offset = value.offset.wrap_add(this.saved.wrap_mul(8))
+        return value
+    }
+}

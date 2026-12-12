@@ -50,7 +50,7 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 			}
 
 			mode = plain
-            start := b.eval(s.Right.Left, nil)
+			start := b.eval(s.Right.Left, nil)
 			elem = start.typ
 			if elem.kind != integer {
 				s.Fail("range endpoints must be integers")

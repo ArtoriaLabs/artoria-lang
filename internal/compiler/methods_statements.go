@@ -75,9 +75,9 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 		v = b.coerce(v, declared.typ)
 	} else {
 		declared = v.spec
-        if v.typ.plainData() {
-            declared.mode = plain
-        }
+		if v.typ.plainData() {
+			declared.mode = plain
+		}
 	}
 
 	explicit := access(s.Attrs)

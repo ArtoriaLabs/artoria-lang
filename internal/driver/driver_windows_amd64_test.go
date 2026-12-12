@@ -5,7 +5,6 @@ import (
 	"debug/pe"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/compiler"
@@ -69,64 +68,4 @@ func TestNativePrograms(t *testing.T) {
 			execute(t, a, true)
 		}
 	}
-}
-
-func TestImportCyclesAndTestCache(t *testing.T) {
-	root := t.TempDir()
-	cfg := driver.Config{
-		Cache: t.TempDir(),
-		Options: compiler.Options{
-			Test: true,
-		},
-	}
-	write(t, root, "atl.mod", "module project")
-	entry := write(t, root, "suite.atl", `from project.lib import read as answer
-        func constant() int32 { return 42 }
-        @test func check_answer() { assert(answer() == 42) }`)
-	library := `from project.suite import constant
-        func read() int32 { return constant() }`
-	write(t, root, "lib.atl", library)
-	run := func(success, cached bool) {
-		t.Helper()
-		a, err := cfg.Build(entry, "test")
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		var output bytes.Buffer
-		status, hit, err := a.Execute(nil, false, nil, &output, &output)
-		if err != nil || (status == 0) != success || hit != cached {
-			t.Fatalf("exit %d, cached %v, error %v\n%s", status, hit, err, output.String())
-		}
-	}
-	run(true, false)
-	run(true, true)
-	// Change an imported file without changing its length or timestamps.
-	lib := filepath.Join(root, "lib.atl")
-	before, err := os.Stat(lib)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	write(t, root, "lib.atl", strings.Replace(library, "constant()", "0         ", 1))
-	if err := os.Chtimes(lib, before.ModTime(), before.ModTime()); err != nil {
-		t.Fatal(err)
-	}
-
-	run(false, false)
-	run(false, false)
-	write(
-		t,
-		root,
-		"lib.atl",
-		"from project.nested import value\nfunc read() int32 { return value() }",
-	)
-	write(t, root, "nested.atl", "func value() int32 { return 42 }")
-	run(true, false)
-	run(true, true)
-	write(t, root, "nested.atl", "func value() int32 { return 43 }")
-	run(false, false)
-	write(t, root, "lib.atl", `func read() int32 { return os.arg_count().wrap_add(42) }`)
-	run(true, false)
-	run(true, false)
 }
