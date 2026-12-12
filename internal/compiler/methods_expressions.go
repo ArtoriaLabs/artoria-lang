@@ -51,6 +51,12 @@ func (b *builder) expression(e *syntax.Expr, want *typ) value {
 			b.zero(v.loc)
 			return v
 		}
+		if b.locals[e.Text] == nil && b.fn != nil && b.fn.receiver != nil {
+			if n := b.fn.receiver.members[e.Text]; n != nil {
+				return intValue(b.fn.receiver.typ, n)
+			}
+		}
+
 		return b.read(b.lookup(e.Text))
 	case "literal":
 		return b.literal(e)
@@ -116,7 +122,7 @@ func (b *builder) truth(v value) ir.Value {
 	switch t.kind {
 	case boolean:
 		return v.loc
-	case integer, floating, class:
+	case integer, floating, class, enumeration:
 		return b.op(ir.Ne, ir.Byte, v.loc, ir.Imm(t.layout, 0))
 	case text, list, slice:
 		return b.op(ir.Ne, ir.Byte, v.loc.At(8, ir.I64), ir.Int(0))

@@ -53,12 +53,12 @@ func (b *builder) member(e *syntax.Expr) value {
 		sym := b.file.symbols[e.Left.Text]
 		if sym != nil && sym.record != nil {
 			if sym.record.typ.kind == enumeration {
-				item := sym.record.fields[e.Text]
+				item := sym.record.members[e.Text]
 				if item == nil {
 					e.Fail("unknown member %s.%s", sym.record.typ.name, e.Text)
 				}
 
-				return makeValue(sym.record.typ, ir.Imm(ir.I32, uint64(item.offset)))
+				return intValue(sym.record.typ, item)
 			}
 
 			g := sym.record.statics[e.Text]

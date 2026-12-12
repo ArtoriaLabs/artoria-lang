@@ -83,6 +83,7 @@ type record struct {
 	decl      *syntax.Decl
 	typ       *typ
 	fields    map[string]*field
+	members   map[string]*big.Int
 	ordered   []*field
 	methods   map[string]*function
 	statics   map[string]*global

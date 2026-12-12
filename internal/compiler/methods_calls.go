@@ -122,7 +122,7 @@ func (b *builder) invokeExpr(e *syntax.Expr) value {
 		}
 	case text, list, array, slice:
 		return b.collectionMethod(x, name, args)
-	case structure, class:
+	case structure, class, enumeration:
 		fn := x.typ.record.methods[name]
 		if fn != nil && !fn.decl.Attrs.Has("static") && name != "new" {
 			return b.userCall(fn, &x, args)

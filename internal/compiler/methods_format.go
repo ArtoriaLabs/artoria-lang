@@ -55,6 +55,10 @@ func (b *builder) write(writer ir.Value, v value) {
 	if v.mode == owned && v.binding == nil && !v.ephemeral {
 		b.pos.Fail("bind the owner before formatting it")
 	}
+
+	if v.typ.kind == enumeration {
+		v.typ = v.typ.elem.typ
+	}
 	switch v.typ.kind {
 	case integer:
 		name := "atl_write_u64"

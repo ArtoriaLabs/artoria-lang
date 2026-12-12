@@ -208,12 +208,8 @@ func (b *builder) convert(t *typ, name string, args []*syntax.Expr) value {
 	}
 
 	x := b.eval(args[0], want)
-	if t == intType && x.typ.kind == enumeration && name == "" {
-		if x.loc.IsConst() {
-			return intValue(intType, big.NewInt(int64(x.loc.Bits)))
-		}
-
-		return makeValue(intType, x.loc)
+	if x.typ.kind == enumeration && t.kind == integer {
+		x.typ = x.typ.elem.typ
 	}
 
 	if t == decimalType {

@@ -173,15 +173,29 @@ func (p *parser) enumeration(attrs Attrs) *Decl {
 		Name:  name.Text,
 		Attrs: attrs,
 	}
+	if p.match(":") {
+		d.Type = p.typ()
+	}
 	p.lines()
 	p.expect("{")
 	p.lines()
 	for !p.at("}") {
+		if p.at("func") || p.at("@") || p.at("static") {
+			a := p.memberAttrs()
+			d.Methods = append(d.Methods, p.function(a, false))
+			p.end()
+			continue
+		}
+
 		t := p.name()
-		d.Fields = append(d.Fields, Field{
+		item := Field{
 			Pos:  t.Pos,
 			Name: t.Text,
-		})
+		}
+		if p.match("=") {
+			item.Init = p.expr()
+		}
+		d.Fields = append(d.Fields, item)
 		if !p.match(",") {
 			p.end()
 		}
@@ -355,6 +369,19 @@ func (p *parser) function(attrs Attrs, signature bool) *Decl {
 	return f
 }
 
+func (p *parser) memberAttrs() Attrs {
+	a := p.attrs()
+	if p.at("static") {
+		a = append(a, Attr{
+			Pos:  p.peek().Pos,
+			Name: "static",
+		})
+		p.index++
+	}
+
+	return a
+}
+
 func (p *parser) record(attrs Attrs) *Decl {
 	kind := p.name()
 	name := p.name()
@@ -377,15 +404,7 @@ func (p *parser) record(attrs Attrs) *Decl {
 	p.expect("{")
 	p.lines()
 	for !p.match("}") {
-		a := p.attrs()
-		if p.at("static") {
-			a = append(a, Attr{
-				Pos:  p.peek().Pos,
-				Name: "static",
-			})
-			p.index++
-		}
-
+		a := p.memberAttrs()
 		if p.at("func") {
 			d.Methods = append(d.Methods, p.function(a, d.Kind == "interface"))
 		} else {

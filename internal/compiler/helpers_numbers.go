@@ -124,3 +124,17 @@ func comparison(op ir.Op, order int) bool {
 	}
 	panic("invalid comparison")
 }
+
+func enumLiteral(expr *syntax.Expr, backing *typ) *big.Int {
+	negative := false
+	if expr.Op == "unary" && (expr.Text == "-" || expr.Text == "+") {
+		negative = expr.Text == "-"
+		expr = expr.Left
+	}
+
+	if expr.Op != "integer" {
+		expr.Fail("expected an integer literal for an enum member")
+	}
+
+	return literalNumber(expr, backing, negative).bounds.lo
+}

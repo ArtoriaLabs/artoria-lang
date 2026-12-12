@@ -104,24 +104,22 @@ func (e *emitter) loadFloat(v ir.Value, dst string) {
 		return
 	}
 
+	// Register-to-register MOVSS/MOVSD merge the high lanes, creating
+	// false dependencies on the old destination in arithmetic loops.
 	src := e.register(v)
 	if src == "" {
-		src = e.mem(v, "r10")
-	}
-
-	if src != dst {
-		e.line("mov%s %s, %s", precision(v.Type), dst, src)
+		e.line("mov%s %s, %s", precision(v.Type), dst, e.mem(v, "r10"))
+	} else if src != dst {
+		e.line("movaps %s, %s", dst, src)
 	}
 }
 
 func (e *emitter) saveFloat(v ir.Value, src string) {
 	dst := e.register(v)
 	if dst == "" {
-		dst = e.mem(v, "r11")
-	}
-
-	if dst != src {
-		e.line("mov%s %s, %s", precision(v.Type), dst, src)
+		e.line("mov%s %s, %s", precision(v.Type), e.mem(v, "r11"), src)
+	} else if dst != src {
+		e.line("movaps %s, %s", dst, src)
 	}
 }
 

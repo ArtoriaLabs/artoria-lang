@@ -40,7 +40,7 @@ func (p *program) declare(g *project.Graph) {
 				checkAttrs(d.Attrs, "private readonly")
 				sym.global = p.addGlobal(f, d, "")
 			default:
-				sym.record = newRecord(f, d)
+				sym.record = newRecord(p, f, d)
 				p.records = append(p.records, sym.record)
 			}
 		}
@@ -92,10 +92,15 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 			if d.Attrs.Has("readonly") {
 				s.mode = borrow
 			}
+
+			if r.typ.kind == enumeration {
+				s.mode = plain
+			}
 			fn.params = append(fn.params, parameter{
-				spec: s,
-				name: "this",
-				pos:  d.Pos,
+				spec:     s,
+				readonly: r.typ.kind == enumeration,
+				name:     "this",
+				pos:      d.Pos,
 			})
 			seen["this"] = true
 		}

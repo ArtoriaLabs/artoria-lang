@@ -26,7 +26,8 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 	}
 	for _, r := range p.records {
 		for _, d := range r.decl.Methods {
-			if r.methods[d.Name] != nil || r.fields[d.Name] != nil || r.statics[d.Name] != nil {
+			if r.methods[d.Name] != nil || r.fields[d.Name] != nil || r.members[d.Name] != nil ||
+				r.statics[d.Name] != nil {
 				d.Fail("duplicate member %q", d.Name)
 			}
 			r.methods[d.Name] = p.signature(r.file, d, r, nil)
@@ -76,7 +77,7 @@ func mergeMode(pos syntax.Pos, s spec, attrs syntax.Attrs) spec {
 	return s
 }
 
-func newRecord(f *file, d *syntax.Decl) *record {
+func newRecord(p *program, f *file, d *syntax.Decl) *record {
 	checkAttrs(d.Attrs, "private")
 	if len(d.Params) != 0 || len(d.Bases) != 0 || d.Kind == "interface" {
 		d.Fail("generic records, inheritance and interfaces are not supported yet")
@@ -100,18 +101,7 @@ func newRecord(f *file, d *syntax.Decl) *record {
 	}
 
 	if d.Kind == "enum" {
-		r.typ.kind = enumeration
-		r.typ.layout = ir.I32
-		r.storage = ir.I32
-		for i, item := range d.Fields {
-			if r.fields[item.Name] != nil {
-				item.Fail("duplicate enum member %s", item.Name)
-			}
-			r.fields[item.Name] = &field{
-				decl:   item,
-				offset: i,
-			}
-		}
+		p.enumeration(r)
 	}
 
 	return r

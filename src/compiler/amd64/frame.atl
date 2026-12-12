@@ -1,4 +1,4 @@
-from compiler.amd64.registers import Reg, saved_reg
+from compiler.amd64.registers import Reg, saved_reg, saved_vector, vector
 from compiler.types.model import aligned
 
 enum Action {
@@ -16,20 +16,20 @@ struct Transfer {
 struct Slot {
     var first, past, width, offset int64
     var reg Reg
-    var pinned, used bool
+    var pinned, used, floating bool
 }
 
 struct Cycle {
     var parent, slots, past int64
 }
 
-// Slot creation order already gives sorted interval starts. Record uses while
-// lowering. Assign locations after the final use, including cleanup, is known.
+// Record uses while lowering. Their order supplies sorted interval starts
+// without another sort. Cleanup and loop back edges may extend the last use.
 class Frame {
     var slots List<Slot>
     var moves List<Transfer>
     var cycles List<Cycle>
-    var cycle, bytes, saved int64
+    var cycle, bytes, saved, vectors int64
 
     func new() Result {
         this.slots = List<Slot>.new().return_err()
@@ -52,6 +52,7 @@ class Frame {
         this.cycle = 0
         this.bytes = 0
         this.saved = 0
+        this.vectors = 0
     }
 
     func begin_cycle() Result {
@@ -75,12 +76,28 @@ class Frame {
     }
 
     func intervals() Result {
+        var prev Transfer
         for i, use in this.moves {
             if use.global_id {
+                prev = use
                 continue
             }
             index := use.slot.wrap_sub(1)
             slot := this.slots[index].return_err()
+            if !slot.past {
+                slot.first = i
+            }
+            // Adjacent store/read pairs with no intervening instructions
+            // already have their result in a register. Later uses cancel forwarding.
+            slot.reg = Reg.memory
+            if !use.indirect && use.action == Action.read && prev.action == Action.write &&
+                prev.slot == use.slot && prev.at == use.at && slot.first == i.wrap_sub(1) {
+                slot.reg = prev.reg
+            }
+            prev = use
+            if !use.indirect && vector(use.reg) {
+                slot.floating = true
+            }
             if !use.indirect && (use.action == Action.address || use.offset || use.width != slot.width) {
                 slot.pinned = true
             }
@@ -107,31 +124,54 @@ class Frame {
 
     func assign() Result {
         this.intervals().return_err()
-        var until [7]int64
+        var until [17]int64
+        var vectors int64
         var saved int64
         var stack int64
-        for @borrow_mut slot in this.slots {
-            if !slot.pinned && !slot.used {
+        for i, use in this.moves {
+            if use.global_id {
                 continue
             }
+            index := use.slot.wrap_sub(1)
+            slot := this.slots[index].return_err()
+            if slot.first != i || (!slot.pinned && !slot.used) {
+                continue
+            }
+            if !slot.pinned && slot.reg != Reg.memory && slot.past == i.wrap_add(2) {
+                continue
+            }
+            slot.reg = Reg.memory
             if !slot.pinned && slot.width <= 8 {
-                for i in int64(0)..until.len {
-                    if until[i].return_err() <= slot.first {
-                        slot.reg = saved_reg(i)
-                        until.set(i, slot.past).return_err()
-                        if i >= saved {
-                            saved = i.wrap_add(1)
-                        }
-                        break
+                first := slot.floating ? int64(7) : int64(0)
+                limit := slot.floating ? until.len : int64(7)
+                for r in first..limit {
+                    if until[r].return_err() > slot.first {
+                        continue
                     }
+                    until.set(r, slot.past).return_err()
+                    if slot.floating {
+                        rank := r.wrap_sub(first)
+                        slot.reg = saved_vector(rank)
+                        if rank >= vectors {
+                            vectors = rank.wrap_add(1)
+                        }
+                    } else {
+                        slot.reg = saved_reg(r)
+                        if r >= saved {
+                            saved = r.wrap_add(1)
+                        }
+                    }
+                    break
                 }
             }
             if slot.reg == Reg.memory {
                 stack = stack.wrap_add(aligned(slot.width, 8))
                 slot.offset = stack
             }
+            this.slots.set(index, slot).return_err()
         }
         this.saved = saved
+        this.vectors = vectors
         this.bytes = stack
     }
 
