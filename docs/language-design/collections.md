@@ -38,6 +38,8 @@ Iteration:
 - `for element in collection` iterates fixed arrays, slices, and lists;
   `for index, element in collection` also supplies the index. Evaluate the
   collection expression once. Support ordinary `break` and `continue`.
+- `for a, b in zip(left, right)` walks two collections up to the shorter length.
+  Both inputs are evaluated once. `@borrow_mut` requires disjoint writable inputs.
 - Elements are readonly borrows by default, following shallow access rules.
   Iteration does not copy whole structs, move owners, or retain shared references.
 - `for @borrow_mut element in collection` grants exclusive mutable access to
@@ -68,6 +70,9 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - `counts[key]? = value` inserts or replaces. The map copies string inputs.
 - `counts[key]` returns a result with `errors.NotFound` for missing keys.
   A returned string borrows the map. `counts.find(key)?` gives a nullable index.
+- `for key, value in counts` walks pairs. A single binding iterates values.
+  `@iter(keys, values)` names readonly methods returning slices borrowed from
+  the receiver. `@iter(values)` uses integer indices for a two-binding loop.
 - `keys()` and `values()` borrow dense views in matching order. `remove(key)?`
   reports whether a key existed and can move the last pair into the gap.
 - Other structs and classes can opt into brackets with `@operator(index)`
