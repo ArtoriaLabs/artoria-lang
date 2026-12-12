@@ -1,0 +1,276 @@
+from compiler.syntax import (Node, Op)
+from compiler.model import (Model, Form, Mode)
+from compiler.types import (named_type, resolve_type)
+from compiler.code import (Code, Value, shape)
+from compiler.machine import (address, load, store, constant, copy, zero, branch_zero, branch_nonzero)
+from compiler.places import (lookup, snapshot, indirect, coerce, flag, payload, release, consume, drop_temps)
+from compiler.literals import literal
+from compiler.arithmetic import (comparison, arithmetic, truth)
+from compiler.calls import call
+from compiler.sequence import (index_value, length)
+from compiler.format import format
+
+func composite(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    base := m.tree.node(n.left)
+    var typ int64
+    if base.op == Op.name {
+        typ = named_type(m, base.token)
+    } else {
+        typ = resolve_type(m, n.left).return_err()
+    }
+    t := m.typ(typ)
+    if t.form != Form.record && t.form != Form.array {
+        return_err m.tree.error_at(n.token, "expected a record or array")
+    }
+    v := c.temp(m, typ)
+    zero(c, v)
+    item := n.right
+    var index int64
+    for item {
+        arg := m.tree.node(item)
+        var field int64
+        var offset int64
+        if t.form == Form.record {
+            id := m.field(typ, m.tree.text(arg.token))
+            if m.tree.node(id).op != Op.field {
+                return_err m.tree.error_at(arg.token, "unknown field")
+            }
+            info := m.info(id)
+            field = info.typ
+            offset = info.offset
+        } else {
+            if index >= t.count {
+                return_err m.tree.error_at(arg.token, "too many array elements")
+            }
+            field = t.elem
+            offset = index.wrap_mul(m.typ(field).size)
+        }
+        x := eval(m, c, arg.left, field).return_err()
+        y := coerce(m, c, x, field, arg.token).return_err()
+        copy(c, v.part(offset, y.size), y)
+        item = arg.next
+        index = index.wrap_add(1)
+    }
+    return v
+}
+
+func member(m Model, @borrow_mut c Code, x Value, token int64) Result<Value> {
+    name := m.tree.text(token)
+    if x.form == Form.result {
+        if name == "value" {
+            return payload(m, x)
+        }
+        if name == "error" {
+            return shape(m, x, m.error_type)
+        }
+        return_err m.tree.error_at(token, "unknown result member")
+    }
+    if name == "len" && x.form != Form.record && x.form != Form.object {
+        return length(m, c, x)
+    }
+    id := m.field(x.typ, name)
+    if m.tree.node(id).op != Op.field {
+        return_err m.tree.error_at(token, f"unknown field {name}")
+    }
+    var base Value = x
+    if x.form == Form.object {
+        base = indirect(c, x)
+    }
+    info := m.info(id)
+    result := shape(m, base.part(info.offset, 0), info.typ)
+    result.local = 0
+    result.mode = info.mode
+    result.readonly = x.readonly || x.mode == Mode.read
+    if m.tree.has(m.tree.node(id).attrs, "readonly") && m.tree.text(m.tree.node(c.fn).token) != "new" {
+        result.readonly = true
+    }
+    return result
+}
+
+func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    left := m.tree.node(n.left)
+    if left.op == Op.name {
+        typ := named_type(m, left.token)
+        if m.typ(typ).form == Form.enumeration {
+            id := m.field(typ, m.tree.text(n.token))
+            if !id {
+                return_err m.tree.error_at(n.token, "unknown enum value")
+            }
+            value := c.temp(m, typ)
+            constant(c, value, m.info(id).offset)
+            return value
+        }
+    }
+    x := eval(m, c, n.left, 0).return_err()
+    if m.tree.text(n.third) == "?." {
+        if x.form != Form.optional {
+            return_err m.tree.error_at(n.token, "expected optional receiver")
+        }
+        absent := c.label()
+        end := c.label()
+        branch_zero(c, flag(m, x), absent)
+        value := member(m, c, payload(m, x), n.token).return_err()
+        typ := m.optional(value.typ).return_err()
+        dst := c.temp(m, typ)
+        copy(c, payload(m, dst), value)
+        constant(c, flag(m, dst), 1)
+        c.jump(end)
+        c.mark(absent)
+        zero(c, dst)
+        c.mark(end)
+        return dst
+    }
+    return member(m, c, x, n.token)
+}
+
+func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+    child := m.tree.node(n.left)
+    if m.tree.text(n.token) == "-" && child.op == Op.literal {
+        return literal(m, c, child, expected, true)
+    }
+    x := eval(m, c, n.left, expected).return_err()
+    op := m.tree.text(n.token)
+    if op == "!" {
+        test := truth(m, c, x).return_err()
+        value := c.temp(m, m.boolean)
+        load(c, test, "rax")
+        c.line("test rax, rax")
+        c.line("sete al")
+        store(c, value)
+        return value
+    }
+    if !m.typ(x.typ).numeric() {
+        return_err m.tree.error_at(n.token, "unary operation expects an integer")
+    }
+    value := c.temp(m, x.typ)
+    load(c, x, "rax")
+    if op == "-" {
+        c.line("neg rax")
+    } else if op == "~" {
+        c.line("not rax")
+    }
+    store(c, value)
+    return value
+}
+
+func choice(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+    start := c.temps.len
+    condition := eval(m, c, n.left, 0).return_err()
+    test := truth(m, c, condition).return_err()
+    release(c, start).return_err()
+    other := c.label()
+    end := c.label()
+    branch_zero(c, test, other)
+    yes := eval(m, c, n.right, expected).return_err()
+    out := snapshot(m, c, yes)
+    release(c, start).return_err()
+    c.jump(end)
+    c.mark(other)
+    no := eval(m, c, n.third, yes.typ).return_err()
+    if no.typ != yes.typ || no.mode == Mode.owner || yes.mode == Mode.owner {
+        return_err m.tree.error_at(n.token, "conditional branches must be compatible plain values")
+    }
+    copy(c, out, no)
+    release(c, start).return_err()
+    c.mark(end)
+    return out
+}
+
+func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+    var hint int64 = expected
+    if comparison(m.tree.text(n.token)) || m.tree.text(n.token) == "??" {
+        hint = 0
+    }
+    x := eval(m, c, n.left, hint).return_err()
+    start := c.temps.len
+    if m.tree.text(n.token) == "&&" || m.tree.text(n.token) == "||" {
+        end := c.label()
+        test := truth(m, c, x).return_err()
+        value := snapshot(m, c, test)
+        if m.tree.text(n.token) == "&&" {
+            branch_zero(c, value, end)
+        } else {
+            branch_nonzero(c, value, end)
+        }
+        right := eval(m, c, n.right, 0).return_err()
+        next := truth(m, c, right).return_err()
+        copy(c, value, next)
+        release(c, start).return_err()
+        c.mark(end)
+        return value
+    }
+    if x.form == Form.optional {
+        if m.tree.text(n.token) == "??" {
+            none := c.label()
+            end := c.label()
+            branch_zero(c, flag(m, x), none)
+            value := snapshot(m, c, payload(m, x))
+            c.jump(end)
+            c.mark(none)
+            fallback := eval(m, c, n.right, value.typ).return_err()
+            if fallback.typ != value.typ {
+                return_err m.tree.error_at(n.token, "incompatible fallback")
+            }
+            copy(c, value, fallback)
+            release(c, start).return_err()
+            c.mark(end)
+            return value
+        }
+        if m.tree.text(m.tree.node(n.right).token) == "null" {
+            out := c.temp(m, m.boolean)
+            load(c, flag(m, x), "rax")
+            if m.tree.text(n.token) == "==" {
+                c.line("xor eax, 1")
+            }
+            store(c, out)
+            return out
+        }
+    }
+    if x.local || x.indirect || x.global_id {
+        x = snapshot(m, c, x)
+    }
+    y := eval(m, c, n.right, x.typ).return_err()
+    return arithmetic(m, c, x, y, m.tree.text(n.token))
+}
+
+func eval(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value> {
+    n := m.tree.node(id)
+    switch n.op {
+        case Op.name:
+            return lookup(m, c, n.token, expected)
+        case Op.literal:
+            return literal(m, c, n, expected, false)
+        case Op.member:
+            return select_member(m, c, n)
+        case Op.call:
+            return call(m, c, n)
+        case Op.index:
+            x := eval(m, c, n.left, 0).return_err()
+            index := eval(m, c, n.right, m.i64).return_err()
+            return index_value(m, c, x, index, false)
+        case Op.format:
+            return format(m, c, n.left)
+        case Op.prefix:
+            return prefix(m, c, n, expected)
+        case Op.composite:
+            return composite(m, c, n)
+        case Op.binary:
+            return binary(m, c, n, expected)
+        case Op.choice:
+            return choice(m, c, n, expected)
+        case Op.early_success:
+            v := eval(m, c, n.left, expected).return_err()
+            if v.form != Form.result || v.typ != c.ret.typ {
+                return_err m.tree.error_at(n.token, "incompatible early success")
+            }
+            consume(c, v).return_err()
+            fail := c.label()
+            branch_nonzero(c, flag(m, v), fail)
+            copy(c, c.ret, v)
+            drop_temps(c, 0)
+            c.jump(c.done)
+            c.mark(fail)
+            return v
+    }
+    return_err m.tree.error_at(n.token, "expected expression")
+}

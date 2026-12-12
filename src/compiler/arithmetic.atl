@@ -1,0 +1,318 @@
+from compiler.model import (Model, Form, Mode)
+from compiler.code import (Code, Value)
+from compiler.machine import (address, load, store, constant, branch_zero, branch_nonzero)
+from compiler.places import (flag, payload, failure)
+
+func comparison(op string) bool {
+    switch op {
+        case "==", "!=", "<", "<=", ">", ">=":
+            return true
+    }
+    return false
+}
+
+func condition(op string, signed bool) @borrow string {
+    switch op {
+        case "==":
+            return "e"
+        case "!=":
+            return "ne"
+        case "<":
+            return signed ? "l" : "b"
+        case "<=":
+            return signed ? "le" : "be"
+        case ">":
+            return signed ? "g" : "a"
+        case ">=":
+            return signed ? "ge" : "ae"
+    }
+    return ""
+}
+
+func truth(m Model, @borrow_mut c Code, v Value) Result<Value> {
+    if v.form == Form.boolean {
+        return v
+    }
+    out := c.temp(m, m.boolean)
+    switch v.form {
+        case Form.text, Form.list, Form.slice:
+            load(c, v.part(8, 8), "rax")
+        case Form.unsigned_number, Form.signed_number, Form.object, Form.enumeration:
+            load(c, v, "rax")
+        case Form.array:
+            constant(c, out, 1)
+            return out
+        case Form.real:
+            load(c, v, "rax")
+            if v.size == 4 {
+                c.line("shl eax, 1")
+            } else {
+                c.line("shl rax, 1")
+            }
+        case Form.optional:
+            end := c.label()
+            constant(c, out, 0)
+            branch_zero(c, flag(m, v), end)
+            inner := truth(m, c, payload(m, v)).return_err()
+            load(c, inner, "rax")
+            store(c, out)
+            c.mark(end)
+            return out
+        default:
+            return_err "expected condition"
+    }
+    c.line("test rax, rax")
+    c.line("setne al")
+    store(c, out)
+    return out
+}
+
+func compare(m Model, @borrow_mut c Code, x, y Value, op string) Value {
+    out := c.temp(m, m.boolean)
+    signed := x.form == Form.signed_number
+    if x.form == Form.text || x.form == Form.decimal {
+        address(c, x, "rcx")
+        address(c, y, "rdx")
+        if x.form == Form.text {
+            c.line("call atl_text_cmp")
+        } else {
+            c.line("call atl_decimal_cmp")
+        }
+        c.line("test eax, eax")
+        signed = true
+    } else if x.form == Form.real {
+        load_floats(c, x, y)
+        prefix := "ucomisd"
+        if x.size == 4 {
+            prefix = "ucomiss"
+        }
+        if op == "<" || op == "<=" {
+            c.line(f"{prefix} xmm1, xmm0")
+            if op == "<" {
+                c.line("seta al")
+            } else {
+                c.line("setae al")
+            }
+        } else {
+            c.line(f"{prefix} xmm0, xmm1")
+            c.line(f"set{condition(op, false)} al")
+            if op == "==" {
+                c.line("setnp cl")
+                c.line("and al, cl")
+            } else if op == "!=" {
+                c.line("setp cl")
+                c.line("or al, cl")
+            }
+        }
+        store(c, out)
+        return out
+    } else {
+        load(c, y, "rcx")
+        load(c, x, "rax")
+        c.line("cmp rax, rcx")
+    }
+    c.line(f"set{condition(op, signed)} al")
+    store(c, out)
+    return out
+}
+
+func load_floats(@borrow_mut c Code, x, y Value) {
+    load(c, y, "rax")
+    c.line("movq xmm1, rax")
+    load(c, x, "rax")
+    c.line("movq xmm0, rax")
+}
+
+func arithmetic(m Model, @borrow_mut c Code, x, y Value, op string) Result<Value> {
+    if x.typ != y.typ {
+        return_err f"incompatible operand types {x.typ} and {y.typ} for {op}"
+    }
+    if comparison(op) {
+        return compare(m, c, x, y, op)
+    }
+    out := c.temp(m, x.typ)
+    if x.form == Form.real {
+        load_floats(c, x, y)
+        switch op {
+            case "+":
+                c.raw("add")
+            case "-":
+                c.raw("sub")
+            case "*":
+                c.raw("mul")
+            case "/":
+                c.raw("div")
+            default:
+                return_err "invalid floating-point operator"
+        }
+        if x.size == 4 {
+            c.line("ss xmm0, xmm1")
+        } else {
+            c.line("sd xmm0, xmm1")
+        }
+        c.line("movq rax, xmm0")
+    } else {
+        if !m.typ(x.typ).numeric() {
+            return_err f"invalid integer operation {op}"
+        }
+        load(c, y, "rcx")
+        load(c, x, "rax")
+        switch op {
+            case "+", "wrap_add":
+                c.line("add rax, rcx")
+            case "-", "wrap_sub":
+                c.line("sub rax, rcx")
+            case "*", "wrap_mul":
+                c.line("imul rax, rcx")
+            case "/", "%":
+                divide(c, x.form == Form.signed_number, op == "%")
+            case "&":
+                c.line("and rax, rcx")
+            case "|":
+                c.line("or rax, rcx")
+            case "^":
+                c.line("xor rax, rcx")
+            case "<<":
+                c.line("shl rax, cl")
+            case ">>":
+                if x.form == Form.signed_number {
+                    c.line("sar rax, cl")
+                } else {
+                    c.line("shr rax, cl")
+                }
+            default:
+                return_err f"unsupported arithmetic {op}"
+        }
+    }
+    store(c, out)
+    return out
+}
+
+func divide(@borrow_mut c Code, signed, remainder bool) {
+    if signed {
+        c.line("cqo")
+        c.line("idiv rcx")
+    } else {
+        c.line("xor edx, edx")
+        c.line("div rcx")
+    }
+    if remainder {
+        c.line("mov rax, rdx")
+    }
+}
+
+func operands(size int64) @borrow string {
+    switch size {
+        case 1:
+            return "al, cl"
+        case 2:
+            return "ax, cx"
+        case 4:
+            return "eax, ecx"
+    }
+    return "rax, rcx"
+}
+
+func checked(@borrow_mut m Model, @borrow_mut c Code, x, y Value, op string) Result<Value> {
+    if x.typ != y.typ || !m.typ(x.typ).numeric() {
+        return_err "checked arithmetic expects two integers of the same type"
+    }
+    t := m.result(x.typ, Mode.plain).return_err()
+    out := c.temp(m, t)
+    fail := c.label()
+    end := c.label()
+    signed := x.form == Form.signed_number
+    if op == "try_div" || op == "try_mod" {
+        valid := c.label()
+        branch_nonzero(c, y, valid)
+        failure(m, c, out, "division by zero", 2)
+        c.jump(end)
+        c.mark(valid)
+    }
+    load(c, y, "rcx")
+    load(c, x, "rax")
+    switch op {
+        case "try_add", "try_sub":
+            if op == "try_add" {
+                c.raw("add ")
+            } else {
+                c.raw("sub ")
+            }
+            c.line(operands(x.size))
+            if signed {
+                c.line(f"jo .L{fail}")
+            } else {
+                c.line(f"jc .L{fail}")
+            }
+        case "try_mul":
+            if signed {
+                if x.size == 1 {
+                    c.line("imul cl")
+                } else {
+                    c.line(f"imul {operands(x.size)}")
+                }
+            } else {
+                switch x.size {
+                    case 1:
+                        c.line("mul cl")
+                    case 2:
+                        c.line("mul cx")
+                    case 4:
+                        c.line("mul ecx")
+                    default:
+                        c.line("mul rcx")
+                }
+            }
+            c.line(f"jo .L{fail}")
+        case "try_div", "try_mod":
+            if signed {
+                safe := c.label()
+                c.line("cmp rcx, -1")
+                c.line(f"jne .L{safe}")
+                c.line("mov rdx, -1")
+                c.line(f"shl rdx, {x.size.wrap_mul(8).wrap_sub(1)}")
+                c.line("cmp rax, rdx")
+                c.line(f"je .L{fail}")
+                c.mark(safe)
+            }
+            divide(c, signed, op == "try_mod")
+        default:
+            return_err f"unknown numeric operation {op}"
+    }
+    store(c, payload(m, out))
+    constant(c, flag(m, out), 0)
+    c.jump(end)
+    c.mark(fail)
+    failure(m, c, out, "integer overflow", 1)
+    c.mark(end)
+    return out
+}
+
+func convert(m Model, @borrow_mut c Code, x Value, typ int64) Result<Value> {
+    out := c.temp(m, typ)
+    if !m.typ(x.typ).numeric() && x.form != Form.real && x.form != Form.enumeration {
+        return_err "numeric conversion requires a number"
+    }
+    load(c, x, "rax")
+    if out.form == Form.real {
+        if x.form == Form.real {
+            c.line("movq xmm0, rax")
+            if x.size != out.size {
+                if out.size == 4 {
+                    c.line("cvtsd2ss xmm0, xmm0")
+                } else {
+                    c.line("cvtss2sd xmm0, xmm0")
+                }
+            }
+        } else if out.size == 4 {
+            c.line("cvtsi2ss xmm0, rax")
+        } else {
+            c.line("cvtsi2sd xmm0, rax")
+        }
+        c.line("movq rax, xmm0")
+    } else if x.form == Form.real {
+        return_err "cannot implicitly truncate a floating-point value"
+    }
+    store(c, out)
+    return out
+}

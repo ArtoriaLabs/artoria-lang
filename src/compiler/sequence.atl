@@ -1,0 +1,258 @@
+from compiler.model import (Model, Form, Mode)
+from compiler.code import (Code, Value, shape)
+from compiler.machine import (address, load, store, copy, constant, word, zero)
+from compiler.places import (begin_result, native_result, flag, payload, failure, consume, snapshot)
+from compiler.eval import eval
+
+func length(m Model, @borrow_mut c Code, x Value) Result<Value> {
+    if x.form == Form.array {
+        return shape(m, word(c, m.typ(x.typ).count), m.i64)
+    }
+    if x.form == Form.list || x.form == Form.text || x.form == Form.slice {
+        return shape(m, x.part(8, 8), m.i64)
+    }
+    return_err "expected collection"
+}
+
+func data(@borrow_mut c Code, x Value) Value {
+    if x.form == Form.array {
+        slot := c.allocate(8)
+        address(c, x, "rax")
+        store(c, slot)
+        return slot
+    }
+    return x.part(0, 8)
+}
+
+func element_type(m Model, x Value) int64 {
+    if x.form == Form.text {
+        return m.u8
+    }
+    return m.typ(x.typ).elem
+}
+
+func element(m Model, @borrow_mut c Code, base, index Value, typ int64) Value {
+    v := c.allocate(8)
+    load(c, index, "rcx")
+    load(c, base, "rax")
+    stride := m.typ(typ).size
+    if stride != 1 {
+        c.line(f"imul rcx, {stride}")
+    }
+    c.line("add rax, rcx")
+    store(c, v)
+    v.indirect = true
+    return shape(m, v, typ)
+}
+
+func bounds(@borrow_mut c Code, index, count Value, fail int64, inclusive bool) {
+    load(c, count, "rcx")
+    load(c, index, "rax")
+    c.line("cmp rax, rcx")
+    if inclusive {
+        c.line(f"ja .L{fail}")
+    } else {
+        c.line(f"jae .L{fail}")
+    }
+}
+
+func index_value(@borrow_mut m Model, @borrow_mut c Code, x, index Value, optional bool) Result<Value> {
+    if !m.typ(index.typ).numeric() {
+        return_err "invalid index type"
+    }
+    count := length(m, c, x).return_err()
+    base := data(c, x)
+    elem := element_type(m, x)
+    var t int64
+    if optional {
+        t = m.optional(elem).return_err()
+    } else {
+        t = m.result(elem, Mode.plain).return_err()
+    }
+    out := c.temp(m, t)
+    fail := c.label()
+    end := c.label()
+    bounds(c, index, count, fail, false)
+    item := element(m, c, base, index, elem)
+    copy(c, payload(m, out), item)
+    constant(c, flag(m, out), optional ? int64(1) : int64(0))
+    c.jump(end)
+    c.mark(fail)
+    if optional {
+        zero(c, out)
+    } else {
+        failure(m, c, out, "index out of bounds", 3)
+    }
+    c.mark(end)
+    return out
+}
+
+func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
+    start := eval(m, c, args, m.i64).return_err()
+    stop := eval(m, c, m.tree.node(args).next, m.i64).return_err()
+    if !m.typ(start.typ).numeric() || !m.typ(stop.typ).numeric() {
+        return_err "slice indices must be integers"
+    }
+    elem := element_type(m, x)
+    target := m.text
+    if x.form != Form.text {
+        target = m.compound(Form.slice, elem, 0, Mode.plain).return_err()
+    }
+    typ := m.result(target, Mode.read).return_err()
+    out := c.temp(m, typ)
+    fail := c.label()
+    end := c.label()
+    count := length(m, c, x).return_err()
+    bounds(c, start, stop, fail, true)
+    bounds(c, stop, count, fail, true)
+    base := data(c, x)
+    item := element(m, c, base, start, elem)
+    address(c, item, "rax")
+    store(c, out.part(0, 8))
+    load(c, start, "rcx")
+    load(c, stop, "rax")
+    c.line("sub rax, rcx")
+    store(c, out.part(8, 8))
+    constant(c, flag(m, out), 0)
+    c.jump(end)
+    c.mark(fail)
+    failure(m, c, out, "slice out of bounds", 3)
+    c.mark(end)
+    return out
+}
+
+func new_list(@borrow_mut m Model, @borrow_mut c Code, typ, arg int64) Result<Value> {
+    start := c.args.len
+    out := begin_result(m, c, typ, Mode.owner).return_err()
+    var capacity Value
+    if arg {
+        capacity = eval(m, c, arg, m.i64).return_err()
+    } else {
+        capacity = word(c, 0)
+    }
+    stride := word(c, m.typ(m.typ(typ).elem).size)
+    c.push(capacity).return_err()
+    c.push(stride).return_err()
+    return native_result(m, c, out, "atl_list_new", start)
+}
+
+func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool) Result<Value> {
+    count := length(m, c, x).return_err()
+    index := eval(m, c, args, m.i64).return_err()
+    var item Value
+    t := element_type(m, x)
+    if !truncate {
+        item = eval(m, c, m.tree.node(args).next, t).return_err()
+        if item.typ != t {
+            return_err "incompatible element type"
+        }
+    }
+    result := m.result(0, Mode.plain).return_err()
+    out := c.temp(m, result)
+    fail := c.label()
+    end := c.label()
+    bounds(c, index, count, fail, truncate)
+    if truncate {
+        copy(c, count, index)
+    } else {
+        base := data(c, x)
+        dst := element(m, c, base, index, t)
+        copy(c, dst, item)
+    }
+    constant(c, flag(m, out), 0)
+    c.jump(end)
+    c.mark(fail)
+    failure(m, c, out, "index out of bounds", 3)
+    c.mark(end)
+    return out
+}
+
+func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    elem := element_type(m, x)
+    switch m.tree.text(token) {
+        case "len":
+            return length(m, c, x)
+        case "get":
+            index := eval(m, c, args, m.i64).return_err()
+            return index_value(m, c, x, index, true)
+        case "slice":
+            return slice_value(m, c, x, args)
+        case "clone":
+            start := c.args.len
+            out := begin_result(m, c, m.text, Mode.owner).return_err()
+            c.push(x.ref()).return_err()
+            return native_result(m, c, out, "atl_clone", start)
+        case "view", "view_mut", "text", "bytes":
+            t := m.text
+            if m.tree.text(token) != "text" {
+                t = m.compound(Form.slice, elem, 0, Mode.plain).return_err()
+            }
+            out := c.temp(m, t)
+            out.mode = Mode.read
+            if m.tree.text(token) == "view_mut" {
+                if x.mode == Mode.read || x.readonly {
+                    return_err m.tree.error_at(token, "readonly collection")
+                }
+                out.mode = Mode.write
+            }
+            ptr := data(c, x)
+            n := length(m, c, x).return_err()
+            copy(c, out.part(0, 8), ptr)
+            copy(c, out.part(8, 8), n)
+            return out
+        case "take_string":
+            consume(c, x).return_err()
+            out := shape(m, x.part(0, 16), m.text)
+            out.local = 0
+            out.mode = Mode.owner
+            return out
+    }
+    if x.mode == Mode.read || x.readonly || x.form == Form.text {
+        return_err m.tree.error_at(token, "readonly collection")
+    }
+    if m.tree.text(token) == "set" {
+        return edit(m, c, x, args, false)
+    }
+    if x.form != Form.list {
+        return_err m.tree.error_at(token, "expected list")
+    }
+    if m.tree.text(token) == "truncate" {
+        return edit(m, c, x, args, true)
+    }
+    if m.tree.text(token) == "clear" {
+        constant(c, x.part(8, 8), 0)
+        return Value{}
+    }
+    start := c.args.len
+    out := begin_result(m, c, 0, Mode.plain).return_err()
+    c.push(x.ref()).return_err()
+    width := word(c, m.typ(elem).size)
+    switch m.tree.text(token) {
+        case "append":
+            arg := eval(m, c, args, elem).return_err()
+            if arg.typ != elem {
+                return_err m.tree.error_at(token, "incompatible list element")
+            }
+            item := snapshot(m, c, arg)
+            c.push(item.ref()).return_err()
+            c.push(width).return_err()
+            return native_result(m, c, out, "atl_append", start)
+        case "extend":
+            arg := eval(m, c, args, 0).return_err()
+            if element_type(m, arg) != elem {
+                return_err m.tree.error_at(token, "incompatible extend")
+            }
+            ptr := data(c, arg)
+            n := length(m, c, arg).return_err()
+            c.push(ptr).return_err()
+            c.push(n).return_err()
+            c.push(width).return_err()
+            return native_result(m, c, out, "atl_extend", start)
+        case "reserve":
+            capacity := eval(m, c, args, m.i64).return_err()
+            c.push(capacity).return_err()
+            c.push(width).return_err()
+            return native_result(m, c, out, "atl_reserve", start)
+    }
+    return_err m.tree.error_at(token, "unknown list method")
+}
