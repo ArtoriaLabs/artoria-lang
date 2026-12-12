@@ -19,7 +19,7 @@ func run(args []string) int {
 
 	action := args[0]
 	switch action {
-	case "check", "build", "run", "test", "asm":
+	case "check", "build", "run", "test", "asm", "bootstrap":
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n%s", action, usage)
 		return 2
@@ -30,18 +30,22 @@ func run(args []string) int {
 	config.Options.Library = action == "check"
 	var output string
 	flags := flag.NewFlagSet(action, flag.ContinueOnError)
-	flags.BoolVar(&config.Options.Release, "release", false, "strip debug information")
 	flags.BoolVar(&config.Timings, "timings", false, "print compilation times")
-	flags.Func("D", "define a conditional symbol", func(s string) error {
-		config.Defines = append(config.Defines, s)
-		return nil
-	})
-	if action == "build" {
-		flags.StringVar(&output, "o", "", "destination executable")
-	}
+	if action == "bootstrap" {
+		flags.StringVar(&output, "o", filepath.Join(".local-build", "selfhost"), "output directory")
+	} else {
+		flags.BoolVar(&config.Options.Release, "release", false, "strip debug information")
+		flags.Func("D", "define a conditional symbol", func(s string) error {
+			config.Defines = append(config.Defines, s)
+			return nil
+		})
+		if action == "build" {
+			flags.StringVar(&output, "o", "", "destination executable")
+		}
 
-	if action == "test" {
-		flags.BoolVar(&config.Force, "force", false, "run tests even on a cache hit")
+		if action == "test" {
+			flags.BoolVar(&config.Force, "force", false, "run tests even on a cache hit")
+		}
 	}
 	args = args[1:]
 	var programArgs []string
@@ -68,6 +72,17 @@ func run(args []string) int {
 	path := flags.Arg(0)
 	if path == "" {
 		path = "."
+	}
+
+	if action == "bootstrap" {
+		target, err := config.Bootstrap(path, output)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+
+		fmt.Printf("verified identical stage 2 and 3 assembly and executables: %s\n", target)
+		return 0
 	}
 
 	inputs, err := entries(path, action)

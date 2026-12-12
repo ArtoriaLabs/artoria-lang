@@ -62,9 +62,7 @@ func (c Config) Build(entry, action string) (Artifact, error) {
 		a.Path = base + ".exe"
 		if exists(a.Path) {
 			a.Cached = true
-			if c.Options.Test && !c.Force && exists(base+".pass") {
-				a.TestMarker = base + ".pass"
-			} else if c.Options.Test && !exists(base+".external") {
+			if c.Options.Test && !exists(base+".external") {
 				a.TestMarker = base + ".pass"
 			}
 			mark("cache hit")
@@ -161,7 +159,14 @@ func (tc *toolchain) link(asm, dest string, release bool, mark func(string)) err
 		return err
 	}
 
-	args := []string{"-m64", "-static", "-Wl,--gc-sections,--no-insert-timestamp", "-o", exe}
+	args := []string{
+		"-m64",
+		"-municode",
+		"-static",
+		"-Wl,--gc-sections,--no-insert-timestamp,--stack,33554432",
+		"-o",
+		exe,
+	}
 	if release {
 		args = append(args, "-s")
 	} else {
@@ -185,6 +190,12 @@ func (a Artifact) Execute(
 	if !force && a.TestMarker != "" && exists(a.TestMarker) {
 		fmt.Fprintln(stdout, "ok (cached)")
 		return 0, nil
+	}
+
+	if a.TestMarker != "" && force {
+		if err := os.Remove(a.TestMarker); err != nil && !os.IsNotExist(err) {
+			return 1, err
+		}
 	}
 
 	cmd := exec.Command(a.Path, args...)

@@ -24,7 +24,7 @@ func (p *Program) Optimize() {
 		for _, ins := range f.Code {
 			if ins.Op == Call {
 				switch ins.Func {
-				case "atl_arg", "atl_arg_count", "atl_read", "atl_write_file":
+				case "atl_arg", "atl_arg_count", "atl_read", "atl_write_file", "atl_program_path", "atl_temp_file", "atl_remove", "atl_rename", "atl_run_command":
 					p.ExternalInput = true
 				}
 				if callee := originals[ins.Func]; callee != nil && !live[ins.Func] {

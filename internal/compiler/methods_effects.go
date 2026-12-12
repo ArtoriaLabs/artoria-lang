@@ -39,7 +39,7 @@ func (p *program) checkEffects() {
 			switch inst.Func {
 			case "atl_error", "atl_error_drop", "atl_matches", "atl_text_drop", "atl_list_drop",
 				"atl_text_cmp", "atl_decimal_cmp", "atl_decimal_parse", "atl_decimal_add",
-				"atl_decimal_sub", "atl_decimal_mul", "atl_decimal_div", "atl_arg_count", "atl_arg",
+				"atl_decimal_sub", "atl_decimal_mul", "atl_decimal_div", "atl_arg_count",
 				"free", "sin", "cos", "tan", "sqrt", "floor", "ceil", "round", "log", "exp", "fabs":
 				continue
 			default:

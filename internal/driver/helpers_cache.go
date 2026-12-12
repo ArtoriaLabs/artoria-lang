@@ -1,6 +1,7 @@
 package driver
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -13,6 +14,30 @@ import (
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/native"
 )
+
+// Go's standard Windows linker puts its content-based build ID at the start
+// of .text. A custom linker or a missing ID falls back to the full digest.
+func compilerID(exe string) (string, error) {
+	f, err := os.Open(exe)
+	if err != nil {
+		return "", err
+	}
+
+	defer f.Close()
+	var header [32768]byte
+	n, err := io.ReadFull(f, header[:])
+	if err == nil {
+		_, tail, found := bytes.Cut(header[:n], []byte("\xff Go build ID: \""))
+		if found {
+			id, _, complete := bytes.Cut(tail, []byte("\"\n \xff"))
+			if complete && len(id) > 0 {
+				return string(id), nil
+			}
+		}
+	}
+
+	return hashFile(exe)
+}
 
 func hashFile(path string) (string, error) {
 	f, err := os.Open(path)
@@ -69,7 +94,7 @@ func findTools(cache string) (*toolchain, error) {
 		return nil, err
 	}
 
-	id, err := hashFile(exe)
+	id, err := compilerID(exe)
 	if err != nil {
 		return nil, err
 	}
@@ -117,6 +142,10 @@ func CopyOutput(src, dest string) error {
 		return fmt.Errorf("executable output must end in .exe")
 	}
 
+	return copyFile(src, dest)
+}
+
+func copyFile(src, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 		return err
 	}
@@ -127,7 +156,7 @@ func CopyOutput(src, dest string) error {
 	}
 
 	defer input.Close()
-	output, err := os.CreateTemp(filepath.Dir(dest), ".atl-*.exe")
+	output, err := os.CreateTemp(filepath.Dir(dest), ".atl-*"+filepath.Ext(dest))
 	if err != nil {
 		return err
 	}
@@ -155,5 +184,5 @@ func runtimeSources(dir string) (string, error) {
 		return "", err
 	}
 
-	return filepath.Join(dir,"runtime.c"),nil
+	return filepath.Join(dir, "runtime.c"), nil
 }

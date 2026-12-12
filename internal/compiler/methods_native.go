@@ -24,6 +24,22 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 		case "arg_count":
 			b.arity(name, args, 0)
 			return makeValue(intType, b.call("atl_arg_count", ir.I32))
+		case "program_path", "temp_file":
+			b.arity(name, args, 0)
+			return b.runtimeResult(spec{
+				typ:  stringType,
+				mode: owned,
+			}, "atl_"+name)
+		case "remove", "run_command":
+			b.arity(name, args, 1)
+			arg := b.eval(args[0], stringType)
+			b.require(arg, stringType)
+			payload := voidType
+			if name == "run_command" {
+				payload = intType
+			}
+
+			return b.runtimeResult(valueSpec(payload), "atl_"+name, b.address(arg.loc))
 		case "arg":
 			b.arity(name, args, 1)
 			return b.runtimeResult(spec{
@@ -38,12 +54,21 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 				typ:  stringType,
 				mode: owned,
 			}, "atl_read", b.address(path.loc))
-		case "write_text":
+		case "write_text", "rename":
 			b.arity(name, args, 2)
 			path := b.eval(args[0], stringType)
 			b.require(path, stringType)
 			text := b.eval(args[1], stringType)
 			b.require(text, stringType)
+			if name == "rename" {
+				return b.runtimeResult(
+					valueSpec(voidType),
+					"atl_rename",
+					b.address(path.loc),
+					b.address(text.loc),
+				)
+			}
+
 			return b.runtimeResult(
 				valueSpec(voidType),
 				"atl_write_file",

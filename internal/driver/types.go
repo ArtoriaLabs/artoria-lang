@@ -1,8 +1,9 @@
 package driver
 
 import (
-	"github.com/ArtoriaLabs/artoria-lang/internal/compiler"
 	"io"
+
+	"github.com/ArtoriaLabs/artoria-lang/internal/compiler"
 )
 
 type Config struct {

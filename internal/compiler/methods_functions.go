@@ -9,7 +9,7 @@ import (
 
 func (p *program) entry() {
 	code := &ir.Func{
-		Name: "main",
+		Name: "wmain",
 	}
 	b := &builder{
 		program: p,
