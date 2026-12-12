@@ -1,39 +1,48 @@
 package compiler
 
 import (
-    "math/big"
+	"math/big"
 
-    "github.com/ArtoriaLabs/artoria-lang/internal/ir"
+	"github.com/ArtoriaLabs/artoria-lang/internal/ir"
 )
 
-func makeValue(t *typ,loc ir.Value) value {
-    return value{spec:valueSpec(t),loc:loc,bounds:t.limits}
+func makeValue(t *typ, loc ir.Value) value {
+	return value{
+		spec:   valueSpec(t),
+		loc:    loc,
+		bounds: t.limits,
+	}
 }
 
 func noValue() value {
-    return makeValue(voidType,ir.Value{})
+	return makeValue(voidType, ir.Value{})
 }
 
 func booleanValue(v bool) value {
-    n:=uint64(0)
-    if v {
-        n=1
-    }
-    return makeValue(boolType,ir.Imm(ir.Byte,n))
+	n := uint64(0)
+	if v {
+		n = 1
+	}
+
+	return makeValue(boolType, ir.Imm(ir.Byte, n))
 }
 
-func intValue(t *typ,n *big.Int) value {
-    v:=makeValue(t,ir.Imm(t.layout,n.Uint64()))
-    if n.Sign()<0 {
-        v.loc.Bits=uint64(n.Int64())
-    }
-    v.bounds=interval{lo:n,hi:n}
-    return v
+func intValue(t *typ, n *big.Int) value {
+	v := makeValue(t, ir.Imm(t.layout, n.Uint64()))
+	if n.Sign() < 0 {
+		v.loc.Bits = uint64(n.Int64())
+	}
+	v.bounds = interval{
+		lo: n,
+		hi: n,
+	}
+	return v
 }
 
 func expected(t *typ) *typ {
-    if t!=nil && t.kind==result {
-        return t.elem.typ
-    }
-    return t
+	if t != nil && t.kind == result {
+		return t.elem.typ
+	}
+
+	return t
 }
