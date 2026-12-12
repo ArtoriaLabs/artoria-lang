@@ -6,7 +6,7 @@ from compiler.amd64.lower.blocks import copy
 from compiler.amd64.lower.machine import address, load, store, constant, branch_zero
 from compiler.amd64.lower.values import snapshot, flag
 from compiler.analysis.bindings import Value
-from compiler.analysis.loans import lock
+from compiler.analysis.loans import lock, require_complete
 from compiler.lower.builtin.threads import discard_thread
 from compiler.lower.call.inference import function_id
 from compiler.lower.call.targets import invoke_symbol
@@ -87,7 +87,11 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
             c.saved.append(action.item)?
         }
     } else {
-        action.fn = function_id(m, c, call.left, call.right)?
+        if fn.op == Op.member {
+            action.fn = save_receiver(m, c, fn)?
+        } else {
+            action.fn = function_id(m, c, call.left, call.right)?
+        }
         if m.node(action.fn).op != Op.function || m.info(action.fn).typ {
             return_err m.tree.error_at(n.token, "defer requires a named function returning nothing")
         }
@@ -96,7 +100,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
         for arg && param {
             info := m.param_info(action.fn, param)
             v := eval(m, c, arg, info.typ)?
-            if v.typ != info.typ || v.temporary || info.mode == Mode.owner || info.mode == Mode.write {
+            if v.typ != info.typ || v.temporary || v.transient || (v.mode == Mode.owner && !v.local) || info.mode == Mode.owner || info.mode == Mode.write {
                 return_err m.tree.error_at(n.token, "defer needs a stable argument of the parameter type")
             }
             if info.mode == Mode.read {
@@ -120,6 +124,31 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
         constant(c, action.active, 1)
     }
     c.cleanups.append(action)?
+}
+
+// Capture a stable receiver now, just like any other deferred argument.
+// A readonly borrow keeps its backing storage alive until cleanup.
+@private
+func save_receiver(@borrow_mut m Model, @borrow_mut c Code, method Node) Result<int64> {
+    v := eval(m, c, method.left, 0)?
+    id := m.field(v.typ, m.tree.text(method.token))
+    fn := m.node(id)
+    if fn.op != Op.function || m.tree.has(fn.attrs, "static") ||
+        (m.tree.has(fn.attrs, "private") && m.tree.file_of(fn.token) != c.file) {
+        return_err m.tree.error_at(method.token, "expected an accessible instance method")
+    }
+    if v.temporary || v.transient || (v.mode == Mode.owner && !v.local) ||
+        (v.form != Form.enumeration && !m.info(id).readonly) || v.form == Form.resource {
+        return_err m.tree.error_at(method.token, "defer requires a stable readonly receiver")
+    }
+    require_complete(m, c.flow, v)?
+    if !m.typ(v.typ).plain() {
+        lock(c.flow, v.origin())?
+    }
+    saved := snapshot(m, c, v)
+    saved.reference = m.typ(v.typ).aggregate()
+    c.saved.append(saved)?
+    return id
 }
 
 func captures(@borrow_mut c Code, action Cleanup, record Value, save bool) Result {
@@ -147,7 +176,7 @@ func push(@borrow_mut c Code, action Cleanup) Result {
     address(c, stack, Reg.rcx)
     c.immediate(Asm.mov, Reg.rdx, size, 8)
     c.immediate(Asm.mov, Reg.r8, c.cleanups.len, 8)
-    c.native("atl_defer_push")
+    c.allocating("atl_defer_push")
     record := c.allocate(8)
     store(c, record)
     record.indirect = true

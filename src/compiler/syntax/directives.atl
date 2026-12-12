@@ -1,5 +1,5 @@
-from std.ascii import is_digit, is_letter, is_space
-from std.strings import trim_space
+from compiler.target.platform import Arch, System, Target, host, system_named
+from std.text.ascii import is_digit, is_letter, is_space, lower
 
 @noheap
 func valid_name(text string) bool {
@@ -17,11 +17,11 @@ func uncomment(line string) Result<@borrow(line) string> {
     for i, c in line {
         if slash && c == '/' {
             prefix := line.slice(0, i - 1)?
-            return trim_space(prefix)
+            return prefix.trim_space()
         }
         slash = c == '/'
     }
-    return trim_space(line)
+    return line.trim_space()
 }
 
 @noheap
@@ -35,24 +35,67 @@ func word_end(text string) int64 {
 }
 
 struct Symbols {
+    var target Target
     var release, testing, runtime bool
+    @private var custom List<uint8>
     @private var names List<@owned string>
 
     func new(testing bool) Result {
+        this.target = host()
         this.release = true
         this.testing = testing
         this.names = List<@owned string>.new()?
+        @on_error defer this.names.destroy()
+        this.custom = List<uint8>.new()?
     }
 
     func destroy() {
+        this.custom.destroy()
         this.names.destroy()
+    }
+
+    func select_target(spec string) Result {
+        split := spec.index_byte('-') ?? spec.len
+        system := spec.prefix(split)
+        if !valid_name(system) {
+            return_err "expected -target OS or OS-ARCH"
+        }
+        for c in system {
+            if lower(c) != c {
+                return_err "target names use lowercase"
+            }
+        }
+        this.target.system = system_named(system)
+        if this.target.system == System.custom {
+            this.custom.extend(system)?
+        }
+        if split < spec.len {
+            switch spec.drop(split.wrap_add(1)) {
+                case "amd64":
+                    this.target.arch = Arch.amd64
+                case "arm64":
+                    this.target.arch = Arch.arm64
+                default:
+                    return_err f"unsupported architecture in {spec}"
+            }
+        }
+    }
+
+    @readonly
+    func platform() @borrow(this) string {
+        if this.target.system == System.custom {
+            return this.custom.text()
+        }
+        return this.target.system.name()
     }
 
     @readonly
     func defined(name string) bool {
+        builtin := this.target.symbol(name)
+        if builtin != null {
+            return builtin
+        }
         switch name {
-            case "WINDOWS", "AMD64":
-                return true
             case "RELEASE":
                 return this.release
             case "DEBUG":
@@ -72,7 +115,7 @@ struct Symbols {
     func identity() Result<@owned string> {
         key := List<uint8>.new()?
         @on_error defer key.destroy()
-        key.extend(f"{this.release} {this.testing}")?
+        key.extend(f"{this.platform()}-{this.target.arch.name()} {this.release} {this.testing} {this.runtime}")?
         for name in this.names {
             key.append(' ')?
             key.extend(name)?
@@ -81,9 +124,8 @@ struct Symbols {
     }
 
     func define(name string) Result {
-        switch name {
-            case "WINDOWS", "AMD64", "RELEASE", "DEBUG", "TEST":
-                return_err f"reserved build symbol {name}"
+        if this.target.symbol(name) != null || name == "RELEASE" || name == "DEBUG" || name == "TEST" {
+            return_err f"reserved build symbol {name}"
         }
         if !valid_name(name) || this.defined(name) {
             return_err f"invalid or duplicate build symbol {name}"
@@ -92,25 +134,63 @@ struct Symbols {
     }
 }
 
+// A file constraint is evaluated once before the lexer visits its body.
+func selected(symbols Symbols, line string) Result<bool> {
+    text := uncomment(line)?
+    var matched bool
+    var first int64
+    for {
+        rest := text.drop(first)
+        end := rest.index_byte('|') ?? rest.len
+        name := rest.prefix(end).trim_space()
+        if !valid_name(name) {
+            return_err "expected #platform OS [|| OS ...]"
+        }
+        if name == symbols.platform() {
+            matched = true
+        }
+        if end == rest.len {
+            break
+        }
+        if (rest.get(end.wrap_add(1)) ?? 0) != '|' {
+            return_err "expected || between platforms"
+        }
+        first = first.wrap_add(end).wrap_add(2)
+    }
+    return matched
+}
+
 struct Directives {
     var depth, disabled int32
+    @private var alternatives uint64
 
     func apply(symbols Symbols, line string, number int32) Result {
         text := uncomment(line)?
         stop := word_end(text)
-        directive := text.slice(0, stop)?
-        rest := text.slice(stop, text.len)?
-        name := trim_space(rest)?
+        directive := text.prefix(stop)
+        name := text.drop(stop).trim_space()
         switch directive {
-            case "#ifdef":
-                if !valid_name(name) {
-                    return_err f"line {number}: expected #ifdef NAME"
+            case "#ifdef", "#ifndef":
+                if !valid_name(name) || this.depth == 64 {
+                    return_err f"line {number}: invalid or too deeply nested {directive}"
                 }
                 this.depth = this.depth.wrap_add(1)
-                if !this.disabled && !symbols.defined(name) {
+                this.alternatives = this.alternatives << 1
+                if !this.disabled && symbols.defined(name) == (directive == "#ifndef") {
                     this.disabled = this.depth
                 }
+            case "#else":
+                if name || !this.depth || (this.alternatives & 1) != 0 {
+                    return_err f"line {number}: unexpected #else"
+                }
+                this.alternatives = this.alternatives | 1
+                if !this.disabled {
+                    this.disabled = this.depth
+                } else if this.disabled == this.depth {
+                    this.disabled = 0
+                }
             case "#endif":
+                this.alternatives = this.alternatives >> 1
                 if name || !this.depth {
                     return_err f"line {number}: unexpected #endif"
                 }
@@ -118,6 +198,8 @@ struct Directives {
                     this.disabled = 0
                 }
                 this.depth = this.depth.wrap_sub(1)
+            case "#platform":
+                return_err f"line {number}: #platform must be the first line of the file"
             default:
                 return_err f"line {number}: unsupported directive {directive}"
         }

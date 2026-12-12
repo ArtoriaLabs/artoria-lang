@@ -6,7 +6,7 @@ from compiler.amd64.lower.comparisons import truth
 from compiler.amd64.lower.conversions import convert, try_convert
 from compiler.amd64.lower.floats import bitcast, unary_float
 from compiler.amd64.lower.literals import site, text_constant
-from compiler.amd64.lower.machine import constant, load, address, branch_nonzero, invoke, word
+from compiler.amd64.lower.machine import constant, load, address, branch_nonzero, invoke_runtime, word
 from compiler.amd64.lower.values import preserve, present, begin_result, native_result
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.flow import local_id
@@ -33,12 +33,28 @@ from compiler.types.resolve import named_type, resolve_type
 func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64) Result<Value> {
     token := m.tree.node(target).token
     fn := function_id(m, c, target, args)?
-    if fn {
-        return direct_call(m, c, fn, Value{}, args)
-    }
     typ := m.builtin(m.tree.text(token))
+    if fn {
+        if m.node(fn).op != Op.record || m.typ(m.info(fn).typ).form != Form.text {
+            return direct_call(m, c, fn, Value{}, args)
+        }
+        typ = m.info(fn).typ
+    }
     if typ {
         arity(m, token, args, 1)?
+        if m.typ(typ).form == Form.text {
+            // Distinct strings have an identical representation. Conversion
+            // borrows named owners and transfers fresh or explicitly moved ones.
+            x := eval(m, c, args, 0)?
+            if x.form != Form.text || (x.typ != m.text && typ != m.text && x.typ != typ) {
+                return_err m.tree.error_at(token, "expected a conversion to or from string")
+            }
+            if x.mode == Mode.owner && x.local {
+                x.mode = Mode.read
+            }
+            x.typ = typ
+            return x
+        }
         if typ == m.decimal {
             start := c.args.len
             out := begin_result(m, c, typ, Mode.plain)?
@@ -95,7 +111,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64) Res
             address(c, msg, Reg.rcx)
             location := site(m, c)
             load(c, location, Reg.rdx)
-            c.native("atl_assert_fail")
+            c.allocating("atl_assert_fail")
             c.mark(ok)
             return Value{}
     }
@@ -172,21 +188,24 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut missing i
                     out := c.temp(m, m.f64)
                     start := c.args.len
                     c.push(arg)?
-                    invoke(c, f"atl_{symbol}", 0, start, out)?
+                    invoke_runtime(c, f"atl_{symbol}", start, out)?
                     return out
                 default:
                     return_err m.tree.error_at(callee.token, "unknown math function")
             }
         }
         typ := named_type(m, operand.token)
-        if m.typ(typ).form == Form.real && m.tree.text(callee.token) == "parse" {
+        if m.tree.text(callee.token) == "parse" && (m.typ(typ).form == Form.real || m.typ(typ).numeric()) {
             arity(m, callee.token, args, 1)?
             start := c.args.len
             out := begin_result(m, c, typ, Mode.plain)?
             text := exact(m, c, args, m.text)?
             c.push(text.ref())?
-            c.push(word(m.typ(typ).size))?
-            return native_result(m, c, out, "atl_float_parse", start)
+            kind := m.typ(typ)
+            width := kind.form == Form.signed_number ? int64(0).wrap_sub(kind.size) : kind.size
+            c.push(word(width))?
+            symbol := kind.form == Form.real ? "atl_float_parse" : "atl_integer_parse"
+            return native_result(m, c, out, symbol, start)
         }
         if m.typ(typ).form == Form.real && m.tree.text(callee.token) == "from_bits" {
             arity(m, callee.token, args, 1)?
@@ -279,6 +298,12 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
             v.mode = Mode.read
             return v
         case Form.text, Form.list, Form.array, Form.slice:
+            if x.form == Form.text && x.typ != m.text {
+                fn := m.field(x.typ, m.tree.text(callee.token))
+                if fn && !m.tree.has(m.node(fn).attrs, "static") {
+                    return direct_call(m, c, fn, x, args)
+                }
+            }
             if m.tree.text(callee.token) == "get" {
                 return read_at(m, c, x, callee.token, args, Read.optional, 0)
             }
