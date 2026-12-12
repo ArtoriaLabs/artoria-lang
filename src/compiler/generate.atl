@@ -1,0 +1,198 @@
+from compiler.model import (Model, Form, Mode, aligned)
+from compiler.syntax import Op
+from compiler.code import (Code, Value, shape)
+from compiler.machine import (load, store, address, copy, constant, arg_reg)
+from compiler.places import (bind, flag)
+from compiler.control import sequence
+from compiler.flow import cleanup
+
+func incoming(@borrow_mut c Code, i int64, v Value) {
+    if i >= 4 {
+        displacement := i.wrap_mul(8).wrap_add(16)
+        c.line(f"mov rax, [rbp+{displacement}]")
+    } else if v.form == Form.real {
+        c.line(f"movq rax, xmm{i}")
+    } else {
+        c.line(f"mov rax, {arg_reg(i)}")
+    }
+    store(c, v)
+}
+
+func parameter(m Model, @borrow_mut c Code, i, typ int64, mode Mode) Value {
+    t := m.typ(typ)
+    var v Value
+    if t.aggregate() || ((mode == Mode.read || mode == Mode.write) && t.form != Form.object) {
+        v = c.allocate(8)
+        incoming(c, i, v)
+        v.indirect = true
+        v = shape(m, v, typ)
+    } else {
+        v = c.temp(m, typ)
+        incoming(c, i, v)
+    }
+    v.mode = mode
+    return v
+}
+
+func prologue(@borrow_mut c Code, size int64) Result {
+    header := f".text\n.p2align 4\n.seh_proc atl_f{c.fn}\natl_f{c.fn}:\n"
+    defer header.destroy()
+    c.output.extend(header).return_err()
+    c.output.extend("push rbp\n.seh_pushreg rbp\nmov rbp, rsp\n").return_err()
+    if size >= 4096 {
+        c.output.extend(f"mov eax, {size}\ncall ___chkstk_ms\nsub rsp, rax\n").return_err()
+    } else {
+        c.output.extend(f"sub rsp, {size}\n").return_err()
+    }
+    c.output.extend(f".seh_stackalloc {size}\n.seh_endprologue\n").return_err()
+    for action in c.cleanups {
+        c.output.extend(f"mov BYTE PTR [rbp-{action.active.slot}], 0\n").return_err()
+    }
+}
+
+func function(@borrow_mut m Model, @borrow_mut c Code, id int64) Result {
+    fn := m.tree.node(id)
+    info := m.info(id)
+    c.reset(id, m.tree.file_of(fn.token))
+    var i int64
+    if m.typ(info.typ).aggregate() {
+        c.hidden = c.allocate(8)
+        incoming(c, i, c.hidden)
+        i = i.wrap_add(1)
+    }
+    if info.typ {
+        c.ret = c.temp(m, info.typ)
+        c.ret.mode = info.mode
+    }
+    if info.receiver && !m.tree.has(fn.attrs, "static") {
+        mode := Mode.write
+        if m.tree.has(fn.attrs, "readonly") {
+            mode = Mode.read
+        }
+        c.receiver = parameter(m, c, i, info.receiver, mode)
+        i = i.wrap_add(1)
+    }
+    param := fn.left
+    for param {
+        arg := m.info(param)
+        v := parameter(m, c, i, arg.typ, arg.mode)
+        bind(m, c, m.tree.node(param).token, v).return_err()
+        i = i.wrap_add(1)
+        param = m.tree.node(param).next
+    }
+    open := sequence(m, c, m.tree.node(fn.third).left).return_err()
+    if open && info.typ {
+        t := m.typ(info.typ)
+        if t.form != Form.result || t.elem {
+            return_err m.tree.error_at(fn.token, "missing return value")
+        }
+        constant(c, flag(m, c.ret), 0)
+    }
+    c.mark(c.done)
+    cleanup(m, c).return_err()
+    if c.hidden.size {
+        var dst Value = c.hidden
+        dst.indirect = true
+        dst.size = c.ret.size
+        copy(c, dst, c.ret)
+        load(c, c.hidden, "rax")
+    } else if c.ret.typ {
+        load(c, c.ret, "rax")
+        if c.ret.form == Form.real {
+            c.line("movq xmm0, rax")
+        }
+    }
+    size := aligned(c.frame.wrap_add(c.outgoing), 16)
+    c.line(f"add rsp, {size}")
+    c.line("pop rbp")
+    c.line("ret")
+    c.line(".seh_endproc")
+    prologue(c, size).return_err()
+    if c.failed {
+        return_err m.tree.error_at(fn.token, "could not emit a machine operand")
+    }
+    return c.flush()
+}
+
+func entry(m Model, @borrow_mut c Code) Result {
+    fn := m.tree.resolve(0, "main")
+    if !fn || m.tree.node(fn).op != Op.function || m.tree.node(fn).left {
+        return_err "expected func main() in the entry file"
+    }
+    result := m.info(fn).typ
+    t := m.typ(result)
+    c.line(".text")
+    c.line(".globl main")
+    c.line(".seh_proc main")
+    c.line("main:")
+    c.line("sub rsp, 88")
+    c.line(".seh_stackalloc 88")
+    c.line(".seh_endprologue")
+    c.line("call atl_start")
+    if t.form == Form.result {
+        if t.elem && t.elem != m.i32 {
+            return_err "invalid success type for main"
+        }
+        c.line("lea rcx, [rsp+32]")
+        c.line(f"call atl_f{fn}")
+        c.line("cmp BYTE PTR [rsp+72], 0")
+        c.line("je .Lsuccess")
+        c.line("lea rcx, [rsp+32]")
+        c.line("call atl_report")
+        c.line("mov eax, 1")
+        c.line("jmp .Lexit")
+        c.line(".Lsuccess:")
+        if t.elem {
+            c.line("mov eax, [rsp+32]")
+        } else {
+            c.line("xor eax, eax")
+        }
+    } else {
+        if result && result != m.i32 {
+            return_err "invalid return type for main"
+        }
+        c.line(f"call atl_f{fn}")
+        if !result {
+            c.line("xor eax, eax")
+        }
+    }
+    c.line(".Lexit:")
+    c.line("add rsp, 88")
+    c.line("ret")
+    c.line(".seh_endproc")
+    return c.flush()
+}
+
+func generate(@borrow_mut m Model) Result<@owned string> {
+    c := Code.new().return_err()
+    defer c.destroy()
+    c.line(".intel_syntax noprefix")
+    var i int64
+    for i < m.tree.files.len {
+        unit := m.tree.unit(i)
+        id := m.tree.node(unit.root).left
+        for id {
+            item := m.tree.node(id)
+            if item.op == Op.variable {
+                if item.right {
+                    return_err m.tree.error_at(item.token, "expected an uninitialized global")
+                }
+                typ := m.typ(m.info(id).typ)
+                c.line(f".lcomm .Lg{id}, {typ.size}, {typ.align}")
+            }
+            id = item.next
+        }
+        i = i.wrap_add(1)
+    }
+    c.flush().return_err()
+    i = 1
+    for i < m.tree.nodes.len {
+        n := m.tree.node(i)
+        if n.op == Op.function {
+            function(m, c, i).return_err()
+        }
+        i = i.wrap_add(1)
+    }
+    entry(m, c).return_err()
+    return c.output.text().clone()
+}

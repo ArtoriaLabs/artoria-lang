@@ -1,0 +1,337 @@
+from compiler.syntax import (Op, Node)
+from compiler.model import (Form, Mode, Model)
+from compiler.code import (Code, Value, shape)
+from compiler.types import (named_type, resolve_type)
+from compiler.machine import (address, load, store, copy, constant, word, zero, branch_zero, branch_nonzero, invoke)
+from compiler.eval import eval
+from compiler.format import display
+from compiler.arithmetic import (truth, checked, convert, try_convert, arithmetic)
+from compiler.places import (
+    consume, destroy, coerce, snapshot, flag, payload, drop_temps, begin_result, native_result, failure,
+)
+from compiler.literals import text_constant
+from compiler.sequence import (new_list, collection, length)
+
+func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+    switch m.tree.text(token) {
+        case "is_error":
+            return shape(m, flag(m, x), m.boolean)
+        case "is_err_of":
+            var code int64
+            switch m.tree.text(m.tree.node(args).token) {
+                case "Overflow":
+                    code = 1
+                case "DivisionByZero":
+                    code = 2
+                case "Bounds":
+                    code = 3
+                case "OutOfMemory":
+                    code = 4
+                case "Invalid":
+                    code = 5
+                case "Inexact":
+                    code = 6
+                case "NotFound":
+                    code = 7
+                case "IO":
+                    code = 8
+                default:
+                    return_err m.tree.error_at(token, "unknown error identity")
+            }
+            out := c.temp(m, m.boolean)
+            address(c, x, "rcx")
+            load(c, flag(m, x), "rdx")
+            c.line(f"mov r8d, {code}")
+            c.line("call atl_matches")
+            store(c, out)
+            return out
+        case "ignore_error":
+            consume(c, x).return_err()
+            ok := c.label()
+            branch_zero(c, flag(m, x), ok)
+            address(c, x, "rcx")
+            c.line("call atl_error_drop")
+            c.mark(ok)
+            return Value{}
+        case "return_err":
+            if c.ret.form != Form.result {
+                return_err m.tree.error_at(token, "error propagation requires Result")
+            }
+            consume(c, x).return_err()
+            ok := c.label()
+            branch_zero(c, flag(m, x), ok)
+            copy(c, c.ret.part(0, 40), x.part(0, 40))
+            if args {
+                context := eval(m, c, args, m.text).return_err()
+                address(c, c.ret, "rcx")
+                address(c, context, "rdx")
+                c.line("xor r8d, r8d")
+                c.line("call atl_wrap")
+            }
+            constant(c, flag(m, c.ret), 1)
+            drop_temps(c, 0)
+            c.jump(c.done)
+            c.mark(ok)
+            value := payload(m, x)
+            value.local = 0
+            return value
+    }
+    return_err m.tree.error_at(token, "unknown Result method")
+}
+
+func parameters(@borrow_mut m Model, @borrow_mut c Code, fn, args int64) Result {
+    param := m.tree.node(fn).left
+    arg := args
+    for param && arg {
+        info := m.info(param)
+        actual := eval(m, c, arg, info.typ).return_err()
+        v := coerce(m, c, actual, info.typ, m.tree.node(arg).token).return_err()
+        if info.mode == Mode.owner {
+            consume(c, v).return_err()
+        } else if info.mode == Mode.write {
+            if v.mode == Mode.read || v.readonly {
+                return_err m.tree.error_at(m.tree.node(arg).token, "mutable parameter requires writable storage")
+            }
+        } else if info.mode == Mode.plain {
+            v = snapshot(m, c, v)
+        }
+        if m.typ(v.typ).aggregate() || ((info.mode == Mode.write || info.mode == Mode.read) && v.form != Form.object) {
+            v.reference = true
+        }
+        c.push(v).return_err()
+        param = m.tree.node(param).next
+        arg = m.tree.node(arg).next
+    }
+    if param || arg {
+        return_err m.tree.error_at(m.tree.node(fn).token, "wrong argument count")
+    }
+}
+
+func direct_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
+    decl := m.tree.node(fn)
+    if decl.op != Op.function {
+        return_err "not a function"
+    }
+    info := m.info(fn)
+    out := c.temp(m, info.typ)
+    out.mode = info.mode
+    var dst Value = out
+    start := c.args.len
+    if m.typ(info.typ).aggregate() {
+        c.push(out.ref()).return_err()
+        dst = Value{}
+    }
+    if receiver.typ {
+        if !m.tree.has(decl.attrs, "readonly") && (receiver.mode == Mode.read || receiver.readonly) {
+            return_err m.tree.error_at(decl.token, "method needs a mutable receiver")
+        }
+        if receiver.form == Form.object {
+            c.push(receiver).return_err()
+        } else {
+            c.push(receiver.ref()).return_err()
+        }
+    }
+    parameters(m, c, fn, args).return_err()
+    invoke(c, f"atl_f{fn}", start, dst).return_err()
+    return out
+}
+
+func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64) Result<Value> {
+    ctor := m.field(typ, "new")
+    t := m.result(typ, Mode.owner).return_err()
+    result := c.temp(m, t)
+    size := m.info(m.typ(typ).decl).size
+    c.line("mov ecx, 1")
+    c.line(f"mov rdx, {size}")
+    c.line("call calloc")
+    ptr := c.temp(m, typ)
+    store(c, ptr)
+    ok := c.label()
+    end := c.label()
+    branch_nonzero(c, ptr, ok)
+    failure(m, c, result, "out of memory", 4)
+    c.jump(end)
+    c.mark(ok)
+    if ctor {
+        returned := direct_call(m, c, ctor, ptr, args).return_err()
+        if returned.form == Form.result {
+            ready := c.label()
+            branch_zero(c, flag(m, returned), ready)
+            load(c, ptr, "rcx")
+            c.line("call free")
+            copy(c, result, returned)
+            c.jump(end)
+            c.mark(ready)
+        }
+    }
+    copy(c, payload(m, result), ptr)
+    constant(c, flag(m, result), 0)
+    c.mark(end)
+    return result
+}
+
+func system_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value> {
+    start := c.args.len
+    switch m.tree.text(token) {
+        case "arg_count":
+            out := c.temp(m, m.i32)
+            invoke(c, "atl_arg_count", start, out).return_err()
+            return out
+        case "arg":
+            out := begin_result(m, c, m.text, Mode.read).return_err()
+            i := eval(m, c, args, m.i64).return_err()
+            c.push(i).return_err()
+            return native_result(m, c, out, "atl_arg", start)
+        case "read_text":
+            out := begin_result(m, c, m.text, Mode.owner).return_err()
+            path := eval(m, c, args, m.text).return_err()
+            c.push(path.ref()).return_err()
+            return native_result(m, c, out, "atl_read", start)
+        case "write_text":
+            out := begin_result(m, c, 0, Mode.plain).return_err()
+            path := eval(m, c, args, m.text).return_err()
+            data := eval(m, c, m.tree.node(args).next, m.text).return_err()
+            c.push(path.ref()).return_err()
+            c.push(data.ref()).return_err()
+            return native_result(m, c, out, "atl_write_file", start)
+    }
+    return_err m.tree.error_at(token, "unknown system operation")
+}
+
+func named_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value> {
+    fn := m.tree.resolve(c.file, m.tree.text(token))
+    if fn {
+        return direct_call(m, c, fn, Value{}, args)
+    }
+    typ := m.builtin(m.tree.text(token))
+    if typ {
+        if typ == m.decimal {
+            start := c.args.len
+            out := begin_result(m, c, typ, Mode.plain).return_err()
+            text := eval(m, c, args, m.text).return_err()
+            c.push(text.ref()).return_err()
+            return native_result(m, c, out, "atl_decimal_parse", start)
+        }
+        var hint int64
+        if m.tree.node(args).op == Op.literal {
+            hint = typ
+        }
+        x := eval(m, c, args, hint).return_err()
+        return convert(m, c, x, typ)
+    }
+    switch m.tree.text(token) {
+        case "move":
+            v := eval(m, c, args, 0).return_err()
+            consume(c, v).return_err()
+            v.local = 0
+            v.temporary = false
+            return v
+        case "len":
+            v := eval(m, c, args, 0).return_err()
+            return length(m, c, v)
+        case "println", "print", "eprintln":
+            newline := m.tree.text(token) != "print"
+            error_output := m.tree.text(token) == "eprintln"
+            display(m, c, args, newline, error_output).return_err()
+            return Value{}
+        case "assert":
+            test := eval(m, c, args, 0).return_err()
+            condition := truth(m, c, test).return_err()
+            ok := c.label()
+            branch_nonzero(c, condition, ok)
+            msg := text_constant(m, c, "assertion failed")
+            address(c, msg, "rcx")
+            c.line("xor edx, edx")
+            c.line("call atl_assert_fail")
+            c.mark(ok)
+            return Value{}
+    }
+    return_err m.tree.error_at(token, f"unknown function {m.tree.text(token)}")
+}
+
+func call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    callee := m.tree.node(n.left)
+    args := n.right
+    if callee.op == Op.name {
+        return named_call(m, c, callee.token, args)
+    }
+    if callee.op != Op.member {
+        return_err m.tree.error_at(callee.token, "expected a method")
+    }
+    operand := m.tree.node(callee.left)
+    if operand.op == Op.generic && m.tree.text(m.tree.node(operand.left).token) == "List" {
+        elem := resolve_type(m, operand.right).return_err()
+        t := m.compound(Form.list, elem, 0, Mode.plain).return_err()
+        return new_list(m, c, t, args)
+    }
+    if operand.op == Op.name {
+        if m.tree.text(operand.token) == "os" {
+            return system_call(m, c, callee.token, args)
+        }
+        if m.tree.text(operand.token) == "math" {
+            arg := eval(m, c, args, m.f64).return_err()
+            out := c.temp(m, m.f64)
+            start := c.args.len
+            c.push(arg).return_err()
+            invoke(c, m.tree.text(callee.token), start, out).return_err()
+            return out
+        }
+        typ := named_type(m, operand.token)
+        if typ && m.tree.text(callee.token) == "new" {
+            return construct(m, c, typ, args)
+        }
+        if typ && m.tree.text(callee.token) == "wrap" {
+            arg := eval(m, c, args, 0).return_err()
+            return convert(m, c, arg, typ)
+        }
+        if typ && m.tree.text(callee.token) == "try_from" {
+            arg := eval(m, c, args, 0).return_err()
+            return try_convert(m, c, arg, typ)
+        }
+    }
+    x := eval(m, c, callee.left, 0).return_err()
+    if m.tree.text(callee.token) == "destroy" {
+        consume(c, x).return_err()
+        destroy(m, c, x).return_err()
+        return Value{}
+    }
+    switch x.form {
+        case Form.result:
+            return result_method(m, c, x, callee.token, args)
+        case Form.error:
+            v := shape(m, x, m.text)
+            v.mode = Mode.read
+            return v
+        case Form.text, Form.list, Form.array, Form.slice:
+            return collection(m, c, x, callee.token, args)
+        case Form.signed_number, Form.unsigned_number:
+            y := eval(m, c, args, x.typ).return_err()
+            switch m.tree.text(callee.token) {
+                case "wrap_add", "wrap_sub", "wrap_mul":
+                    return arithmetic(m, c, x, y, m.tree.text(callee.token))
+            }
+            return checked(m, c, x, y, callee.token)
+        case Form.decimal:
+            y := eval(m, c, args, m.decimal).return_err()
+            start := c.args.len
+            out := begin_result(m, c, m.decimal, Mode.plain).return_err()
+            c.push(x.ref()).return_err()
+            c.push(y.ref()).return_err()
+            switch m.tree.text(callee.token) {
+                case "try_add":
+                    return native_result(m, c, out, "atl_decimal_add", start)
+                case "try_sub":
+                    return native_result(m, c, out, "atl_decimal_sub", start)
+                case "try_mul":
+                    return native_result(m, c, out, "atl_decimal_mul", start)
+                case "try_div":
+                    return native_result(m, c, out, "atl_decimal_div", start)
+            }
+        case Form.object, Form.record:
+            fn := m.field(x.typ, m.tree.text(callee.token))
+            if fn {
+                return direct_call(m, c, fn, x, args)
+            }
+    }
+    return_err m.tree.error_at(callee.token, f"unknown method {m.tree.text(callee.token)}")
+}

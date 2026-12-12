@@ -1,0 +1,215 @@
+from compiler.syntax import (Node, Op)
+from compiler.model import (Model, Mode)
+from compiler.code import (Code, Value, Local, Branches)
+from compiler.machine import (load, store, constant, branch_zero, branch_nonzero)
+from compiler.eval import eval
+from compiler.places import (bind, release, snapshot)
+from compiler.arithmetic import (compare, truth)
+from compiler.sequence import (length, data, element, element_type)
+from compiler.flow import (declare_local, assignment, return_value, defer_call)
+
+func restore(@borrow_mut c Code, state List<Local>) Result {
+    c.locals.clear()
+    return c.locals.extend(state)
+}
+
+func condition(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<Value> {
+    v := eval(m, c, id, 0).return_err()
+    test := truth(m, c, v).return_err()
+    release(c, 0).return_err()
+    return test
+}
+
+func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    other := c.label()
+    end := c.label()
+    value := condition(m, c, n.left).return_err()
+    branch_zero(c, value, other)
+    before := List<Local>.new(c.locals.len).return_err()
+    defer before.destroy()
+    before.extend(c.locals).return_err()
+    yes := sequence(m, c, m.tree.node(n.right).left).return_err()
+    if yes {
+        c.jump(end)
+    }
+    c.mark(other)
+    restore(c, before).return_err()
+    var no bool = true
+    if n.third {
+        no = statement(m, c, n.third).return_err()
+    }
+    if yes && !no {
+        restore(c, before).return_err()
+    }
+    c.mark(end)
+    return yes || no
+}
+
+func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    mark := c.locals.len
+    previous := c.branches
+    start := c.label()
+    next := c.label()
+    end := c.label()
+    c.branches = Branches{next: next, end: end}
+    var index Value
+    if n.third {
+        item := m.tree.node(n.third)
+        source := m.tree.node(n.left)
+        if source.op == Op.binary && m.tree.text(source.token) == ".." {
+            begin := eval(m, c, source.left, 0).return_err()
+            index = snapshot(m, c, begin)
+            limit := eval(m, c, source.right, index.typ).return_err()
+            stop := snapshot(m, c, limit)
+            c.mark(start)
+            done := compare(m, c, index, stop, ">=")
+            branch_nonzero(c, done, end)
+            index.readonly = true
+            bind(m, c, item.token, index).return_err()
+        } else {
+            x := eval(m, c, n.left, 0).return_err()
+            count := length(m, c, x).return_err()
+            size := snapshot(m, c, count)
+            ptr := data(c, x)
+            index = c.temp(m, m.i64)
+            constant(c, index, 0)
+            c.mark(start)
+            done := compare(m, c, index, size, ">=")
+            branch_nonzero(c, done, end)
+            v := element(m, c, ptr, index, element_type(m, x))
+            v.mode = Mode.read
+            if m.tree.has(item.attrs, "borrow_mut") {
+                v.mode = Mode.write
+            }
+            bind(m, c, item.token, v).return_err()
+            if item.third {
+                index.readonly = true
+                bind(m, c, item.third, index).return_err()
+            }
+        }
+    } else {
+        c.mark(start)
+        if n.left {
+            test := condition(m, c, n.left).return_err()
+            branch_zero(c, test, end)
+        }
+    }
+    open := sequence(m, c, m.tree.node(n.right).left).return_err()
+    c.mark(next)
+    if index.size {
+        load(c, index, "rax")
+        c.line("inc rax")
+        store(c, index)
+    }
+    c.jump(start)
+    c.mark(end)
+    exits := c.branches.has_break
+    c.branches = previous
+    c.locals.truncate(mark).return_err()
+    return exits || n.left != 0
+}
+
+func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    input := eval(m, c, n.left, 0).return_err()
+    subject := snapshot(m, c, input)
+    end := c.label()
+    fallback := c.label()
+    var default_arm int64
+    var open bool
+    arm := n.right
+    for arm {
+        item := m.tree.node(arm)
+        if !item.left {
+            default_arm = arm
+        } else {
+            body := c.label()
+            next := c.label()
+            label := item.left
+            for label {
+                target := eval(m, c, label, subject.typ).return_err()
+                if target.typ != subject.typ {
+                    return_err m.tree.error_at(item.token, "incompatible switch case")
+                }
+                matched := compare(m, c, subject, target, "==")
+                branch_nonzero(c, matched, body)
+                label = m.tree.node(label).next
+            }
+            c.jump(next)
+            c.mark(body)
+            if sequence(m, c, item.right).return_err() {
+                open = true
+                c.jump(end)
+            }
+            c.mark(next)
+        }
+        arm = item.next
+    }
+    c.mark(fallback)
+    if default_arm {
+        if sequence(m, c, m.tree.node(default_arm).right).return_err() {
+            open = true
+        }
+    } else {
+        open = true
+    }
+    c.mark(end)
+    return open
+}
+
+func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
+    n := m.tree.node(id)
+    switch n.op {
+        case Op.variable:
+            declare_local(m, c, n).return_err()
+        case Op.assign:
+            assignment(m, c, n).return_err()
+        case Op.returned, Op.failed:
+            return_value(m, c, n).return_err()
+            return false
+        case Op.conditional:
+            return branch(m, c, n)
+        case Op.loop:
+            return loop(m, c, n)
+        case Op.jump:
+            if !c.branches.end {
+                return_err m.tree.error_at(n.token, "jump outside loop")
+            }
+            if m.tree.text(n.token) == "break" {
+                c.branches.has_break = true
+                c.jump(c.branches.end)
+            } else {
+                c.jump(c.branches.next)
+            }
+            return false
+        case Op.block:
+            return sequence(m, c, n.left)
+        case Op.deferred:
+            defer_call(m, c, n).return_err()
+        case Op.dispatch:
+            return dispatch(m, c, n)
+        case Op.statement:
+            value := eval(m, c, n.left, 0).return_err()
+            if value.typ {
+                return_err m.tree.error_at(n.token, "unused expression value")
+            }
+        default:
+            return_err m.tree.error_at(n.token, "unknown statement")
+    }
+    release(c, 0).return_err()
+    return true
+}
+
+func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool> {
+    mark := c.locals.len
+    id := first
+    var open bool = true
+    for id {
+        if !open {
+            return_err m.tree.error_at(m.tree.node(id).token, "unreachable statement")
+        }
+        open = statement(m, c, id).return_err()
+        id = m.tree.node(id).next
+    }
+    c.locals.truncate(mark).return_err()
+    return open
+}

@@ -155,13 +155,5 @@ func runtimeSources(dir string) (string, error) {
 		return "", err
 	}
 
-	path := filepath.Join(dir, "runtime.c")
-	err = os.WriteFile(path, []byte(`#include "os.c"
-#include "text.c"
-#include "error.c"
-#include "list.c"
-#include "defer.c"
-#include "decimal.c"
-`), 0644)
-	return path, err
+	return filepath.Join(dir,"runtime.c"),nil
 }
