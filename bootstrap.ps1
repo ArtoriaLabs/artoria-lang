@@ -1,6 +1,7 @@
 param(
     [string] $Seed,
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot '.local-build/toolchain')
+    [string] $OutputDirectory,
+    [string] $Target
 )
 
 $ErrorActionPreference = 'Stop'
@@ -48,4 +49,13 @@ $stage = Join-Path $work 'stage1.exe'
 Invoke-AtlStage $Seed @('obj', "$src/compiler", "$work/compiler.o", "$src/stdlib")
 Invoke-AtlStage $Seed @('obj', '-runtime', $runtime, "$work/runtime.o", "$src/stdlib")
 Invoke-AtlStage $Seed @('link', "$work/compiler.o", "$work/runtime.o", $stage)
-Invoke-AtlStage $stage @('bootstrap', '-timings', '-o', $OutputDirectory, $PSScriptRoot)
+$options = @('bootstrap', '-stage2', '-timings')
+if ($Target) {
+    $options += '-target', $Target
+} elseif (!$OutputDirectory) {
+    $OutputDirectory = Join-Path $PSScriptRoot '.local-build/toolchain'
+}
+if ($OutputDirectory) {
+    $options += '-o', $OutputDirectory
+}
+Invoke-AtlStage $stage ($options + $PSScriptRoot)

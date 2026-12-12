@@ -20,7 +20,8 @@ from compiler.lower.flow.cleanup import defer_call
 from compiler.lower.flow.inheritance import base_statement
 from compiler.lower.flow.returns import return_value
 from compiler.lower.ownership import release
-from compiler.lower.value.expressions import condition, eval
+from compiler.lower.value.conditions import condition
+from compiler.lower.value.expressions import eval
 from compiler.lower.value.results import error_match
 from compiler.syntax.operators import Operator
 from compiler.syntax.tree import Node, Op, Hint
@@ -28,6 +29,15 @@ from compiler.types.model import Model, Mode, Form
 
 func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     value := condition(m, c, n.left)?
+    if value.immediate && !c.checking {
+        if value.bits {
+            return sequence(m, c, m.tree.node(n.right).left)
+        }
+        if n.third {
+            return statement(m, c, n.third)
+        }
+        return true
+    }
     path := split(c, value, m.tree.prediction(n.left), n.third != 0)
     before := save(c.flow.locals)?
     defer before.destroy()
@@ -64,7 +74,7 @@ func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     if n.third {
         item := m.tree.node(n.third)
         source := m.tree.node(n.left)
-        if source.op == Op.binary && m.tree.text(source.token) == ".." {
+        if source.op == Op.binary && m.tree.token(source.token).operator == Operator.range {
             begin := eval(m, c, source.left, 0)?
             if !m.typ(begin.typ).numeric() || item.third || m.tree.has(item.attrs, "borrow_mut") {
                 return_err m.tree.error_at(n.token, "a range takes one readonly integer")
@@ -134,6 +144,12 @@ func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
         c.mark(start)
         if n.left {
             test := condition(m, c, n.left)?
+            if test.immediate && !test.bits && !c.checking {
+                c.frame.end_cycle()?
+                c.branches = previous
+                c.flow.paths.truncate(entry)?
+                return true
+            }
             cold_body = c.can_outline() && m.tree.prediction(n.left) == Hint.cold
             if cold_body {
                 body := c.label()
@@ -188,7 +204,7 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     } else if input.temporary || (input.form != Form.text && m.typ(input.typ).aggregate()) {
         return_err m.tree.error_at(n.token, "switch expects a stable string or scalar")
     }
-    subject := snapshot(m, c, input)
+    subject := input.immediate ? input : snapshot(m, c, input)
     before := save(c.flow.locals)?
     defer before.destroy()
     after := List<Local>.new(c.flow.locals.len)?
@@ -210,6 +226,7 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
         }
         body := c.label()
         next := c.label()
+        var possible, certain bool
         label := item.left
         for label {
             var matched Value
@@ -222,8 +239,27 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
                 }
                 matched = compare(m, c, subject, target, Operator.equal)
             }
-            branch_nonzero(c, matched, body)
+            if !matched.immediate || c.checking {
+                possible = true
+                branch_nonzero(c, matched, body)
+            } else if matched.bits {
+                certain = true
+                break
+            }
             label = m.tree.node(label).next
+        }
+        if certain {
+            // Earlier dynamic cases still take precedence. This arm is now
+            // the fallback, so later cases cannot contribute call edges.
+            if possible {
+                c.mark(body)
+            }
+            default_arm = arm
+            break
+        }
+        if !possible {
+            arm = item.next
+            continue
         }
         c.jump(next)
         c.mark(body)
@@ -324,6 +360,9 @@ func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool>
     var open bool = true
     for id {
         if !open {
+            if !c.checking {
+                break
+            }
             return_err m.tree.error_at(m.tree.node(id).token, "unreachable statement")
         }
         open = statement(m, c, id)?

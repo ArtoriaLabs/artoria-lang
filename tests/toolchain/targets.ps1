@@ -28,6 +28,11 @@ $linux = Join-Path $work 'linux'
 & $tool bootstrap -target linux-amd64 -o $linux
 & $tool build -cache $cache -target linux-amd64 -o "$work/cross" src/compiler
 Assert-SameFile "$linux/atlc" "$work/cross"
+& $tool test -c -target linux -cache $cache -o "$work/paths" tests/paths_test.atl
+& $tool test -c -target linux -cache $cache -o "$work/batch" tests
+Assert-SameFile "$work/paths" "$work/batch/paths_test"
+& $tool test -c -cache $cache -o "$work/paths.exe" tests/paths_test.atl
+& "$work/paths.exe"
 & $tool build -target linux -debug -cache $cache -o "$work/debug" examples/numbers
 & $tool obj -target linux -debug examples/numbers "$work/linux.o"
 & $tool link "$work/linux.o" "$linux/runtime.o" "$work/linked"

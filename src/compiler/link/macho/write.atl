@@ -1,0 +1,168 @@
+from compiler.abi.layout import aligned
+from compiler.link.macho.format import (
+    Header, FileType, segment_size, section_size, import_prefix, parts, put32,
+    absolute, section_offset, signed_offset, branch, got_load,
+)
+from compiler.link.macho.symbols import Tables, nlist
+from compiler.link.object import Object, Part, Fix
+from compiler.link.tables import Indices, pad
+
+@private
+func size_of(obj Object, part Part) int64 {
+    return part == Part.zeroed ? obj.zeroed : obj.bytes(part).len
+}
+
+@private
+func payload(@borrow_mut out List<uint8>, @borrow_mut header Header, @borrow_mut ids Indices,
+             obj Object, start, segment int64) Result {
+    var number, memory int64
+    for part in parts {
+        size := size_of(obj, part)
+        if !size && part != Part.code {
+            continue
+        }
+        if !part.debug() {
+            pad(out, 16)?
+        }
+        address := out.len.wrap_sub(start)
+        at := segment.wrap_add(segment_size).wrap_add(number.wrap_mul(section_size))
+        header.section(at, part, address, size, out.len)?
+        memory = address.wrap_add(size)
+        number = number.wrap_add(1)
+        ids.section.set(int64(part), number)?
+        ids.offsets.set(int64(part), out.len)?
+        out.extend(obj.bytes(part))?
+    }
+    return header.map(segment, 0, memory, start, out.len.wrap_sub(start))
+}
+
+@private
+func symbols(@borrow_mut out List<uint8>, obj Object, @borrow_mut ids Indices,
+             @borrow_mut tables Tables, @borrow_mut names List<uint8>, start int64) Result {
+    for group in 0..3 {
+        for i, sym in obj.symbols {
+            defined := sym.part != Part.absent
+            if !defined && !sym.external {
+                continue
+            }
+            kind := !sym.external ? 0 : defined ? 1 : 2
+            if kind != group {
+                continue
+            }
+            name := obj.name(sym)?
+            var value int64
+            var section uint8
+            var flags uint8
+            var prefix int64
+            if defined {
+                section = uint8.try_from(ids.section[int64(sym.part)]?)?
+                position := ids.offsets[int64(sym.part)]?
+                value = position.wrap_sub(start).wrap_add(sym.value)
+                flags = 0x0e
+            } else if name.starts_with(import_prefix) {
+                prefix = import_prefix.len
+            }
+            if sym.external {
+                flags = flags | 1
+            }
+            ids.symbols.set(i, tables.total)?
+            nlist(out, names, name.drop(prefix), flags, section, 0, value)?
+            tables.total = tables.total.wrap_add(1)
+        }
+        if group == 0 {
+            tables.local = tables.total
+        } else if group == 1 {
+            tables.defined = tables.total
+        }
+    }
+    if tables.total > 0x1000000 {
+        return_err "too many Mach-O symbols"
+    }
+    ids.remap_fragments(out, obj.fragments.len)?
+}
+
+// Mach-O stores the addend in place. Its x86-64 relocations run in
+// descending address order, unlike the fragment work queue.
+@private
+func relocations(@borrow_mut out List<uint8>, @borrow_mut header Header, ids Indices,
+                 obj Object, segment, start int64) Result {
+    var pos int64 = start
+    for part in parts {
+        number := ids.section[int64(part)]?
+        if !number || part == Part.fragments || part == Part.zeroed {
+            continue
+        }
+        first := pos
+        index := obj.fixups.len
+        for index {
+            index = index.wrap_sub(1)
+            fix := obj.fixups[index]?
+            if fix.part != part {
+                continue
+            }
+            var flags uint32
+            switch fix.kind {
+                case Fix.absolute:
+                    flags = absolute
+                case Fix.section:
+                    flags = section_offset
+                case Fix.relative:
+                    sym := obj.symbols[fix.target]?
+                    if sym.part == Part.absent && (obj.name(sym)?).starts_with(import_prefix) {
+                        flags = got_load
+                    } else if part == Part.code && fix.offset && obj.code[fix.offset.wrap_sub(1)]? == 0xe8 {
+                        flags = branch
+                    } else {
+                        flags = signed_offset
+                    }
+                default:
+                    return_err "unsupported Mach-O relocation"
+            }
+            out.write_le(pos, int32.try_from(fix.offset)?)?
+            out.write_le(pos.wrap_add(4), flags | uint32.try_from(ids.symbols[fix.target]?)?)?
+            pos = pos.wrap_add(8)
+        }
+        if pos != first {
+            at := segment.wrap_add(segment_size).wrap_add(number.wrap_sub(1).wrap_mul(section_size))
+            put32(header.bytes, at.wrap_add(56), first)?
+            put32(header.bytes, at.wrap_add(60), pos.wrap_sub(first) / 8)?
+        }
+    }
+}
+
+func write_object(obj Object) Result<@owned string> {
+    if obj.libraries.len || obj.unwind.len || obj.procedures.len {
+        return_err "unexpected Windows sections for Mach-O"
+    }
+    ids := Indices.new(obj.symbols.len)?
+    defer ids.destroy()
+    header := Header.new(FileType.object, 0)?
+    defer header.destroy()
+    var count int64
+    for part in parts {
+        if size_of(obj, part) || part == Part.code {
+            count = count.wrap_add(1)
+        }
+    }
+    segment := header.segment("", 7, 0, count)?
+    header.version()?
+    var tables Tables
+    tables.reserve(header)?
+    start := aligned(header.bytes.len, 16)
+    out := List<uint8>.new(start.wrap_add(obj.code.len).wrap_add(obj.constants.len))?
+    @on_error defer out.destroy()
+    out.resize(start)?
+    payload(out, header, ids, obj, start, segment)?
+    pad(out, 8)?
+    fixups := out.len
+    out.resize(fixups.wrap_add(obj.fixups.len.wrap_mul(8)))?
+    tables.start = out.len
+    names := List<uint8>.new()?
+    defer names.destroy()
+    names.append(0)?
+    symbols(out, obj, ids, tables, names, start)?
+    tables.finish(header, out, names)?
+    relocations(out, header, ids, obj, segment, fixups)?
+    header.finish(out)?
+    return out.take_string()
+}

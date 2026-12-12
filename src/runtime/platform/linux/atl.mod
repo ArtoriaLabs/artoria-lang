@@ -1,2 +1,2 @@
-module platform
+module sys
 require ../..

@@ -34,6 +34,12 @@ func unreachable() {
 Assert-SameFile "$work/small.o" "$work/pruned.o"
 & $tool run -cache $cache $project
 Assert-Rejected (Get-Item "$project/main.atl") '-release'
+# An unrelated implementer cannot reach a cast through another interface.
+# Any traversal into a dormant body here fails with an unresolved call.
+$dynamic = Get-Item "$PSScriptRoot/fixtures/reachability.atl"
+& $tool run -cache $cache $dynamic.FullName
+& $tool run -debug -cache $cache $dynamic.FullName
+Assert-Rejected $dynamic '-release'
 Write-Output 'Verified per-file compilation and dead code elimination'
 
 $dest = Join-Path $work 'ATL 工具'

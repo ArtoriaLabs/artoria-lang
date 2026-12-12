@@ -2,6 +2,6 @@ module rt
 #ifdef WINDOWS
 require ./platform/windows
 #endif
-#ifdef LINUX
-require ./platform/linux
+#ifdef UNIX
+require ./platform/unix
 #endif

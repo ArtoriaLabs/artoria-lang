@@ -2,7 +2,8 @@
 
 Artoria is a native language designed to be completely cross-platform. Its
 compiler, assembler, linker, runtime and [standard library](src/stdlib) are
-written in ATL. Windows AMD64 is the platform currently tested end to end.
+written in ATL. Windows AMD64 and Linux AMD64 can build and run the toolchain,
+including cross-compiling for each other.
 
 ## Build from source
 
@@ -22,6 +23,30 @@ or shallow clone, pass `-Seed path/to/windows-amd64.zip` from the release, or
 `-Seed path/to/atlc.exe` for a trusted current compiler. Seed archives are
 SHA-256 checked. Stage 2 rebuilds both objects and the executable from current
 sources and checks the results byte for byte. Keep the output directory together.
+
+## Cross-compilation
+
+```powershell
+& $atl targets
+& $atl build -target linux-amd64 -o .local-build/numbers examples/numbers
+& $atl test -c -target linux -o .local-build/linux-tests tests
+& $atl bootstrap -target linux -o .local-build/linux
+```
+
+`build` writes a standalone program. `test -c` writes one executable per test
+file without running it. Both default to `.local-build/OS-ARCH/`. `bootstrap`
+creates a complete compiler distribution. Copy that directory to Linux and
+run from the repository root there.
+
+```sh
+chmod +x .local-build/linux/atlc
+.local-build/linux/atlc bootstrap -o .local-build/native
+.local-build/native/atlc test tests
+.local-build/native/atlc build -target windows -o .local-build/numbers.exe examples/numbers
+```
+
+The seed builds a host compiler from current ATL sources before target
+selection. A new port needs no changes to the seed or a Go installation.
 
 ## Working on ATL
 
