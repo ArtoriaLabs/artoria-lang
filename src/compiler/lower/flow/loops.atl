@@ -1,0 +1,110 @@
+from compiler.amd64.code import Code, Branches
+from compiler.amd64.frame.allocation import Action
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import branch_at_end, load, branch_zero, branch_nonzero
+from compiler.amd64.lower.values import snapshot
+from compiler.analysis.bindings import Value
+from compiler.analysis.indexes import bind_index, range_source
+from compiler.analysis.loops import begin_loop, record_path, restore_path
+from compiler.analysis.ranges import induction
+from compiler.analysis.state import refine
+from compiler.lower.collections.iteration import begin_iteration
+from compiler.lower.flow.statements import sequence
+from compiler.lower.value.conditions import condition
+from compiler.lower.value.expressions import eval
+from compiler.syntax.operators import Operator
+from compiler.syntax.tree import Node, Op, Hint
+from compiler.types.model import Model, Mode
+
+func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+    mark := c.flow.locals.len
+    entry := c.flow.paths.len
+    previous := c.branches
+    start := c.label()
+    next := c.label()
+    end := c.label()
+    c.branches = Branches{next: next, end: end, outer: mark, entry: entry}
+    var index Value
+    var cold_body bool
+    if n.third {
+        item := m.tree.node(n.third)
+        source := m.tree.node(n.left)
+        if source.op == Op.binary && m.tree.token(source.token).operator == Operator.range {
+            begin := eval(m, c, source.left, 0)?
+            if !m.typ(begin.typ).numeric() || item.third || m.tree.has(item.attrs, "borrow_mut") {
+                return_err m.tree.error_at(n.token, "a range takes one readonly integer")
+            }
+            index = snapshot(m, c, begin)
+            limit := eval(m, c, source.right, index.typ)?
+            if index.typ != limit.typ {
+                return_err m.tree.error_at(n.token, "range endpoints have different types")
+            }
+            stop := limit.immediate ? limit : snapshot(m, c, limit)
+            index.bounds = induction(begin.bounds, limit.bounds, m.typ(index.typ))
+            index.mode = Mode.plain
+            begin_loop(c.flow)?
+            c.frame.begin_cycle()?
+            c.mark(start)
+            branch_at_end(c, index, stop, end)
+            collection := range_source(m, c.flow, source.right)?
+            bind_index(m, c.flow, item.token, index, collection)?
+        } else {
+            index = begin_iteration(m, c, n, start, end)?
+        }
+        record_path(m, c.flow, entry, mark, false)?
+    } else {
+        begin_loop(c.flow)?
+        c.frame.begin_cycle()?
+        c.mark(start)
+        if n.left {
+            test := condition(m, c, n.left)?
+            if test.immediate && !test.bits && !c.checking {
+                c.frame.end_cycle(c.body.len)?
+                c.branches = previous
+                c.flow.paths.truncate(entry)?
+                return true
+            }
+            cold_body = c.can_outline() && m.tree.prediction(n.left) == Hint.cold
+            if cold_body {
+                body := c.label()
+                branch_nonzero(c, test, body)
+                c.begin_cold(body)
+            } else {
+                branch_zero(c, test, end)
+            }
+            record_path(m, c.flow, entry, mark, true)?
+            refine(m, c.flow, n.left, true)?
+        }
+    }
+    open := sequence(m, c, m.tree.node(n.right).left)?
+    if open {
+        record_path(m, c.flow, entry, mark, true)?
+    }
+    c.mark(next)
+    if index.size {
+        load(c, index, Reg.rax)
+        c.unary(Asm.inc, Reg.rax, 8)
+        c.transfer(Action.commit, index, Reg.rax)
+    }
+    c.jump(start)
+    if cold_body {
+        c.end_cold()?
+    }
+    c.frame.end_cycle(c.body.len)?
+    c.mark(end)
+    exits := c.branches.has_break
+    c.branches = previous
+    c.flow.leave(mark)?
+    if n.left {
+        restore_path(m, c.flow, entry, mark, false)?
+        if !n.third {
+            refine(m, c.flow, n.left, false)?
+        }
+    }
+    if exits {
+        restore_path(m, c.flow, entry.wrap_add(mark), mark, n.left != 0)?
+    }
+    c.flow.paths.truncate(entry)?
+    return exits || n.left != 0
+}

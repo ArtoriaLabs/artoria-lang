@@ -1,32 +1,26 @@
-from compiler.amd64.code import Code, Branches
-from compiler.amd64.frame.allocation import Action
-from compiler.amd64.ir.instructions import Asm
-from compiler.amd64.ir.registers import Reg
+from compiler.amd64.code import Code
 from compiler.amd64.lower.branches import split
-from compiler.amd64.lower.collections import length, data, element, element_type
 from compiler.amd64.lower.comparisons import compare
-from compiler.amd64.lower.machine import branch_at_end, load, constant, branch_zero, branch_nonzero
-from compiler.amd64.lower.values import snapshot, present
+from compiler.amd64.lower.machine import branch_nonzero
+from compiler.amd64.lower.values import snapshot
 from compiler.amd64.program import location
-from compiler.analysis.bindings import shape, Value, Local
-from compiler.analysis.flow import bind, local_id
-from compiler.analysis.indexes import bind_index, range_source
-from compiler.analysis.loans import writable
-from compiler.analysis.loops import begin_loop, record_path, restore_path
-from compiler.analysis.ranges import singleton, induction
+from compiler.analysis.bindings import Value, Local
+from compiler.analysis.flow import local_id
+from compiler.analysis.loops import record_path
 from compiler.analysis.state import save, restore, refine, join, replacing, check_scope
 from compiler.lower.flow.assignment import assignment
 from compiler.lower.flow.bindings import declare_local
 from compiler.lower.flow.cleanup import defer_call
 from compiler.lower.flow.inheritance import base_statement
+from compiler.lower.flow.loops import loop
 from compiler.lower.flow.returns import return_value
 from compiler.lower.ownership import release
 from compiler.lower.value.conditions import condition
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.results import error_match
 from compiler.syntax.operators import Operator
-from compiler.syntax.tree import Node, Op, Hint
-from compiler.types.model import Model, Mode, Form
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Model, Form
 from compiler.types.resolve import type_argument, resolve_type
 
 @private
@@ -81,139 +75,6 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     }
     path.finish(c, no)?
     return yes || no
-}
-
-func loop(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
-    mark := c.flow.locals.len
-    entry := c.flow.paths.len
-    previous := c.branches
-    start := c.label()
-    next := c.label()
-    end := c.label()
-    c.branches = Branches{next: next, end: end, outer: mark, entry: entry}
-    var index Value
-    var cold_body bool
-    if n.third {
-        item := m.tree.node(n.third)
-        source := m.tree.node(n.left)
-        if source.op == Op.binary && m.tree.token(source.token).operator == Operator.range {
-            begin := eval(m, c, source.left, 0)?
-            if !m.typ(begin.typ).numeric() || item.third || m.tree.has(item.attrs, "borrow_mut") {
-                return_err m.tree.error_at(n.token, "a range takes one readonly integer")
-            }
-            index = snapshot(m, c, begin)
-            limit := eval(m, c, source.right, index.typ)?
-            if index.typ != limit.typ {
-                return_err m.tree.error_at(n.token, "range endpoints have different types")
-            }
-            stop := limit.immediate ? limit : snapshot(m, c, limit)
-            index.bounds = induction(begin.bounds, limit.bounds, m.typ(index.typ))
-            index.mode = Mode.plain
-            begin_loop(c.flow)?
-            c.frame.begin_cycle()?
-            c.mark(start)
-            branch_at_end(c, index, stop, end)
-            collection := range_source(m, c.flow, source.right)?
-            bind_index(m, c.flow, item.token, index, collection)?
-        } else {
-            source_value := eval(m, c, n.left, 0)?
-            x := present(m, c, source_value)
-            if x.temporary || x.transient || (x.mode == Mode.owner && !x.local) {
-                return_err m.tree.error_at(n.token, "bind the collection before iterating")
-            }
-            count := length(m, c, x)?
-            size := count.immediate ? count : snapshot(m, c, count)
-            ptr := data(x)
-            if x.form == Form.text && (x.indirect || x.global_id > 0) {
-                // Walk the bytes of the original string, even if a call
-                // replaces its global descriptor during iteration.
-                ptr = snapshot(m, c, shape(m, ptr, m.u64))
-            }
-            index = c.temp(m, m.i64)
-            constant(c, index, 0)
-            begin_loop(c.flow)?
-            c.frame.begin_cycle()?
-            c.mark(start)
-            branch_at_end(c, index, size, end)
-            v := element(m, c, ptr, index, element_type(m, x))
-            v.derive(x)
-            v.mode = Mode.read
-            v.immutable = m.typ(x.typ).immutable
-            if m.tree.has(item.attrs, "borrow_mut") {
-                writable(m, c.flow, x)?
-                if x.form == Form.text || m.typ(x.typ).mode == Mode.read || v.form == Form.text || v.immutable {
-                    return_err m.tree.error_at(n.token, "cannot mutate readonly elements")
-                }
-                v.mode = Mode.write
-            }
-            bind(m, c.flow, item.token, v)?
-            i := c.flow.locals.len - 1
-            binding := c.flow.locals[i]?
-            binding.iteration = true
-            c.flow.extend_loan(i)
-            c.flow.locals.set(i, binding)?
-            if item.third {
-                index.bounds = induction(singleton(0), count.bounds, m.typ(m.i64))
-                // Iteration holds a loan even if the element is never read.
-                collection := source.op == Op.name ? x.local : int64(0)
-                bind_index(m, c.flow, item.third, index, collection)?
-            }
-        }
-        record_path(m, c.flow, entry, mark, false)?
-    } else {
-        begin_loop(c.flow)?
-        c.frame.begin_cycle()?
-        c.mark(start)
-        if n.left {
-            test := condition(m, c, n.left)?
-            if test.immediate && !test.bits && !c.checking {
-                c.frame.end_cycle(c.body.len)?
-                c.branches = previous
-                c.flow.paths.truncate(entry)?
-                return true
-            }
-            cold_body = c.can_outline() && m.tree.prediction(n.left) == Hint.cold
-            if cold_body {
-                body := c.label()
-                branch_nonzero(c, test, body)
-                c.begin_cold(body)
-            } else {
-                branch_zero(c, test, end)
-            }
-            record_path(m, c.flow, entry, mark, true)?
-            refine(m, c.flow, n.left, true)?
-        }
-    }
-    open := sequence(m, c, m.tree.node(n.right).left)?
-    if open {
-        record_path(m, c.flow, entry, mark, true)?
-    }
-    c.mark(next)
-    if index.size {
-        load(c, index, Reg.rax)
-        c.unary(Asm.inc, Reg.rax, 8)
-        c.transfer(Action.commit, index, Reg.rax)
-    }
-    c.jump(start)
-    if cold_body {
-        c.end_cold()?
-    }
-    c.frame.end_cycle(c.body.len)?
-    c.mark(end)
-    exits := c.branches.has_break
-    c.branches = previous
-    c.flow.leave(mark)?
-    if n.left {
-        restore_path(m, c.flow, entry, mark, false)?
-        if !n.third {
-            refine(m, c.flow, n.left, false)?
-        }
-    }
-    if exits {
-        restore_path(m, c.flow, entry.wrap_add(mark), mark, n.left != 0)?
-    }
-    c.flow.paths.truncate(entry)?
-    return exits || n.left != 0
 }
 
 func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {

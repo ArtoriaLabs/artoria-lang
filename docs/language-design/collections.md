@@ -59,6 +59,21 @@ func reset_positions(@borrow_mut positions Position[]) {
 }
 ```
 
+## Maps
+
+Import `Map` from `std.collections.map`. Keys can be integers, enums, booleans
+or strings. Values can be plain values or strings. `Map<string, int64>.new()?`
+creates an empty owner. Use `defer counts.destroy()` as for lists.
+
+- `counts[key]? = value` inserts or replaces. The map copies string inputs.
+- `counts[key]` returns a result with `errors.NotFound` for missing keys.
+  A returned string borrows the map. `counts.find(key)?` gives a nullable index.
+- `keys()` and `values()` borrow dense views in matching order. `remove(key)?`
+  reports whether a key existed and can move the last pair into the gap.
+- Other structs and classes can opt into brackets with `@operator(index)`
+  on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
+  Both return results.
+
 ## Strings
 
 - Use one `string` type rather than separate owning-string and string-view types.

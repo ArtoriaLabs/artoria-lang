@@ -98,7 +98,10 @@ enum State: uint8 {
 }
 ```
 
-Generic functions, structs and classes specialize for plain value types.
+Generic functions, structs and classes specialize for plain values and strings.
+A direct `if T is string` selects a branch at specialization time. In generic
+storage, `@owned T` owns strings and stores plain values inline. A return
+of `@borrow(this) T` borrows text and copies plain values.
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 
