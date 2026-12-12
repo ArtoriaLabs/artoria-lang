@@ -1,197 +1,19 @@
-from compiler.syntax import (Op, Node)
-from compiler.model import (Form, Mode, Model)
-from compiler.code import (Code, Value, shape)
-from compiler.types import (named_type, resolve_type)
-from compiler.generics import specialize
-from compiler.machine import (address, load, store, copy, constant, word, zero, branch_zero, branch_nonzero, invoke)
-from compiler.eval import eval
-from compiler.format import display
-from compiler.arithmetic import (truth, checked, convert, try_convert, arithmetic)
-from compiler.places import (
-    consume, destroy, coerce, snapshot, flag, payload, drop_temps, begin_result, native_result, failure,
-)
-from compiler.literals import text_constant
-from compiler.sequence import (new_list, collection, length)
-
-from compiler.state import (release_errors, check_exit)
-
-func error_match(m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
-    target := m.tree.node(args)
-    operand := m.tree.node(target.left)
-    if target.op != Op.member || operand.op != Op.name || m.tree.text(operand.token) != "errors" {
-        return_err m.tree.error_at(target.token, "expected an error identity")
-    }
-    var code int64
-    switch m.tree.text(m.tree.node(args).token) {
-        case "Overflow":
-            code = 1
-        case "DivisionByZero":
-            code = 2
-        case "Bounds":
-            code = 3
-        case "OutOfMemory":
-            code = 4
-        case "Invalid":
-            code = 5
-        case "Inexact":
-            code = 6
-        case "NotFound":
-            code = 7
-        case "IO":
-            code = 8
-        default:
-            return_err m.tree.error_at(target.token, "unknown error identity")
-    }
-    out := c.temp(m, m.boolean)
-    address(c, x, "rcx")
-    load(c, flag(m, x), "rdx")
-    c.line(f"mov r8d, {code}")
-    c.line("call atl_matches")
-    store(c, out)
-    return out
-}
-
-func result_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
-    if !x.local && (m.tree.text(token) == "is_error" || m.tree.text(token) == "is_err_of") {
-        return_err m.tree.error_at(token, "bind the Result before inspecting it")
-    }
-    switch m.tree.text(token) {
-        case "is_error":
-            return shape(m, flag(m, x), m.boolean)
-        case "is_err_of":
-            return error_match(m, c, x, args)
-        case "ignore_error":
-            if m.typ(x.typ).mode == Mode.owner && (!x.local || c.locals[x.local.wrap_sub(1)].return_err().tag != -1) {
-                return_err m.tree.error_at(token, "cannot discard an owned success value")
-            }
-            consume(c, x).return_err()
-            ok := c.label()
-            branch_zero(c, flag(m, x), ok)
-            address(c, x, "rcx")
-            c.line("call atl_error_drop")
-            c.mark(ok)
-            return Value{}
-        case "return_err":
-            if c.ret.form != Form.result {
-                return_err m.tree.error_at(token, "error propagation requires Result")
-            }
-            consume(c, x).return_err()
-            ok := c.label()
-            branch_zero(c, flag(m, x), ok)
-            copy(c, c.ret.part(0, 40), x.part(0, 40))
-            if args {
-                context := eval(m, c, args, m.text).return_err()
-                address(c, c.ret, "rcx")
-                address(c, context, "rdx")
-                c.line("xor r8d, r8d")
-                c.line("call atl_wrap")
-            }
-            constant(c, flag(m, c.ret), 1)
-            check_exit(m, c, true).return_err()
-            release_errors(c)
-            drop_temps(c, 0)
-            c.jump(c.done)
-            c.mark(ok)
-            value := payload(m, x)
-            value.local = 0
-            return value
-    }
-    return_err m.tree.error_at(token, "unknown Result method")
-}
-
-func parameters(@borrow_mut m Model, @borrow_mut c Code, fn, args int64) Result {
-    param := m.first_param(fn)
-    arg := args
-    for param && arg {
-        info := m.param_info(fn, param)
-        actual := eval(m, c, arg, info.typ).return_err()
-        v := coerce(m, c, actual, info.typ, m.tree.node(arg).token).return_err()
-        if info.mode == Mode.owner {
-            consume(c, v).return_err()
-        } else if info.mode == Mode.write {
-            if v.mode == Mode.read || v.readonly {
-                return_err m.tree.error_at(m.tree.node(arg).token, "mutable parameter requires writable storage")
-            }
-        } else if info.mode == Mode.plain {
-            v = snapshot(m, c, v)
-        }
-        if m.typ(v.typ).aggregate() || ((info.mode == Mode.write || info.mode == Mode.read) && v.form != Form.object) {
-            v.reference = true
-        }
-        c.push(v).return_err()
-        param = m.tree.node(param).next
-        arg = m.tree.node(arg).next
-    }
-    if param || arg {
-        return_err m.tree.error_at(m.tree.node(m.original(fn)).token, "wrong argument count")
-    }
-}
-
-func direct_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, args int64) Result<Value> {
-    decl := m.tree.node(m.original(fn))
-    if decl.op != Op.function {
-        return_err "not a function"
-    }
-    if m.tree.node(decl.left).op == Op.type_param && fn == m.original(fn) {
-        return_err m.tree.error_at(decl.token, "generic function requires explicit type arguments")
-    }
-    info := m.info(fn)
-    out := c.temp(m, info.typ)
-    out.mode = info.mode
-    var dst Value = out
-    start := c.args.len
-    if m.typ(info.typ).aggregate() {
-        c.push(out.ref()).return_err()
-        dst = Value{}
-    }
-    if receiver.typ {
-        if !m.tree.has(decl.attrs, "readonly") && (receiver.mode == Mode.read || receiver.readonly) {
-            return_err m.tree.error_at(decl.token, "method needs a mutable receiver")
-        }
-        if receiver.form == Form.object {
-            c.push(receiver).return_err()
-        } else {
-            c.push(receiver.ref()).return_err()
-        }
-    }
-    parameters(m, c, fn, args).return_err()
-    invoke(c, f"atl_f{fn}", start, dst).return_err()
-    return out
-}
-
-func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64) Result<Value> {
-    ctor := m.field(typ, "new")
-    t := m.result(typ, Mode.owner).return_err()
-    result := c.temp(m, t)
-    size := m.info(m.typ(typ).decl).size
-    c.line("mov ecx, 1")
-    c.line(f"mov rdx, {size}")
-    c.line("call calloc")
-    ptr := c.temp(m, typ)
-    store(c, ptr)
-    ok := c.label()
-    end := c.label()
-    branch_nonzero(c, ptr, ok)
-    failure(m, c, result, "out of memory", 4)
-    c.jump(end)
-    c.mark(ok)
-    if ctor {
-        returned := direct_call(m, c, ctor, ptr, args).return_err()
-        if returned.form == Form.result {
-            ready := c.label()
-            branch_zero(c, flag(m, returned), ready)
-            load(c, ptr, "rcx")
-            c.line("call free")
-            copy(c, result, returned)
-            c.jump(end)
-            c.mark(ready)
-        }
-    }
-    copy(c, payload(m, result), ptr)
-    constant(c, flag(m, result), 0)
-    c.mark(end)
-    return result
-}
+from compiler.amd64.arithmetic import truth, checked, convert, try_convert, arithmetic
+from compiler.amd64.code import Code
+from compiler.amd64.literals import text_constant
+from compiler.amd64.machine import address, branch_nonzero, invoke
+from compiler.amd64.values import begin_result, native_result
+from compiler.analysis.bindings import Value, shape
+from compiler.lower.arguments import direct_call, construct
+from compiler.lower.collections import new_list, collection, length
+from compiler.lower.expressions import eval
+from compiler.lower.format import display
+from compiler.lower.results import result_method
+from compiler.lower.storage import consume, destroy
+from compiler.syntax.tree import Op, Node
+from compiler.types.generics import specialize
+from compiler.types.model import Form, Mode, Model
+from compiler.types.resolve import named_type, resolve_type
 
 func system_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value> {
     start := c.args.len
@@ -210,7 +32,7 @@ func system_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Res
             return native_result(m, c, out, f"atl_{m.tree.text(token)}", start)
         case "arg_count":
             out := c.temp(m, m.i32)
-            invoke(c, "atl_arg_count", start, out).return_err()
+            invoke(c, "atl_arg_count", 0, start, out).return_err()
             return out
         case "arg":
             out := begin_result(m, c, m.text, Mode.read).return_err()
@@ -260,7 +82,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Resu
     switch m.tree.text(token) {
         case "move":
             v := eval(m, c, args, 0).return_err()
-            consume(c, v).return_err()
+            consume(m, c, v).return_err()
             v.local = 0
             v.temporary = false
             v.pending = false
@@ -281,7 +103,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Resu
             msg := text_constant(m, c, "assertion failed")
             address(c, msg, "rcx")
             c.line("xor edx, edx")
-            c.line("call atl_assert_fail")
+            c.native("atl_assert_fail")
             c.mark(ok)
             return Value{}
     }
@@ -316,7 +138,15 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
             out := c.temp(m, m.f64)
             start := c.args.len
             c.push(arg).return_err()
-            invoke(c, m.tree.text(callee.token), start, out).return_err()
+            var symbol @borrow string = m.tree.text(callee.token)
+            switch symbol {
+                case "sin", "cos", "tan", "sqrt", "floor", "ceil", "round", "log", "exp":
+                    invoke(c, symbol, 0, start, out).return_err()
+                case "abs":
+                    invoke(c, "fabs", 0, start, out).return_err()
+                default:
+                    return_err m.tree.error_at(callee.token, "unknown math function")
+            }
             return out
         }
         typ := named_type(m, operand.token)
@@ -334,7 +164,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
     }
     x := eval(m, c, callee.left, 0).return_err()
     if m.tree.text(callee.token) == "destroy" {
-        consume(c, x).return_err()
+        consume(m, c, x).return_err()
         destroy(m, c, x).return_err()
         return Value{}
     }

@@ -103,7 +103,9 @@ func (p *parser) file(path string) *File {
 		}
 		p.expect("import")
 		grouped := p.match("(")
-		p.lines()
+		if grouped {
+			p.lines()
+		}
 		for {
 			t := p.name()
 			alias := t.Text
@@ -118,9 +120,11 @@ func (p *parser) file(path string) *File {
 			if !p.match(",") {
 				break
 			}
-			p.lines()
-			if grouped && p.at(")") {
-				break
+			if grouped {
+				p.lines()
+				if p.at(")") {
+					break
+				}
 			}
 		}
 		if grouped {

@@ -3,6 +3,7 @@ package driver_test
 import (
 	"bytes"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,19 +104,20 @@ func TestATLFrontend(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, pattern := range []string{
-		"../../tests/*.atl",
-		"../../stdlib/*.atl",
-		"../../src/compiler/*.atl",
-		"../../examples/*/*.atl",
-	} {
-		files, err := filepath.Glob(pattern)
+	for _, root := range []string{"tests", "stdlib", "src/compiler", "examples"} {
+		var files []string
+		err := filepath.WalkDir(filepath.Join("../..", root), func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() && filepath.Ext(path) == ".atl" {
+				files = append(files, path)
+			}
+			return err
+		})
 		if err != nil || len(files) == 0 {
-			t.Fatal("corpus", pattern, err)
+			t.Fatal("corpus", root, err)
 		}
 		for _, file := range files {
 			t.Run(
-				filepath.Base(file),
+				file,
 				func(t *testing.T) {
 					source, err := os.ReadFile(file)
 					if err != nil {

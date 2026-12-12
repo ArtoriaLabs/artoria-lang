@@ -1,0 +1,132 @@
+from compiler.analysis.bindings import Local, Loan, Storage, Value
+from compiler.analysis.flow import Flow
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Mode, Form
+
+// Name uses are recorded on the syntax nodes. Keep a borrow made outside a
+// loop alive through its back edge, even if the last textual use comes early.
+func last_use(m Model, flow Flow, token int64) int64 {
+    fn := m.tree.node(m.original(flow.fn))
+    body := m.tree.node(fn.third)
+    last := token
+    name := m.tree.text(token)
+    for i in body.right..fn.third {
+        n := m.tree.node(i)
+        if n.op == Op.name && n.token > last && m.tree.text(n.token) == name {
+            last = n.token
+        }
+        if n.op == Op.loop && token < n.token && last >= n.token {
+            stop := m.tree.node(n.right).third
+            if stop > last {
+                last = stop
+            }
+        }
+    }
+    return last
+}
+
+func access_place(m Model, flow Flow, v Value, write bool) Result {
+    root := v.origin()
+    if !root.id {
+        return
+    }
+    if write {
+        for loan in flow.loans {
+            if root.overlaps(loan.source) {
+                return_err m.tree.error_at(flow.step, "storage is in use by a previous operand")
+            }
+        }
+    }
+    for alias in flow.locals {
+        if alias.dead {
+            continue
+        }
+        if write && root.overlaps(alias.value.depends) {
+            return_err m.tree.error_at(flow.step, f"storage must remain valid for {m.tree.text(alias.token)}")
+        }
+        if alias.value.local == v.local || alias.value.local == v.via || !alias.value.source.overlaps(root) {
+            continue
+        }
+        if alias.last < flow.step && !alias.locked && !alias.iteration {
+            continue
+        }
+        if write || alias.value.mode == Mode.write {
+            return_err m.tree.error_at(flow.step, f"storage is borrowed by {m.tree.text(alias.token)}")
+        }
+    }
+}
+
+func writable(m Model, flow Flow, v Value) Result {
+    if v.readonly || v.mode == Mode.read || !v.origin().id {
+        return_err m.tree.error_at(flow.step, "mutable access needs writable storage")
+    }
+    if v.local && flow.locals[v.local.wrap_sub(1)].return_err().locked {
+        return_err m.tree.error_at(flow.step, "storage is still used by defer")
+    }
+    return access_place(m, flow, v, true)
+}
+
+func reserve(m Model, @borrow_mut flow Flow, v Value, write bool, start int64) Result {
+    if write {
+        writable(m, flow, v).return_err()
+    }
+    root := v.origin()
+    if root.id {
+        for i in start..flow.loans.len {
+            earlier := flow.loans[i].return_err()
+            if earlier.exclusive && earlier.source.overlaps(root) {
+                return_err m.tree.error_at(flow.step, "conflicting argument borrows")
+            }
+        }
+        flow.loans.append(Loan{source: root, exclusive: write}).return_err()
+    }
+}
+
+func lock(@borrow_mut flow Flow, root Storage) Result {
+    if root.id > 0 {
+        i := root.id.wrap_sub(1)
+        local := flow.locals[i].return_err()
+        local.locked = true
+        flow.locals.set(i, local).return_err()
+    }
+}
+
+func dependency(m Model, flow Flow, source Storage) bool {
+    token := m.info(flow.fn).dependency
+    if !token {
+        return false
+    }
+    if source.id == -1 {
+        return m.tree.text(token) == "this"
+    }
+    if source.id > 0 {
+        local := flow.locals.get(source.id.wrap_sub(1)) ?? Local{}
+        return local.parameter && m.tree.text(local.token) == m.tree.text(token)
+    }
+    return false
+}
+
+func check_return(m Model, flow Flow, v, dst Value) Result {
+    if v.depends.id && (!m.info(flow.fn).retained || !dependency(m, flow, v.depends)) {
+        return_err m.tree.error_at(flow.step, "return would erase a retained dependency")
+    }
+    if v.form == Form.result {
+        if v.transient || (v.source.id && !dependency(m, flow, v.source)) {
+            return_err m.tree.error_at(flow.step, "result would outlive its source")
+        }
+        return
+    }
+    if dst.mode == Mode.owner {
+        return
+    }
+    if dst.mode == Mode.read || dst.form == Form.text {
+        if v.mode == Mode.plain && v.form == Form.text && !v.source.id {
+            return
+        }
+        if v.transient || v.temporary || !dependency(m, flow, v.origin()) {
+            return_err m.tree.error_at(flow.step, "returned borrow must refer to its declared source")
+        }
+    } else if v.mode == Mode.owner {
+        return_err m.tree.error_at(flow.step, "return would copy an owner")
+    }
+}
