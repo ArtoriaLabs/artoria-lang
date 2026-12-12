@@ -89,8 +89,53 @@ func (b *builder) collectionMethod(x value, name string, args []*syntax.Expr) va
 			typ:  stringType,
 			mode: owned,
 		}, "atl_clone", b.address(x.loc))
-	case "view", "slice":
+	case "view", "view_mut", "slice", "bytes", "text":
 		return b.view(x, name, args)
+	case "take_string":
+		b.arity(name, args, 0)
+		if x.typ.kind != list || x.typ.elem.typ != byteType {
+			b.pos.Fail("take_string requires List<uint8>")
+		}
+		b.consume(x)
+		return value{
+			spec: spec{
+				typ:  stringType,
+				mode: owned,
+			},
+			loc: x.loc.At(0, ir.Text),
+		}
+	case "clear":
+		b.arity(name, args, 0)
+		if x.typ.kind != list {
+			b.pos.Fail("clear requires a List")
+		}
+		b.writable(x)
+		b.zero(x.loc.At(8, ir.I64))
+		return noValue()
+	case "extend":
+		b.arity(name, args, 1)
+		if x.typ.kind != list {
+			b.pos.Fail("extend requires a List")
+		}
+		b.writable(x)
+		input := b.eval(args[0], nil)
+		data, count, elem := b.contents(input)
+		if elem != x.typ.elem.typ {
+			b.pos.Fail("extend expects elements of type %s", x.typ.elem.typ.name)
+		}
+
+		if x.origin() != nil && input.origin() == x.origin() {
+			b.pos.Fail("cannot extend a list using its own storage")
+		}
+
+		return b.runtimeResult(
+			valueSpec(voidType),
+			"atl_extend",
+			b.address(x.loc),
+			data,
+			count,
+			ir.Int(elem.layout.Size),
+		)
 	case "set":
 		b.arity(name, args, 2)
 		b.writable(x)
@@ -157,9 +202,25 @@ func (b *builder) view(x value, name string, args []*syntax.Expr) value {
 		typ:  t,
 		mode: borrow,
 	}
-	if name == "view" {
+	if name != "slice" {
+		switch name {
+		case "view_mut":
+			if x.typ == stringType {
+				b.pos.Fail("strings are immutable")
+			}
+			b.writable(x)
+			s.mode = mutable
+		case "bytes":
+			b.require(x, stringType)
+			s.typ = b.composite(slice, valueSpec(byteType), 0)
+		case "text":
+			if elem != byteType || x.typ == stringType {
+				b.pos.Fail("text requires a collection of bytes")
+			}
+			s.typ = stringType
+		}
 		b.arity(name, args, 0)
-		loc := b.temp(t.layout)
+		loc := b.temp(s.typ.layout)
 		b.copy(loc.At(0, ir.Pointer), data)
 		b.copy(loc.At(8, ir.I64), n)
 		return value{

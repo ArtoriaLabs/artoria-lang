@@ -223,8 +223,12 @@ func (p *program) layout(r *record) {
 			s.mode = owned
 		}
 
-		if s.mode != plain || !s.typ.plainData() && s.typ != stringType {
-			v.Fail("field %s must be a value or static string", v.Name)
+		if s.mode==owned {
+			if r.typ.kind!=class || (s.typ.kind!=class && s.typ!=stringType && s.typ.kind!=list) {
+				v.Fail("only classes can own strings, lists or other classes")
+			}
+		} else if s.mode != plain || !s.typ.plainData() && s.typ != stringType {
+			v.Fail("field %s must be a value, an owner or static string", v.Name)
 		}
 		size = ir.Align(size, s.typ.layout.Align)
 		field := &field{

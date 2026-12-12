@@ -9,6 +9,21 @@ import (
 )
 
 func (b *builder) eval(e *syntax.Expr, want *typ) value {
+	v := b.expression(e, want)
+	if v.mode == owned && v.binding == nil && v.pending == 0 &&
+		!(v.ephemeral && v.typ == stringType) {
+		if b.pending == nil {
+			b.pending = make(map[int]syntax.Pos)
+		}
+		b.nextOwner++
+		v.pending = b.nextOwner
+		b.pending[v.pending] = e.Pos
+	}
+
+	return v
+}
+
+func (b *builder) expression(e *syntax.Expr, want *typ) value {
 	old := b.pos
 	b.pos = e.Pos
 	defer func() {
@@ -117,9 +132,10 @@ func (b *builder) truth(v value) ir.Value {
 }
 
 func (b *builder) logical(e *syntax.Expr) value {
+	base := len(b.temps)
 	x := b.eval(e.Left, nil)
 	out := b.snapshotToSlot(b.truth(x))
-	b.releaseTemps()
+	b.releaseSince(base)
 	end := b.label()
 	if e.Op == "&&" {
 		b.branch(ir.Unless, out, end)
@@ -130,15 +146,16 @@ func (b *builder) logical(e *syntax.Expr) value {
 	skip := maps.Clone(b.state)
 	b.refine(e.Left, e.Op == "&&")
 	b.copy(out, b.truth(b.eval(e.Right, nil)))
-	b.releaseTemps()
+	b.releaseSince(base)
 	b.mark(end)
 	b.state = b.join(skip, b.state)
 	return makeValue(boolType, out)
 }
 
 func (b *builder) ternary(e *syntax.Expr, want *typ) value {
+	base := len(b.temps)
 	test := b.truth(b.eval(e.Left, nil))
-	b.releaseTemps()
+	b.releaseSince(base)
 	no, end := b.label(), b.label()
 	b.branch(ir.Unless, test, no)
 	before := maps.Clone(b.state)
@@ -149,7 +166,7 @@ func (b *builder) ternary(e *syntax.Expr, want *typ) value {
 	}
 
 	out := b.snapshotToSlot(x.loc)
-	b.releaseTemps()
+	b.releaseSince(base)
 	yes := b.state
 	b.jump(end)
 	b.mark(no)
@@ -161,7 +178,7 @@ func (b *builder) ternary(e *syntax.Expr, want *typ) value {
 		e.Fail("conditional expression requires plain values")
 	}
 	b.copy(out, y.loc)
-	b.releaseTemps()
+	b.releaseSince(base)
 	b.mark(end)
 	b.state = b.join(yes, b.state)
 	return makeValue(x.typ, out)
@@ -199,6 +216,7 @@ func (b *builder) coerce(v value, t *typ) value {
 }
 
 func (b *builder) fallback(e *syntax.Expr, want *typ) value {
+	base := len(b.temps)
 	v := b.eval(e.Left, nil)
 	if v.typ.kind != nullable {
 		e.Fail("?? requires a nullable value")
@@ -218,7 +236,7 @@ func (b *builder) fallback(e *syntax.Expr, want *typ) value {
 		e.Fail("?? requires plain values")
 	}
 	b.copy(out, y.loc)
-	b.releaseTemps()
+	b.releaseSince(base)
 	b.mark(end)
 	b.state = b.join(skip, b.state)
 	return makeValue(t, out)

@@ -70,6 +70,9 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 		receiver: r,
 		generics: types,
 	}
+	if d.Attrs.Has("inline") && d.Attrs.Has("cold") {
+		d.Fail("choose either @inline or @cold")
+	}
 	fn.name = fmt.Sprintf("%sf%d_%s", f.prefix, len(p.functions), d.Name)
 	fn.result = p.resolve(f, d.Type, types)
 	seen := make(map[string]bool)
@@ -120,10 +123,15 @@ func (p *program) signature(f *file, d *syntax.Decl, r *record, types map[string
 		seen[arg.Name] = true
 		s := p.resolve(f, arg.Type, types)
 		if (s.typ.kind == text || s.typ.kind == class || s.typ.kind == list || s.typ.kind == slice) &&
-			access(arg.Type.Attrs) == plain {
+			access(arg.Type.Attrs) == plain &&
+			access(arg.Attrs) == plain {
 			s.mode = borrow
 		}
 		s = mergeMode(arg.Pos, s, arg.Attrs)
+		if r != nil && d.Name == "new" && s.mode == owned {
+			arg.Fail("constructors cannot take owners before allocation succeeds")
+		}
+
 		if s.typ.kind == result && s.mode != owned || s.typ.kind == failure {
 			arg.Fail("pass an owned Result or its checked payload")
 		}

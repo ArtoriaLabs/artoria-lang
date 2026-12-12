@@ -43,3 +43,26 @@ bool atl_append(void *out, const Text *site, List *list, const void *element, in
 void atl_list_drop(List *list) {
     free(list->data);
 }
+
+bool atl_extend(void *out, const Text *site, List *list, const void *data,
+                int64_t count, int64_t stride) {
+    if (!count) {
+        return false;
+    }
+    int64_t required;
+    if (__builtin_add_overflow(list->len, count, &required)) {
+        return no_memory(out, site);
+    }
+    if (required > list->capacity) {
+        int64_t next;
+        if (__builtin_add_overflow(list->capacity, list->capacity / 2, &next) || next < required) {
+            next = required;
+        }
+        if (atl_reserve(out, site, list, next, stride)) {
+            return true;
+        }
+    }
+    memcpy((char *)list->data + list->len * stride, data, count * stride);
+    list->len = required;
+    return false;
+}

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ArtoriaLabs/artoria-lang/internal/syntax"
+	"github.com/ArtoriaLabs/artoria-lang/stdlib"
 )
 
 func manifest(start string) (string, string, []byte, error) {
@@ -74,7 +75,7 @@ func Load(entry string, symbols map[string]bool) (*Graph, error) {
 			return file, nil
 		}
 
-		data, err := os.ReadFile(path)
+		data, err := readSource(path)
 		if err != nil {
 			return nil, err
 		}
@@ -89,7 +90,8 @@ func Load(entry string, symbols map[string]bool) (*Graph, error) {
 		g.Files = append(g.Files, file)
 		for _, im := range file.Imports {
 			rel, ok := strings.CutPrefix(im.Module, module+".")
-			if !ok {
+			std, standard := strings.CutPrefix(im.Module, "std.")
+			if !ok && !standard {
 				return nil, fmt.Errorf(
 					"%s: import %q must start with module %q",
 					im.Pos,
@@ -99,6 +101,10 @@ func Load(entry string, symbols map[string]bool) (*Graph, error) {
 			}
 
 			target := filepath.Join(root, strings.ReplaceAll(rel, ".", "/")+".atl")
+			if standard {
+				target = "std:/" + strings.ReplaceAll(std, ".", "/") + ".atl"
+			}
+
 			loaded, err := visit(target)
 			if err != nil {
 				return nil, fmt.Errorf("%s: importing %s: %w", im.Pos, im.Module, err)
@@ -115,4 +121,12 @@ func Load(entry string, symbols map[string]bool) (*Graph, error) {
 
 	g.Digest = fmt.Sprintf("%x", digest.Sum(nil))
 	return g, nil
+}
+
+func readSource(path string) ([]byte, error) {
+	if name, ok := strings.CutPrefix(path, "std:/"); ok {
+		return stdlib.Files.ReadFile(name)
+	}
+
+	return os.ReadFile(path)
 }

@@ -160,6 +160,7 @@ func runtimeSources(dir string) (string, error) {
 #include "text.c"
 #include "error.c"
 #include "list.c"
+#include "defer.c"
 #include "decimal.c"
 `), 0644)
 	return path, err

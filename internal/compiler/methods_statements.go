@@ -111,6 +111,10 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 		if v.mode != owned {
 			s.Fail("expected owned initializer for %s", s.Name)
 		}
+
+		if v.ephemeral && v.typ.kind == result {
+			s.Fail("borrowed result would outlive a temporary")
+		}
 		b.transfer(v, false)
 		if v.typ.kind == result && v.source != nil {
 			sym.source = v.source
@@ -122,6 +126,7 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 
 		if declared.mode == mutable {
 			b.writable(v)
+			b.invalidate(v)
 		}
 		sym.source = v.origin()
 		if v.mode == owned && explicit == plain {
@@ -151,6 +156,9 @@ func (b *builder) declareLocal(s *syntax.Stmt) {
 }
 
 func (b *builder) assign(s *syntax.Stmt) {
+	if b.initializeField(s) {
+		return
+	}
 	if s.Left.Op != "name" && s.Left.Op != "." {
 		s.Fail("assignment requires a local or field, use .set(index, value) for checked indexing")
 	}
@@ -195,6 +203,10 @@ func (b *builder) assign(s *syntax.Stmt) {
 	}
 	b.copy(dst.loc, v.loc)
 	if dst.binding != nil && !dst.binding.global {
+		if dst.mode == mutable {
+			b.invalidate(dst)
+		}
+
 		f := b.state[dst.binding]
 		f.bounds = v.bounds
 		f.tag = 0

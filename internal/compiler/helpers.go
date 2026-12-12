@@ -31,6 +31,11 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 			}
 			r.methods[d.Name] = p.signature(r.file, d, r, nil)
 		}
+		for _,field:=range r.ordered {
+			if field.mode==owned && (r.methods["new"]==nil || r.methods["destroy"]==nil) {
+				field.decl.Fail("an owning class needs explicit new and destroy methods")
+			}
+		}
 	}
 	for _, file := range p.files {
 		for _, d := range file.source.Decls {
@@ -45,6 +50,11 @@ func Compile(g *project.Graph, options Options) (output *ir.Program, err error) 
 	for i := 0; i < len(p.functions); i++ {
 		p.lower(p.functions[i])
 	}
+	p.checkEffects()
+	if !options.Library {
+		p.output.Optimize()
+	}
+
 	return p.output, nil
 }
 

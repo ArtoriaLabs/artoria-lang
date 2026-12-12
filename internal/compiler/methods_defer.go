@@ -8,16 +8,13 @@ import (
 func (b *builder) schedule(s *syntax.Stmt) {
 	checkAttrs(s.Attrs, "on_error")
 	d := deferred{
-		active:  b.temp(ir.Byte),
 		onError: s.Attrs.Has("on_error"),
 	}
 	if d.onError {
 		b.returningResult()
 	}
 
-	if b.loop != nil {
-		s.Fail("defer in a loop needs dynamic registration")
-	}
+	repeated := b.loop != nil || len(b.repeated) > 0
 
 	call := s.Right
 	if call.Op != "call" {
@@ -34,8 +31,18 @@ func (b *builder) schedule(s *syntax.Stmt) {
 
 		sym := v.binding
 		f := b.state[sym]
-		if f.deferred || f.onError {
+		if f.deferred || f.onError || f.locked {
 			s.Fail("cleanup already scheduled for %s", sym.name)
+		}
+
+		if b.loop != nil && sym.level <= b.loop.depth {
+			s.Fail("cannot repeatedly destroy an owner from outside the loop")
+		}
+
+		if repeated {
+			v.loc = b.snapshotToSlot(v.loc)
+			d.captures = append(d.captures, v.loc)
+			f.locked = v.typ.kind == list
 		}
 		f.deferred = !d.onError
 		f.onError = d.onError
@@ -78,6 +85,7 @@ func (b *builder) schedule(s *syntax.Stmt) {
 			}
 
 			saved := b.snapshotToSlot(v.loc)
+			d.captures = append(d.captures, saved)
 			if saved.Type.Kind == ir.Block || param.mode == borrow && param.typ.kind != class {
 				saved = b.address(saved)
 			}
@@ -92,16 +100,29 @@ func (b *builder) schedule(s *syntax.Stmt) {
 			},
 		}
 	}
+
+	if repeated {
+		b.pushDefer(d)
+		return
+	}
+	d.active = b.temp(ir.Byte)
 	b.copy(d.active, ir.Imm(ir.Byte, 1))
 	b.defers = append(b.defers, d)
 }
 
 func (b *builder) cleanup() {
-	if len(b.defers) == 0 {
+	if len(b.defers) == 0 && len(b.repeated) == 0 {
 		return
 	}
 
 	prologue := make([]ir.Inst, 0, len(b.defers)+len(b.code.Code))
+	if b.deferStack.Valid() {
+		prologue = append(prologue, ir.Inst{
+			Op:  ir.Zero,
+			Dst: b.deferStack,
+			Pos: b.fn.decl.Pos,
+		})
+	}
 	for _, d := range b.defers {
 		prologue = append(prologue, ir.Inst{
 			Op:  ir.Zero,
@@ -110,6 +131,9 @@ func (b *builder) cleanup() {
 		})
 	}
 	b.code.Code = append(prologue, b.code.Code...)
+	if b.deferStack.Valid() {
+		b.popDefers()
+	}
 	for i := len(b.defers) - 1; i >= 0; i-- {
 		d := b.defers[i]
 		skip := b.label()
@@ -120,4 +144,57 @@ func (b *builder) cleanup() {
 		b.code.Code = append(b.code.Code, d.code...)
 		b.mark(skip)
 	}
+}
+
+// The first loop registration starts a dynamic suffix. Every later site
+// uses the same stack, preserving LIFO order across branches and nested loops.
+func (b *builder) pushDefer(d deferred) {
+	if !b.deferStack.Valid() {
+		b.deferStack = b.temp(ir.Aggregate(24, 8))
+	}
+
+	size := 8
+	for _, v := range d.captures {
+		size += ir.Align(v.Type.Size, 8)
+	}
+	base := b.call(
+		"atl_defer_push",
+		ir.Pointer,
+		b.deferStack.Addr(),
+		ir.Int(size),
+		ir.Int(len(b.repeated)),
+	)
+	record := base.Deref(ir.Word)
+	offset := 8
+	for _, v := range d.captures {
+		b.copy(record.At(offset, v.Type), v)
+		offset += ir.Align(v.Type.Size, 8)
+	}
+	b.repeated = append(b.repeated, d)
+}
+
+func (b *builder) popDefers() {
+	next, done := b.label(), b.label()
+	b.mark(next)
+	base := b.call("atl_defer_pop", ir.Pointer, b.deferStack.Addr())
+	b.branch(ir.Unless, base, done)
+	record := base.Deref(ir.Word)
+	for id, d := range b.repeated {
+		skip := b.label()
+		b.branch(ir.Unless, b.op(ir.Eq, ir.Byte, record, ir.Int(id)), skip)
+		if d.onError {
+			b.branch(ir.Unless, b.fn.result.typ.flag(b.ret), next)
+		}
+
+		offset := 8
+		for _, v := range d.captures {
+			b.copy(v, record.At(offset, v.Type))
+			offset += ir.Align(v.Type.Size, 8)
+		}
+		b.code.Code = append(b.code.Code, d.code...)
+		b.jump(next)
+		b.mark(skip)
+	}
+	b.mark(done)
+	b.invoke("atl_list_drop", b.deferStack.Addr())
 }

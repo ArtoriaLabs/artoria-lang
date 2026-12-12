@@ -20,7 +20,6 @@ func (b *builder) nativeCall(module, name string, args []*syntax.Expr) value {
 			return makeValue(doubleType, b.call(name, doubleType.layout, v.loc))
 		}
 	case "os":
-		b.output.ExternalInput = true
 		switch name {
 		case "arg_count":
 			b.arity(name, args, 0)

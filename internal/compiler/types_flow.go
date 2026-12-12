@@ -11,9 +11,12 @@ type binding struct {
 	pos                     syntax.Pos
 	loc                     ir.Value
 	readonly, global, param bool
+	iteration               bool
 	level                   int
 	lastUse                 int
 	source                  *binding
+	parent                  *binding
+	field                   *field
 	constant                *value
 }
 
@@ -39,6 +42,7 @@ type value struct {
 	payload   bool
 	ephemeral bool
 	literal   bool
+	pending   int
 }
 
 type loopScope struct {
@@ -50,33 +54,46 @@ type loopScope struct {
 }
 
 type deferred struct {
-	active  ir.Value
-	onError bool
-	code    []ir.Inst
+	active   ir.Value
+	onError  bool
+	code     []ir.Inst
+	captures []ir.Value
 }
 
 type builder struct {
 	*program
-	fn      *function
-	file    *file
-	code    *ir.Func
-	pos     syntax.Pos
-	exit    ir.Label
-	ret     ir.Value
-	locals  map[string]*binding
-	state   flow
-	level   int
-	loop    *loopScope
-	defers  []deferred
-	temps   []ir.Value
-	uses    map[string]int
-	step    int
-	last    map[*syntax.Stmt]int
-	handler *binding
-	loans   []loan
+	fn         *function
+	file       *file
+	code       *ir.Func
+	pos        syntax.Pos
+	exit       ir.Label
+	ret        ir.Value
+	locals     map[string]*binding
+	state      flow
+	level      int
+	loop       *loopScope
+	defers     []deferred
+	repeated   []deferred
+	deferStack ir.Value
+	temps      []ir.Value
+	pending    map[int]syntax.Pos
+	nextOwner  int
+	uses       map[string]int
+	step       int
+	last       map[*syntax.Stmt]int
+	handler    *binding
+	returnExpr *syntax.Expr
+	fieldOwners map[*field]*binding
+	subobjects map[fieldKey]*binding
+	loans      []loan
 }
 
 type loan struct {
 	source  *binding
 	mutable bool
+}
+
+type fieldKey struct {
+	parent *binding
+	field *field
 }

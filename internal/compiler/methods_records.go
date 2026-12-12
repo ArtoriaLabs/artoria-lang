@@ -87,6 +87,9 @@ func (b *builder) fieldValue(x value, name string) value {
 	if f.decl.Attrs.Has("private") && b.file != r.file {
 		b.pos.Fail("field %s is private", name)
 	}
+	if x.binding!=nil && x.binding.name=="this" && b.fieldOwners[f]!=nil {
+		return b.read(b.fieldOwners[f])
+	}
 
 	base := x.loc
 	if x.typ.kind == class {
@@ -99,12 +102,23 @@ func (b *builder) fieldValue(x value, name string) value {
 		source = x.source
 	}
 
+	if source!=nil && f.mode==owned {
+		source=b.subobject(source.root(),f)
+	}
+	s:=f.spec
+	readonly:=x.readonly || x.immutable || f.decl.Attrs.Has("readonly") && !init
+	if f.mode==owned {
+		s.mode=mutable
+		if readonly || s.typ==stringType || s.immutable {
+			s.mode=borrow
+		}
+	}
 	return value{
-		spec:     f.spec,
+		spec:     s,
 		loc:      base.At(f.offset, f.typ.layout),
 		bounds:   f.typ.limits,
 		source:   source,
-		readonly: x.readonly || x.immutable || f.decl.Attrs.Has("readonly") && !init,
+		readonly: readonly,
 	}
 }
 

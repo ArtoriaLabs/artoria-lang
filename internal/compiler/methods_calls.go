@@ -90,9 +90,15 @@ func (b *builder) invokeExpr(e *syntax.Expr) value {
 	}
 
 	x := b.present(b.eval(base, nil))
+	if name == "take_string" && e == b.returnExpr && x.binding != nil {
+		f := b.state[x.binding]
+		f.onError = false
+		b.state[x.binding] = f
+	}
+
 	if name == "destroy" {
 		b.arity(name, args, 0)
-		b.consume(x)
+		b.transfer(x, true)
 		b.destroy(x)
 		return noValue()
 	}
@@ -151,6 +157,7 @@ func (b *builder) arguments(
 	start := len(b.loans)
 	var source *binding
 	var ephemeral bool
+	var owners []value
 	params := make([]ir.Value, 0, len(fn.params))
 	for i, param := range fn.params {
 		var v value
@@ -160,13 +167,18 @@ func (b *builder) arguments(
 			v = b.eval(args[i-skip], param.typ)
 		}
 		v = b.coerce(v, param.typ)
+		b.requireComplete(v)
 		arg := v.loc
 		switch param.mode {
 		case owned:
 			if v.immutable && !param.immutable {
 				b.pos.Fail("cannot discard @immutable")
 			}
-			b.transfer(v, false)
+
+			if v.binding != nil {
+				b.pos.Fail("use move(%s) to pass an owner", v.binding.name)
+			}
+			owners = append(owners, v)
 			arg = b.freeze(v).loc
 		case borrow, mutable:
 			if v.mode == owned && v.binding == nil && !v.ephemeral {
@@ -208,6 +220,9 @@ func (b *builder) arguments(
 		params = append(params, arg)
 	}
 	b.loans = b.loans[:start]
+	for _, v := range owners {
+		b.transfer(v, false)
+	}
 	return params, source, ephemeral
 }
 

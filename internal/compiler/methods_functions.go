@@ -178,6 +178,7 @@ func (p *program) lower(fn *function) {
 			bounds: arg.typ.limits,
 		})
 	}
+	b.bindFields()
 	if b.block(fn.decl.Body) {
 		if t != voidType && (t.kind != result || t.elem.typ != voidType) {
 			fn.decl.Fail("missing return of %s", fn.result)

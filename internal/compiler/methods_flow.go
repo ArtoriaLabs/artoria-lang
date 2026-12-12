@@ -58,6 +58,7 @@ func (b *builder) block(body []*syntax.Stmt) bool {
 		b.step = b.last[s]
 		b.pos = s.Pos
 		open = b.statement(s)
+		b.checkPending()
 		b.releaseTemps()
 	}
 	for name, sym := range b.locals {
@@ -74,6 +75,12 @@ func (b *builder) block(body []*syntax.Stmt) bool {
 }
 
 func (b *builder) obligation(s *binding, f fact, errorPath bool) {
+	if s.field!=nil && b.fn.decl.Name=="new" && !errorPath {
+		if f.dead || f.deferred {
+			b.pos.Fail("constructor must initialize and retain %s",s.name)
+		}
+		return
+	}
 	if s.mode != owned || f.dead || f.deferred || f.onError && errorPath {
 		return
 	}
@@ -88,8 +95,17 @@ func (b *builder) obligation(s *binding, f fact, errorPath bool) {
 }
 
 func (b *builder) checkExit(errorPath bool) {
+	b.checkPending()
 	for s, f := range b.state {
 		b.obligation(s, f, errorPath)
+	}
+}
+
+func (b *builder) checkPending() {
+	for _, pos := range b.pending {
+		pos.Fail(
+			"temporary owner can escape cleanup, bind it and schedule cleanup before continuing",
+		)
 	}
 }
 
@@ -130,6 +146,20 @@ func (s *binding) root() *binding {
 	return s
 }
 
+func (s *binding) overlaps(other *binding) bool {
+	for parent:=s;parent!=nil;parent=parent.parent {
+		if parent==other {
+			return true
+		}
+	}
+	for parent:=other;parent!=nil;parent=parent.parent {
+		if parent==s {
+			return true
+		}
+	}
+	return false
+}
+
 func (v value) origin() *binding {
 	if v.source != nil {
 		return v.source.root()
@@ -145,13 +175,13 @@ func (b *builder) accessSource(s *binding, write bool) {
 
 	root := s.root()
 	for _, l := range b.loans {
-		if l.source == root && (write || l.mutable) {
+		if l.source.overlaps(root) && (write || l.mutable) {
 			b.pos.Fail("conflicting access to %q during borrow", root.name)
 		}
 	}
 	for alias, f := range b.state {
-		if alias == s || alias.source == nil || alias.root() != root || f.dead ||
-			alias.lastUse < b.step && !f.locked {
+		if alias == s || alias.source == nil || !alias.root().overlaps(root) || f.dead ||
+			alias.lastUse < b.step && !f.locked && !alias.iteration {
 			continue
 		}
 
@@ -178,6 +208,13 @@ func (b *builder) read(s *binding) value {
 		bounds:   f.bounds,
 		readonly: s.readonly || s.immutable || s.mode == borrow,
 	}
+	if s.typ.kind == result {
+		v.source = s.source
+	}
+	if s.typ.kind==class && s.mode==owned && !s.immutable {
+		v.readonly=false
+	}
+
 	if s.global || s.mode == mutable {
 		v.bounds = s.typ.limits
 	}
@@ -212,15 +249,15 @@ func (b *builder) consume(v value) {
 
 	s := v.binding
 	if s == nil {
-		if v.source != nil {
+		if v.source != nil && v.typ.kind != result {
 			b.pos.Fail("cannot move a borrowed value")
 		}
-
+		delete(b.pending, v.pending)
 		return
 	}
 	b.accessSource(s, true)
 	f := b.state[s]
-	if s.global || s.mode != owned || f.dead || f.deferred || f.locked {
+	if s.global || s.mode != owned || f.dead || f.deferred || f.locked || f.onError {
 		b.pos.Fail(
 			"cannot consume %q while borrowed, unavailable or reserved for deferred cleanup",
 			s.name,
@@ -244,7 +281,10 @@ func (b *builder) transfer(v value, implicit bool) value {
 		}
 	}
 	v.binding = nil
-	v.source = nil
+	if v.typ.kind != result {
+		v.source = nil
+	}
+	v.pending = 0
 	v.ephemeral = false
 	return v
 }

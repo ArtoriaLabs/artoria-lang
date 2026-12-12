@@ -106,15 +106,15 @@ func (b *builder) iterate(s *syntax.Stmt) bool {
 				typ:  elem,
 				mode: mode,
 			},
-			name:     s.Name,
-			pos:      s.Pos,
-			loc:      loc,
-			source:   source,
-			readonly: mode != mutable,
+			name:      s.Name,
+			pos:       s.Pos,
+			loc:       loc,
+			source:    source,
+			iteration: true,
+			readonly:  mode != mutable,
 		}
 		b.bind(item, fact{
 			bounds: elem.limits,
-			locked: source != nil,
 		})
 		b.level--
 	} else if s.Right != nil {

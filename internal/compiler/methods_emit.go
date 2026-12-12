@@ -70,7 +70,7 @@ func (b *builder) snapshot(v ir.Value) ir.Value {
 }
 
 func (b *builder) freeze(v value) value {
-	if v.binding != nil || v.loc.Indirect {
+	if v.binding != nil || v.source != nil || v.loc.Indirect {
 		v.loc = b.snapshot(v.loc)
 	}
 

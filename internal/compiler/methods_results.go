@@ -197,7 +197,9 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 		expr.Fail("this function returns nothing")
 	}
 
+	b.returnExpr = expr
 	v := b.eval(expr, expected(s.typ))
+	b.returnExpr = nil
 	if v.typ == s.typ && s.typ.kind == result {
 		b.checkDependency(v)
 		b.transfer(v, true)
@@ -213,6 +215,11 @@ func (b *builder) returnValue(expr *syntax.Expr) {
 	}
 	v = b.coerce(v, s.typ)
 	if s.mode == owned {
+		if v.binding != nil && b.state[v.binding].onError {
+			f := b.state[v.binding]
+			f.onError = false
+			b.state[v.binding] = f
+		}
 		b.transfer(v, true)
 	} else if s.mode == borrow || v.typ == stringType {
 		b.checkDependency(v)
@@ -240,6 +247,9 @@ func (b *builder) checkDependency(v value) {
 	}
 
 	source := v.origin()
+	for source!=nil && source.parent!=nil {
+		source=source.parent
+	}
 	if v.ephemeral || source == nil || !source.param || source.mode == owned ||
 		source.name != b.fn.dependency {
 		b.pos.Fail(
@@ -255,6 +265,12 @@ func (b *builder) dropTemps() {
 }
 
 func (b *builder) releaseTemps() {
-	b.dropTemps()
-	b.temps = nil
+	b.releaseSince(0)
+}
+
+func (b *builder) releaseSince(base int) {
+	for i := len(b.temps) - 1; i >= base; i-- {
+		b.invoke("atl_text_drop", b.address(b.temps[i]))
+	}
+	b.temps = b.temps[:base]
 }
