@@ -6,10 +6,12 @@ from probe.util import used
 
 func main() {
     assert(used() == 42)
+    println(os.build_id())
 }
 '@
 Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
 & $tool obj $project "$work/small.o"
+$identity = & $tool run -cache $cache $project
 Set-Content "$project/unimported.atl" 'invalid syntax outside the graph'
 Add-Content "$project/util.atl" @'
 const dormant = uint64[65536]{12345}
@@ -32,7 +34,14 @@ func unreachable() {
 '@
 & $tool obj $project "$work/pruned.o"
 Assert-SameFile "$work/small.o" "$work/pruned.o"
-& $tool run -cache $cache $project
+$pruned = & $tool run -cache $cache $project
+if ($identity -notmatch '^[a-f0-9]{64}$' -or $pruned -ne $identity) {
+    throw 'The build ID should identify the linked image independently of dormant code'
+}
+& $tool build -debug -cache $cache -o "$work/different.exe" $project
+if ((& "$work/different.exe") -eq $identity) {
+    throw 'Different linked images shared a build ID'
+}
 Assert-Rejected (Get-Item "$project/main.atl") '-release'
 # An unrelated implementer cannot reach a cast through another interface.
 # Any traversal into a dormant body here fails with an unresolved call.

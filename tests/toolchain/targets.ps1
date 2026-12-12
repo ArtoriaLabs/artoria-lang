@@ -24,29 +24,44 @@ $PSNativeCommandUseErrorActionPreference = $true
 
 # Cross builds must select the same runtime for a direct build and a
 # separately linked application. The foreign executable is never run here.
-$linux = Join-Path $work 'linux'
-& $tool bootstrap -target linux-amd64 -o $linux
-& $tool build -cache $cache -target linux-amd64 -o "$work/cross" src/compiler
-Assert-SameFile "$linux/atlc" "$work/cross"
+foreach ($system in 'linux', 'macos') {
+    $dist = Join-Path $work $system
+    & $tool bootstrap -target "$system-amd64" -o $dist
+    & $tool build -cache $cache -target $system -o "$dist/cross" src/compiler
+    Assert-SameFile "$dist/atlc" "$dist/cross"
+    & $tool build -target $system -debug -cache $cache -o "$dist/debug" examples/numbers
+    & $tool obj -target $system -debug examples/numbers "$dist/numbers.o"
+    & $tool link "$dist/numbers.o" "$dist/runtime.o" "$dist/linked"
+    Assert-SameFile "$dist/debug" "$dist/linked"
+}
 & $tool test -c -target linux -cache $cache -o "$work/paths" tests/paths_test.atl
 & $tool test -c -target linux -cache $cache -o "$work/batch" tests
 Assert-SameFile "$work/paths" "$work/batch/paths_test"
 & $tool test -c -cache $cache -o "$work/paths.exe" tests/paths_test.atl
 & "$work/paths.exe"
-& $tool build -target linux -debug -cache $cache -o "$work/debug" examples/numbers
-& $tool obj -target linux -debug examples/numbers "$work/linux.o"
-& $tool link "$work/linux.o" "$linux/runtime.o" "$work/linked"
-Assert-SameFile "$work/debug" "$work/linked"
 if (Get-Command readelf -ErrorAction SilentlyContinue) {
-    foreach ($file in "$work/cross", "$work/linked") {
+    foreach ($file in "$work/linux/cross", "$work/linux/linked") {
         $image = & readelf --lint -lW $file
         if ("$image" -notmatch 'LOAD.*R E' -or "$image" -match 'INTERP|RWE|DYNAMIC') {
             throw "Expected a static ELF image with separate code and data, got $image"
         }
     }
-    $lines = & readelf --debug-dump=decodedline "$work/linked"
+    $lines = & readelf --debug-dump=decodedline "$work/linux/linked"
     if ("$lines" -notmatch 'main\.atl\s+[1-9]\d*\s+0x') {
         throw 'ELF debug information is missing source rows'
     }
 }
-Write-Output 'Verified platform selection and Linux AMD64 cross linking'
+$inspector = Get-Command llvm-objdump -ErrorAction SilentlyContinue
+if (!$inspector -and $env:ProgramFiles) {
+    $inspector = Get-Command "$env:ProgramFiles/LLVM/bin/llvm-objdump.exe" -ErrorAction SilentlyContinue
+}
+if ($inspector) {
+    $image = & $inspector --macho --dylibs-used --bind --rebase --exports-trie "$work/macos/cross"
+    if ("$image" -notmatch '/usr/lib/libSystem\.B\.dylib' -or
+        "$image" -notmatch '__mh_execute_header' -or
+        "$image" -notmatch '__DATA_CONST\s+__const\s+\S+\s+pointer' -or
+        "$image" -notmatch '__DATA_CONST\s+__got\s+\S+\s+pointer') {
+        throw 'Mach-O exports, imports or pointer relocations are missing'
+    }
+}
+Write-Output 'Verified platform selection and Linux and macOS AMD64 cross linking'

@@ -8,8 +8,8 @@ from compiler.types.model import Model
 // Escape byte-for-byte. Fixed-width octal also preserves embedded NULs and
 // invalid UTF-8 regardless of the assembler's input character set.
 @private
-func encode_bytes(@borrow_mut out List<uint8>, text string) Result {
-    out.extend(".ascii \"")?
+func quoted(@borrow_mut out List<uint8>, text string) Result {
+    out.append('"')?
     for b in text {
         if b < 32 || b > 126 {
             out.append('\\')?
@@ -27,24 +27,37 @@ func encode_bytes(@borrow_mut out List<uint8>, text string) Result {
 }
 
 @private
+func encode_bytes(@borrow_mut out List<uint8>, text string) Result {
+    out.extend(".ascii ")?
+    return quoted(out, text)
+}
+
+@private
 func files(m Model, @borrow_mut out List<uint8>) Result {
-    path := List<uint8>.new()?
-    defer path.destroy()
     for index in int64(0)..m.tree.files.len {
-        path.clear()
-        for byte in m.tree.path(index) {
-            if byte == '\\' {
-                path.append('/')?
-            } else {
-                path.append(byte)?
-            }
-        }
-        out.extend(f".file {index.wrap_add(1)} \"{path.text()}\"\n")?
+        out.extend(f".file {index.wrap_add(1)} ")?
+        quoted(out, m.tree.path(index))?
     }
 }
 
 @private
-func data(u Unit, @borrow_mut out List<uint8>, windows bool) Result {
+func zeroed(@borrow_mut out List<uint8>, system System, name string, size, alignment int64) Result {
+    switch system {
+        case System.windows:
+            return out.extend(f".lcomm {name}, {size}, {alignment}\n")
+        case System.macos:
+            var power int64
+            for alignment > 1 {
+                alignment = alignment >> 1
+                power = power.wrap_add(1)
+            }
+            return out.extend(f".zerofill __DATA,__bss,_{name},{size},{power}\n")
+    }
+    return out.extend(f".local {name}\n.comm {name}, {size}, {alignment}\n")
+}
+
+@private
+func data(u Unit, @borrow_mut out List<uint8>, system System, prefix string) Result {
     if u.obj.libraries.len {
         out.extend(".section .atldll,\"dr\"\n")?
         encode_bytes(out, u.obj.libraries.text())?
@@ -53,22 +66,29 @@ func data(u Unit, @borrow_mut out List<uint8>, windows bool) Result {
         sym := u.obj.symbols[item.symbol]?
         name := u.obj.name(sym)?
         if sym.part == Part.zeroed {
-            if windows {
-                out.extend(f".lcomm {name}, {item.size}, {item.align}\n")?
-            } else {
-                out.extend(f".local {name}\n.comm {name}, {item.size}, {item.align}\n")?
-            }
+            zeroed(out, system, name, item.size, item.align)?
             continue
         }
         if sym.part == Part.constants {
-            out.extend(windows ? ".section .rdata,\"dr\"\n" : ".section .rodata\n")?
+            switch system {
+                case System.windows:
+                    out.extend(".section .rdata,\"dr\"\n")?
+                case System.macos:
+                    out.extend(".section __DATA_CONST,__const\n")?
+                default:
+                    out.extend(".section .rodata\n")?
+            }
         } else {
             out.extend(".data\n")?
         }
-        out.extend(f".balign {item.align}\n{name}:\n")?
+        if sym.external {
+            out.extend(f".globl {prefix}{name}\n")?
+        }
+        out.extend(f".balign {item.align}\n{prefix}{name}:\n")?
         start := sym.value
         if item.literal {
-            out.extend(f".quad {name}+16, {item.size}\n")?
+            length := u.obj.constants.read_le<int64>(start.wrap_add(8))?
+            out.extend(f".quad {prefix}{name}+16, {length}\n")?
             start = start.wrap_add(16)
         }
         end := start.wrap_add(item.size)
@@ -77,7 +97,7 @@ func data(u Unit, @borrow_mut out List<uint8>, windows bool) Result {
             if start < ref.offset {
                 encode_bytes(out, u.obj.bytes(sym.part).slice(start, ref.offset)?)?
             }
-            out.extend(f".quad {u.name(ref.target)?}\n")?
+            out.extend(f".quad {prefix}{u.name(ref.target)?}\n")?
             start = ref.offset.wrap_add(8)
         }
         bytes := u.obj.bytes(sym.part).slice(start, end)?
@@ -95,35 +115,37 @@ func assembly(m Model, u Unit, debug bool) Result<@owned string> {
     if debug {
         files(m, out)?
     }
-    windows := m.target.system == System.windows
-    data(u, out, windows)?
+    system := m.target.system
+    prefix := system == System.macos ? "_" : ""
+    windows := system == System.windows
+    data(u, out, system, prefix)?
     for proc in u.procedures {
         sym := u.obj.symbols[proc.symbol]?
         name := u.obj.name(sym)?
         if sym.external {
-            out.extend(f".globl {name}\n")?
+            out.extend(f".globl {prefix}{name}\n")?
         }
         out.extend(".text\n.p2align 4\n")?
         if windows {
             out.extend(f".seh_proc {name}\n")?
-        } else {
+        } else if system == System.linux {
             out.extend(f".type {name}, @function\n")?
         }
-        out.extend(f"{name}:\n")?
+        out.extend(f"{prefix}{name}:\n")?
         for i in proc.start..proc.end {
             ins := u.instructions[i]?
             if !windows && uint8(ins.op) >= uint8(Asm.save_reg) && uint8(ins.op) <= uint8(Asm.end_prologue) {
                 continue
             }
-            write_instruction(out, m, u, ins)?
+            write_instruction(out, m, u, ins, prefix)?
         }
         if windows {
             out.extend(".seh_endproc\n")?
-        } else {
+        } else if system == System.linux {
             out.extend(f".size {name}, .-{name}\n")?
         }
     }
-    if !windows {
+    if system == System.linux {
         out.extend(".section .note.GNU-stack,\"\",@progbits\n")?
     }
     return out.take_string()

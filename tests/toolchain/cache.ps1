@@ -50,6 +50,8 @@ func read() int32 {
     return constant()
 }
 '@
+# Compiling a test must neither execute it nor mark it as passed.
+& $tool test -c -cache $cache -o "$work/compile-only.exe" "$project/suite.atl"
 Assert-TestRun $true $false
 Assert-TestRun $true $true
 Assert-TestRun $true $false '-force'
