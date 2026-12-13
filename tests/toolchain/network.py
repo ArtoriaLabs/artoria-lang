@@ -29,6 +29,7 @@ class Stream(socketserver.StreamRequestHandler):
 
 class HTTP(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 10
     malformed = {
         "/short": b"Content-Length: 8\r\n\r\nshort",
         "/conflict": b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
@@ -57,7 +58,17 @@ class HTTP(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
 
     def do_GET(self):
-        if self.path == "/chunks":
+        if self.path in ("/identity", "/retire"):
+            # The source port stays fixed for the lifetime of a TCP connection.
+            body = str(self.client_address[1]).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            if self.path == "/retire":
+                self.send_header("Connection", "keep-alive, cLoSe")
+                self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path == "/chunks":
             self.wfile.write(
                 b"HTTP/1.1 103 Early Hints\r\nX-Interim: true\r\n\r\n"
                 b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nX-Long: "
@@ -66,7 +77,10 @@ class HTTP(http.server.BaseHTTPRequestHandler):
             )
         elif self.path == "/empty":
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+        elif self.path == "/forbidden":
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\nabc")
         elif self.path == "/missing":
+            self.close_connection = True
             self.wfile.write(b"HTTP/1.0 404 Not Found\r\n\r\nabsent")
         elif self.path == "/delayed":
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
@@ -76,6 +90,7 @@ class HTTP(http.server.BaseHTTPRequestHandler):
             except OSError:
                 pass
         else:
+            self.close_connection = True
             self.wfile.write(b"HTTP/1.1 200 OK\r\n" + self.malformed[self.path])
 
 
@@ -133,7 +148,7 @@ def verify(compiler, work):
         host = address if address == "127.0.0.1" else "[::1]"
         with serve(address, HTTP) as port:
             subprocess.run([client, f"http://{host}:{port}", port], check=True, timeout=20)
-    print("Verified HTTP request and response framing")
+    print("Verified HTTP framing and persistent connections")
 
 
 if __name__ == "__main__":

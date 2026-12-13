@@ -49,6 +49,7 @@ try {
     & "$PSScriptRoot/cache.ps1"
     & "$PSScriptRoot/bench.ps1"
     if (Get-Command python -ErrorAction SilentlyContinue) {
+        python -B "$PSScriptRoot/arithmetic.py" $tool $work
         python -B "$PSScriptRoot/encoding.py" $tool $work
         python -B "$PSScriptRoot/network.py" $tool $work
     }
