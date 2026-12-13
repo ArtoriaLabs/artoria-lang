@@ -30,6 +30,9 @@ foreach ($system in 'linux', 'macos') {
     & $tool build -cache $cache -target $system -o "$dist/cross" src/compiler
     Assert-SameFile "$dist/atl" "$dist/cross"
     & $tool bench -mem -c -target $system -cache $cache -o "$dist/runner" tests/toolchain/fixtures/runner_bench.atl
+    & $tool obj -bench -mem -target $system tests/toolchain/fixtures/runner_bench.atl "$dist/runner.o"
+    & $tool link "$dist/runner.o" "$dist/runtime-mem.o" "$dist/measured"
+    Assert-SameFile "$dist/runner" "$dist/measured"
     & $tool build -target $system -debug -cache $cache -o "$dist/debug" examples/numbers
     & $tool obj -target $system -debug examples/numbers "$dist/numbers.o"
     & $tool link "$dist/numbers.o" "$dist/runtime.o" "$dist/linked"

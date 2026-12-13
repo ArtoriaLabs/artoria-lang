@@ -26,7 +26,24 @@ DECL ENTRY() {
     println(os.build_id())
 }
 '@
-Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
+Set-Content "$project/util.atl" @'
+@private
+const (
+    start int32 = 40
+    answer = start + 2
+)
+
+func used() int32 {
+    return answer
+}
+'@
+Set-Content "$project/hidden.atl" @'
+from probe.util import answer
+func main() {
+    println(answer)
+}
+'@
+Assert-Rejected (Get-Item "$project/hidden.atl") '-release'
 & $tool obj $project "$work/small.o"
 # An expanded build with different unobserved values must produce the
 # same object when only membership and the constant length are needed.
