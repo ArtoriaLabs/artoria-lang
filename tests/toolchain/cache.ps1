@@ -23,9 +23,10 @@ function Set-Dependency($File, $Source) {
 
 Set-Content "$project/atl.mod" 'module project'
 Set-Content "$project/suite.atl" @'
-from project.lib import (
-    read as answer,
-)
+#ifndef EXPECTED
+#define EXPECTED 42
+#endif
+from project.lib import read as answer
 
 func constant() int32 {
     return 42
@@ -40,7 +41,7 @@ func check_answer() {
 #ifdef ALTERNATIVE
     assert(false)
 #else
-    assert(answer() == 42)
+    assert(answer() == EXPECTED)
 #endif
 }
 '@
@@ -56,6 +57,9 @@ Assert-TestRun $true $false
 Assert-TestRun $true $true
 Assert-TestRun $true $false '-force'
 Assert-TestRun $false $false @('-D', 'ALTERNATIVE')
+Assert-TestRun $true $false @('-D', 'EXPECTED=42')
+Assert-TestRun $true $true @('-D', 'EXPECTED=42')
+Assert-TestRun $false $false @('-D', 'EXPECTED=43')
 Assert-TestRun $true $true
 
 Set-Content "$project/lib.atl" @'
