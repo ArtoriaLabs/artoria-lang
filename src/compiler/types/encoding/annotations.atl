@@ -1,0 +1,195 @@
+from compiler.syntax.lexer import Kind as TokenKind
+from compiler.syntax.tree import Syntax, Node
+from std.encoding.schema import (
+    Field, Kind, Wire, json_format, protobuf_format, binary_format, ini_format,
+    nullable, repeated, json_required, json_omit, json_skip, unpacked, map_entries,
+    ini_skip, ini_sections, ini_section_name, ini_required, binary_skip, protobuf_skip
+)
+
+func formats(s Syntax, attrs int64) uint8 {
+    var bits uint8
+    current := attrs
+    for current {
+        attr := s.node(current)
+        switch s.text(attr.token) {
+            case "json":
+                bits = bits | json_format
+            case "protobuf":
+                bits = bits | protobuf_format
+            case "binary":
+                bits = bits | binary_format
+            case "ini":
+                bits = bits | ini_format
+        }
+        current = attr.next
+    }
+    return bits
+}
+
+func name(s Syntax, token uint32) @borrow(s) string {
+    t := s.token(int64(token))
+    if t.kind == TokenKind.string_lit {
+        return s.literal_span(t)
+    }
+    return s.text(int64(token))
+}
+
+@private
+func alias(s Syntax, token int64, ini bool) Result<uint32> {
+    t := s.token(token)
+    if t.kind != TokenKind.string_lit || t.escaped {
+        return_err s.error_at(token, "expected an unescaped field name in quotes")
+    }
+    text := s.literal_span(t)
+    if !text || text.len > 65535 {
+        return_err s.error_at(token, "invalid field name length")
+    }
+    if ini && (text.trim_space() != text || text.contains("=") || text.contains("[") ||
+        text.contains("]") || text.starts_with(";") || text.starts_with("#")) {
+        return_err s.error_at(token, "invalid INI name")
+    }
+    return uint32.wrap(token)
+}
+
+func main_section(s Syntax, attrs int64) Result<uint32> {
+    arg := s.node(s.attr(attrs, "ini")).left
+    if !arg {
+        return 0
+    }
+    n := s.node(arg)
+    if n.next || n.left {
+        return_err s.error_at(n.token, "expected one main INI section name")
+    }
+    return alias(s, n.token, true)
+}
+
+@private
+func text_options(s Syntax, field Node, ini bool, @borrow_mut spec Field) Result<uint32> {
+    key := uint32.wrap(field.token)
+    arg := s.node(s.attr(field.attrs, ini ? "ini" : "json")).left
+    for arg {
+        n := s.node(arg)
+        value := s.text(n.token)
+        var flag uint16
+        if n.left {
+            return_err s.error_at(n.token, "unexpected field option value")
+        }
+        if s.token(n.token).kind == TokenKind.string_lit && key == uint32.wrap(field.token) {
+            key = alias(s, n.token, ini)?
+        } else if value == "skip" {
+            flag = ini ? ini_skip : json_skip
+        } else if value == "required" {
+            flag = ini ? ini_required : json_required
+        } else if ini && value == "sections" && spec.kind == Kind.record && spec.has(repeated) {
+            flag = ini_sections
+        } else if ini && value == "section_name" && spec.kind == Kind.text && !spec.has(repeated | nullable) {
+            flag = ini_section_name
+        } else if !ini && value == "omit_empty" {
+            flag = json_omit
+        } else {
+            return_err s.error_at(n.token, "invalid field option for this type")
+        }
+        if flag && spec.has(flag) {
+            return_err s.error_at(n.token, "duplicate field option")
+        }
+        spec.options = spec.options | flag
+        arg = n.next
+    }
+    if (spec.has(json_skip) && spec.has(json_required | json_omit)) ||
+        (spec.has(json_required) && spec.has(json_omit)) ||
+        (spec.has(ini_skip) && spec.has(ini_required | ini_sections | ini_section_name)) {
+        return_err s.error_at(field.token, "conflicting field options")
+    }
+    return key
+}
+
+@private
+func wire_option(s Syntax, arg Node, @borrow_mut spec Field) Result {
+    value := s.text(arg.token)
+    if arg.left {
+        if value != "oneof" || spec.group || !spec.has(nullable) {
+            return_err s.error_at(arg.token, "oneof requires a named group and a nullable field")
+        }
+        spec.group = uint32.wrap(arg.left)
+        return
+    }
+    if value == "unpacked" && spec.scalar() && spec.has(repeated) && !spec.has(unpacked) {
+        spec.options = spec.options | unpacked
+        return
+    }
+    if value == "map" && spec.kind == Kind.record && spec.has(repeated) && !spec.has(map_entries) {
+        spec.options = spec.options | map_entries
+        return
+    }
+    if spec.wire != Wire.standard {
+        return_err s.error_at(arg.token, "duplicate protobuf wire encoding")
+    }
+    if spec.kind == Kind.signed {
+        if (value == "sint32" && spec.width == 4) || (value == "sint64" && spec.width == 8) {
+            spec.wire = Wire.zigzag
+            return
+        }
+        if (value == "sfixed32" && spec.width == 4) || (value == "sfixed64" && spec.width == 8) {
+            spec.wire = Wire.fixed
+            return
+        }
+    }
+    if spec.kind == Kind.unsigned && ((value == "fixed32" && spec.width == 4) || (value == "fixed64" && spec.width == 8)) {
+        spec.wire = Wire.fixed
+        return
+    }
+    return_err s.error_at(arg.token, "incompatible protobuf encoding or option")
+}
+
+@private
+func protobuf_options(s Syntax, field Node, @borrow_mut spec Field) Result {
+    first := s.node(s.attr(field.attrs, "protobuf")).left
+    n := s.node(first)
+    if first && !n.left && !n.next && s.text(n.token) == "skip" {
+        spec.options = spec.options | protobuf_skip
+        return
+    }
+    if !first || n.left || s.token(n.token).kind != TokenKind.integer {
+        return_err s.error_at(field.token, "expected @protobuf(field_number) or @protobuf(skip)")
+    }
+    number := uint32.parse(s.text(n.token))
+    if number.is_error() {
+        number.ignore_error()
+        return_err s.error_at(n.token, "invalid protobuf field number")
+    }
+    spec.number = number.value
+    if !spec.number || spec.number > 536870911 || (spec.number >= 19000 && spec.number <= 19999) {
+        return_err s.error_at(n.token, "invalid or reserved protobuf field number")
+    }
+    if spec.kind == Kind.decimal {
+        return_err s.error_at(field.token, "protobuf has no native Decimal type")
+    }
+    arg := n.next
+    for arg {
+        wire_option(s, s.node(arg), spec)?
+        arg = s.node(arg).next
+    }
+}
+
+func options(s Syntax, field Node, bits uint8, @borrow_mut spec Field) Result {
+    if bits & json_format {
+        spec.json_name = text_options(s, field, false, spec)?
+    }
+    if bits & protobuf_format {
+        protobuf_options(s, field, spec)?
+    }
+    if bits & ini_format {
+        spec.ini_name = text_options(s, field, true, spec)?
+        if spec.kind == Kind.record && spec.has(repeated) && !spec.has(ini_sections | ini_skip) {
+            return_err s.error_at(field.token, "a repeated INI record needs @ini(sections)")
+        }
+    }
+    arg := s.node(s.attr(field.attrs, "binary")).left
+    if arg {
+        n := s.node(arg)
+        if n.next || n.left || s.text(n.token) != "skip" {
+            return_err s.error_at(n.token, "binary fields use declaration order or @binary(skip)")
+        }
+        spec.options = spec.options | binary_skip
+    }
+}

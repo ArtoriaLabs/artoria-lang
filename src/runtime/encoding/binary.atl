@@ -1,0 +1,161 @@
+from rt.core.memory import Text, Writer, Buffer, atl_zero, atl_move
+from rt.text.writer import write
+from rt.encoding.input import Input, input, store_bytes, depth_limit
+from rt.encoding.output import byte, encoded, decoded, mark_size, patch_size
+from rt.encoding.schema import Schema, location, element, present, mark
+from std.encoding.schema import Kind, Field, nullable, repeated, binary_skip
+from std.text.utf8 import validate
+
+// Ordered little-endian fields. Counts and byte lengths are uint32.
+// Embedded messages have a presence byte and a length-delimited body.
+@private
+func count(@borrow_mut writer Writer, value int64) Result {
+    length := uint32.try_from(value)?
+    write(writer, raw.address(length), 4)
+}
+
+@private
+func write_one(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+    if field.kind == Kind.record || field.has(nullable) {
+        if !present(ptr, field) {
+            byte(writer, 0)
+            return
+        }
+        byte(writer, 1)
+    }
+    switch field.kind {
+        case Kind.record:
+            start := mark_size(writer)
+            write_record(writer, schema.child(field), ptr, depth.wrap_add(1))?
+            patch_size(writer, start)?
+        case Kind.text, Kind.bytes:
+            text := raw.load<Text>(ptr)
+            if field.kind == Kind.text {
+                validate(raw.view(text.data, text.len))?
+            }
+            count(writer, text.len)?
+            write(writer, text.data, text.len)
+        default:
+            write(writer, ptr, int64(field.width))
+    }
+}
+
+@private
+func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth int64) Result {
+    if depth >= depth_limit {
+        return_err "binary nesting limit exceeded"
+    }
+    for i in int64(0)..schema.count() {
+        field := schema.field(i)
+        if field.has(binary_skip) {
+            continue
+        }
+        ptr := location(source, field)
+        if field.has(repeated) {
+            list := raw.load<Buffer>(ptr)
+            count(writer, list.len)?
+            if field.scalar() || field.kind == Kind.decimal {
+                write(writer, list.data, list.len.wrap_mul(int64(field.width)))
+            } else {
+                for j in int64(0)..list.len {
+                    write_one(writer, schema, element(list, field, j), field, depth)?
+                }
+            }
+        } else {
+            write_one(writer, schema, ptr, field, depth)?
+        }
+    }
+}
+
+@export
+func atl_binary_encode(out, site, descriptor, source uint64) bool {
+    var text Text
+    writer := Writer{out: raw.address(text)}
+    status := write_record(writer, Schema{ptr: descriptor}, source, 0)
+    return encoded(out, site, writer, move(status))
+}
+
+@private
+func length(@borrow_mut src Input) Result<int64> {
+    return int64(raw.load<uint32>(src.take(4)?))
+}
+
+@private
+func read_one(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+    if field.kind == Kind.record || field.has(nullable) {
+        marker := src.byte()?
+        if !marker && field.has(nullable) {
+            return
+        }
+        if marker != 1 {
+            return_err "invalid presence marker for binary field"
+        }
+        mark(ptr, field)
+    }
+    switch field.kind {
+        case Kind.record:
+            size := length(src)?
+            if size > src.remaining() {
+                return_err "truncated binary message"
+            }
+            end := src.end
+            src.end = src.pos.wrap_add(size)
+            read_record(src, schema.child(field), ptr, depth.wrap_add(1))?
+            src.end = end
+        case Kind.text, Kind.bytes:
+            size := length(src)?
+            text := raw.view(src.take(size)?, size)
+            if field.kind == Kind.text {
+                validate(text)?
+            }
+            store_bytes(ptr, text, field.kind == Kind.bytes)?
+        case Kind.boolean:
+            value := src.byte()?
+            if value > 1 {
+                return_err "expected binary boolean 0 or 1"
+            }
+            raw.store(ptr, value)
+        default:
+            size := int64(field.width)
+            data := src.take(size)?
+            atl_move(ptr, data, size)
+    }
+}
+
+@private
+func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+    if depth >= depth_limit {
+        return_err "binary nesting limit exceeded"
+    }
+    for i in int64(0)..schema.count() {
+        field := schema.field(i)
+        if field.has(binary_skip) {
+            continue
+        }
+        ptr := location(dst, field)
+        if field.has(repeated) {
+            n := length(src)?
+            if n > src.remaining() {
+                return_err "truncated binary array"
+            }
+            for j in int64(0)..n {
+                item := src.append(ptr, int64(field.width))?
+                read_one(src, schema, item, field, depth)?
+            }
+        } else {
+            read_one(src, schema, ptr, field, depth)?
+        }
+    }
+    if src.remaining() {
+        return_err "unexpected trailing binary data"
+    }
+}
+
+@export
+func atl_binary_decode(out, site, descriptor uint64, bytes string) bool {
+    schema := Schema{ptr: descriptor}
+    src := input(bytes)
+    atl_zero(out, schema.size())
+    status := read_record(src, schema, out, 0)
+    return decoded(out, site, schema, move(status), src.pos)
+}
