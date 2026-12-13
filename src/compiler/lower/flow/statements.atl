@@ -1,7 +1,5 @@
 from compiler.amd64.code import Code
 from compiler.amd64.lower.branches import split, Branch
-from compiler.amd64.lower.comparisons import compare
-from compiler.amd64.lower.machine import branch_nonzero
 from compiler.amd64.lower.values import snapshot
 from compiler.amd64.program import location
 from compiler.analysis.bindings import Value
@@ -14,12 +12,12 @@ from compiler.lower.flow.bindings import declare_local
 from compiler.lower.flow.cleanup import defer_call
 from compiler.lower.flow.inheritance import base_statement
 from compiler.lower.flow.loops import loop
+from compiler.lower.flow.selection import select_case, text_cases
 from compiler.lower.flow.returns import return_value
 from compiler.lower.ownership import release
 from compiler.lower.value.conditions import condition
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.optional import Unwrap, unwrap_or_branch
-from compiler.lower.value.results import error_match
 from compiler.syntax.operators import Operator
 from compiler.syntax.tree import Node, Op
 from compiler.types.model import Model, Form
@@ -108,7 +106,12 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     } else if input.temporary || (input.form != Form.text && m.typ(input.typ).aggregate()) {
         return_err m.tree.error_at(n.token, "switch expects a stable string or scalar")
     }
-    subject := input.immediate ? input : snapshot(m, c, input)
+    var missing int64
+    if input.typ == m.text && !c.debug && !c.checking {
+        missing = text_cases(m, c, input, n.right)?
+    }
+    body := missing
+    subject := input.immediate || missing ? input : snapshot(m, c, input)
     before := save(c.flow)?
     var after Checkpoint
     end := c.label()
@@ -126,45 +129,24 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
             arm = item.next
             continue
         }
-        body := c.label()
-        next := c.label()
-        var possible, certain bool
-        label := item.left
-        for label {
-            var matched Value
-            if errors {
-                matched = error_match(m, c, subject, label)?
-            } else {
-                target := eval(m, c, label, subject.typ)?
-                if target.typ != subject.typ {
-                    return_err m.tree.error_at(item.token, "incompatible switch case")
-                }
-                matched = compare(m, c, subject, target, Operator.equal)
-            }
-            if !matched.immediate || c.checking {
-                possible = true
-                branch_nonzero(c, matched, body)
-            } else if matched.bits {
-                certain = true
+        var next int64
+        if missing {
+            body = body.wrap_add(1)
+            c.mark(body)
+        } else {
+            choice := select_case(m, c, subject, item, errors)?
+            if choice.certain {
+                // Earlier dynamic cases still take precedence. Later cases
+                // cannot contribute call edges.
+                default_arm = arm
                 break
             }
-            label = m.tree.node(label).next
-        }
-        if certain {
-            // Earlier dynamic cases still take precedence. This arm is now
-            // the fallback, so later cases cannot contribute call edges.
-            if possible {
-                c.mark(body)
+            next = choice.next
+            if !next {
+                arm = item.next
+                continue
             }
-            default_arm = arm
-            break
         }
-        if !possible {
-            arm = item.next
-            continue
-        }
-        c.jump(next)
-        c.mark(body)
         if errors {
             c.flow.handler = input.local
             replacing(c.flow, input.local)?
@@ -182,8 +164,13 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
             c.jump(end)
         }
         before.restore(c.flow)?
-        c.mark(next)
+        if next {
+            c.mark(next)
+        }
         arm = item.next
+    }
+    if missing {
+        c.mark(missing)
     }
     if errors && !default_arm {
         return_err m.tree.error_at(n.token, "switch_err needs a default arm")
