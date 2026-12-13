@@ -4,10 +4,10 @@
 from std.net.http.headers export Headers
 from std.net.http.request export Method
 from std.net.http.response export Response
-from std.net.http.request import request_head
+from std.net.http.request import request_head, write_head
 from std.net.http.response import receive
-from std.net.http.url import Url
-from std.net.http.reader import budget
+from std.net.http.url import Url, validate_target
+from std.net.http.reader import Reader, budget
 from std.net.tcp import Tcp
 from std.time import Duration, Deadline, second
 
@@ -27,29 +27,120 @@ struct Client {
         return this.request(Method.post, url, body, headers)
     }
 
-    @readonly
-    func request(method Method, url string, body string = "", headers Headers? = null) Result<Response> {
+    @private @readonly
+    func settings() Result<Client> {
         if this.timeout.ns < 0 || this.max_body < 0 || this.max_headers < 0 {
             return_err "negative HTTP client limit"
         }
-        timeout := this.timeout.ns ? this.timeout.ns : (int64(30) * second)
-        deadline := Deadline.after(Duration{ns: timeout})
-        limit := this.max_body ? this.max_body : int64(16777216)
-        header_limit := this.max_headers ? this.max_headers : int64(65536)
-        parsed := Url.parse(url)?
-        if parsed.secure {
-            return_err "HTTPS requires a TLS transport"
+        var limits Client = this
+        if !limits.timeout.ns {
+            limits.timeout.ns = 30 * second
         }
+        if !limits.max_body {
+            limits.max_body = 16777216
+        }
+        if !limits.max_headers {
+            limits.max_headers = 65536
+        }
+        return limits
+    }
+
+    @readonly
+    func request(method Method, url string, body string = "", headers Headers? = null) Result<Response> {
+        limits := this.settings()?
+        deadline := Deadline.after(limits.timeout)
+        parsed := endpoint(url)?
         head := request_head(method, url, parsed, body.len, headers)?
         defer head.destroy()
         stream := Tcp.new(parsed.host(url), parsed.port, budget(deadline)?)?
         defer stream.destroy()
+        input := Reader.new(deadline)?
+        defer input.destroy()
+        return exchange(stream, input, limits, deadline, method, head.text(), body)
+    }
+
+    @readonly
+    func open(origin string) Result<Session> {
+        return Session.new(origin, this)
+    }
+}
+
+@private
+func endpoint(url string) Result<Url> {
+    parsed := Url.parse(url)?
+    if parsed.secure {
+        return_err "HTTPS requires a TLS transport"
+    }
+    return parsed
+}
+
+@private
+func exchange(@borrow_mut stream Tcp, @borrow_mut input Reader, limits Client, deadline Deadline,
+              method Method, header, body string) Result<Response> {
+    input.begin(deadline)
+    stream.timeout = budget(deadline)?
+    stream.write(header)?
+    if body.len {
         stream.timeout = budget(deadline)?
-        stream.write(head.text())?
-        if body.len {
-            stream.timeout = budget(deadline)?
-            stream.write(body)?
+        stream.write(body)?
+    }
+    return receive(input, stream, method, limits.max_body, limits.max_headers)
+}
+
+// One origin and one in-flight request per connection. Independent workers
+// can each own a session while sharing the same immutable client policy.
+struct Session {
+    @private var limits Client
+    @private @owned var authority string
+    @private var stream Tcp
+    @private var input Reader
+    @private var head List<uint8>
+
+    func new(origin string, client Client) Result {
+        this.limits = client.settings()?
+        deadline := Deadline.after(this.limits.timeout)
+        parsed := endpoint(origin)?
+        target := parsed.target(origin)
+        if (target && target != "/") || parsed.target_end != origin.len {
+            return_err "expected an HTTP origin without a path, query or fragment"
         }
-        return receive(stream, method, deadline, limit, header_limit)
+        this.authority = parsed.authority(origin).clone()?
+        @on_error defer this.authority.destroy()
+        this.head = List<uint8>.new(256)?
+        @on_error defer this.head.destroy()
+        this.input = Reader.new(deadline)?
+        @on_error defer this.input.destroy()
+        this.stream = Tcp.new(parsed.host(origin), parsed.port, budget(deadline)?)?
+    }
+
+    func destroy() {
+        this.stream.destroy()
+        this.input.destroy()
+        this.head.destroy()
+        this.authority.destroy()
+    }
+
+    @readonly
+    func ready() bool {
+        return this.input.ready()
+    }
+
+    func get(path string, headers Headers? = null) Result<Response> {
+        return this.request(Method.get, path, "", headers)
+    }
+
+    func post(path, body string, headers Headers? = null) Result<Response> {
+        return this.request(Method.post, path, body, headers)
+    }
+
+    func request(method Method, path string, body string = "", headers Headers? = null) Result<Response> {
+        if !this.input.ready() {
+            return_err "HTTP session is no longer reusable"
+        }
+        deadline := Deadline.after(this.limits.timeout)
+        target := path.prefix(path.index_byte('#') ?? path.len)
+        validate_target(target)?
+        write_head(this.head, method, this.authority, target, body.len, headers, false)?
+        return exchange(this.stream, this.input, this.limits, deadline, method, this.head.text(), body)
     }
 }

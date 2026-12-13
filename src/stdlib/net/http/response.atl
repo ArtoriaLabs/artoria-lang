@@ -1,8 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Response lifecycle inspired by Go's persistent connection reader.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/transport.go#L1867-L2068
 
 from std.net.tcp import Tcp
-from std.time import Deadline
 from std.net.http.reader import Reader
 from std.net.http.request import Method
 from std.net.http.framing import Framing, status as read_status, add_field, chunk_size
@@ -75,7 +77,7 @@ struct Response {
     }
 
     @private
-    func read(@borrow_mut input Reader, @borrow_mut stream Tcp, method Method, limit, header_limit int64) Result {
+    func read(@borrow_mut input Reader, @borrow_mut stream Tcp, method Method, limit, header_limit int64) Result<bool> {
         remaining := header_limit
         for {
             var framing Framing
@@ -84,6 +86,9 @@ struct Response {
             this.status = read_status(line)?
             framing.http10 = line.starts_with("HTTP/1.0")
             read_fields(input, stream, this.headers, framing, remaining, false)?
+            if (this.status < 200 || this.status == 204) && (framing.known || framing.chunked) {
+                return_err "unexpected body framing for a bodyless HTTP status"
+            }
             if this.status == 101 {
                 return_err "HTTP protocol upgrade unsupported"
             }
@@ -91,28 +96,32 @@ struct Response {
                 this.headers.clear()
                 continue
             }
+            keep := !framing.close && !framing.http10
             if method == Method.head || this.status == 204 || this.status == 304 {
-                return
+                return keep
             }
             if framing.chunked {
-                return this.chunks(input, stream, limit, remaining)
+                this.chunks(input, stream, limit, remaining)?
+            } else if framing.known {
+                if framing.length > limit {
+                    return_err "HTTP body exceeds limit"
+                }
+                input.take(stream, this.bytes, framing.length)?
+            } else {
+                input.remainder(stream, this.bytes, limit)?
+                return false
             }
-            if !framing.known {
-                return input.remainder(stream, this.bytes, limit)
-            }
-            if framing.length > limit {
-                return_err "HTTP body exceeds limit"
-            }
-            return input.take(stream, this.bytes, framing.length)
+            return keep
         }
     }
 }
 
-func receive(@borrow_mut stream Tcp, method Method, deadline Deadline, limit, header_limit int64) Result<Response> {
-    input := Reader.new(deadline)?
-    defer input.destroy()
+// Reuse requires a complete, self-delimiting response (RFC 9112 §9.3).
+// Inspired by https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/transport.go#L2035-L2068
+func receive(@borrow_mut input Reader, @borrow_mut stream Tcp, method Method, limit, header_limit int64) Result<Response> {
     response := Response.new()?
     @on_error defer response.destroy()
-    response.read(input, stream, method, limit, header_limit)?
+    keep := response.read(input, stream, method, limit, header_limit)?
+    input.finish(keep)
     return response
 }
