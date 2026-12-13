@@ -1,19 +1,58 @@
-from compiler.amd64.code import Code
+from compiler.amd64.code import Code, Matcher
+from compiler.amd64.dispatch.lookup import lookup
 from compiler.amd64.frame.encoding import render
 from compiler.amd64.ir.instructions import Asm, Inst
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.ir.unit import Procedure
-from compiler.amd64.lower.machine import address, store
 from compiler.amd64.lower.dispatch import StringCases, MatchAction
+from compiler.amd64.lower.machine import address, store, branch_zero
+from compiler.amd64.lower.strings import load_key
 from compiler.analysis.bindings import Value
 from compiler.link.object import Part
 from compiler.syntax.literals import unquote
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Info
 
-// Emit one leaf function per directly searched short string table, shared
-// by every lookup site. Large tables and indirect references use the index.
-func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id Value) Result<bool> {
+@private
+func read_keys(m Model, @borrow_mut bytes List<uint8>, literal int64, @borrow_mut keys StringCases) Result<bool> {
+    item := m.tree.node(literal).right
+    for item {
+        entry := m.tree.node(item)
+        expr := m.tree.node(entry.left)
+        if expr.op != Op.literal {
+            return false
+        }
+        bytes.clear()
+        token := m.tree.token(expr.token)
+        unquote(m.tree.text(expr.token), token.kind, bytes)?
+        row := keys.count.wrap_add(1)
+        if !keys.add(bytes.text(), row)? {
+            return false
+        }
+        item = entry.next
+    }
+    return true
+}
+
+@private
+func prepare(@borrow_mut m Model, @borrow_mut c Code, literal int64) Result<int64> {
+    var keys StringCases
+    var matcher Matcher
+    if read_keys(m, c.decoded, literal, keys)? {
+        matcher.index = keys.prepare(c)?
+        if matcher.index.data || keys.count <= 16 {
+            matcher.literal = literal
+        }
+    }
+    c.matchers.append(matcher)?
+    id := c.matchers.len
+    m.details.set(literal, Info{offset: id})?
+    return id
+}
+
+// Prepare the index once per constant. Reuse it in hot loops within the
+// caller's inlining budget. Other sites share one out-of-line leaf.
+func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id Value, fail int64) Result<bool> {
     if c.checking || c.collecting || c.debug || !table.literal || table.global_id <= 0 {
         return false
     }
@@ -23,53 +62,63 @@ func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id
         literal = decl.right
     }
     n := m.tree.node(literal)
-    if n.op != Op.frozen || !n.third || n.third > 16 {
+    if n.op != Op.frozen || !n.third || n.third > 64 {
         return false
     }
-    symbol := m.info(literal).offset
-    if !symbol {
-        item := n.right
-        for item {
-            entry := m.tree.node(item)
-            expr := m.tree.node(entry.left)
-            if expr.op != Op.literal || m.tree.text(expr.token).len > 18 {
-                return false
-            }
-            item = entry.next
+    row := m.info(literal).offset
+    if !row {
+        row = prepare(m, c, literal)?
+    }
+    matcher := c.matchers[row.wrap_sub(1)]?
+    if !matcher.literal {
+        return false
+    }
+    if matcher.index.data && c.frame.cycle && c.budget >= 40 {
+        c.budget = c.budget.wrap_sub(40)
+        load_key(c, key)
+        if fail {
+            lookup(c, matcher.index, fail)
+        } else {
+            missing := c.label()
+            done := c.label()
+            lookup(c, matcher.index, missing)
+            c.jump(done)
+            c.mark(missing)
+            c.pair(Asm.bit_xor, Reg.rax, Reg.rax, 4)
+            c.mark(done)
         }
-        symbol = c.unit.obj.define(f".Lkeys{literal}", Part.absent, 0, false)?
-        m.details.set(literal, Info{offset: symbol})?
-        c.matchers.append(literal)?
+        store(c, id)
+        return true
+    }
+    if !matcher.symbol {
+        matcher.symbol = c.unit.obj.define(f".Lkeys{literal}", Part.absent, 0, false)?
+        c.matchers.set(row.wrap_sub(1), matcher)?
     }
     address(c, key, Reg.rcx)
-    c.emit(Inst{op: Asm.call, value: symbol})
+    c.emit(Inst{op: Asm.call, value: matcher.symbol})
     store(c, id)
+    if fail {
+        branch_zero(c, id, fail)
+    }
     return true
 }
 
 @private
-func emit(m Model, @borrow_mut c Code, literal int64) Result {
-    var keys StringCases
-    data := List<uint8>.new(16)?
-    defer data.destroy()
-    n := m.tree.node(literal)
-    item := n.right
-    for i in int64(0)..n.third {
-        entry := m.tree.node(item)
-        token := m.tree.node(entry.left).token
-        data.clear()
-        unquote(m.tree.text(token), m.tree.token(token).kind, data)?
-        if !keys.add(data.text(), i.wrap_add(1))? {
-            return_err "invalid short string lookup"
-        }
-        item = entry.next
-    }
-
+func emit(m Model, @borrow_mut c Code, @borrow matcher Matcher) Result {
     c.reset(0, 0)
     c.read(Asm.mov, Reg.rax, Reg.rcx, 8, 8)
     c.read(Asm.mov, Reg.rcx, Reg.rcx, 0, 8)
     missing := c.label()
-    keys.emit(c, MatchAction.return_id, missing, 0)?
+    if matcher.index.data {
+        lookup(c, matcher.index, missing)
+        c.emit(Inst{op: Asm.ret})
+    } else {
+        var keys StringCases
+        if !read_keys(m, c.decoded, matcher.literal, keys)? {
+            return_err "invalid short string lookup"
+        }
+        keys.emit(c, MatchAction.return_id, missing, 0)?
+    }
     c.mark(missing)
     c.pair(Asm.bit_xor, Reg.rax, Reg.rax, 4)
     c.emit(Inst{op: Asm.ret})
@@ -79,13 +128,15 @@ func emit(m Model, @borrow_mut c Code, literal int64) Result {
     first := c.unit.instructions.len
     render(c)?
     c.unit.procedures.append(Procedure{
-        symbol: m.info(literal).offset, start: first, end: c.unit.instructions.len,
+        symbol: matcher.symbol, start: first, end: c.unit.instructions.len,
     })?
 }
 
 func emit_matchers(m Model, @borrow_mut c Code) Result {
     for i in int64(0)..c.matchers.len {
-        literal := c.matchers[i]?
-        emit(m, c, literal)?
+        matcher := c.matchers[i]?
+        if matcher.symbol {
+            emit(m, c, matcher)?
+        }
     }
 }
