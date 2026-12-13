@@ -1,11 +1,12 @@
 from compiler.abi.layout import aligned
 from compiler.link.macho.format import (
-    Header, FileType, segment_size, section_size, import_prefix, parts, put32,
+    Header, FileType, segment_size, section_size, symbol_size, relocation_size,
+    import_prefix, parts, put32,
     absolute, section_offset, signed_offset, branch, got_load,
 )
 from compiler.link.macho.symbols import Tables, nlist
 from compiler.link.object import Object, Part, Fix
-from compiler.link.tables import Indices, pad
+from compiler.link.tables import Indices, RelocationTables, pad
 
 @private
 func size_of(obj Object, part Part) int64 {
@@ -41,10 +42,10 @@ func symbols(@borrow_mut out List<uint8>, obj Object, @borrow_mut ids Indices,
              @borrow_mut tables Tables, @borrow_mut names List<uint8>, start int64) Result {
     for group in 0..3 {
         for i, sym in obj.symbols {
-            defined := sym.part != Part.absent
-            if !defined && !sym.external {
+            if !sym.present() {
                 continue
             }
+            defined := sym.part != Part.absent
             kind := !sym.external ? 0 : defined ? 1 : 2
             if kind != group {
                 continue
@@ -86,47 +87,46 @@ func symbols(@borrow_mut out List<uint8>, obj Object, @borrow_mut ids Indices,
 @private
 func relocations(@borrow_mut out List<uint8>, @borrow_mut header Header, ids Indices,
                  obj Object, segment, start int64) Result {
+    var tables RelocationTables
+    tables.count(obj)?
     var pos int64 = start
     for part in parts {
-        number := ids.section[int64(part)]?
-        if !number || part == Part.fragments || part == Part.zeroed {
+        count := tables.counts[int64(part)]?
+        if !count {
             continue
         }
-        first := pos
-        index := obj.fixups.len
-        for index {
-            index = index.wrap_sub(1)
-            fix := obj.fixups[index]?
-            if fix.part != part {
-                continue
-            }
-            var flags uint32
-            switch fix.kind {
-                case Fix.absolute:
-                    flags = absolute
-                case Fix.section:
-                    flags = section_offset
-                case Fix.relative:
-                    sym := obj.symbols[fix.target]?
-                    if sym.part == Part.absent && (obj.name(sym)?).starts_with(import_prefix) {
-                        flags = got_load
-                    } else if part == Part.code && fix.offset && obj.code[fix.offset.wrap_sub(1)]? == 0xe8 {
-                        flags = branch
-                    } else {
-                        flags = signed_offset
-                    }
-                default:
-                    return_err "unsupported Mach-O relocation"
-            }
-            out.write_le(pos, int32.try_from(fix.offset)?)?
-            out.write_le(pos.wrap_add(4), flags | uint32.try_from(ids.symbols[fix.target]?)?)?
-            pos = pos.wrap_add(8)
+        number := ids.section[int64(part)]?
+        at := segment.wrap_add(segment_size).wrap_add(number.wrap_sub(1).wrap_mul(section_size))
+        put32(header.bytes, at.wrap_add(56), pos)?
+        put32(header.bytes, at.wrap_add(60), count)?
+        tables.offsets.set(int64(part), pos)?
+        pos = pos.wrap_add(count.wrap_mul(relocation_size))
+    }
+    index := obj.fixups.len
+    for index {
+        index = index.wrap_sub(1)
+        fix := obj.fixups[index]?
+        pos = tables.next(fix.part, relocation_size)?
+        var flags uint32
+        switch fix.kind {
+            case Fix.absolute:
+                flags = absolute
+            case Fix.section:
+                flags = section_offset
+            case Fix.relative:
+                sym := obj.symbols[fix.target]?
+                if sym.part == Part.absent && (obj.name(sym)?).starts_with(import_prefix) {
+                    flags = got_load
+                } else if fix.part == Part.code && fix.offset && obj.code[fix.offset.wrap_sub(1)]? == 0xe8 {
+                    flags = branch
+                } else {
+                    flags = signed_offset
+                }
+            default:
+                return_err "unsupported Mach-O relocation"
         }
-        if pos != first {
-            at := segment.wrap_add(segment_size).wrap_add(number.wrap_sub(1).wrap_mul(section_size))
-            put32(header.bytes, at.wrap_add(56), first)?
-            put32(header.bytes, at.wrap_add(60), pos.wrap_sub(first) / 8)?
-        }
+        out.write_le(pos, int32.try_from(fix.offset)?)?
+        out.write_le(pos.wrap_add(4), flags | uint32.try_from(ids.symbols[fix.target]?)?)?
     }
 }
 
@@ -149,15 +149,20 @@ func write_object(obj Object) Result<@owned string> {
     var tables Tables
     tables.reserve(header)?
     start := aligned(header.bytes.len, 16)
-    out := List<uint8>.new(start.wrap_add(obj.code.len).wrap_add(obj.constants.len))?
+    // Names carry an underscore and a trailing NUL. Each section is at
+    // most 16-byte aligned, then fixups and names are aligned to eight.
+    name_bytes := obj.names.len.wrap_add(obj.symbols.len.wrap_mul(2)).wrap_add(1)
+    padding := count.wrap_mul(16).wrap_add(16)
+    size := obj.payload_size(symbol_size, relocation_size).wrap_add(start)
+    out := List<uint8>.new(size.wrap_add(name_bytes).wrap_add(padding))?
     @on_error defer out.destroy()
     out.resize(start)?
     payload(out, header, ids, obj, start, segment)?
     pad(out, 8)?
     fixups := out.len
-    out.resize(fixups.wrap_add(obj.fixups.len.wrap_mul(8)))?
+    out.resize(fixups.wrap_add(obj.fixups.len.wrap_mul(relocation_size)))?
     tables.start = out.len
-    names := List<uint8>.new()?
+    names := List<uint8>.new(name_bytes)?
     defer names.destroy()
     names.append(0)?
     symbols(out, obj, ids, tables, names, start)?

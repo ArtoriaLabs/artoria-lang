@@ -1,9 +1,9 @@
 from compiler.amd64.code import Code
 from compiler.amd64.lower.blocks import copy
-from compiler.amd64.lower.branches import split
+from compiler.amd64.lower.branches import Branch, materialize, plan
 from compiler.amd64.lower.comparisons import scalar_truth
 from compiler.amd64.lower.machine import branch_zero, branch_nonzero
-from compiler.amd64.lower.values import snapshot, flag, payload
+from compiler.amd64.lower.values import flag, payload
 from compiler.analysis.bindings import Value
 from compiler.analysis.constants import boolean
 from compiler.analysis.paths import save
@@ -11,8 +11,9 @@ from compiler.analysis.state import refine
 from compiler.lower.call.arguments import direct_call
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
-from compiler.syntax.tree import Node
-from compiler.types.model import Info, Model, Form, Mode
+from compiler.syntax.operators import Operator
+from compiler.syntax.tree import Hint, Op, Node
+from compiler.types.model import Info, Model, Form
 from compiler.types.operators import length_operator
 
 func truth(@borrow_mut m Model, @borrow_mut c Code, @borrow v Value) Result<Value> {
@@ -39,134 +40,85 @@ func truth(@borrow_mut m Model, @borrow_mut c Code, @borrow v Value) Result<Valu
     return scalar_truth(m, c, v)
 }
 
-func condition(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<Value> {
+// Jump to target if the expression matches branch_on_true.
+// A constant result needs no branch and lets the caller skip the dead arm.
+func condition(@borrow_mut m Model, @borrow_mut c Code, id int64, branch_on_true bool, target int64) Result<bool?> {
+    n := m.tree.node(id)
+    if n.op == Op.prefix && m.tree.token(n.token).operator == Operator.negate {
+        if known := condition(m, c, n.left, !branch_on_true, target)? {
+            return !known
+        }
+        return null
+    }
+    if n.op == Op.binary {
+        op := m.tree.token(n.token).operator
+        if op == Operator.logical_and || op == Operator.logical_or {
+            return short_circuit(m, c, id, n, op == Operator.logical_or, branch_on_true, target)
+        }
+    }
+    start := c.temps.len
     v := eval(m, c, id, 0)?
     test := truth(m, c, v)?
-    release(c, 0)?
-    return test
+    release(c, start)?
+    if test.immediate && !c.checking {
+        return test.bits != 0
+    }
+    if branch_on_true {
+        branch_nonzero(c, test, target)
+    } else {
+        branch_zero(c, test, target)
+    }
+    return null
 }
 
-// Only the right operand can change the left operand's flow facts.
-func logical(@borrow_mut m Model, @borrow_mut c Code, n Node, id int64, x Value, and_op bool) Result<Value> {
-    start := c.temps.len
-    test := truth(m, c, x)?
-    if test.immediate && !c.checking {
-        if (test.bits != 0) != and_op {
-            return boolean(m, !and_op)
+@private
+func short_circuit(@borrow_mut m Model, @borrow_mut c Code, id int64, @borrow n Node,
+                   stop, branch_on_true bool, target int64) Result<bool?> {
+    // && stops on false, || on true. If that is the caller's fall-through,
+    // skip the right operand with a local jump.
+    skip := stop == branch_on_true ? target : c.label()
+    if known := condition(m, c, n.left, stop, skip)? {
+        if known == stop {
+            return stop
         }
-        right := eval(m, c, n.right, 0)?
-        result := truth(m, c, right)?
-        if !result.immediate {
-            result = snapshot(m, c, result)
-        }
-        release(c, start)?
-        return result
+        return condition(m, c, n.right, branch_on_true, target)
     }
-    end := c.label()
-    value := snapshot(m, c, test)
-    if and_op {
-        branch_zero(c, value, end)
-    } else {
-        branch_nonzero(c, value, end)
-    }
-    skip := save(c.flow)?
-    refine(m, c.flow, n.left, and_op)?
+    before := save(c.flow)?
+    refine(m, c.flow, n.left, !stop)?
     mutations := c.flow.mutations
-    right := eval(m, c, n.right, 0)?
+    if known := condition(m, c, n.right, branch_on_true, target)? {
+        if known == branch_on_true {
+            c.jump(target)
+        }
+    }
     if c.flow.mutations != mutations {
         m.details.set(id.wrap_add(m.shift), Info{stale: true})?
     }
-    next := truth(m, c, right)?
-    copy(c, value, next)
-    release(c, start)?
-    c.mark(end)
-    skip.join(m, c.flow)?
-    skip.discard(c.flow)?
-    return value
-}
-
-// The first arm supplies the contextual type of the second, even if its
-// value is unreachable. Infer it without emitting instructions or call edges.
-@private
-func first_type(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<int64> {
-    before := save(c.flow)?
-    slots := c.next_slot
-    outgoing := c.outgoing
-    calls := c.calls.len
-    temps := c.temps.len
-    effect := c.effect
-    heap := c.heap
-    external := c.external
-    mutations := c.flow.mutations
-    c.checking = true
-    v := eval(m, c, id, expected)?
-    if !v.typ || v.mode != Mode.plain || v.transient {
-        return_err m.tree.error_at(m.tree.node(id).token, "conditional requires a plain value")
+    if skip != target {
+        c.mark(skip)
     }
-    c.checking = false
-    c.next_slot = slots
-    c.outgoing = outgoing
-    c.calls.truncate(calls)?
-    c.temps.truncate(temps)?
-    c.effect = effect
-    c.heap = heap
-    c.external = external
-    c.flow.mutations = mutations
-    before.restore(c.flow)?
+    before.join(m, c.flow)?
     before.discard(c.flow)?
-    return v.typ
+    return null
 }
 
-@private
-func selected(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64, yes bool) Result<Value> {
-    start := c.temps.len
-    var v Value
-    if yes {
-        v = eval(m, c, n.right, expected)?
-    } else {
-        typ := first_type(m, c, n.right, expected)?
-        v = eval(m, c, n.third, typ)?
-        if v.typ != typ {
-            return_err m.tree.error_at(n.token, "conditional branches have different types")
-        }
+func split(@borrow_mut m Model, @borrow_mut c Code, id int64, has_else bool) Result<Branch> {
+    path := plan(c, m.tree.prediction(id), has_else)
+    cold := path.hint == Hint.cold
+    path.known = condition(m, c, id, cold, path.other)?
+    if cold && path.known == null {
+        c.begin_cold(path.other)
     }
-    if !v.typ || v.mode != Mode.plain || v.transient {
-        return_err m.tree.error_at(n.token, "conditional requires a plain value")
-    }
-    out := snapshot(m, c, v)
-    out.literal = false
-    release(c, start)?
-    return out
+    return path
 }
 
-func choice(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
-    start := c.temps.len
-    condition := eval(m, c, n.left, 0)?
-    test := truth(m, c, condition)?
-    release(c, start)?
-    if test.immediate && !c.checking {
-        return selected(m, c, n, expected, test.bits != 0)
+// Only a value context needs to materialize a boolean, once at the join.
+func logical(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<Value> {
+    no := c.label()
+    if known := condition(m, c, id, false, no)? {
+        return boolean(m, known)
     }
-    path := split(c, test, m.tree.prediction(n.left), true)
-    before := save(c.flow)?
-    refine(m, c.flow, n.left, true)?
-    yes := eval(m, c, n.right, expected)?
-    out := snapshot(m, c, yes)
-    release(c, start)?
-    path.alternate(c, true)?
-    after := save(c.flow)?
-    before.restore(c.flow)?
-    refine(m, c.flow, n.left, false)?
-    no := eval(m, c, n.third, yes.typ)?
-    if !yes.typ || no.typ != yes.typ || no.mode != Mode.plain || yes.mode != Mode.plain || yes.transient || no.transient {
-        return_err m.tree.error_at(n.token, "conditional branches must be compatible plain values")
-    }
-    out.literal = false
-    out.bounds = yes.bounds.union(no.bounds, out.form == Form.signed_number)
-    copy(c, out, no)
-    release(c, start)?
-    path.finish(c, true)?
-    after.join(m, c.flow)?
-    before.discard(c.flow)?
+    out := c.temp(m, m.boolean)
+    materialize(c, out, no)
     return out
 }
