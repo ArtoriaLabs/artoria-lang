@@ -45,6 +45,10 @@ try {
     Write-Output "Verified $($rejections.Count) rejections in both modes"
     & "$PSScriptRoot/cache.ps1"
     & "$PSScriptRoot/bench.ps1"
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        python -B "$PSScriptRoot/encoding.py" $tool $work
+        python -B "$PSScriptRoot/network.py" $tool $work
+    }
     & "$PSScriptRoot/output.ps1"
     & "$PSScriptRoot/targets.ps1"
 } finally {

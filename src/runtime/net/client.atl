@@ -1,0 +1,126 @@
+from std.net.ip import Ip
+from std.net.host import numeric, valid_name
+from rt.abi.socket import Peer
+from rt.core.failure import Code, fail
+from rt.core.lists import grow
+from rt.core.memory import Buffer, offset
+from rt.core.result import report
+from rt.net.address import endpoint
+from rt.net.transport import Channel, Deadline
+from platform.sockets import start, finish, close_socket
+#ifdef LINUX
+from platform.lookup import resolve
+#else
+from rt.net.system_lookup import resolve
+#endif
+
+@private
+func dial(out uint64, host string, port uint16, datagram bool, deadline Deadline) Result {
+    var channel Channel
+    if numeric(host) {
+        ip := Ip.parse(host)?
+        peer := endpoint(ip, port)
+        if channel.connect(peer, datagram, deadline) {
+            raw.store(out, channel)
+            return
+        }
+    } else {
+        if !valid_name(host) {
+            return_err "invalid host name"
+        }
+        peers := List<Peer>.new()?
+        defer peers.destroy()
+        resolve(host, port, datagram, deadline, peers)?
+        if !peers.len {
+            return_err "host has no usable addresses"
+        }
+        for i, peer in peers {
+            budget := deadline.remaining()
+            if budget <= 0 {
+                break
+            }
+            // Leave subsequent addresses a share of the original deadline.
+            left := peers.len.wrap_sub(i)
+            attempt := deadline
+            if left > 1 {
+                attempt = Deadline.after(budget / left)
+            }
+            if channel.connect(peer, datagram, attempt) {
+                raw.store(out, channel)
+                return
+            }
+        }
+    }
+    if deadline.remaining() <= 0 {
+        return_err "connection timed out"
+    }
+    return_err "connection failed"
+}
+
+@private
+func open(out, site uint64, host string, port uint16, timeout int64, datagram bool) bool {
+    if !port || timeout <= 0 {
+        return fail(out, site, Code.invalid, "expected a nonzero port and a positive timeout")
+    }
+    if !start() {
+        return fail(out, site, Code.io, "cannot initialize socket service")
+    }
+    if report(out, site, dial(out, host, port, datagram, Deadline.after(timeout))) {
+        finish()
+        return true
+    }
+    return false
+}
+
+@export
+func atl_tcp_open(out, site uint64, host string, port uint16, timeout int64) bool {
+    return open(out, site, host, port, timeout, false)
+}
+
+@export
+func atl_udp_open(out, site uint64, host string, port uint16, timeout int64) bool {
+    return open(out, site, host, port, timeout, true)
+}
+
+@export
+func atl_socket_close(@borrow channel Channel) {
+    close_socket(channel.handle)
+    finish()
+}
+
+@export
+func atl_socket_send(out, site uint64, @borrow channel Channel, data string, timeout int64) bool {
+    if channel.datagram && data.len > 65535 {
+        return fail(out, site, Code.bounds, "UDP datagram too large")
+    }
+    return report(out, site, channel.send(raw.data(data), data.len, Deadline.after(timeout)))
+}
+
+@private
+func read(out uint64, @borrow channel Channel, @borrow_mut buffer Buffer, size, limit, timeout int64) Result {
+    ptr := offset(buffer.data, buffer.len)
+    n := channel.receive(ptr, size, Deadline.after(timeout))?
+    if n > limit {
+        return_err "UDP datagram exceeds receive limit"
+    }
+    buffer.len = buffer.len.wrap_add(n)
+    raw.store(out, n)
+}
+
+@export
+func atl_socket_receive(out, site uint64, @borrow channel Channel, @borrow_mut buffer Buffer, limit, timeout int64) bool {
+    if limit <= 0 || limit > 0x40000000 {
+        return fail(out, site, Code.bounds, "invalid socket read size")
+    }
+    // Unix recv silently truncates. One extra byte distinguishes a full
+    // datagram from an oversized one without publishing any partial bytes.
+    size := limit
+    if channel.datagram {
+        size = limit < 65535 ? limit.wrap_add(1) : int64(65535)
+    }
+    end := buffer.len.wrap_add(size)
+    if (end < 0 || end > buffer.capacity) && grow(out, site, buffer, end, 1) {
+        return true
+    }
+    return report(out, site, read(out, channel, buffer, size, limit, timeout))
+}

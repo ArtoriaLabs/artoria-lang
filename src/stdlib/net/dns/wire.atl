@@ -1,0 +1,173 @@
+from std.net.host import valid_name
+from std.net.ip import Ip
+from std.text.ascii import equal_fold
+
+enum Record: uint16 {
+    ipv4 = 1, ipv6 = 28
+}
+
+enum Reply {
+    unrelated, truncated, missing, complete
+}
+
+@private
+func put(@borrow_mut data List<uint8>, n uint16) Result {
+    data.append(uint8.wrap(n >> 8))?
+    data.append(uint8.wrap(n))?
+}
+
+@private
+func word(packet string, at int64) Result<uint16> {
+    high := packet[at]?
+    low := packet[at.wrap_add(1)]?
+    return (uint16(high) << 8) | uint16(low)
+}
+
+func question(host string, id uint16, kind Record) Result<List<uint8>> {
+    if !valid_name(host) {
+        return_err "invalid DNS name"
+    }
+    packet := List<uint8>.new(host.len.wrap_add(18))?
+    @on_error defer packet.destroy()
+    put(packet, id)?
+    put(packet, 0x100)? // Recursion desired.
+    put(packet, 1)?
+    packet.resize(12)?
+    for label in host.split(".") {
+        if label.len {
+            packet.append(uint8.wrap(label.len))?
+            packet.extend(label)?
+        }
+    }
+    packet.append(0)?
+    put(packet, uint16(kind))?
+    put(packet, 1)?
+    return packet
+}
+
+// Compare labels in place, including compressed suffixes. A pointer must
+// go backwards and a name may expand to at most 255 wire bytes.
+@private
+struct Name {
+    var at, end, expanded int64
+    var hops int32
+
+    func label(packet string) Result<@borrow(packet) string> {
+        for {
+            size := packet[this.at]?
+            if size < 64 {
+                this.expanded = this.expanded.wrap_add(int64(size)).wrap_add(1)
+                if this.expanded > 255 {
+                    return_err "DNS name too long"
+                }
+                start := this.at.wrap_add(1)
+                this.at = start.wrap_add(int64(size))
+                if !this.hops {
+                    this.end = this.at
+                }
+                return packet.slice(start, this.at)
+            }
+            if size < 192 || this.hops == 128 {
+                return_err "invalid DNS name compression"
+            }
+            jump := int64(word(packet, this.at)? & 0x3fff)
+            if jump < 12 || jump >= this.at {
+                return_err "invalid DNS name pointer"
+            }
+            if !this.hops {
+                this.end = this.at.wrap_add(2)
+            }
+            this.hops = this.hops.wrap_add(1)
+            this.at = jump
+        }
+    }
+
+    func matches(packet string, other int64) Result<bool> {
+        second := Name{at: other}
+        var same bool = true
+        for {
+            a := this.label(packet)?
+            if same {
+                b := second.label(packet)?
+                same = equal_fold(a, b)
+            }
+            if !a.len {
+                return same
+            }
+        }
+    }
+}
+
+@private
+func collect(packet string, first, records int64, kind Record, @borrow_mut addresses List<Ip>) Result {
+    var owner int64 = 12
+    for depth in 0..16 {
+        var alias int64
+        at := first
+        for i in int64(0)..records {
+            name := Name{at: at}
+            matches := name.matches(packet, owner)?
+            typ := word(packet, name.end)?
+            record_class := word(packet, name.end.wrap_add(2))?
+            size := int64(word(packet, name.end.wrap_add(8))?)
+            start := name.end.wrap_add(10)
+            at = start.wrap_add(size)
+            if at > packet.len {
+                return_err "truncated DNS record"
+            }
+            if !matches || record_class != 1 {
+                continue
+            }
+            if typ == 5 {
+                target := Name{at: start}
+                for target.label(packet)? {
+                }
+                if target.end != at {
+                    return_err "invalid DNS alias"
+                }
+                alias = start
+            } else if typ == uint16(kind) {
+                ip := Ip{v6: kind == Record.ipv6}
+                if size != (ip.v6 ? 16 : 4) {
+                    return_err "invalid DNS address size"
+                }
+                for j in int64(0)..size {
+                    ip.bytes.set(j, packet[start.wrap_add(j)]?)?
+                }
+                addresses.append(ip)?
+            }
+        }
+        if !alias || addresses.len {
+            return
+        }
+        owner = alias
+    }
+    return_err "too many DNS aliases"
+}
+
+func answer(request, packet string, kind Record, @borrow_mut addresses List<Ip>) Result<Reply> {
+    if packet.len < 12 || request.len < 17 || word(packet, 0)? != word(request, 0)? {
+        return Reply.unrelated
+    }
+    flags := word(packet, 2)?
+    if (flags & 0xf800) != 0x8000 || word(packet, 4)? != 1 || packet.len < request.len {
+        return Reply.unrelated
+    }
+    // The question has no earlier name to compress against.
+    if !equal_fold(packet.prefix(request.len).drop(12), request.drop(12)) {
+        return Reply.unrelated
+    }
+    if flags & 0x0200 {
+        return Reply.truncated
+    }
+    code := flags & 15
+    if code == 3 {
+        return Reply.missing
+    }
+    if code {
+        return_err "DNS server returned an error"
+    }
+    addresses.clear()
+    collect(packet, request.len, int64(word(packet, 6)?), kind, addresses)?
+    return Reply.complete
+}

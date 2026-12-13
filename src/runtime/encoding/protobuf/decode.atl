@@ -1,0 +1,154 @@
+from rt.core.memory import atl_zero, atl_move
+from rt.encoding.input import Input, input, store_bytes, depth_limit
+from rt.encoding.numbers import store_signed, store_unsigned
+from rt.encoding.output import decoded
+from rt.encoding.protobuf.maps import normalize
+from rt.encoding.protobuf.wire import varint, delimited, wire_type, read_tag, read_varint, length, skip
+from rt.encoding.schema import Schema, location, mark, present
+from std.encoding.schema import Field, Kind, Wire, repeated, map_entries
+from std.text.utf8 import validate
+
+@private
+func read_scalar(@borrow_mut src Input, ptr uint64, @borrow field Field, wire uint32) Result {
+    if wire != varint {
+        size := int64(field.width)
+        data := src.take(size)?
+        atl_move(ptr, data, size)
+        return
+    }
+    value := read_varint(src)?
+    if field.kind == Kind.boolean {
+        raw.store(ptr, value != 0)
+    } else if field.kind == Kind.signed {
+        if field.wire == Wire.zigzag {
+            value = (value >> 1) ^ uint64(0).wrap_sub(value & 1)
+        }
+        // int32 accepts the sign-extended ten-byte representation as
+        // well as the low 32 bits of a varint, like other protobuf readers.
+        if field.width == 4 {
+            raw.store(ptr, int32.wrap(value))
+        } else {
+            store_signed(ptr, field.width, int64.wrap(value))?
+        }
+    } else if field.width == 4 {
+        raw.store(ptr, uint32.wrap(value))
+    } else {
+        store_unsigned(ptr, field.width, value)?
+    }
+}
+
+@private
+func packed(@borrow_mut src Input, ptr uint64, @borrow field Field) Result {
+    size := length(src)?
+    end := src.end
+    src.end = src.pos.wrap_add(size)
+    wire := wire_type(field)
+    for src.remaining() {
+        item := src.append(ptr, int64(field.width))?
+        read_scalar(src, item, field, wire)?
+    }
+    src.end = end
+}
+
+@private
+func select_member(schema Schema, dst uint64, @borrow field Field) {
+    for i in int64(0)..schema.count() {
+        previous := schema.field(i)
+        if previous.group == field.group && previous.number != field.number {
+            ptr := location(dst, previous)
+            if present(ptr, previous) {
+                schema.clear_field(ptr, previous)
+            }
+        }
+    }
+}
+
+@private
+func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field Field, tag uint32, depth int64) Result {
+    wire := tag & 7
+    ptr := location(dst, field)
+    if field.has(repeated) && field.scalar() && wire == delimited {
+        return packed(src, ptr, field)
+    }
+    if wire != wire_type(field) {
+        return skip(src, tag, depth)
+    }
+    if field.group {
+        select_member(schema, dst, field)
+    }
+    if field.has(repeated) {
+        ptr = src.append(ptr, int64(field.width))?
+    } else {
+        mark(ptr, field)
+    }
+    if wire != delimited {
+        return read_scalar(src, ptr, field, wire)
+    }
+    size := length(src)?
+    if field.kind == Kind.record {
+        // Repeated occurrences of a singular message merge into its
+        // current contents, while a fresh list element starts zeroed.
+        end := src.end
+        src.end = src.pos.wrap_add(size)
+        read_record(src, schema.child(field), ptr, depth.wrap_add(1))?
+        src.end = end
+    } else {
+        text := raw.view(src.take(size)?, size)
+        if field.kind == Kind.text {
+            validate(text)?
+        }
+        store_bytes(ptr, text, field.kind == Kind.bytes)?
+    }
+}
+
+@private
+func find(schema Schema, number uint32) int64 {
+    // Dense schemas conventionally start with tag 1. Sparse and reordered
+    // declarations still match solely by field number.
+    likely_index := int64(number).wrap_sub(1)
+    if likely_index < schema.count() && schema.field(likely_index).number == number {
+        return likely_index
+    }
+    for i in int64(0)..schema.count() {
+        if schema.field(i).number == number {
+            return i
+        }
+    }
+    return -1
+}
+
+@private
+func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+    if depth >= depth_limit {
+        return_err "protobuf nesting limit exceeded"
+    }
+    var maps bool
+    for src.remaining() {
+        tag := read_tag(src)?
+        at := find(schema, tag >> 3)
+        if at < 0 {
+            skip(src, tag, depth)?
+        } else {
+            field := schema.field(at)
+            read_field(src, schema, dst, field, tag, depth)?
+            maps = maps || field.has(map_entries)
+        }
+    }
+    if maps {
+        for i in int64(0)..schema.count() {
+            field := schema.field(i)
+            if field.has(map_entries) {
+                normalize(location(dst, field), schema.child(field))?
+            }
+        }
+    }
+}
+
+@export
+func atl_protobuf_decode(out, site, descriptor uint64, bytes string) bool {
+    schema := Schema{ptr: descriptor}
+    src := input(bytes)
+    atl_zero(out, schema.size())
+    status := read_record(src, schema, out, 0)
+    return decoded(out, site, schema, move(status), src.pos)
+}
