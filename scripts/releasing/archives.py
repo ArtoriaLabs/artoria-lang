@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 """Build standalone ATL distributions from source with a recent ATL compiler."""
 
 import gzip

@@ -1,4 +1,7 @@
 #requires -Version 7.4
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 param(
     [string[]] $Only
 )

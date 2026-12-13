@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 """Interoperability with Python's standard library and protoc."""
 
 import base64

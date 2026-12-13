@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 # Called by run.ps1, with its own empty project and cache.
 $project = Join-Path $work 'modules'
 $library = Join-Path $project 'shared 计数'

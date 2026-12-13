@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 # One input has all three entry modes. Its executables may be cached,
 # but each benchmark invocation must run with the requested sample options.
 $fixture = Join-Path $PSScriptRoot 'fixtures/runner_bench.atl'

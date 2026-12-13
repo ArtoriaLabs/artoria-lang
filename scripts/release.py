@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 """Build, commit, tag and publish ATL. The default bump is one patch."""
 
 import argparse

@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 # Exercise source selection without a distribution for the custom OS.
 $source = Join-Path $work 'target.atl'
 Set-Content $source @'

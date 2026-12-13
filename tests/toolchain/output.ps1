@@ -1,3 +1,6 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
 $project = Join-Path $work 'reachability'
 $null = New-Item -ItemType Directory -Path $project
 Set-Content "$project/atl.mod" 'module probe'

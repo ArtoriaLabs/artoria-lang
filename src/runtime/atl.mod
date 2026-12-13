@@ -1,3 +1,6 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
 module rt
 require ../stdlib
 #ifdef WINDOWS
