@@ -46,6 +46,8 @@ def verify(compiler: Path, work: Path) -> None:
         signed: [-2147483648, 2147483647, -1, 1]
         children { id: 42 text: "hello" }
         children {}
+        catalog { key: -7 value { id: 100 text: "nested" } }
+        catalog { key: 0 value {} }
         """,
         'children { text: "' + "x" * 20000 + '" }',
         "numbers: [" + ", ".join(str(i) for i in range(8192)) + "]",
