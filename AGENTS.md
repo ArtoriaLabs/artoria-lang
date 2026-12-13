@@ -27,6 +27,7 @@ from root.something import (
 
 ## Write efficient algorithms
 It's almost impossible to write a single universal algorithm that works efficiently in **every possible situation**. For example `Map<K, V>`; smart codebases such as Linux Kernel, Unreal Engine, Godot, etc. all have different implementations of map with different classes/algorithms, so the users of the framework can use the most efficient one in their current situation.
+
 We should learn from them (map was just an example, but in general, for important/hot algorithms/things we should do this. So the language/stdlib users aren't forced to be using an algorithm that's inefficient for their current situations).
 
 Another important thing is: **Make optimization available without making optimization mandatory.**
@@ -37,6 +38,11 @@ In case you want to inspect UE source code: `E:\Games\UE5.8_Source`. Or if you w
 
 
 Prefer using `likely` and `unlikely` (CPU branch predictions) as much as possible (when applicable), or any other runtime performance technique, that's one of the top priorities of the language (in stdlib, runtime, compiler or any other project written in ATL). This is very important, Linux Kernel also uses this a lot. We have to make sure our runtime/stdlib/compiler code is truly optimized.
+
+## Mature projects inspiration
+Check the projects/ecosystems in `external-references` folder, all their source code is available for you to search through and investigate. When implementing an algorithm, check how different projects are implementing them, see what's each one's benefit. You don't necessarily have to "choose the best" ones always, you can take different approaches like hybrid/combined etc or just simply take ideas from them. go/python/rust/java/etc all their important sources are in there in local so you can easily investigate/search them fast.
+
+if you would like to have more, you can add them to `scripts\sync-external-references.ps1` and `scripts\external-references.psd1` scripts and make them clone it for you.
 
 
 ## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
