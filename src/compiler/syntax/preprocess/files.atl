@@ -1,122 +1,155 @@
 from compiler.syntax.directives import Symbols, Directives, selected, valid_name, word_end, uncomment
 from compiler.syntax.lexer import Kind, Token, Scanner, byte_at, identifier
+from compiler.syntax.preprocess.definitions import Origin
 from compiler.syntax.preprocess.expansion import Expansion
 from compiler.syntax.preprocess.macros import Macros
 from std.text.utf8 import validate
 
 @private
 func macro_name(body string, define bool) Result<@borrow(body) string> {
-    if define {
-        var end int64
-        for identifier(byte_at(body, end)) {
-            end = end.wrap_add(1)
-        }
-        return body.prefix(end)
+    if !define {
+        return uncomment(body)
     }
-    return uncomment(body)
+    var end int64
+    for identifier(byte_at(body, end)) {
+        end = end.wrap_add(1)
+    }
+    return body.prefix(end)
 }
 
 @private
-func directive(@borrow_mut macros Macros, @borrow_mut state Directives, symbols Symbols, source string, start int64, line int32, header bool) Result {
-    text := source.drop(start)
-    end := word_end(text)
-    command := text.prefix(end)
-    first := start.wrap_add(end)
-    for byte_at(source, first) == ' ' || byte_at(source, first) == '\t' {
-        first = first.wrap_add(1)
+func continuation(@borrow_mut scanner Scanner, source string) {
+    for scanner.pos < source.len {
+        last := scanner.pos.wrap_sub(1)
+        if byte_at(source, last) == '\r' {
+            last = last.wrap_sub(1)
+        }
+        if byte_at(source, last) != '\\' {
+            break
+        }
+        scanner.line_break()
+        scanner.skip_line(source)
     }
-    body := source.drop(first)
-    global := command == "#global_define" || command == "#global_undef"
-    define := command == "#define" || command == "#global_define"
-    if global || define || command == "#undef" {
+}
+
+// Keep the definition tables and argument buffers across files. Every
+// entry starts a new preprocessor, even in the directory test runner.
+struct Preprocessor {
+    @private var macros Macros
+    @private var expansion Expansion
+
+    func new() Result {
+        this.macros = Macros.new()?
+        @on_error defer this.macros.destroy()
+        this.expansion = Expansion.new()?
+    }
+
+    func destroy() {
+        this.expansion.destroy()
+        this.macros.destroy()
+    }
+
+    func seed(symbols Symbols, @borrow_mut arena List<uint8>) Result {
+        this.macros.seed(symbols, arena)?
+    }
+
+    @private
+    func directive(@borrow_mut scanner Scanner, @borrow_mut state Directives, symbols Symbols, source string, line_start int64, header bool) Result {
+        number := scanner.line
+        line := (source.slice(line_start, scanner.pos)?).trim_space()
+        stop := word_end(line)
+        command := line.prefix(stop)
+        var global, define bool
+        switch command {
+            case "#define":
+                define = true
+            case "#global_define":
+                global = true
+                define = true
+            case "#global_undef":
+                global = true
+            case "#undef":
+                global = false
+            default:
+                name := uncomment(line.drop(stop))?
+                present := !state.disabled && name.len != 0 && this.macros.defined(symbols, name)?
+                return state.apply(command, name, number, present)
+        }
+        if define {
+            continuation(scanner, source)
+        }
         if state.disabled {
             return
         }
         if global && !header {
-            return_err f"line {line}: {command} must precede code in the entry file"
+            return_err f"{number}:1: {command} must precede code in the entry file"
         }
-        name := macro_name(body, define)?
-        if !valid_name(name) || symbols.reserved(name) {
-            return_err f"line {line}: invalid or reserved macro name '{name}'"
+        rest := line.drop(stop).trim_space()
+        name := macro_name(rest, define)?
+        if !valid_name(name) || symbols.builtin(name) != null {
+            return_err f"{number}:1: invalid or reserved macro name '{name}'"
         }
         if !define {
             if global {
-                return macros.globals.undefine(name)
+                return this.macros.globals.undefine(name)
             }
-            return macros.locals.undefine(name)
+            return this.macros.locals.undefine(name)
         }
-        first = first.wrap_add(name.len)
+        start := line.len.wrap_sub(rest.len).wrap_add(name.len)
+        first := line_start.wrap_add(start)
         if global {
-            return macros.globals.define(name, source, first, line, true, false)
+            return this.macros.globals.define(name, source.prefix(scanner.pos), first, number, Origin.entry)
         }
-        return macros.locals.define(name, source, first, line, false, false)
+        return this.macros.locals.define(name, source.prefix(scanner.pos), first, number, Origin.file)
     }
-    name := uncomment(body)?
-    present := !state.disabled && name.len != 0 && macros.defined(symbols, name)?
-    return state.apply(command, name, line, present)
-}
 
-func tokenize_at(source string, @borrow_mut tokens List<Token>, offset int64, symbols Symbols, @borrow_mut macros Macros) Result<bool> {
-    input := source.drop(offset)
-    validate(input).return_err("source contains invalid UTF-8")
-    scanner := Scanner{line: 1, pos: offset, line_start: offset}
-    if byte_at(input, 0) == 239 && byte_at(input, 1) == 187 && byte_at(input, 2) == 191 {
-        scanner.pos = offset.wrap_add(3)
-        scanner.line_start = scanner.pos
-    }
-    macros.begin_file()
-    var state Directives
-    expansion := Expansion.new()?
-    defer expansion.destroy()
-    for scanner.pos < source.len {
-        if !state.disabled {
-            if macros.initials() {
-                macros.pending.clear()
-                scanner.region(source, macros.pending)?
-                expansion.flush(macros, source, tokens)?
-            } else {
-                scanner.region(source, tokens)?
-            }
-            if scanner.pos == source.len {
-                break
-            }
-        } else {
-            scanner.indent(source)
+    func tokenize(source string, @borrow_mut tokens List<Token>, offset int64, symbols Symbols) Result<bool> {
+        input := source.drop(offset)
+        validate(input).return_err("source contains invalid UTF-8")
+        scanner := Scanner{line: 1, pos: offset, line_start: offset}
+        if byte_at(input, 0) == 239 && byte_at(input, 1) == 187 && byte_at(input, 2) == 191 {
+            scanner.pos = offset.wrap_add(3)
+            scanner.line_start = scanner.pos
         }
-        start := scanner.pos
-        scanner.skip_line(source)
-        if byte_at(source, start) == '#' {
-            line := source.slice(start, scanner.pos)?
-            if scanner.line == 1 && line.prefix(word_end(line)) == "#platform" {
-                if !selected(symbols, line.drop(9))? {
-                    scanner.emit(tokens, scanner.begin(Kind.eof))?
-                    return false
+        this.macros.locals.clear()
+        this.expansion.begin_file()
+        var state Directives
+        for scanner.pos < source.len {
+            if !state.disabled {
+                if this.macros.initials() {
+                    this.macros.pending.clear()
+                    scanner.region(source, this.macros.pending)?
+                    this.expansion.flush(this.macros, source, tokens)?
+                } else {
+                    scanner.region(source, tokens)?
+                }
+                if scanner.pos == source.len {
+                    break
                 }
             } else {
-                number := scanner.line
-                if line.starts_with("#define") || line.starts_with("#global_define") {
-                    for scanner.pos < source.len {
-                        last := scanner.pos.wrap_sub(1)
-                        if byte_at(source, last) == '\r' {
-                            last = last.wrap_sub(1)
-                        }
-                        if byte_at(source, last) != '\\' {
-                            break
-                        }
-                        scanner.line_break()
-                        scanner.skip_line(source)
+                scanner.indent(source)
+            }
+            start := scanner.pos
+            scanner.skip_line(source)
+            if byte_at(source, start) == '#' {
+                line := source.slice(start, scanner.pos)?
+                if scanner.line == 1 && line.prefix(word_end(line)) == "#platform" {
+                    if !selected(symbols, line.drop(9))? {
+                        scanner.emit(tokens, scanner.begin(Kind.eof))?
+                        return false
                     }
+                } else {
+                    this.directive(scanner, state, symbols, source, start, !tokens.len)?
                 }
-                directive(macros, state, symbols, source.prefix(scanner.pos), start, number, !tokens.len)?
+            }
+            if scanner.pos < source.len {
+                scanner.line_break()
             }
         }
-        if scanner.pos < source.len {
-            scanner.line_break()
+        if state.depth {
+            return_err "unclosed #ifdef"
         }
+        scanner.emit(tokens, scanner.begin(Kind.eof))?
+        return true
     }
-    if state.depth {
-        return_err "unclosed #ifdef"
-    }
-    scanner.emit(tokens, scanner.begin(Kind.eof))?
-    return true
 }

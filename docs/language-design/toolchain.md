@@ -23,3 +23,18 @@ Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
 manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
 and `ARM64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
 for project symbols. Source analysis accepts custom OS names.
+
+## Macros
+
+`#define LIMIT 256` replaces identifier tokens until `#undef LIMIT` or file end.
+Omit the body for a flag used by `#ifdef`. Quoted text stays literal. Expressions
+inside formatted strings expand. End a line with `\` to continue a definition.
+
+`#define SCALE(x) ((x) * LIMIT)` accepts arguments. Keep `(` adjacent to the
+name. A repeated parameter repeats evaluation. Prefer a function when a value
+must be evaluated once.
+
+Use `-D LIMIT=256` for a build-wide value. Only the entry file can use
+`#global_define` and `#global_undef`, before its first import or declaration.
+Those definitions reach imported source files. Manifests use command-line and
+built-in symbols. A local `#undef` hides a global in that file alone.
