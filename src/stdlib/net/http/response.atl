@@ -1,0 +1,114 @@
+from std.net.tcp import Tcp
+from std.net.http.reader import Reader
+from std.net.http.request import Method
+from std.net.http.framing import Framing, status as read_status, add_field, chunk_size
+from std.net.http.headers import Headers
+
+@private
+func read_fields(@borrow_mut input Reader, @borrow_mut stream Tcp, @borrow_mut fields Headers,
+                 @borrow_mut framing Framing, @borrow_mut remaining int64, trailer bool) Result {
+    for {
+        line := input.line(stream, remaining)?
+        remaining = remaining.wrap_sub(line.len).wrap_sub(2)
+        if !line {
+            return
+        }
+        add_field(fields, framing, line, trailer)?
+    }
+}
+
+struct Response {
+    var status int32
+    var headers, trailers Headers
+    @private var bytes List<uint8>
+
+    func new() Result {
+        this.headers = Headers.new()?
+        @on_error defer this.headers.destroy()
+        this.trailers = Headers.new()?
+        @on_error defer this.trailers.destroy()
+        this.bytes = List<uint8>.new()?
+    }
+
+    func destroy() {
+        this.bytes.destroy()
+        this.trailers.destroy()
+        this.headers.destroy()
+    }
+
+    @readonly
+    func ok() bool {
+        return this.status >= 200 && this.status < 300
+    }
+
+    @readonly
+    func body() @borrow(this) string {
+        return this.bytes.text()
+    }
+
+    @private
+    func chunks(@borrow_mut input Reader, @borrow_mut stream Tcp, limit, remaining int64) Result {
+        // Permit many small chunks while bounding total extension overhead.
+        spare := remaining
+        for {
+            line := input.line(stream, 8192)?
+            size := chunk_size(line, limit.wrap_sub(this.bytes.len))?
+            if line.len > 16 {
+                spare = spare.wrap_sub(line.len.wrap_sub(16))
+                if spare < 0 {
+                    return_err "HTTP chunk extensions exceed limit"
+                }
+            }
+            if !size {
+                var framing Framing
+                return read_fields(input, stream, this.trailers, framing, spare, true)
+            }
+            input.take(stream, this.bytes, size)?
+            if input.line(stream, 2)? != "" {
+                return_err "missing HTTP chunk terminator"
+            }
+        }
+    }
+
+    @private
+    func read(@borrow_mut input Reader, @borrow_mut stream Tcp, method Method, limit, header_limit int64) Result {
+        remaining := header_limit
+        for {
+            var framing Framing
+            line := input.line(stream, remaining)?
+            remaining = remaining.wrap_sub(line.len).wrap_sub(2)
+            this.status = read_status(line)?
+            framing.http10 = line.starts_with("HTTP/1.0")
+            read_fields(input, stream, this.headers, framing, remaining, false)?
+            if this.status == 101 {
+                return_err "HTTP protocol upgrade unsupported"
+            }
+            if this.status < 200 {
+                this.headers.clear()
+                continue
+            }
+            if method == Method.head || this.status == 204 || this.status == 304 {
+                return
+            }
+            if framing.chunked {
+                return this.chunks(input, stream, limit, remaining)
+            }
+            if !framing.known {
+                return input.remainder(stream, this.bytes, limit)
+            }
+            if framing.length > limit {
+                return_err "HTTP body exceeds limit"
+            }
+            return input.take(stream, this.bytes, framing.length)
+        }
+    }
+}
+
+func receive(@borrow_mut stream Tcp, method Method, end, limit, header_limit int64) Result<Response> {
+    input := Reader.new(end)?
+    defer input.destroy()
+    response := Response.new()?
+    @on_error defer response.destroy()
+    response.read(input, stream, method, limit, header_limit)?
+    return response
+}

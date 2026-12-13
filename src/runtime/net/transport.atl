@@ -1,7 +1,7 @@
 from rt.abi.socket import Peer, blocked, retry
 from rt.core.memory import offset
 from platform.sockets import (
-    open_socket, connect_peer, wait_ready, connected, close_socket, send_data, receive_data
+    open_socket, connect_peer, wait_ready, wait_pair, connected, close_socket, send_data, receive_data
 )
 
 struct Deadline {
@@ -17,19 +17,49 @@ struct Deadline {
     }
 
     @readonly
-    func ready(handle int64, writing bool) bool {
+    func poll(handle int64, writing bool, second int64 = -1) int64 {
         for {
             left := this.remaining()
             if left <= 0 {
-                return false
+                return 0
             }
             millis := (left.wrap_sub(1) / 1000000).wrap_add(1)
             wait := millis > 2147483647 ? int32(2147483647) : int32.wrap(millis)
-            n := wait_ready(handle, writing, wait)
+            var n int64
+            if second < 0 {
+                n = wait_ready(handle, writing, wait)
+            } else {
+                n = wait_pair(handle, second, wait)
+            }
             if n != retry && n != 0 {
-                return n > 0
+                return n
             }
         }
+    }
+}
+
+// A TCP connect can finish immediately or wait for write readiness.
+struct Attempt {
+    var handle int64
+    var pending bool
+
+    static func begin(@borrow peer Peer, datagram bool) Attempt {
+        fd := open_socket(peer.family, datagram)
+        if fd < 0 {
+            return Attempt{handle: -1}
+        }
+        status := connect_peer(fd, raw.address(peer.address), peer.size)
+        if status != 0 && status != blocked {
+            close_socket(fd)
+            return Attempt{handle: -1}
+        }
+        return Attempt{handle: fd, pending: status == blocked}
+    }
+
+    @readonly
+    func completed(deadline Deadline) bool {
+        // A failed connect also signals writability. Always read SO_ERROR.
+        return this.handle >= 0 && (!this.pending || (deadline.poll(this.handle, true) > 0 && connected(this.handle)))
     }
 }
 
@@ -39,17 +69,14 @@ struct Channel {
     var datagram bool
 
     func connect(@borrow peer Peer, datagram bool, deadline Deadline) bool {
-        fd := open_socket(peer.family, datagram)
-        if fd < 0 {
+        attempt := Attempt.begin(peer, datagram)
+        if !attempt.completed(deadline) {
+            if attempt.handle >= 0 {
+                close_socket(attempt.handle)
+            }
             return false
         }
-        status := connect_peer(fd, raw.address(peer.address), peer.size)
-        // A failed connect also signals writability. Always read SO_ERROR.
-        if status != 0 && !(status == blocked && deadline.ready(fd, true) && connected(fd)) {
-            close_socket(fd)
-            return false
-        }
-        this.handle = fd
+        this.handle = attempt.handle
         this.datagram = datagram
         return true
     }
@@ -66,7 +93,7 @@ struct Channel {
             size := left > 0x40000000 ? int64(0x40000000) : left
             n := send_data(this.handle, offset(data, sent), size)
             if n == blocked {
-                if !deadline.ready(this.handle, true) {
+                if deadline.poll(this.handle, true) <= 0 {
                     return_err "socket write timed out"
                 }
                 continue
@@ -95,7 +122,7 @@ struct Channel {
                 return n
             }
             if n == blocked {
-                if !deadline.ready(this.handle, false) {
+                if deadline.poll(this.handle, false) <= 0 {
                     return_err "socket read timed out"
                 }
             } else if n != retry {

@@ -1,0 +1,115 @@
+from std.net.tcp import Tcp
+
+// The request and every partial read share one monotonic deadline.
+func budget(end int64) Result<int64> {
+    ns := end.wrap_sub(os.monotonic_ns())
+    if ns <= 0 {
+        return_err "HTTP request timed out"
+    }
+    return ns
+}
+
+@private
+const block int64 = 8192
+
+struct Reader {
+    @private var buffer, partial List<uint8>
+    @private var cursor, end int64
+
+    func new(end int64) Result {
+        this.end = end
+        this.buffer = List<uint8>.new(block)?
+        @on_error defer this.buffer.destroy()
+        this.partial = List<uint8>.new()?
+    }
+
+    func destroy() {
+        this.buffer.destroy()
+        this.partial.destroy()
+    }
+
+    @private
+    func refill(@borrow_mut stream Tcp) Result {
+        this.buffer.clear()
+        this.cursor = 0
+        stream.timeout.ns = budget(this.end)?
+        if !stream.read(this.buffer, block)? {
+            return_err "unexpected end of HTTP response"
+        }
+    }
+
+    // The common path borrows one contiguous line. When a delimiter
+    // straddles reads, copy only the unfinished line into scratch space.
+    func line(@borrow_mut stream Tcp, limit int64) Result<@borrow(this) string> {
+        this.partial.clear()
+        for {
+            if this.cursor == this.buffer.len {
+                this.refill(stream)?
+            }
+            data := this.buffer.text().drop(this.cursor)
+            lf := data.index_byte('\n') ?? -1
+            take := lf < 0 ? data.len : lf.wrap_add(1)
+            if this.partial.len.wrap_add(take) > limit {
+                return_err "HTTP line exceeds limit"
+            }
+            this.cursor = this.cursor.wrap_add(take)
+            if lf >= 0 && !this.partial.len {
+                if lf < 1 || (data.get(lf.wrap_sub(1)) ?? 0) != '\r' {
+                    return_err "expected CRLF in HTTP response"
+                }
+                return data.prefix(lf.wrap_sub(1))
+            }
+            this.partial.extend(data.prefix(take))?
+            if lf >= 0 {
+                n := this.partial.len.wrap_sub(2)
+                if n < 0 || (this.partial.get(n) ?? 0) != '\r' {
+                    return_err "expected CRLF in HTTP response"
+                }
+                return this.partial.text().prefix(n)
+            }
+        }
+    }
+
+    func take(@borrow_mut stream Tcp, @borrow_mut out List<uint8>, size int64) Result {
+        left := size
+        for left > 0 {
+            available := this.buffer.len.wrap_sub(this.cursor)
+            if available {
+                n := left < available ? left : available
+                out.extend(this.buffer.text().drop(this.cursor).prefix(n))?
+                this.cursor = this.cursor.wrap_add(n)
+                left = left.wrap_sub(n)
+            } else if left >= block {
+                // Large bodies can be received straight into their final storage.
+                stream.timeout.ns = budget(this.end)?
+                n := stream.read(out, left > 65536 ? int64(65536) : left)?
+                if !n {
+                    return_err "truncated HTTP body"
+                }
+                left = left.wrap_sub(n)
+            } else {
+                this.refill(stream)?
+            }
+        }
+    }
+
+    func remainder(@borrow_mut stream Tcp, @borrow_mut out List<uint8>, limit int64) Result {
+        available := this.buffer.len.wrap_sub(this.cursor)
+        if available > limit {
+            return_err "HTTP body exceeds limit"
+        }
+        out.extend(this.buffer.text().drop(this.cursor))?
+        for {
+            stream.timeout.ns = budget(this.end)?
+            left := limit.wrap_sub(out.len)
+            size := left < block ? left.wrap_add(1) : block
+            count := stream.read(out, size)?
+            if count > left {
+                return_err "HTTP body exceeds limit"
+            }
+            if !count {
+                return
+            }
+        }
+    }
+}

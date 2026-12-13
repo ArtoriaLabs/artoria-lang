@@ -1,11 +1,13 @@
 """Exercise the compiled client against independent loopback servers."""
 
 import contextlib
+import http.server
 import socket
 import socketserver
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "network"
@@ -20,6 +22,58 @@ class Stream(socketserver.StreamRequestHandler):
         self.wfile.write(b"o")
         self.wfile.write(b"k\n")
         self.wfile.write(expected)
+
+
+class HTTP(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    malformed = {
+        "/short": b"Content-Length: 8\r\n\r\nshort",
+        "/conflict": b"Content-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "/length": b"Content-Length: 3\r\nContent-Length: 2\r\n\r\nabc",
+        "/chunk": b"Transfer-Encoding: chunked\r\n\r\nxyz\r\n",
+        "/terminator": b"Transfer-Encoding: chunked\r\n\r\n2\r\nhi!!0\r\n\r\n",
+        "/trailer": b"Transfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 4\r\n\r\n",
+        "/folding": b"X-A: hello\r\n world\r\n\r\n",
+    }
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        if self.path != "/echo?x=1" or self.headers.get("X-Request") != "ATL":
+            self.send_error(400)
+            return
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(201)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Empty", "")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_HEAD(self):
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+
+    def do_GET(self):
+        if self.path == "/chunks":
+            self.wfile.write(
+                b"HTTP/1.1 103 Early Hints\r\nX-Interim: true\r\n\r\n"
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\nX-Long: "
+                + b"A" * 15000
+                + b'\r\n\r\n6;foo="ab;c"\r\nsample\r\n5\r\n\0data\r\n0\r\nX-End: yes\r\n\r\n'
+            )
+        elif self.path == "/empty":
+            self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
+        elif self.path == "/missing":
+            self.wfile.write(b"HTTP/1.0 404 Not Found\r\n\r\nabsent")
+        elif self.path == "/delayed":
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            time.sleep(0.4)
+            try:
+                self.wfile.write(b"x")
+            except OSError:
+                pass
+        else:
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n" + self.malformed[self.path])
 
 
 class Datagram(socketserver.BaseRequestHandler):
@@ -71,6 +125,12 @@ def verify(compiler, work):
         with serve(address, Stream) as tcp, serve(address, Datagram) as udp:
             subprocess.run([client, address, tcp, udp], check=True, timeout=25)
     print("Verified concurrent TCP and UDP on", ", ".join(addresses))
+    client = build(compiler, work, "http")
+    for address in addresses:
+        host = "localhost" if address == "127.0.0.1" else "[::1]"
+        with serve(address, HTTP) as port:
+            subprocess.run([client, f"http://{host}:{port}"], check=True, timeout=20)
+    print("Verified HTTP request and response framing")
 
 
 if __name__ == "__main__":
