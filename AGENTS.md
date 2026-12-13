@@ -1,8 +1,93 @@
-# Working on Artoria
+# Working on Artoria (ATL)
 
-- Keep the language and core libraries portable. Separate host services, target ABI, machine code and executable formats. Keep OS details in platform modules and use Path for filesystem work.
-- Parse external text into precise types once. Use enums for closed sets and methods for operations that belong to a type. Keep common ATL code concise and imports on one line when they fit.
-- Write efficient algorithms and data layouts first. Avoid repeated scans, conversions and allocations in hot loops. Measure representative workloads before promising speedups or adding branch hints.
-- Organize code by responsibility. Review package boundaries when a directory grows. Keep one implementation of each language feature in the self-hosted compiler.
-- Verify compiler changes with a native rebuild and meaningful end-to-end tests. Keep the clean-checkout bootstrap working when changing syntax or the runtime ABI.
-- Keep binaries and archives out of tracked directories and Git history. Make outputs reproducible from source. Use `.local-build` for reusable artifacts and `.local-tmp` for disposable ones. Consult the owner before any exception, including release assets.
+## Keep the language and core libraries portable
+Separate host services, target ABI, machine code and executable formats. Keep OS details in platform modules and use Path for filesystem work.
+
+**important note**: This language will be used in future to create an OS, rewrite my normal backend projects and my game projects (and rewriting WGodot in this language), so the features in it shouldn't be too verbose/complex, nor too shallow.
+
+
+## Prefer parsing external text into precise types once
+Use enums for closed sets and methods for operations that belong to a type/kind.
+
+## Prefer clean formatting/code
+ATL uses python-like imports:
+```atl
+from root.something import MyClass
+```
+
+Keep common ATL code concise and imports on one line when they fit. If the imports grow up:
+```atl
+from root.something import (
+    MyClass1,
+    MyClass2
+)
+```
+
+## Write efficient algorithms
+It's almost impossible to write a single universal algorithm that works efficiently in **every possible situation**. For example `Map<K, V>`; smart codebases such as Linux Kernel, Unreal Engine, Godot, etc. all have different implementations of map with different classes/algorithms, so the users of the framework can use the most efficient one in their current situation.
+We should learn from them (map was just an example, but in general, for important/hot algorithms/things we should do this. So the language/stdlib users aren't forced to be using an algorithm that's inefficient for their current situations).
+
+Another important thing is: **Make optimization available without making optimization mandatory.**
+
+There is lots of things that we can learn from mature projects, the important thing is that we should not blindly copy paste from them, we should understand their reasonings behind their decisions and decide things for ourselves. E.g. a specific mechanism in C++/UE/Go/etc may be because of legacy features that we may never need, so we shouldn't add it.
+
+In case you want to inspect UE source code: `E:\Games\UE5.8_Source`. Or if you want to check their newest code (UE6) on GitHub, you can use: `E:\woto\projects\my-wuwa\.local-private\gh-tokens\epic-token.txt`. Or you can also inspect Linux Kernel or other mature projects/languages code.
+
+
+Prefer using `likely` and `unlikely` (CPU branch predictions) as much as possible (when applicable), or any other runtime performance technique, that's one of the top priorities of the language (in stdlib, runtime, compiler or any other project written in ATL). This is very important, Linux Kernel also uses this a lot. We have to make sure our runtime/stdlib/compiler code is truly optimized.
+
+
+## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
+This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.
+
+## Benchmarks
+Actually measure/benchmark things instead of assuming using a specific technique is good.
+Numbers alone are too "absolute" to act like "good". for example, let's say "compiling this X project takes 844ms". is that good? we don't really know. Then you can just go and create a similar-complexity project in Go and try to compile it, and let's say for example that gets compiled in 60ms (make sure the comparison is actually fair!). Now you can see the number 844ms that may have sounded good by itself, is horrible compared to Go's 60ms. (this was obviously just an example with illustrative numbers, the point is fair comparison in benchmarks, not simple absolute numbers).
+
+ATL benchmarks are in a separate repo/directory: `./atl-benchmarks`; Rules:
+  - All the files/folders in `common/*` are supposed to be `*.atl`
+  - Add targeted benchmarks to `targeted/<topic>/<language>` folder whereas the `<topic>` is the topic of the benchmark, and implement the same benchmark in different languages (in a **fair** way) and then compare their different stats, such as compile time, run time, allocation, etc.
+  - for an example:
+    - `targeted/`
+        - `levenshtein-distance/`
+            - `atl/` // note: you can implement different version/variant of the algorithm in here for the languages; if so, make sure you compare that variant. in any case make sure they are fair.
+            - `go/`
+            - `rust/`
+            - `csharp/`
+            - `cpp/`
+            - `c/` // or any other lang you would like.
+            - README.md <- put their results in here when the benchmark is run/updated. you can update the results for the current os/hardware that the bench is running for.
+
+## Code/folder organization is very important
+Organize code by responsibility/concept. Review package boundaries when a directory grows. Make sure each folder doesn't become "too flat". a flat folder means a folder that contains tens/hundreds of files that are not related to each other at all.
+
+Since imports in ATL are based on folder paths, you can also add type-forwards. e.g. imagine:
+```atl
+// file: hello.atl
+from root.something.hell_impl import (
+    Hello1,
+    Hello2,
+    Hello3,
+)
+
+// or maybe some other impls
+from root.something_else.other_impl import (
+    Cool1,
+    Cool2,
+)
+
+// now the language users don't need to import from hundreds of different paths
+// however, this can increase the compilers' job of importing/checking things
+// so don't abuse this and only couple things that are truly related to each other.
+
+```
+
+
+Keep binaries and archives out of tracked directories and Git history. Make outputs reproducible from source. Use `.local-build` for reusable artifacts and `.local-tmp` for disposable ones. Consult the owner before any exception, including release assets.
+
+## Tests
+Tests are kept in `./tests` folder.
+Verify compiler/runtime changes with a native rebuild and meaningful end-to-end tests.
+
+ATL tests should be smart like Go's tests, whereas if the compiler can prove a test is truly unchanged, then it simply skips it (with an optional arg to rerun all tests).
+
