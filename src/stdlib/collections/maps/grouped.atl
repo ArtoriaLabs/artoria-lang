@@ -1,8 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// Parallel tag matching inspired by
+// Parallel tag matching and read-only probing inspired by
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/group.go#L153-L189
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L226-L261
 
 from std.collections.maps.keys import hash_key
 from std.collections.maps.storage import Rows
@@ -35,6 +36,11 @@ struct Group {
         this.rows[lane]? = id
         this.control = (this.control & ~(uint64(255) << shift)) | (marker << shift)
     }
+}
+
+@private
+struct Hit {
+    var lane, id uint32
 }
 
 @private
@@ -87,6 +93,20 @@ struct GroupedMap<K, V> {
         return this.rows.values.view()
     }
 
+    @private @pure @noheap @inline
+    func match(@borrow group Group, key K, wanted uint64) Result<Hit> {
+        candidates := matches(group.control ^ wanted)
+        for candidates {
+            lane := int64(candidates.trailing_zeros() >> 3)
+            id := group.rows[lane]?
+            if this.rows.keys[int64(id).wrap_sub(1)]? == key {
+                return Hit{lane: uint32.wrap(lane), id: id}
+            }
+            candidates &= candidates.wrap_sub(1)
+        }
+        return Hit{}
+    }
+
     @private @pure @noheap
     func probe(key K, hash uint32) Result<Probe> {
         mask := this.groups.len.wrap_sub(1)
@@ -96,14 +116,9 @@ struct GroupedMap<K, V> {
         var step int64
         for {
             @borrow group := this.groups[pos]?
-            candidates := matches(group.control ^ wanted)
-            for candidates {
-                lane := int64(candidates.trailing_zeros() >> 3)
-                id := group.rows[lane]?
-                if this.rows.keys[int64(id).wrap_sub(1)]? == key {
-                    return Probe{group: pos, lane: lane, id: id}
-                }
-                candidates &= candidates.wrap_sub(1)
+            hit := this.match(group, key, wanted)?
+            if hit.id {
+                return Probe{group: pos, lane: int64(hit.lane), id: hit.id}
             }
             free := ~group.control & highs
             if free {
@@ -164,24 +179,47 @@ struct GroupedMap<K, V> {
         }
     }
 
-    @pure @noheap
-    func find(key K) Result<int64?> {
-        if this.rows.keys.len {
-            slot := this.probe(key, hash_key(key)?)?
-            if slot.id {
-                return int64(slot.id).wrap_sub(1)
+    // Readers only need a row ID. An erased lane must be skipped, but
+    // unlike insertion it never needs to be saved for a later write.
+    // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L226-L261
+    @private @pure @noheap
+    func lookup(key K) Result<uint32> {
+        if !this.rows.keys.len {
+            return 0
+        }
+        hash := hash_key(key)?
+        mask := this.groups.len.wrap_sub(1)
+        pos := int64(hash) & mask
+        wanted := tag(hash).wrap_mul(ones)
+        var step int64
+        for {
+            @borrow group := this.groups[pos]?
+            hit := this.match(group, key, wanted)?
+            if hit.id {
+                return hit.id
             }
+            if matches(group.control) {
+                return 0
+            }
+            step = step.wrap_add(1)
+            pos = pos.wrap_add(step) & mask
+        }
+    }
+
+    @pure @noheap @inline
+    func find(key K) Result<int64?> {
+        id := this.lookup(key)?
+        if id {
+            return int64(id).wrap_sub(1)
         }
         return null
     }
 
-    @operator(index) @pure @noheap
+    @operator(index) @pure @noheap @inline
     func get(key K) Result<@borrow(this) V> {
-        if this.rows.keys.len {
-            slot := this.probe(key, hash_key(key)?)?
-            if slot.id {
-                return this.rows.values[int64(slot.id).wrap_sub(1)]
-            }
+        id := this.lookup(key)?
+        if id {
+            return this.rows.values[int64(id).wrap_sub(1)]
         }
         return_err errors.NotFound
     }
