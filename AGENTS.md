@@ -1,5 +1,7 @@
 # Working on Artoria (ATL)
 
+Language simplicity and understandablity is very important in this language. Its syntax shouldn't be bloated or complex like Rust. It should be easily readable and writable by both humans and agents.
+
 ## Keep the language and core libraries portable
 Separate host services, target ABI, machine code and executable formats. Keep OS details in platform modules and use Path for filesystem work.
 
@@ -45,7 +47,7 @@ Actually measure/benchmark things instead of assuming using a specific technique
 Numbers alone are too "absolute" to act like "good". for example, let's say "compiling this X project takes 844ms". is that good? we don't really know. Then you can just go and create a similar-complexity project in Go and try to compile it, and let's say for example that gets compiled in 60ms (make sure the comparison is actually fair!). Now you can see the number 844ms that may have sounded good by itself, is horrible compared to Go's 60ms. (this was obviously just an example with illustrative numbers, the point is fair comparison in benchmarks, not simple absolute numbers).
 
 ATL benchmarks are in a separate repo/directory: `./atl-benchmarks`; Rules:
-  - All the files/folders in `common/*` are supposed to be `*.atl`
+  - All the files/folders in `common/**` are supposed to be `*.atl`; these are ATL benchmarks that we don't want to compare with other languages, or maybe just normal atl utility files etc (but make sure to properly have subfolders for them, don't just dump every benchmark file in a single folder, boundary rule is important).
   - Add targeted benchmarks to `targeted/<topic>/<language>` folder whereas the `<topic>` is the topic of the benchmark, and implement the same benchmark in different languages (in a **fair** way) and then compare their different stats, such as compile time, run time, allocation, etc.
   - for an example:
     - `targeted/`
@@ -57,6 +59,9 @@ ATL benchmarks are in a separate repo/directory: `./atl-benchmarks`; Rules:
             - `cpp/`
             - `c/` // or any other lang you would like.
             - README.md <- put their results in here when the benchmark is run/updated. you can update the results for the current os/hardware that the bench is running for.
+
+also very important: the language compiler itself is also very important, both in testing and benchmarking (its speed, stats, etc). don't just get satisfied by saying "yeah the compiler generates identical bytes it's ok". actually write proper benchmarks for the compiler as well, see its speed, save its results in the git-tracked README.md file so we can see how it has changed, whether improved/regressed, etc. Though you don't need to compare our compiler's speed to Rust's compiler speed because Rust's compiler is very very slow, it will take ages for us if you keep invoking it. but comparing it to Go's compiler speed is good.
+Always try to find bottlenecks/improvements etc in the compiler code as well as the stdlib/runtime code.
 
 ## Code/folder organization is very important
 Organize code by responsibility/concept. Review package boundaries when a directory grows. Make sure each folder doesn't become "too flat". a flat folder means a folder that contains tens/hundreds of files that are not related to each other at all.
