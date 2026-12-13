@@ -4,13 +4,21 @@ Set-Content "$project/atl.mod" 'module probe'
 Set-Content "$project/main.atl" @'
 from probe.util import used
 
+#define CHECK(value) assert(value == EXPECTED)
+#ifndef EXPECTED
+#define EXPECTED 42
+#endif
+
 func main() {
-    assert(used() == 42)
+    CHECK(used())
     println(os.build_id())
 }
 '@
 Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
 & $tool obj $project "$work/small.o"
+& $tool expand -D EXPECTED=42 -o "$project/expanded.atl" "$project/main.atl"
+& $tool obj "$project/expanded.atl" "$work/expanded.o"
+Assert-SameFile "$work/small.o" "$work/expanded.o"
 $identity = & $tool run -cache $cache $project
 Set-Content "$project/unimported.atl" 'invalid syntax outside the graph'
 Add-Content "$project/util.atl" @'

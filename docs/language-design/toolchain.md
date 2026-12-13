@@ -29,6 +29,7 @@ for project symbols. Source analysis accepts custom OS names.
 `#define LIMIT 256` replaces identifier tokens until `#undef LIMIT` or file end.
 Omit the body for a flag used by `#ifdef`. Quoted text stays literal. Expressions
 inside formatted strings expand. End a line with `\` to continue a definition.
+`atl expand [-o output.atl] input.atl` shows one file after preprocessing.
 
 `#define SCALE(x) ((x) * LIMIT)` accepts arguments. Keep `(` adjacent to the
 name. A repeated parameter repeats evaluation. Prefer a function when a value

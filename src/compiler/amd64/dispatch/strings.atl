@@ -6,7 +6,7 @@ from compiler.amd64.dispatch.lookup import lookup
 from compiler.amd64.dispatch.table import prepare_index
 from compiler.amd64.ir.instructions import Asm, Cond, Inst
 from compiler.amd64.ir.registers import Reg
-from compiler.amd64.lower.strings import compare_bytes, compare_chunk, pack
+from compiler.amd64.lower.strings import compare_bytes, pack
 
 enum MatchAction {
     jump, return_id, select_value
@@ -17,13 +17,7 @@ struct Group {
     var length, first, end int64
 }
 
-@private
-struct Split {
-    var position, threshold, count, score int64
-}
-
-// Group short literal keys by byte length. The permutation stays stable
-// through every partition, so the first matching label still wins.
+// Keep short keys grouped by byte length, in original order for duplicate labels.
 struct StringCases {
     @private var entries Entry[64]
     @private var spill List<Entry>
@@ -113,81 +107,8 @@ struct StringCases {
         return this.entries[this.order[i]?]?
     }
 
-    // Count each byte once per position. Only inspect the observed range,
-    // and stop at the first perfectly balanced partition.
     @private @readonly
-    func choose(run Group) Result<Split> {
-        n := run.end.wrap_sub(run.first)
-        half := n >> 1
-        var best Split
-        for pos in int64(0)..run.length {
-            var frequency uint8[256]
-            var low int64 = 255
-            var high int64
-            for i in run.first..run.end {
-                b := (this.entry(i)?).key.byte_at(pos)
-                frequency.set(b, (frequency[b]?).wrap_add(1))?
-                if b < low {
-                    low = b
-                }
-                if b > high {
-                    high = b
-                }
-            }
-            var left int64
-            for b in low..high {
-                left = left.wrap_add(int64(frequency[b]?))
-                right := n.wrap_sub(left)
-                score := left < right ? left : right
-                if score > best.score {
-                    best = Split{position: pos, threshold: b, count: left, score: score}
-                    if score == half {
-                        return best
-                    }
-                }
-                if left >= half {
-                    break
-                }
-            }
-        }
-        return best
-    }
-
-    @private
-    func partition(run Group, split Split) Result {
-        var right int64[64]
-        var n int64
-        at := run.first
-        for i in run.first..run.end {
-            id := this.order[i]?
-            if (this.entries[id]?).key.byte_at(split.position) <= split.threshold {
-                this.order.set(at, id)?
-                at = at.wrap_add(1)
-            } else {
-                right.set(n, id)?
-                n = n.wrap_add(1)
-            }
-        }
-        for i in int64(0)..n {
-            this.order.set(at.wrap_add(i), right[i]?)?
-        }
-    }
-
-    @private
     func emit_group(@borrow_mut c Code, run Group) Result {
-        if run.end.wrap_sub(run.first) >= 24 {
-            split := this.choose(run)?
-            if split.count {
-                this.partition(run, split)?
-                mid := run.first.wrap_add(split.count)
-                right := c.label()
-                compare_chunk(c, split.position, 1, split.threshold)
-                c.branch(Cond.above, right)
-                this.emit_group(c, Group{length: run.length, first: run.first, end: mid})?
-                c.mark(right)
-                return this.emit_group(c, Group{length: run.length, first: mid, end: run.end})
-            }
-        }
         for i in run.first..run.end {
             entry := this.entry(i)?
             next := i.wrap_add(1) < run.end ? c.label() : this.missing
@@ -260,7 +181,12 @@ struct StringCases {
             case MatchAction.return_id:
                 c.emit(Inst{op: Asm.ret})
             case MatchAction.jump:
-                c.emit(Inst{op: Asm.jump_table, value: this.missing.wrap_add(1), target: this.last_target})
+                first := this.missing.wrap_add(1)
+                if this.last_target == 1 {
+                    c.jump(first)
+                } else {
+                    c.emit(Inst{op: Asm.jump_table, value: first, target: this.last_target})
+                }
         }
     }
 
@@ -278,7 +204,8 @@ struct StringCases {
         }
         if this.count {
             var index Index
-            if action != MatchAction.jump || this.spill.len {
+            // For small switches, direct branches avoid an indirect jump.
+            if action != MatchAction.jump || this.count >= 24 {
                 index = this.prepare(c)?
             }
             if index.data {
