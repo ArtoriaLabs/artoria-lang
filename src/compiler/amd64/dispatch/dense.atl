@@ -1,0 +1,106 @@
+from compiler.amd64.code import Code
+from compiler.amd64.dispatch.storage import append_value, indexed, read_op, storage_width, table_address
+from compiler.amd64.ir.instructions import Asm, Cond, fits_imm32
+from compiler.amd64.ir.registers import Reg
+
+// Subtracting the minimum and comparing unsigned rejects both ends of the
+// range, including negative inputs and ranges adjacent to an integer limit.
+struct Dense {
+    var low, size, width, data int64
+    var mask uint64
+    var holes bool
+
+    @readonly
+    func lookup(@borrow_mut c Code, missing int64) {
+        if this.low {
+            if fits_imm32(this.low) {
+                c.immediate(Asm.sub, Reg.rax, this.low, 8)
+            } else {
+                c.immediate(Asm.mov, Reg.rdx, this.low, 8)
+                c.pair(Asm.sub, Reg.rax, Reg.rdx, 8)
+            }
+        }
+        c.immediate(Asm.cmp, Reg.rax, this.size.wrap_sub(1), 8)
+        c.branch(Cond.above, missing)
+        if this.mask {
+            c.immediate(Asm.mov, Reg.rdx, int64.wrap(this.mask), 8)
+            c.pair(Asm.bt, Reg.rdx, Reg.rax, 8)
+            c.branch(Cond.above_equal, missing)
+        }
+        if !this.data {
+            c.unary(Asm.inc, Reg.rax, 8)
+            return
+        }
+        table_address(c, this.data)
+        indexed(c, read_op(this.width), Reg.rax, Reg.rax, 0, this.width)
+        if this.holes && !this.mask {
+            c.pair(Asm.test, Reg.rax, Reg.rax, 4)
+            c.branch(Cond.equal, missing)
+        }
+    }
+}
+
+// Keys inside a window of 256 consecutive integers have distinct low bytes.
+// Build directly in that window, keeping the first occurrence of each key.
+struct IntegerCases {
+    @private var arms uint16[256]
+    @private var values int64[256]
+    @private var low, high, last_arm int64
+    @private var bits uint64
+    var count int64
+
+    func add(key, arm, value int64) Result<bool> {
+        if !this.count || key < this.low {
+            this.low = key
+        }
+        if !this.count || key > this.high {
+            this.high = key
+        }
+        if uint64.wrap(this.high.wrap_sub(this.low)) >= 256 || arm > 256 {
+            return false
+        }
+        slot := key & 255
+        if !this.arms[slot]? {
+            this.last_arm = arm
+            this.arms.set(slot, uint16.wrap(arm))?
+            this.values.set(slot, value)?
+            this.bits = this.bits | uint64.wrap(value)
+            this.count = this.count.wrap_add(1)
+        }
+        return true
+    }
+
+    @readonly
+    func prepare(@borrow_mut c Code, select bool) Result<Dense> {
+        size := this.high.wrap_sub(this.low).wrap_add(1)
+        if !this.count || size > this.count.wrap_mul(4) {
+            return Dense{}
+        }
+        table := Dense{low: this.low, size: size, holes: this.count != size}
+        // A returned value can itself be zero. Reserve zero as a missing
+        // row only for one-based arm IDs. Otherwise use a presence mask.
+        if select && table.holes && size > 64 {
+            return Dense{}
+        }
+        table.width = select ? storage_width(this.bits) : storage_width(uint64.wrap(this.last_arm))
+        c.decoded.clear()
+        c.decoded.reserve(size.wrap_mul(table.width))?
+        var ordinal bool = true
+        for i in int64(0)..size {
+            slot := this.low.wrap_add(i) & 255
+            arm := this.arms[slot]?
+            value := select ? this.values[slot]? : int64(arm)
+            if select && table.holes && arm {
+                table.mask = table.mask | (uint64(1) << (uint64.wrap(i) & 63))
+            }
+            if value != i.wrap_add(1) {
+                ordinal = false
+            }
+            append_value(c.decoded, table.width, uint64.wrap(value))?
+        }
+        if !ordinal {
+            table.data = c.constants.intern(c.decoded.text())?
+        }
+        return table
+    }
+}
