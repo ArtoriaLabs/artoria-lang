@@ -81,9 +81,10 @@ selection. A new port needs no changes to the seed or a Go installation.
   `build` and `run` emit only reachable code. Release is the default.
 - Use `-timings` for compiler phases, `-force` to rerun cached tests, and
   `-target OS[-ARCH]` to select a target, e.g. `check -target linux src/compiler`.
-- `& $atl run atl-benchmarks/common/hash/hashing.atl` compares binary SHA-256 and BLAKE3
-  digests. Add `-D HEX` before the filename to include formatting.
-  `& $atl run atl-benchmarks/common/hash/stream.atl` hashes a million varied inputs per algorithm.
+- `& $atl bench -count 5 atl-benchmarks/common/runtime` runs `@bench` functions in
+  `*_bench.atl` files. Use `-time 100ms` or `-n 1000` for adaptive loops.
+  Run separately with `-mem` for heap requests and bytes per operation.
+  `bench -c` builds a standalone benchmark, including for another target.
 - `& $atl run atl-benchmarks/common/compiler/cache.atl -- .local-tmp/graph` generates 8,321
   sources in a fresh directory. Repeat `& $atl build -timings .local-tmp/graph`
   to measure cache validation.

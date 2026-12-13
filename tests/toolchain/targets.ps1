@@ -29,6 +29,7 @@ foreach ($system in 'linux', 'macos') {
     & $tool bootstrap -target "$system-amd64" -o $dist
     & $tool build -cache $cache -target $system -o "$dist/cross" src/compiler
     Assert-SameFile "$dist/atl" "$dist/cross"
+    & $tool bench -mem -c -target $system -cache $cache -o "$dist/runner" tests/toolchain/fixtures/runner_bench.atl
     & $tool build -target $system -debug -cache $cache -o "$dist/debug" examples/numbers
     & $tool obj -target $system -debug examples/numbers "$dist/numbers.o"
     & $tool link "$dist/numbers.o" "$dist/runtime.o" "$dist/linked"

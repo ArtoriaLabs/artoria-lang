@@ -56,9 +56,10 @@ def archive_target(work, target):
     for other in TARGETS:
         if other == target:
             continue
-        included = directory / "targets" / other / "runtime.o"
-        if included.read_bytes() != (work / other / "runtime.o").read_bytes():
-            raise ValueError(f"{target} has a mismatched runtime for {other}")
+        for name in ("runtime.o", "runtime-mem.o"):
+            included = directory / "targets" / other / name
+            if included.read_bytes() != (work / other / name).read_bytes():
+                raise ValueError(f"{target} has a mismatched {name} for {other}")
     path = work / archive_name(target)
     if target == "windows-amd64":
         windows_zip(directory, path)
