@@ -127,9 +127,9 @@ def verify(compiler, work):
     print("Verified concurrent TCP and UDP on", ", ".join(addresses))
     client = build(compiler, work, "http")
     for address in addresses:
-        host = "localhost" if address == "127.0.0.1" else "[::1]"
+        host = address if address == "127.0.0.1" else "[::1]"
         with serve(address, HTTP) as port:
-            subprocess.run([client, f"http://{host}:{port}"], check=True, timeout=20)
+            subprocess.run([client, f"http://{host}:{port}", port], check=True, timeout=20)
     print("Verified HTTP request and response framing")
 
 
