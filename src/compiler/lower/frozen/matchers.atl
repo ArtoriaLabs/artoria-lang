@@ -1,15 +1,16 @@
 from compiler.amd64.code import Code, Matcher
+from compiler.amd64.dispatch.dense import IntegerCases
 from compiler.amd64.dispatch.lookup import lookup
 from compiler.amd64.dispatch.strings import StringCases, MatchAction
 from compiler.amd64.frame.encoding import render
 from compiler.amd64.ir.instructions import Asm, Inst
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.ir.unit import Procedure
-from compiler.amd64.lower.machine import address, store, branch_zero
+from compiler.amd64.lower.machine import address, load, store, branch_zero
 from compiler.amd64.lower.strings import load_key
 from compiler.analysis.bindings import Value
 from compiler.link.object import Part
-from compiler.lower.value.literal_keys import add_text
+from compiler.lower.value.literal_keys import add_text, scalar
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Info
 
@@ -29,7 +30,30 @@ func read_keys(m Model, @borrow_mut bytes List<uint8>, literal int64, @borrow_mu
 }
 
 @private
-func prepare(@borrow_mut m Model, @borrow_mut c Code, literal int64) Result<int64> {
+func dense_keys(m Model, @borrow_mut c Code, literal, typ int64) Result<Matcher> {
+    n := m.tree.node(literal)
+    if n.third > 256 {
+        return Matcher{}
+    }
+    var cases IntegerCases
+    item := n.right
+    for item {
+        entry := m.tree.node(item)
+        key := scalar(m, c, entry.left, typ, false)?
+        if !key.known || !cases.add(key.bits, cases.count.wrap_add(1), 0)? {
+            return Matcher{}
+        }
+        item = entry.next
+    }
+    dense := cases.prepare(c, false)?
+    if !dense.size {
+        return Matcher{}
+    }
+    return Matcher{literal: literal, dense: dense}
+}
+
+@private
+func text_keys(m Model, @borrow_mut c Code, literal int64) Result<Matcher> {
     keys := StringCases.new()?
     defer keys.destroy()
     var matcher Matcher
@@ -38,6 +62,17 @@ func prepare(@borrow_mut m Model, @borrow_mut c Code, literal int64) Result<int6
         if matcher.index.data || keys.count <= 16 {
             matcher.literal = literal
         }
+    }
+    return matcher
+}
+
+@private
+func prepare(@borrow_mut m Model, @borrow_mut c Code, literal, typ int64) Result<int64> {
+    var matcher Matcher
+    if typ == m.text {
+        matcher = text_keys(m, c, literal)?
+    } else {
+        matcher = dense_keys(m, c, literal, typ)?
     }
     c.matchers.append(matcher)?
     id := c.matchers.len
@@ -62,21 +97,24 @@ func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id
     }
     row := m.info(literal).offset
     if !row {
-        row = prepare(m, c, literal)?
+        row = prepare(m, c, literal, key.typ)?
     }
     matcher := c.matchers[row.wrap_sub(1)]?
     if !matcher.literal {
         return false
     }
-    if matcher.index.data && c.frame.cycle && c.budget >= 40 {
-        c.budget = c.budget.wrap_sub(40)
-        load_key(c, key)
-        if fail {
-            lookup(c, matcher.index, fail)
+    if matcher.dense.size || (matcher.index.data && c.frame.cycle && c.budget >= 40) {
+        missing := fail ? fail : c.label()
+        if matcher.dense.size {
+            load(c, key, Reg.rax)
+            matcher.dense.lookup(c, missing)
         } else {
-            missing := c.label()
-            done := c.label()
+            c.budget = c.budget.wrap_sub(40)
+            load_key(c, key)
             lookup(c, matcher.index, missing)
+        }
+        if !fail {
+            done := c.label()
             c.jump(done)
             c.mark(missing)
             c.pair(Asm.bit_xor, Reg.rax, Reg.rax, 4)
