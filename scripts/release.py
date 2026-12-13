@@ -46,7 +46,8 @@ def release(args):
     else:
         version = repository.plan(refs, args.bump)
         compiler = compiler_path(args.compiler)
-        print(f'Commit "update to {version}", push master + {version} and publish to {name}.', flush=True)
+        action = "Dry run would commit" if args.dry_run else "Commit"
+        print(f'{action} "update to {version}", push master + {version} and publish to {name}.', flush=True)
         if args.dry_run:
             with tempfile.TemporaryDirectory(dir=BUILD) as directory:
                 output = Path(directory)
@@ -87,9 +88,8 @@ def main():
     args = parser.parse_args()
     BUILD.mkdir(exist_ok=True)
     if args.package_only:
-        if PENDING.exists():
-            raise RuntimeError("Finish the pending release before replacing its archives.")
-        archives.build(compiler_path(args.compiler), ROOT, OUTPUT)
+        # Keep the pinned host archive and interrupted uploads intact.
+        archives.build(compiler_path(args.compiler), ROOT, BUILD / "packages")
     else:
         release(args)
 

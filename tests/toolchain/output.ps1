@@ -15,7 +15,12 @@ from probe.util import used
 
 const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 
-func main() {
+#ifndef DECL
+#define DECL func
+#define ENTRY main
+#endif
+
+DECL ENTRY() {
     CHECK(used())
     assert(choices.len == 3 && choices.contains("two"))
     println(os.build_id())
@@ -25,7 +30,7 @@ Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
 & $tool obj $project "$work/small.o"
 # An expanded build with different unobserved values must produce the
 # same object when only membership and the constant length are needed.
-& $tool expand -D EXPECTED=42 -D PAYLOAD=99 -o "$project/expanded.atl" "$project/main.atl"
+& $tool expand -D DECL=func -D ENTRY=main -D EXPECTED=42 -D PAYLOAD=99 -o "$project/expanded.atl" "$project/main.atl"
 & $tool obj "$project/expanded.atl" "$work/expanded.o"
 Assert-SameFile "$work/small.o" "$work/expanded.o"
 $identity = & $tool run -cache $cache $project

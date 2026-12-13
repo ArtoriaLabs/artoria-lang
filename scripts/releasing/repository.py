@@ -147,5 +147,6 @@ def push(version, commit_id, refs):
             raise RuntimeError(f"Local tag {version} points to another commit.")
     else:
         git("tag", version, commit_id)
+    print(f"Pushing master and {version} to origin", flush=True)
     # Both references advance or neither does. Never force an update.
     git("push", "--atomic", "origin", f"{commit_id}:{MASTER}", f"{tag}:{tag}")

@@ -41,7 +41,8 @@ and `SHA256SUMS`. Use `--minor` or `--major` for a larger bump.
 
 Git uses the configured `origin`. GitHub uploads use
 `.local-private/gh-tokens/release-token.txt`. Rerun after an interrupted
-push or upload to resume. Use `--package-only` to build locally without Git.
+push or upload to resume. `--package-only` builds in `.local-build/packages`
+and leaves the release archives untouched.
 
 ## Cross-compilation
 
