@@ -12,7 +12,7 @@ Run in PowerShell 7.4+ at the repository root.
 
 ```powershell
 ./bootstrap.ps1
-$atl = ".local-build/toolchain/atlc.exe"
+$atl = ".local-build/toolchain/atl.exe"
 & $atl run examples/numbers
 & $atl test tests
 & $atl build -debug -o .local-build/numbers.exe examples/numbers
@@ -21,7 +21,7 @@ $atl = ".local-build/toolchain/atlc.exe"
 A full clone can bootstrap offline. The script reads the compiler snapshot
 and matching runtime from `v0.0.1` in local Git history. For a source archive
 or shallow clone, pass `-Seed path/to/windows-amd64.zip` from the release, or
-`-Seed path/to/atlc.exe` for a trusted current compiler. Seed archives are
+`-Seed path/to/atl.exe` for a trusted current compiler. Seed archives are
 SHA-256 checked. Stage 2 rebuilds both objects and the executable from current
 sources and checks the results byte for byte. Keep the output directory together.
 
@@ -36,15 +36,16 @@ sources and checks the results byte for byte. Keep the output directory together
 ```
 
 `build` writes a standalone program. `test -c` writes one executable per test
-file without running it. Both default to `.local-build/OS-ARCH/`. `bootstrap`
+file without running it. Directory tests recurse through visible subfolders
+and keep relative output paths. Both default to `.local-build/OS-ARCH/`. `bootstrap`
 creates a complete compiler distribution. Copy that directory to Linux and
 run from the repository root there.
 
 ```sh
-chmod +x .local-build/linux/atlc
-.local-build/linux/atlc bootstrap -o .local-build/native
-.local-build/native/atlc test tests
-.local-build/native/atlc build -target windows -o .local-build/numbers.exe examples/numbers
+chmod +x .local-build/linux/atl
+.local-build/linux/atl bootstrap -o .local-build/native
+.local-build/native/atl test tests
+.local-build/native/atl build -target windows -o .local-build/numbers.exe examples/numbers
 ```
 
 The seed builds a host compiler from current ATL sources before target
@@ -59,10 +60,10 @@ selection. A new port needs no changes to the seed or a Go installation.
   `build` and `run` emit only reachable code. Release is the default.
 - Use `-timings` for compiler phases, `-force` to rerun cached tests, and
   `-target OS[-ARCH]` to select a target, e.g. `check -target linux src/compiler`.
-- `& $atl run benchmarks/hashing.atl` compares binary SHA-256 and BLAKE3
+- `& $atl run atl-benchmarks/common/hash/hashing.atl` compares binary SHA-256 and BLAKE3
   digests. Add `-D HEX` before the filename to include formatting.
-  `& $atl run benchmarks/stream.atl` hashes a million varied inputs per algorithm.
-- `& $atl run benchmarks/cache.atl -- .local-tmp/graph` generates 8,321
+  `& $atl run atl-benchmarks/common/hash/stream.atl` hashes a million varied inputs per algorithm.
+- `& $atl run atl-benchmarks/common/compiler/cache.atl -- .local-tmp/graph` generates 8,321
   sources in a fresh directory. Repeat `& $atl build -timings .local-tmp/graph`
   to measure cache validation.
 - [Examples](examples) and [tests](tests) show current syntax.

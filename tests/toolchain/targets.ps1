@@ -28,16 +28,16 @@ foreach ($system in 'linux', 'macos') {
     $dist = Join-Path $work $system
     & $tool bootstrap -target "$system-amd64" -o $dist
     & $tool build -cache $cache -target $system -o "$dist/cross" src/compiler
-    Assert-SameFile "$dist/atlc" "$dist/cross"
+    Assert-SameFile "$dist/atl" "$dist/cross"
     & $tool build -target $system -debug -cache $cache -o "$dist/debug" examples/numbers
     & $tool obj -target $system -debug examples/numbers "$dist/numbers.o"
     & $tool link "$dist/numbers.o" "$dist/runtime.o" "$dist/linked"
     Assert-SameFile "$dist/debug" "$dist/linked"
 }
-& $tool test -c -target linux -cache $cache -o "$work/paths" tests/paths_test.atl
+& $tool test -c -target linux -cache $cache -o "$work/paths" tests/stdlib/paths_test.atl
 & $tool test -c -target linux -cache $cache -o "$work/batch" tests
-Assert-SameFile "$work/paths" "$work/batch/paths_test"
-& $tool test -c -cache $cache -o "$work/paths.exe" tests/paths_test.atl
+Assert-SameFile "$work/paths" "$work/batch/stdlib/paths_test"
+& $tool test -c -cache $cache -o "$work/paths.exe" tests/stdlib/paths_test.atl
 & "$work/paths.exe"
 if (Get-Command readelf -ErrorAction SilentlyContinue) {
     foreach ($file in "$work/linux/cross", "$work/linux/linked") {

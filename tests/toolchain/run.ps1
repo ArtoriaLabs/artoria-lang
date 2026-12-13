@@ -1,5 +1,5 @@
 #requires -Version 7.3
-param([string] $Compiler = '.local-build/toolchain/atlc.exe')
+param([string] $Compiler = '.local-build/toolchain/atl.exe')
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -32,7 +32,7 @@ try {
     foreach ($example in Get-ChildItem examples -Directory) {
         & $tool run -cache $cache $example.FullName
     }
-    $rejections = Get-ChildItem tests/rejected -Filter '*.atl' -File
+    $rejections = Get-ChildItem tests/rejected -Recurse -Filter '*.atl' -File
     if (!$rejections) {
         throw 'Missing rejection corpus'
     }

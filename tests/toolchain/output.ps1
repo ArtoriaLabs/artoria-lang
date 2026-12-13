@@ -56,7 +56,7 @@ $oldPath = $env:PATH
 try {
     $env:PATH = ''
     & $tool bootstrap -o $dest
-    $next = Join-Path $dest 'atlc.exe'
+    $next = Join-Path $dest 'atl.exe'
     & $next build -cache $cache src/compiler "$dest/rebuilt.exe"
     Assert-SameFile $next "$dest/rebuilt.exe"
     & $next build -debug -cache $cache examples/numbers "$work/direct.exe"

@@ -13,7 +13,7 @@ These notes include proposals. Use the [executable suites](../tests) for current
 - Explicitness should expose meaningful choices, not repetitive syntax. Frequently
   used features such as string interpolation must stay concise and readable.
 - Separate host and target so new systems can supply their own platform modules.
-- Source extension `.atl`, compiler command `atlc`.
+- Source extension `.atl`, compiler command `atl`.
 
 Intended projects:
 

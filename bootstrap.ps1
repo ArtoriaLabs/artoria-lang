@@ -40,6 +40,7 @@ if ($Seed -like '*.zip') {
         throw 'ATL seed archive failed SHA-256 verification'
     }
     Expand-Archive -LiteralPath $Seed -DestinationPath $work
+    # The historical v0.0.1 archive predates the atl command name.
     $Seed = Join-Path $work 'atlc.exe'
 }
 
