@@ -13,6 +13,79 @@ struct Lifetime {
     }
 }
 
+@private
+func purge<Store>(@borrow_mut store Store, @borrow_mut times List<Lifetime>, now int64) Result<int64> {
+    before := times.len
+    i := before
+    for i {
+        i = i.wrap_sub(1)
+        if (times[i]?).expired(now) {
+            store.remove_at(i)?
+            _ = times.swap_remove(i)?
+        }
+    }
+    return before.wrap_sub(times.len)
+}
+
+@private
+struct Update {
+    var index int64
+    var added bool
+}
+
+// Publish the deadline with the row while holding the map lock. Normal
+// list growth avoids reallocating all deadlines on each insert. A failed
+// append rolls back the new row, including its owned key and value.
+@private
+func put<K, V, Store>(@borrow_mut store Store, @borrow_mut times List<Lifetime>, key K, value V,
+                      ttl int64, replace, sliding bool) Result<Update> {
+    now := os.monotonic_ns()
+    if Store is plain {
+        if store.len == store.capacity() {
+            _ = purge<Store>(store, times, now)?
+        }
+    }
+    index := store.upsert(key, value, replace)?
+    stamp := Lifetime{start: now, ttl: ttl}
+    if index == times.len {
+        status := times.append(stamp)
+        if unlikely(status.is_error()) {
+            store.remove_at(index).ignore_error()
+            status?
+        }
+        return Update{index: index, added: true}
+    }
+    old := times[index]?
+    expired := old.expired(now)
+    if replace || expired {
+        if !replace {
+            store.set(key, value)?
+        }
+        times[index]? = stamp
+    } else if sliding {
+        (times[index]?).start = now
+    }
+    return Update{index: index, added: expired}
+}
+
+@private
+func sample<Store>(@borrow_mut store Store, @borrow_mut times List<Lifetime>,
+                   @borrow_mut sampler Sampler, sliding bool) Result<int64> {
+    now := os.monotonic_ns()
+    for times.len {
+        at := sampler.index(times.len)?
+        if !(times[at]?).expired(now) {
+            if sliding {
+                (times[at]?).start = now
+            }
+            return at
+        }
+        store.remove_at(at)?
+        _ = times.swap_remove(at)?
+    }
+    return_err errors.NotFound
+}
+
 // The store must keep dense insertion order and use swap-removal, as Map,
 // GroupedMap, SmallMap and FixedMap do. Deadlines move with their rows.
 // Each lookup evicts a stale hit. Sweep explicitly to reclaim idle keys.
@@ -55,14 +128,33 @@ class ExpiringMap<K, V, Store = Map<K, V>> {
         if interval.ns <= 0 {
             return_err "expiration must be positive"
         }
-        if at := this.store.find(key)? {
-            this.store.set(key, value)?
-            this.times[at]? = Lifetime{start: os.monotonic_ns(), ttl: interval.ns}
-        } else {
-            this.times.reserve(this.times.len.wrap_add(1))?
-            this.store.set(key, value)?
-            this.times.append_reserved(Lifetime{start: os.monotonic_ns(), ttl: interval.ns})?
+        _ = put<K, V, Store>(this.store, this.times, key, value, interval.ns, true, false)?
+    }
+
+    func insert(key K, value V) Result<bool> {
+        update := put<K, V, Store>(this.store, this.times, key, value, this.ttl.ns, false, false)?
+        return update.added
+    }
+
+    // Count live rows without extending a sliding expiration.
+    @operator(len) @readonly
+    func len() int64 {
+        now := os.monotonic_ns()
+        var count int64
+        for time in this.times {
+            if !time.expired(now) {
+                count = count.wrap_add(1)
+            }
         }
+        return count
+    }
+
+    @readonly
+    func contains(key K) Result<bool> {
+        if at := this.store.find(key)? {
+            return !(this.times[at]?).expired(os.monotonic_ns())
+        }
+        return false
     }
 
     func get(key K) Result<@owned V> {
@@ -81,20 +173,21 @@ class ExpiringMap<K, V, Store = Map<K, V>> {
     }
 
     func get_or_set(key K, initial V) Result<@owned V> {
-        now := os.monotonic_ns()
+        update := put<K, V, Store>(this.store, this.times, key, initial, this.ttl.ns, false, this.sliding)?
+        return copy_value<V>(this.store.values()[update.index]?)
+    }
+
+    func take(key K) Result<@owned V> {
         if at := this.store.find(key)? {
-            if (this.times[at]?).expired(now) {
-                this.store.set(key, initial)?
-                this.times[at]? = Lifetime{start: now, ttl: this.ttl.ns}
-            } else if this.sliding {
-                (this.times[at]?).start = now
+            if (this.times[at]?).expired(os.monotonic_ns()) {
+                this.store.remove_at(at)?
+                _ = this.times.swap_remove(at)?
+            } else {
+                _ = this.times.swap_remove(at)?
+                return this.store.take(key)
             }
-            return copy_value<V>(this.store.values()[at]?)
         }
-        this.times.reserve(this.times.len.wrap_add(1))?
-        this.store.set(key, initial)?
-        this.times.append_reserved(Lifetime{start: now, ttl: this.ttl.ns})?
-        return copy_value<V>(initial)
+        return_err errors.NotFound
     }
 
     func remove(key K) Result<bool> {
@@ -107,33 +200,30 @@ class ExpiringMap<K, V, Store = Map<K, V>> {
     }
 
     func random() Result<@owned V> {
+        at := sample<Store>(this.store, this.times, this.sampler, this.sliding)?
+        return copy_value<V>(this.store.values()[at]?)
+    }
+
+    func random_key() Result<@owned K> {
+        at := sample<Store>(this.store, this.times, this.sampler, this.sliding)?
+        return copy_value<K>(this.store.keys()[at]?)
+    }
+
+    @readonly
+    func snapshot() Result<Map<K, V>> {
+        result := Map<K, V>.new(this.store.len)?
+        @on_error defer result.destroy()
         now := os.monotonic_ns()
-        for this.times.len {
-            at := this.sampler.index(this.times.len)?
-            if !(this.times[at]?).expired(now) {
-                if this.sliding {
-                    (this.times[at]?).start = now
-                }
-                return copy_value<V>(this.store.values()[at]?)
+        for i, time in this.times {
+            if !time.expired(now) {
+                result.set(this.store.keys()[i]?, this.store.values()[i]?)?
             }
-            this.store.remove_at(at)?
-            _ = this.times.swap_remove(at)?
         }
-        return_err errors.NotFound
+        return result
     }
 
     func sweep() Result<int64> {
-        now := os.monotonic_ns()
-        before := this.times.len
-        i := before
-        for i {
-            i = i.wrap_sub(1)
-            if (this.times[i]?).expired(now) {
-                this.store.remove_at(i)?
-                _ = this.times.swap_remove(i)?
-            }
-        }
-        return before.wrap_sub(this.times.len)
+        return purge<Store>(this.store, this.times, os.monotonic_ns())
     }
 
     func clear() {
