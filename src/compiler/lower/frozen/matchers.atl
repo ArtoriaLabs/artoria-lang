@@ -1,0 +1,113 @@
+from compiler.amd64.code import Code
+from compiler.amd64.ir.instructions import Asm, Cond, Inst
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.ir.unit import Procedure
+from compiler.amd64.lower.machine import address, store
+from compiler.amd64.lower.strings import Words, pack, compare_bytes
+from compiler.analysis.bindings import Value
+from compiler.link.object import Part
+from compiler.syntax.literals import unquote
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Info
+
+// Emit one leaf function per directly searched short string table, shared
+// by every lookup site. Large tables and indirect references use the index.
+func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id Value) Result<bool> {
+    if c.checking || c.collecting || c.debug || !table.literal || table.global_id <= 0 {
+        return false
+    }
+    literal := table.global_id
+    decl := m.tree.node(literal)
+    if decl.op == Op.variable || decl.op == Op.field {
+        literal = decl.right
+    }
+    n := m.tree.node(literal)
+    if n.op != Op.frozen || !n.third || n.third > 16 {
+        return false
+    }
+    symbol := m.info(literal).offset
+    if !symbol {
+        item := n.right
+        for item {
+            entry := m.tree.node(item)
+            expr := m.tree.node(entry.left)
+            if expr.op != Op.literal || m.tree.text(expr.token).len > 18 {
+                return false
+            }
+            item = entry.next
+        }
+        symbol = c.unit.obj.define(f".Lkeys{literal}", Part.absent, 0, false)?
+        m.details.set(literal, Info{offset: symbol})?
+        c.matchers.append(literal)?
+    }
+    address(c, key, Reg.rcx)
+    c.emit(Inst{op: Asm.call, value: symbol})
+    store(c, id)
+    return true
+}
+
+@private
+func emit(m Model, @borrow_mut c Code, literal int64) Result {
+    var keys Words[16]
+    data := List<uint8>.new(16)?
+    defer data.destroy()
+    n := m.tree.node(literal)
+    item := n.right
+    for i in int64(0)..n.third {
+        entry := m.tree.node(item)
+        token := m.tree.node(entry.left).token
+        data.clear()
+        unquote(m.tree.text(token), m.tree.token(token).kind, data)?
+        keys.set(i, pack(data.text())?)?
+        item = entry.next
+    }
+
+    c.reset(0, 0)
+    c.read(Asm.mov, Reg.r8, Reg.rcx, 8, 8)
+    c.read(Asm.mov, Reg.rcx, Reg.rcx, 0, 8)
+    missing := c.label()
+    for length in int64(0)..17 {
+        var next int64
+        for i in int64(0)..n.third {
+            key := keys[i]?
+            if key.length != length {
+                continue
+            }
+            if !next {
+                next = c.label()
+                c.immediate(Asm.cmp, Reg.r8, length, 8)
+                c.branch(Cond.unequal, next)
+            }
+            other := c.label()
+            if length {
+                compare_bytes(c, key, 0, other)
+                c.branch(Cond.unequal, other)
+            }
+            c.immediate(Asm.mov, Reg.rax, i.wrap_add(1), 4)
+            c.emit(Inst{op: Asm.ret})
+            c.mark(other)
+        }
+        if next {
+            c.jump(missing)
+            c.mark(next)
+        }
+    }
+    c.mark(missing)
+    c.pair(Asm.bit_xor, Reg.rax, Reg.rax, 4)
+    c.emit(Inst{op: Asm.ret})
+    if c.failed {
+        return_err "could not emit frozen string lookup"
+    }
+    first := c.unit.instructions.len
+    c.unit.instructions.extend(c.body)?
+    c.unit.procedures.append(Procedure{
+        symbol: m.info(literal).offset, start: first, end: c.unit.instructions.len,
+    })?
+}
+
+func emit_matchers(m Model, @borrow_mut c Code) Result {
+    for i in int64(0)..c.matchers.len {
+        literal := c.matchers[i]?
+        emit(m, c, literal)?
+    }
+}
