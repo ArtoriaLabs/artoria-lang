@@ -1,7 +1,7 @@
 from compiler.amd64.code import Code
 from compiler.amd64.ir.instructions import Asm, Cond, Inst
 from compiler.amd64.ir.registers import Reg
-from compiler.amd64.lower.strings import Words, compare_bytes, pack
+from compiler.amd64.lower.strings import Words, compare_bytes, compare_chunk, pack
 
 enum MatchAction {
     jump, return_id
@@ -13,14 +13,28 @@ struct Entry {
     var target int64
 }
 
-// Short, constant strings can share one length test. The bound keeps the
-// generated code and the scratch space independent of the input size.
+@private
+struct Group {
+    var length, first, end int64
+}
+
+@private
+struct Split {
+    var position, threshold, count, score int64
+}
+
+// Group short literal keys by byte length. The permutation stays stable
+// through every partition, so the first matching label still wins.
 struct StringCases {
     @private var entries Entry[64]
+    @private var order int64[64]
+    @private var groups Group[17]
+    @private var missing int64
+    @private var action MatchAction
     var count int64
 
     func add(text string, target int64) Result<bool> {
-        if this.count == this.entries.len || text.len > 16 {
+        if this.count == this.entries.len || text.len >= this.groups.len {
             return false
         }
         this.entries.set(this.count, Entry{key: pack(text)?, target: target})?
@@ -28,58 +42,172 @@ struct StringCases {
         return true
     }
 
-    // RAX holds the length, RCX the data pointer. Comparing bytes clobbers
-    // RAX only after committing to one exact-length group.
-    @readonly
-    func emit(@borrow_mut c Code, action MatchAction, missing int64) Result {
-        var heads int64[17]
-        var links int64[64]
-        // Insert in reverse so the first matching case still wins.
-        i := this.count
-        for i {
-            index := i.wrap_sub(1)
-            length := (this.entries[index]?).key.length
-            links.set(index, heads[length]?)?
-            heads.set(length, i)?
-            i = index
+    @private
+    func group_lengths() Result<int64> {
+        var positions int64[17]
+        for i in int64(0)..this.count {
+            length := (this.entries[i]?).key.length
+            positions.set(length, (positions[length]?).wrap_add(1))?
         }
-        for length, first in heads {
-            if !first {
+        var n, offset int64
+        for length in int64(0)..positions.len {
+            size := positions[length]?
+            if !size {
                 continue
             }
-            next := c.label()
-            c.immediate(Asm.cmp, Reg.rax, length, 8)
-            c.branch(Cond.unequal, next)
-            at := first
-            for at {
-                index := at.wrap_sub(1)
-                entry := this.entries[index]?
-                other := c.label()
-                if length {
-                    compare_bytes(c, entry.key, 0, other)
+            positions.set(length, offset)?
+            end := offset.wrap_add(size)
+            this.groups.set(n, Group{length: length, first: offset, end: end})?
+            n = n.wrap_add(1)
+            offset = end
+        }
+        for i in int64(0)..this.count {
+            length := (this.entries[i]?).key.length
+            at := positions[length]?
+            this.order.set(at, i)?
+            positions.set(length, at.wrap_add(1))?
+        }
+        return n
+    }
+
+    @private @readonly
+    func entry(i int64) Result<Entry> {
+        return this.entries[this.order[i]?]?
+    }
+
+    // Count each byte once per position. Only inspect the observed range,
+    // and stop at the first perfectly balanced partition.
+    @private @readonly
+    func choose(run Group) Result<Split> {
+        n := run.end.wrap_sub(run.first)
+        half := n >> 1
+        var best Split
+        for pos in int64(0)..run.length {
+            var frequency uint8[256]
+            var low int64 = 255
+            var high int64
+            for i in run.first..run.end {
+                b := (this.entry(i)?).key.byte_at(pos)
+                frequency.set(b, (frequency[b]?).wrap_add(1))?
+                if b < low {
+                    low = b
                 }
-                if action == MatchAction.jump {
-                    target := missing.wrap_add(entry.target)
-                    if length {
-                        c.branch(Cond.equal, target)
-                    } else {
-                        c.jump(target)
-                    }
-                } else {
-                    if length {
-                        c.branch(Cond.unequal, other)
-                    }
-                    c.immediate(Asm.mov, Reg.rax, entry.target, 4)
-                    c.emit(Inst{op: Asm.ret})
+                if b > high {
+                    high = b
                 }
-                c.mark(other)
-                at = links[index]?
             }
-            c.jump(missing)
-            c.mark(next)
+            var left int64
+            for b in low..high {
+                left = left.wrap_add(int64(frequency[b]?))
+                right := n.wrap_sub(left)
+                score := left < right ? left : right
+                if score > best.score {
+                    best = Split{position: pos, threshold: b, count: left, score: score}
+                    if score == half {
+                        return best
+                    }
+                }
+                if left >= half {
+                    break
+                }
+            }
         }
-        if action == MatchAction.jump {
-            c.jump(missing)
+        return best
+    }
+
+    @private
+    func partition(run Group, split Split) Result {
+        var right int64[64]
+        var n int64
+        at := run.first
+        for i in run.first..run.end {
+            id := this.order[i]?
+            if (this.entries[id]?).key.byte_at(split.position) <= split.threshold {
+                this.order.set(at, id)?
+                at = at.wrap_add(1)
+            } else {
+                right.set(n, id)?
+                n = n.wrap_add(1)
+            }
         }
+        for i in int64(0)..n {
+            this.order.set(at.wrap_add(i), right[i]?)?
+        }
+    }
+
+    @private
+    func emit_group(@borrow_mut c Code, run Group) Result {
+        if run.end.wrap_sub(run.first) >= 4 {
+            split := this.choose(run)?
+            if split.count {
+                this.partition(run, split)?
+                mid := run.first.wrap_add(split.count)
+                right := c.label()
+                compare_chunk(c, split.position, 1, split.threshold)
+                c.branch(Cond.above, right)
+                this.emit_group(c, Group{length: run.length, first: run.first, end: mid})?
+                c.mark(right)
+                return this.emit_group(c, Group{length: run.length, first: mid, end: run.end})
+            }
+        }
+        for i in run.first..run.end {
+            entry := this.entry(i)?
+            next := i.wrap_add(1) < run.end ? c.label() : this.missing
+            if run.length {
+                compare_bytes(c, entry.key, 0, next)
+            }
+            if this.action == MatchAction.jump {
+                target := this.missing.wrap_add(entry.target)
+                if run.length {
+                    c.branch(Cond.equal, target)
+                } else {
+                    c.jump(target)
+                }
+            } else {
+                if run.length {
+                    c.branch(Cond.unequal, next)
+                }
+                c.immediate(Asm.mov, Reg.rax, entry.target, 4)
+                c.emit(Inst{op: Asm.ret})
+            }
+            if next != this.missing {
+                c.mark(next)
+            }
+        }
+        if this.action == MatchAction.jump && run.length {
+            c.jump(this.missing)
+        }
+    }
+
+    @private
+    func emit_lengths(@borrow_mut c Code, first, end int64) Result {
+        if end.wrap_sub(first) >= 4 {
+            mid := first.wrap_add(end) >> 1
+            right := c.label()
+            c.immediate(Asm.cmp, Reg.rax, (this.groups[mid]?).length, 8)
+            c.branch(Cond.above_equal, right)
+            this.emit_lengths(c, first, mid)?
+            c.mark(right)
+            return this.emit_lengths(c, mid, end)
+        }
+        for i in first..end {
+            run := this.groups[i]?
+            next := i.wrap_add(1) < end ? c.label() : this.missing
+            c.immediate(Asm.cmp, Reg.rax, run.length, 8)
+            c.branch(Cond.unequal, next)
+            this.emit_group(c, run)?
+            if next != this.missing {
+                c.mark(next)
+            }
+        }
+    }
+
+    // RAX holds the length, RCX the data pointer. No key bytes are read
+    // until a length matches exactly.
+    func emit(@borrow_mut c Code, action MatchAction, missing int64) Result {
+        this.missing = missing
+        this.action = action
+        n := this.group_lengths()?
+        this.emit_lengths(c, 0, n)?
     }
 }
