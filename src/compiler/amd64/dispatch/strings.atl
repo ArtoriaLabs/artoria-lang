@@ -1,6 +1,7 @@
 from compiler.amd64.code import Code
 from compiler.amd64.dispatch.index import Index
 from compiler.amd64.dispatch.keys import Entry
+from compiler.amd64.dispatch.long import LongCases
 from compiler.amd64.dispatch.lookup import lookup
 from compiler.amd64.dispatch.table import prepare_index
 from compiler.amd64.ir.instructions import Asm, Cond, Inst
@@ -30,19 +31,37 @@ struct StringCases {
     @private var groups Group[17]
     @private var missing, selected int64
     @private var action MatchAction
-    var count int64
+    @private var wide LongCases
+    @private var count, last_target int64
 
     func new() Result {
         this.spill = List<Entry>.new()?
+        @on_error defer this.spill.destroy()
+        this.wide = LongCases.new()?
     }
 
     func destroy() {
+        this.wide.destroy()
         this.spill.destroy()
     }
 
+    @readonly
+    func len() int64 {
+        return this.count.wrap_add(this.wide.count)
+    }
+
+    @readonly
+    func has_long_keys() bool {
+        return this.wide.count != 0
+    }
+
     func add(text string, target int64) Result<bool> {
-        if text.len >= this.groups.len || this.count == 65535 {
+        if this.len() == 65535 {
             return false
+        }
+        this.last_target = target
+        if text.len >= this.groups.len {
+            return this.wide.add(text, target)
         }
         entry := Entry{key: pack(text)?, target: target}
         if this.count < this.entries.len {
@@ -228,33 +247,63 @@ struct StringCases {
     @readonly
     func prepare(@borrow_mut c Code) Result<Index> {
         if this.spill.len {
-            return prepare_index(c, this.spill.view())
+            return prepare_index(c.decoded, c.constants, this.spill.view())
         }
-        return prepare_index(c, this.entries.slice(0, this.count)?)
+        return prepare_index(c.decoded, c.constants, this.entries.slice(0, this.count)?)
     }
 
-    // RAX holds the length, RCX the data pointer. No key bytes are read
-    // until a length matches exactly.
-    func emit(@borrow_mut c Code, action MatchAction, missing, selected int64) Result {
-        if action == MatchAction.select_value || this.spill.len {
-            index := this.prepare(c)?
-            if index.data {
-                lookup(c, index, missing)
-                if action == MatchAction.select_value {
-                    c.jump(selected)
-                } else {
-                    // A non-default arm has at least one label, so its last
-                    // row also gives the number of consecutive destinations.
-                    last := this.spill[this.count.wrap_sub(1)]?
-                    c.emit(Inst{op: Asm.jump_table, value: missing.wrap_add(1), target: last.target})
-                }
-                return
-            }
+    @private
+    func finish(@borrow_mut c Code) {
+        switch this.action {
+            case MatchAction.select_value:
+                c.jump(this.selected)
+            case MatchAction.return_id:
+                c.emit(Inst{op: Asm.ret})
+            case MatchAction.jump:
+                c.emit(Inst{op: Asm.jump_table, value: this.missing.wrap_add(1), target: this.last_target})
         }
+    }
+
+    // RAX holds the length, RCX the data pointer. Long labels never force
+    // the short partition back to sequential comparisons.
+    func emit(@borrow_mut c Code, action MatchAction, missing, selected int64) Result {
         this.selected = selected
         this.missing = missing
         this.action = action
-        n := this.group_lengths()?
-        this.emit_lengths(c, 0, n)?
+        var large, hit int64
+        if this.count && this.wide.count {
+            large = c.label()
+            c.immediate(Asm.cmp, Reg.rax, 16, 8)
+            c.branch(Cond.above, large)
+        }
+        if this.count {
+            var index Index
+            if action != MatchAction.jump || this.spill.len {
+                index = this.prepare(c)?
+            }
+            if index.data {
+                lookup(c, index, missing)
+                if large {
+                    hit = c.label()
+                    c.jump(hit)
+                }
+            } else {
+                n := this.group_lengths()?
+                this.emit_lengths(c, 0, n)?
+                if !large {
+                    return
+                }
+            }
+        }
+        if this.wide.count {
+            if large {
+                c.mark(large)
+            }
+            this.wide.lookup(c, missing)?
+            if hit {
+                c.mark(hit)
+            }
+        }
+        this.finish(c)
     }
 }
