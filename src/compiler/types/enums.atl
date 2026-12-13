@@ -1,6 +1,11 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Automatic numbering follows the highest bit already assigned, as in Python Flag.
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Lib/enum.py#L1452-L1470
 
+from compiler.syntax.operators import Operator
+from compiler.syntax.scope import resolve_name
 from compiler.syntax.tree import Op
 from compiler.types.integers import integer_name, maximum, integer_bits
 from compiler.types.model import Model, Type, Info, Form
@@ -8,43 +13,96 @@ from compiler.types.model import Model, Type, Info, Form
 func enum_type(m Model, id int64) Result<Type> {
     decl := m.tree.node(id)
     backing := m.i32
+    var flags bool
     if decl.right {
         ref := m.tree.node(decl.right)
-        backing = m.builtin(m.tree.text(ref.token))
-        if ref.op != Op.type_name || ref.left || ref.attrs || !m.typ(backing).numeric() {
+        if ref.op != Op.type_name || ref.attrs {
             return_err m.tree.error_at(ref.token, "enum backing type must be an integer")
+        }
+        if ref.left {
+            source := resolve_name(m.tree, m.tree.file_of(ref.token), m.tree.text(ref.token))
+            if !source || source != m.tree.flag_type {
+                return_err m.tree.error_at(ref.token, "expected an integer or Flags<T> imported from std.bits")
+            }
+            storage := m.tree.node(ref.left)
+            backing = m.builtin(m.tree.text(storage.token))
+            if storage.next || storage.op != Op.type_name || storage.left || storage.attrs ||
+                m.typ(backing).form != Form.unsigned_number {
+                return_err m.tree.error_at(ref.token, "Flags expects one unsigned integer backing type")
+            }
+            flags = true
+        } else {
+            backing = m.builtin(m.tree.text(ref.token))
+            if !m.typ(backing).numeric() {
+                return_err m.tree.error_at(ref.token, "enum backing type must be an integer")
+            }
         }
     }
     t := m.typ(backing)
-    return Type{form: Form.enumeration, elem: backing, size: t.size, align: t.align, decl: id}
+    return Type{form: Form.enumeration, elem: backing, size: t.size, align: t.align, decl: id, flags: flags}
+}
+
+@private
+func initializer(m Model, id, typ int64, backing Type, flags bool) Result<uint64> {
+    init := m.tree.node(id)
+    if flags {
+        if init.op == Op.name {
+            earlier := m.field(typ, m.tree.text(init.token))
+            if m.tree.node(earlier).op != Op.enum_member || m.info(earlier).typ != typ {
+                return_err m.tree.error_at(init.token, "expected a previously declared flag")
+            }
+            return uint64.wrap(m.info(earlier).offset)
+        }
+        if init.op == Op.binary && m.tree.token(init.token).operator == Operator.bit_or {
+            left := initializer(m, init.left, typ, backing, true)?
+            return left | initializer(m, init.right, typ, backing, true)?
+        }
+    }
+    var negative bool
+    if init.op == Op.prefix && (m.tree.text(init.token) == "-" || m.tree.text(init.token) == "+") {
+        negative = m.tree.text(init.token) == "-"
+        init = m.tree.node(init.left)
+    }
+    if init.op != Op.literal {
+        return_err m.tree.error_at(init.token, "expected an integer literal for an enum member")
+    }
+    return integer_bits(m.tree, init.token, backing, negative)
 }
 
 func enum_values(@borrow_mut m Model, id, typ int64) Result {
-    backing := m.typ(m.typ(typ).elem)
+    t := m.typ(typ)
+    backing := m.typ(t.elem)
     max := maximum(backing)
     current := m.tree.node(id).left
-    var bits uint64
+    var next uint64
     var full bool
+    if t.flags {
+        next = 1
+    }
     for current {
         item := m.tree.node(current)
         if item.op == Op.enum_member {
+            bits := next
             if item.left {
-                init := m.tree.node(item.left)
-                var negative bool
-                if init.op == Op.prefix && (m.tree.text(init.token) == "-" || m.tree.text(init.token) == "+") {
-                    negative = m.tree.text(init.token) == "-"
-                    init = m.tree.node(init.left)
-                }
-                if init.op != Op.literal {
-                    return_err m.tree.error_at(init.token, "expected an integer literal for an enum member")
-                }
-                bits = integer_bits(m.tree, init.token, backing, negative)?
+                bits = initializer(m, item.left, typ, backing, t.flags)?
             } else if full {
+                if t.flags {
+                    return_err m.tree.error_at(item.token, f"no free flag bit remains in {integer_name(backing)}")
+                }
                 return_err m.tree.error_at(item.token, f"implicit enum value exceeds {integer_name(backing)} maximum {max}")
             }
             m.details.set(current, Info{typ: typ, offset: int64.wrap(bits)})?
-            full = bits == max
-            bits = bits.wrap_add(1)
+            if t.flags {
+                // At most one step per storage bit across the whole declaration.
+                // A zero, alias or combination never reopens a lower bit.
+                for !full && next <= bits {
+                    full = next > (max >> 1)
+                    next = next << 1
+                }
+            } else {
+                full = bits == max
+                next = bits.wrap_add(1)
+            }
         }
         current = item.next
     }
