@@ -2,13 +2,23 @@
 
 import gzip
 import hashlib
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
 
+from .version import SOURCE
+
 TARGETS = ("windows-amd64", "linux-amd64", "macos-amd64")
+HOST = {"win32": "windows-amd64", "linux": "linux-amd64", "darwin": "macos-amd64"}.get(sys.platform)
+
+
+def archive_name(target):
+    suffix = "zip" if target == "windows-amd64" else "tar.gz"
+    return f"atl-{target}.{suffix}"
 
 
 def contents(directory):
@@ -49,16 +59,36 @@ def archive_target(work, target):
         included = directory / "targets" / other / "runtime.o"
         if included.read_bytes() != (work / other / "runtime.o").read_bytes():
             raise ValueError(f"{target} has a mismatched runtime for {other}")
+    path = work / archive_name(target)
     if target == "windows-amd64":
-        path = work / f"atl-{target}.zip"
         windows_zip(directory, path)
     else:
-        path = work / f"atl-{target}.tar.gz"
         unix_tar(directory, path)
     return path
 
 
-def build(compiler, root, output):
+def verify_version(native, version):
+    executable = native / ("atl.exe" if sys.platform == "win32" else "atl")
+    result = subprocess.run(
+        [executable, "version"], cwd=native, check=True, stdout=subprocess.PIPE, text=True
+    )
+    expected = f"atl version: {version} {HOST.replace('-', '/')}"
+    if result.stdout.rstrip("\n") != expected:
+        raise RuntimeError(f"Expected {expected}, got {result.stdout!r}")
+    print(f"Verified {expected}")
+
+
+def install_native(output, destination, version):
+    # Refresh only the project-local toolchain. A seed on PATH or passed
+    # with --compiler may be shared by several checkouts.
+    shutil.unpack_archive(output / archive_name(HOST), destination)
+    verify_version(destination, version)
+
+
+def build(compiler, root, output, version):
+    if HOST is None:
+        raise RuntimeError(f"Unsupported release host {sys.platform}.")
+    stamp = (root / SOURCE).read_bytes()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
         work = Path(directory)
@@ -66,6 +96,10 @@ def build(compiler, root, output):
             subprocess.run(
                 [compiler, "bootstrap", "-target", target, "-o", work / target, root], cwd=root, check=True
             )
+            library = work / target / "stdlib" / "version.atl"
+            if library.read_bytes() != stamp:
+                raise RuntimeError(f"{target} contains a mismatched standard library version")
+        verify_version(work / HOST, version)
         archives = [archive_target(work, target) for target in TARGETS]
         checksums = work / "SHA256SUMS"
         with checksums.open("w", encoding="ascii", newline="\n") as manifest:
@@ -88,7 +122,7 @@ def assets(directory, checksums):
         if digest != hashlib.sha256(data).hexdigest():
             raise RuntimeError(f"Release checksum mismatch for {name}.")
         result[name] = data
-    if len(result) != len(TARGETS):
+    if result.keys() != {archive_name(target) for target in TARGETS}:
         raise RuntimeError("Release checksums do not cover all targets.")
     result["SHA256SUMS"] = checksums
     return result

@@ -11,6 +11,7 @@ from pathlib import Path
 from releasing import archives, repository
 from releasing.github import Releases
 from releasing.repository import ROOT
+from releasing.version import read, stamp
 
 BUILD = ROOT / ".local-build"
 OUTPUT = BUILD / "release"
@@ -48,28 +49,33 @@ def release(args):
         compiler = compiler_path(args.compiler)
         action = "Dry run would commit" if args.dry_run else "Commit"
         print(f'{action} "update to {version}", push master + {version} and publish to {name}.', flush=True)
-        if args.dry_run:
-            with tempfile.TemporaryDirectory(dir=BUILD) as directory:
-                output = Path(directory)
-                checksums = archives.build(compiler, ROOT, output)
+        if not args.dry_run:
+            github = Releases(name, TOKEN)
+            if github.find(version):
+                raise RuntimeError(f"GitHub already has a release for {version}.")
+
+        with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+            root = Path(directory)
+            if args.dry_run:
+                shutil.copytree(ROOT / "src", root / "src")
+                output = root / "packages"
+            else:
+                tree = repository.snapshot(root)
+                output = OUTPUT
+            version_source = stamp(root, version)
+            checksums = archives.build(compiler, root, output, version)
+            if args.dry_run:
                 archives.assets(output, checksums)
                 print(checksums.decode("ascii"), end="")
                 print("Dry run complete. No Git changes or GitHub release requests.")
-            return
-
-        github = Releases(name, TOKEN)
-        if github.find(version):
-            raise RuntimeError(f"GitHub already has a release for {version}.")
-        with tempfile.TemporaryDirectory(dir=BUILD) as directory:
-            root = Path(directory)
-            tree = repository.snapshot(root)
-            checksums = archives.build(compiler, root, OUTPUT)
-        commit_id = repository.commit(version, tree, checksums)
+                return
+        commit_id = repository.commit(version, tree, checksums, version_source)
         PENDING.write_text(f"{version} {commit_id}\n", encoding="ascii")
 
     files = archives.assets(OUTPUT, checksums)
     repository.push(version, commit_id, refs)
     github.publish(version, commit_id, files)
+    archives.install_native(OUTPUT, BUILD / "toolchain", version)
     PENDING.unlink()
 
 
@@ -89,7 +95,7 @@ def main():
     BUILD.mkdir(exist_ok=True)
     if args.package_only:
         # Keep the pinned host archive and interrupted uploads intact.
-        archives.build(compiler_path(args.compiler), ROOT, BUILD / "packages")
+        archives.build(compiler_path(args.compiler), ROOT, BUILD / "packages", read(ROOT))
     else:
         release(args)
 

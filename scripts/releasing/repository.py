@@ -5,8 +5,9 @@ import re
 import subprocess
 from pathlib import Path
 
+from .version import SOURCE, TAG
+
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
 MASTER = "refs/heads/master"
 PINS = "scripts/bootstrap.sha256"
 
@@ -58,7 +59,7 @@ def remote_refs():
 def next_version(refs, bump):
     versions = []
     for ref in refs:
-        match = VERSION.fullmatch(ref.removeprefix("refs/tags/"))
+        match = TAG.fullmatch(ref.removeprefix("refs/tags/"))
         if match:
             versions.append(tuple(map(int, match.groups())))
     major, minor, patch = max(versions, default=(0, 0, 0))
@@ -124,11 +125,14 @@ def snapshot(destination):
     return tree
 
 
-def commit(version, tree, checksums):
+def commit(version, tree, checksums, version_source):
     if git("write-tree") != tree:
         raise RuntimeError("The staging area changed during the build. Review it before retrying.")
+    if git("diff", "--name-only", "--", SOURCE, PINS):
+        raise RuntimeError("The version or checksums changed during the build. Review them before retrying.")
+    (ROOT / SOURCE).write_bytes(version_source)
     (ROOT / PINS).write_bytes(checksums)
-    git("add", "--", PINS)
+    git("add", "--", SOURCE, PINS)
     staged = git("write-tree")
     print(git("commit", "--allow-empty", "-m", f"update to {version}"))
     if git("rev-parse", "HEAD^{tree}") != staged:

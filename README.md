@@ -22,6 +22,7 @@ or put `atl` on PATH, then run
 ```powershell
 ./bootstrap.ps1
 $atl = ".local-build/toolchain/atl.exe"
+& $atl version
 & $atl run examples/numbers
 & $atl test tests
 & $atl build -debug -o .local-build/numbers.exe examples/numbers
@@ -36,8 +37,9 @@ byte for byte, including both objects and the executable.
 
 Run `python scripts/release.py --dry-run` to preview the next tag and verify
 the builds. `python scripts/release.py` includes all nonignored changes on
-`master`, bumps the patch version, and publishes all three distributions
-and `SHA256SUMS`. Use `--minor` or `--major` for a larger bump.
+`master`, updates `std.version.VERSION`, and publishes the three
+distributions and `SHA256SUMS`. It refreshes `.local-build/toolchain` after
+publication. The default bump is one patch. Use `--minor` or `--major` for a larger bump.
 
 Git uses the configured `origin`. GitHub uploads use
 `.local-private/gh-tokens/release-token.txt`. Rerun after an interrupted
