@@ -1,0 +1,128 @@
+from compiler.amd64.code import Code
+from compiler.amd64.dispatch.index import Entry, Index, span
+from compiler.amd64.ir.instructions import Asm, Args, Cond, Inst
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import address
+from compiler.analysis.bindings import Value
+
+@private
+func append(@borrow_mut data List<uint8>, width int64, value uint64) Result {
+    switch width {
+        case 1:
+            return data.append(uint8.wrap(value))
+        case 2:
+            return data.append_le(uint16.wrap(value))
+        case 4:
+            return data.append_le(uint32.wrap(value))
+    }
+    return data.append_le(value)
+}
+
+// The index holds byte-sized row numbers. Empty buckets may point at
+// row zero because verification also runs on this path.
+@private
+func materialize(@borrow_mut c Code, entries Entry[], @borrow index Index) Result {
+    data_width := span(index.longest)
+    c.decoded.clear()
+    c.decoded.resize(index.size)?
+    for i, entry in entries {
+        row := index.position(index.signature(entry.key))
+        c.decoded.set(row, uint8.wrap(i))?
+        width := span(entry.key.length)
+        append(c.decoded, data_width, entry.key.read(0, width))?
+    }
+    for entry in entries {
+        width := span(entry.key.length)
+        offset := entry.key.length.wrap_sub(width)
+        append(c.decoded, data_width, entry.key.read(offset, width))?
+    }
+    for entry in entries {
+        append(c.decoded, index.value_width, uint64.wrap(entry.target))?
+    }
+    if index.shortest != index.longest {
+        for entry in entries {
+            c.decoded.append(uint8.wrap(entry.key.length))?
+        }
+    }
+    id := c.constants.intern(c.decoded.text())?
+    address(c, Value{global_id: int64(0).wrap_sub(id), size: 8, offset: 16}, Reg.rdx)
+}
+
+@private
+func read_op(width int64) Asm {
+    return width < 4 ? Asm.movzx : Asm.mov
+}
+
+@private
+func column(@borrow_mut c Code, op Asm, reg Reg, at, width int64) {
+    c.emit(Inst{
+        op: op, args: Args.load, dst: reg, src: Reg.rdx, index: Reg.r11,
+        scale: uint8.wrap(width), width: uint8.wrap(width), value: at,
+    })
+}
+
+@private
+func ends(@borrow_mut c Code, width int64) {
+    op := read_op(width)
+    c.read(op, Reg.r8, Reg.rcx, 0, width)
+    c.emit(Inst{
+        op: op, args: Args.load, dst: Reg.r9, src: Reg.rcx, index: Reg.rax,
+        scale: 1, width: uint8.wrap(width), value: int64(0).wrap_sub(width),
+    })
+}
+
+func lookup(@borrow_mut c Code, entries Entry[], missing int64) Result<bool> {
+    var index Index
+    if !index.build(entries)? {
+        return false
+    }
+    fixed := index.shortest == index.longest
+    if fixed {
+        c.immediate(Asm.cmp, Reg.rax, index.shortest, 8)
+        c.branch(Cond.unequal, missing)
+    } else {
+        // BT wraps the index. Exclude long inputs before testing the mask.
+        c.immediate(Asm.cmp, Reg.rax, 31, 8)
+        c.branch(Cond.above, missing)
+        c.immediate(Asm.mov, Reg.rdx, index.lengths, 4)
+        c.pair(Asm.bt, Reg.rdx, Reg.rax, 4)
+        c.branch(Cond.above_equal, missing)
+    }
+    c.read(read_op(index.width), Reg.r11, Reg.rcx, index.offset, index.width)
+    if !fixed {
+        c.pair(Asm.bit_xor, Reg.r11, Reg.rax, 4)
+    }
+    c.immediate(Asm.imul, Reg.r11, index.multiplier, 4)
+    c.immediate(Asm.shr, Reg.r11, index.shift, 4)
+    materialize(c, entries, index)?
+    column(c, Asm.movzx, Reg.r11, 0, 1)
+    width := span(index.longest)
+    last := index.size.wrap_add(entries.len.wrap_mul(width))
+    values := last.wrap_add(entries.len.wrap_mul(width))
+    if !fixed {
+        lengths := values.wrap_add(entries.len.wrap_mul(index.value_width))
+        column(c, Asm.movzx, Reg.r8, lengths, 1)
+        c.pair(Asm.cmp, Reg.rax, Reg.r8, 8)
+        c.branch(Cond.unequal, missing)
+    }
+    ready := c.label()
+    size := span(index.shortest)
+    for size < width {
+        larger := c.label()
+        size = size.wrap_mul(2)
+        threshold := size == 8 ? int64(9) : size
+        c.immediate(Asm.cmp, Reg.rax, threshold, 8)
+        c.branch(Cond.above_equal, larger)
+        ends(c, size >> 1)
+        c.jump(ready)
+        c.mark(larger)
+    }
+    ends(c, width)
+    c.mark(ready)
+    column(c, Asm.cmp, Reg.r8, index.size, width)
+    c.branch(Cond.unequal, missing)
+    column(c, Asm.cmp, Reg.r9, last, width)
+    c.branch(Cond.unequal, missing)
+    column(c, read_op(index.value_width), Reg.rax, values, index.value_width)
+    return true
+}
