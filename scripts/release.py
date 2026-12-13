@@ -1,0 +1,109 @@
+"""Build, commit, tag and publish ATL. The default bump is one patch."""
+
+import argparse
+import http.client
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from releasing import archives, repository
+from releasing.github import Releases
+from releasing.repository import ROOT
+
+BUILD = ROOT / ".local-build"
+OUTPUT = BUILD / "release"
+PENDING = BUILD / "release-pending"
+TOKEN = ROOT / ".local-private" / "gh-tokens" / "release-token.txt"
+
+
+def compiler_path(compiler):
+    if compiler:
+        return compiler.resolve(strict=True)
+    local = BUILD / "toolchain" / ("atl.exe" if sys.platform == "win32" else "atl")
+    if local.is_file():
+        return local
+    installed = shutil.which("atl")
+    if installed:
+        return Path(installed).resolve()
+    raise RuntimeError("Run bootstrap.ps1 first or pass --compiler with a recent ATL executable.")
+
+
+def release(args):
+    name = repository.repository()
+    refs = repository.remote_refs()
+    if PENDING.is_file():
+        version, commit_id = PENDING.read_text(encoding="ascii").split()
+        if repository.git("rev-parse", "HEAD") != commit_id:
+            raise RuntimeError(f"Return to release commit {commit_id} to finish {version}.")
+        checksums = repository.git("show", f"HEAD:{repository.PINS}").encode("ascii") + b"\n"
+        print(f"Resuming {version} at {commit_id}")
+        if args.dry_run:
+            archives.assets(OUTPUT, checksums)
+            return
+        github = Releases(name, TOKEN)
+    else:
+        version = repository.plan(refs, args.bump)
+        compiler = compiler_path(args.compiler)
+        print(f'Commit "update to {version}", push master + {version} and publish to {name}.', flush=True)
+        if args.dry_run:
+            with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+                output = Path(directory)
+                checksums = archives.build(compiler, ROOT, output)
+                archives.assets(output, checksums)
+                print(checksums.decode("ascii"), end="")
+                print("Dry run complete. No Git changes or GitHub release requests.")
+            return
+
+        github = Releases(name, TOKEN)
+        if github.find(version):
+            raise RuntimeError(f"GitHub already has a release for {version}.")
+        with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+            root = Path(directory)
+            tree = repository.snapshot(root)
+            checksums = archives.build(compiler, root, OUTPUT)
+        commit_id = repository.commit(version, tree, checksums)
+        PENDING.write_text(f"{version} {commit_id}\n", encoding="ascii")
+
+    files = archives.assets(OUTPUT, checksums)
+    repository.push(version, commit_id, refs)
+    github.publish(version, commit_id, files)
+    PENDING.unlink()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    bump = parser.add_mutually_exclusive_group()
+    bump.add_argument("--major", dest="bump", action="store_const", const="major")
+    bump.add_argument("--minor", dest="bump", action="store_const", const="minor")
+    parser.set_defaults(bump="patch")
+    parser.add_argument("--compiler", type=Path, help="path to a recent ATL compiler")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--dry-run", action="store_true", help="read remote tags and verify the builds without publishing"
+    )
+    mode.add_argument("--package-only", action="store_true", help="only build the archives and SHA256SUMS")
+    args = parser.parse_args()
+    BUILD.mkdir(exist_ok=True)
+    if args.package_only:
+        if PENDING.exists():
+            raise RuntimeError("Finish the pending release before replacing its archives.")
+        archives.build(compiler_path(args.compiler), ROOT, OUTPUT)
+    else:
+        release(args)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (
+        OSError,
+        RuntimeError,
+        ValueError,
+        subprocess.CalledProcessError,
+        http.client.HTTPException,
+    ) as error:
+        if PENDING.exists():
+            print("Release pending. Rerun the same command to resume.", file=sys.stderr)
+        sys.exit(str(error))

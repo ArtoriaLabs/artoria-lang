@@ -1,61 +1,66 @@
+#requires -Version 7.3
 param(
     [string] $Seed,
     [string] $OutputDirectory,
-    [string] $Target
+    [string] $Target,
+    [string] $Sha256
 )
 
 $ErrorActionPreference = 'Stop'
-$work = Join-Path $PSScriptRoot ".local-tmp/bootstrap-$(New-Guid)"
-$src = Join-Path $PSScriptRoot 'src'
-$null = New-Item -ItemType Directory -Path $work
-
-$runtime = Join-Path $src 'runtime'
-if (!$Seed) {
-    # v0.0.1 predates the bit intrinsics used in today's runtime. Use its
-    # matching runtime for stage 1 only. Git archive reads the local history.
-    if ($PSVersionTable.PSVersion -lt '7.4' -or !(Get-Command git -ErrorAction SilentlyContinue)) {
-        throw 'Use PowerShell 7.4+ and Git, or pass -Seed with a release archive or compiler.'
-    }
-    # The original archive was added in v0.0.1. Locate it even in a
-    # tagless clone and verify its contents before executing the seed.
-    $tag = git -C $PSScriptRoot log -1 --format=%H --diff-filter=A -- bootstrap/windows-amd64.zip
-    if (!$tag) {
-        throw 'Missing v0.0.1 history. Pass -Seed with the Windows AMD64 release archive.'
-    }
-    $snapshot = Join-Path $work 'snapshot.zip'
-    git -C $PSScriptRoot archive --format=zip $tag -- bootstrap/windows-amd64.zip src/runtime > $snapshot
-    if ($LASTEXITCODE) {
-        throw 'Could not extract the bootstrap snapshot.'
-    }
-    Expand-Archive -LiteralPath $snapshot -DestinationPath $work
-    $runtime = Join-Path $work 'src/runtime'
-    $Seed = Join-Path $work 'bootstrap/windows-amd64.zip'
-    $expected = 'A449B36553A2E5CF2541990C5ECFE8224B50DDAD3539126407646D9B30DA588F'
+$binary = if ($IsWindows) { 'atl.exe' } else { 'atl' }
+$archive = if ($IsWindows) {
+    'atl-windows-amd64.zip'
+} elseif ($IsMacOS) {
+    'atl-macos-amd64.tar.gz'
 } else {
-    $expected = '65B27B9B90C54FFBDC94373C5AC5CDCCFAF7351CE6B912E74B7E4D29FC3B416E'
+    'atl-linux-amd64.tar.gz'
 }
 
-if ($Seed -like '*.zip') {
-    if ((Get-FileHash -LiteralPath $Seed -Algorithm SHA256).Hash -ne $expected) {
-        throw 'ATL seed archive failed SHA-256 verification'
+if (!$Seed) {
+    $local = Join-Path $PSScriptRoot ".local-build/release/$archive"
+    if (Test-Path -LiteralPath $local -PathType Leaf) {
+        $Seed = $local
+    } else {
+        $Seed = (Get-Command $binary -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     }
-    Expand-Archive -LiteralPath $Seed -DestinationPath $work
-    # The historical v0.0.1 archive predates the atl command name.
-    $Seed = Join-Path $work 'atlc.exe'
-}
-
-function Invoke-AtlStage($Tool, $Arguments) {
-    & $Tool @Arguments
-    if ($LASTEXITCODE) {
-        throw "ATL stage failed with exit code $LASTEXITCODE"
+    if (!$Seed) {
+        throw "Pass -Seed with a recent $binary or the $archive release, or put the archive in .local-build/release."
     }
 }
 
-$stage = Join-Path $work 'stage1.exe'
-Invoke-AtlStage $Seed @('obj', "$src/compiler/seed.atl", "$work/compiler.o", "$src/stdlib")
-Invoke-AtlStage $Seed @('obj', '-runtime', $runtime, "$work/runtime.o", "$src/stdlib")
-Invoke-AtlStage $Seed @('link', "$work/compiler.o", "$work/runtime.o", $stage)
-$options = @('bootstrap', '-stage2', '-timings')
+$Seed = (Get-Item -LiteralPath $Seed).FullName
+$packed = $Seed -like '*.zip' -or $Seed -like '*.tar.gz'
+if ($packed -and !$Sha256) {
+    foreach ($line in Get-Content -LiteralPath "$PSScriptRoot/scripts/bootstrap.sha256") {
+        $hash, $name = $line -split '  '
+        if ($name -eq $archive) {
+            $Sha256 = $hash
+            break
+        }
+    }
+    if (!$Sha256) {
+        throw "No pinned checksum for $archive. Pass -Sha256 with its release checksum."
+    }
+}
+if ($Sha256 -and (Get-FileHash -LiteralPath $Seed -Algorithm SHA256).Hash -ne $Sha256) {
+    throw "ATL seed failed SHA-256 verification. For another release, pass -Sha256 with its published checksum."
+}
+if ($packed) {
+    $work = Join-Path $PSScriptRoot ".local-tmp/bootstrap-$(New-Guid)"
+    $null = New-Item -ItemType Directory -Path $work
+    if ($IsWindows) {
+        Expand-Archive -LiteralPath $Seed -DestinationPath $work
+    } else {
+        & tar -xzf $Seed -C $work
+        if ($LASTEXITCODE) {
+            throw 'Could not extract the ATL distribution.'
+        }
+    }
+    $Seed = Join-Path $work $binary
+}
+
+# The ATL driver owns all stages, including target selection and verification.
+$options = @('bootstrap', '-timings')
 if ($Target) {
     $options += '-target', $Target
 } elseif (!$OutputDirectory) {
@@ -64,4 +69,7 @@ if ($Target) {
 if ($OutputDirectory) {
     $options += '-o', $OutputDirectory
 }
-Invoke-AtlStage $stage ($options + $PSScriptRoot)
+& $Seed @options $PSScriptRoot
+if ($LASTEXITCODE) {
+    throw "ATL bootstrap failed with exit code $LASTEXITCODE"
+}

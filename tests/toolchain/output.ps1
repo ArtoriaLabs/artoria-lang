@@ -9,14 +9,23 @@ from probe.util import used
 #define EXPECTED 42
 #endif
 
+#ifndef PAYLOAD
+#define PAYLOAD 57
+#endif
+
+const choices := {"one": 1, "two": PAYLOAD, "three": 3}
+
 func main() {
     CHECK(used())
+    assert(choices.len == 3 && choices.contains("two"))
     println(os.build_id())
 }
 '@
 Set-Content "$project/util.atl" 'func used() int32 { return 42 }'
 & $tool obj $project "$work/small.o"
-& $tool expand -D EXPECTED=42 -o "$project/expanded.atl" "$project/main.atl"
+# An expanded build with different unobserved values must produce the
+# same object when only membership and the constant length are needed.
+& $tool expand -D EXPECTED=42 -D PAYLOAD=99 -o "$project/expanded.atl" "$project/main.atl"
 & $tool obj "$project/expanded.atl" "$work/expanded.o"
 Assert-SameFile "$work/small.o" "$work/expanded.o"
 $identity = & $tool run -cache $cache $project

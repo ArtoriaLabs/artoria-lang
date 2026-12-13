@@ -5,14 +5,19 @@ Artoria is a native, cross-platform language with simple and non-bloated syntax 
 
 You can find a list of reference ecosystems/languages that we've been inspired from in [this list](scripts\external-references.psd1).
 
-compiler, assembler, linker, runtime and [standard library](src/stdlib) are
-written in ATL. Windows AMD64 and Linux AMD64 can build and run the toolchain,
-including cross-compiling for each other. The macOS AMD64 target produces
-Mach-O executables and toolchains. Native execution on a Mac is unverified.
+The compiler, assembler, linker, runtime and [standard library](src/stdlib)
+are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
+for your host can target Windows, Linux and macOS on AMD64. The macOS
+toolchain runs under Darling on Linux. Native Apple hardware is unverified.
 
 ## Build from source
 
-Run in PowerShell 7.4+ at the repository root.
+Use a recent ATL distribution to build the next one. Extract the archive
+for your host and run `atl bootstrap -o .local-build/toolchain` from the
+repository root. Keep the compiler together with its runtime and libraries.
+
+In PowerShell 7.3+, you can also put the host archive in `.local-build/release`
+or put `atl` on PATH, then run
 
 ```powershell
 ./bootstrap.ps1
@@ -22,12 +27,21 @@ $atl = ".local-build/toolchain/atl.exe"
 & $atl build -debug -o .local-build/numbers.exe examples/numbers
 ```
 
-A full clone can bootstrap offline. The script reads the compiler snapshot
-and matching runtime from `v0.0.1` in local Git history. For a source archive
-or shallow clone, pass `-Seed path/to/windows-amd64.zip` from the release, or
-`-Seed path/to/atl.exe` for a trusted current compiler. Seed archives are
-SHA-256 checked. Stage 2 rebuilds both objects and the executable from current
-sources and checks the results byte for byte. Keep the output directory together.
+Use `-Seed <archive-or-executable>` to select a compiler. The script checks
+archives against [pinned checksums](scripts/bootstrap.sha256). For another
+release, pass its published hash with `-Sha256`. ATL compares stages 2 and 3
+byte for byte, including both objects and the executable.
+
+## Release
+
+Run `python scripts/release.py --dry-run` to preview the next tag and verify
+the builds. `python scripts/release.py` includes all nonignored changes on
+`master`, bumps the patch version, and publishes all three distributions
+and `SHA256SUMS`. Use `--minor` or `--major` for a larger bump.
+
+Git uses the configured `origin`. GitHub uploads use
+`.local-private/gh-tokens/release-token.txt`. Rerun after an interrupted
+push or upload to resume. Use `--package-only` to build locally without Git.
 
 ## Cross-compilation
 
