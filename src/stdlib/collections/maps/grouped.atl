@@ -1,0 +1,255 @@
+from std.collections.maps.keys import hash_key
+from std.collections.maps.storage import Rows
+
+@private
+const ones uint64 = 0x0101010101010101
+@private
+const highs uint64 = 0x8080808080808080
+
+@private @pure @inline
+func tag(hash uint32) uint64 {
+    return uint64(hash >> 25) | 128
+}
+
+@private @pure @inline
+func matches(bytes uint64) uint64 {
+    // The first zero is exact. Adjacent candidates still need a key check.
+    return bytes.wrap_sub(ones) & ~bytes & highs
+}
+
+@private
+struct Group {
+    var control uint64
+    var rows uint32[8]
+
+    @inline @noheap
+    func put(lane int64, marker uint64, id uint32) Result {
+        shift := (uint64.wrap(lane) << 3) & 63
+        this.rows[lane]? = id
+        this.control = (this.control & ~(uint64(255) << shift)) | (marker << shift)
+    }
+}
+
+@private
+struct Probe {
+    var group, lane int64
+    var id uint32
+    var erased bool
+}
+
+// 0 = never used, 1 = deleted, 128..255 = live with a 7-bit fingerprint.
+// Groups follow triangular offsets modulo a power of two.
+@iter(keys, values)
+struct GroupedMap<K, V> {
+    @private var groups List<Group>
+    @private var occupied int64
+    @private var rows Rows<K, V>
+
+    func new(capacity int64 = 0) Result {
+        this.rows = Rows<K, V>.new()?
+        @on_error defer this.rows.destroy()
+        this.groups = List<Group>.new()?
+        @on_error defer this.groups.destroy()
+        if capacity {
+            this.reserve(capacity)?
+        }
+    }
+
+    func destroy() {
+        this.groups.destroy()
+        this.rows.destroy()
+    }
+
+    @operator(len) @pure @inline
+    func len() int64 {
+        return this.rows.keys.len
+    }
+
+    @pure @noheap @inline
+    func keys() @borrow(this) K[] {
+        return this.rows.keys.view()
+    }
+
+    @pure @noheap @inline
+    func values() @borrow(this) V[] {
+        return this.rows.values.view()
+    }
+
+    @private @pure @noheap
+    func probe(key K, hash uint32) Result<Probe> {
+        mask := this.groups.len.wrap_sub(1)
+        pos := int64(hash) & mask
+        wanted := tag(hash).wrap_mul(ones)
+        vacant := Probe{group: -1}
+        var step int64
+        for {
+            @borrow group := this.groups[pos]?
+            candidates := matches(group.control ^ wanted)
+            for candidates {
+                lane := int64(candidates.trailing_zeros() >> 3)
+                id := group.rows[lane]?
+                if this.rows.keys[int64(id).wrap_sub(1)]? == key {
+                    return Probe{group: pos, lane: lane, id: id}
+                }
+                candidates &= candidates.wrap_sub(1)
+            }
+            free := ~group.control & highs
+            if free {
+                if vacant.group < 0 {
+                    lane := int64(free.trailing_zeros() >> 3)
+                    shift := (uint64.wrap(lane) << 3) & 63
+                    vacant = Probe{group: pos, lane: lane, erased: (group.control >> shift) & 1 != 0}
+                }
+                if matches(group.control) {
+                    return vacant
+                }
+            }
+            step = step.wrap_add(1)
+            pos = pos.wrap_add(step) & mask
+        }
+    }
+
+    @private
+    func rebuild(size int64) Result {
+        if size != this.groups.len {
+            this.rows.reserve(size.wrap_mul(7))?
+        }
+        next := List<Group>.new(size)?
+        defer next.destroy()
+        next.resize(size)?
+        mask := size.wrap_sub(1)
+        for i, key in this.rows.keys {
+            hash := hash_key(key)?
+            pos := int64(hash) & mask
+            var step int64
+            for {
+                @borrow_mut group := next[pos]?
+                free := ~group.control & highs
+                if free {
+                    lane := int64(free.trailing_zeros() >> 3)
+                    group.put(lane, tag(hash), uint32.wrap(i.wrap_add(1)))?
+                    break
+                }
+                step = step.wrap_add(1)
+                pos = pos.wrap_add(step) & mask
+            }
+        }
+        this.groups.swap(next)
+        this.occupied = this.rows.keys.len
+    }
+
+    func reserve(count int64) Result {
+        if unlikely(count < 0 || count > 3758096384) {
+            return_err "invalid map capacity"
+        }
+        // At most 2^29 groups of eight lanes with one spare per group.
+        if count > this.groups.len.wrap_mul(7) {
+            var size int64 = 1
+            for count > size.wrap_mul(7) {
+                size = size << 1
+            }
+            this.rebuild(size)?
+        }
+    }
+
+    @pure @noheap
+    func find(key K) Result<int64?> {
+        if this.rows.keys.len {
+            slot := this.probe(key, hash_key(key)?)?
+            if slot.id {
+                return int64(slot.id).wrap_sub(1)
+            }
+        }
+        return null
+    }
+
+    @operator(index) @pure @noheap
+    func get(key K) Result<@borrow(this) V> {
+        if this.rows.keys.len {
+            slot := this.probe(key, hash_key(key)?)?
+            if slot.id {
+                return this.rows.values[int64(slot.id).wrap_sub(1)]
+            }
+        }
+        return_err errors.NotFound
+    }
+
+    @operator(set) @inline
+    func set(key K, value V) Result {
+        _ = this.upsert(key, value, true)?
+    }
+
+    // Only copy the initial value on insertion. Existing entries do not
+    // grow the map, even when the table is exactly at its load limit.
+    func entry(key K, initial V) Result<@borrow_mut(this) V> {
+        index := this.upsert(key, initial, false)?
+        return this.rows.values[index]?
+    }
+
+    @private
+    func upsert(key K, value V, replace bool) Result<int64> {
+        hash := hash_key(key)?
+        size := this.groups.len
+        var slot Probe
+        if size {
+            slot = this.probe(key, hash)?
+            if slot.id {
+                at := int64(slot.id).wrap_sub(1)
+                if replace {
+                    this.rows.replace(at, value)?
+                }
+                return at
+            }
+        }
+        count := this.rows.keys.len.wrap_add(1)
+        if unlikely(!slot.erased && this.occupied == size.wrap_mul(7)) {
+            if !size || count > size.wrap_mul(6) {
+                this.reserve(size.wrap_mul(7).wrap_add(1))?
+            } else {
+                this.rebuild(size)?
+            }
+            slot = this.probe(key, hash)?
+        }
+        this.rows.append(key, value)?
+        @borrow_mut group := this.groups[slot.group]?
+        group.put(slot.lane, tag(hash), uint32.wrap(count))?
+        if !slot.erased {
+            this.occupied = this.occupied.wrap_add(1)
+        }
+        return count.wrap_sub(1)
+    }
+
+    @noheap
+    func remove(key K) Result<bool> {
+        if !this.rows.keys.len {
+            return false
+        }
+        slot := this.probe(key, hash_key(key)?)?
+        if !slot.id {
+            return false
+        }
+        if int64(slot.id) != this.rows.keys.len {
+            @borrow last := this.rows.keys[this.rows.keys.len - 1]?
+            moved := this.probe(last, hash_key(last)?)?
+            @borrow_mut target := this.groups[moved.group]?
+            target.rows[moved.lane]? = slot.id
+        }
+        this.rows.erase(int64(slot.id).wrap_sub(1))?
+        @borrow_mut group := this.groups[slot.group]?
+        // Removing from a full group must preserve the probe sequence.
+        empty := matches(group.control)
+        group.put(slot.lane, empty ? 0 : 1, 0)?
+        if empty {
+            this.occupied = this.occupied.wrap_sub(1)
+        }
+        return true
+    }
+
+    func clear() {
+        this.rows.clear()
+        this.occupied = 0
+        for @borrow_mut group in this.groups {
+            group.control = 0
+        }
+    }
+}
