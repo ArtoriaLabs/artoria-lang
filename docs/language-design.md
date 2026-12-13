@@ -4,7 +4,7 @@ These notes include proposals. Use the [executable suites](../tests) for current
 
 ## Purpose
 
-- A personal, strongly typed native language combining useful parts of Go and C#.
+- A strongly typed native language combining useful parts of Go and C#.
 - Add features for actual project needs. Avoid legacy features and speculative
   generality; improve heavily used features instead.
 - Fast development builds and fast generated programs are both priorities.
