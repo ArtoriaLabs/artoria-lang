@@ -97,6 +97,7 @@ def build(compiler, root, output, version):
             subprocess.run(
                 [compiler, "bootstrap", "-target", target, "-o", work / target, root], cwd=root, check=True
             )
+            shutil.copyfile(root / "LICENSE", work / target / "LICENSE")
             library = work / target / "stdlib" / "version.atl"
             if library.read_bytes() != stamp:
                 raise RuntimeError(f"{target} contains a mismatched standard library version")

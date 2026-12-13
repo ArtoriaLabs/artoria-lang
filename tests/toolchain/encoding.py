@@ -1,6 +1,10 @@
-"""Interoperability with an independent protobuf implementation."""
+"""Interoperability with Python's standard library and protoc."""
 
+import base64
+import json
+import random
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -18,7 +22,61 @@ def protoc(operation: str, payload: bytes) -> bytes:
     ).stdout
 
 
+def frame(data: bytes) -> bytes:
+    return struct.pack("<I", len(data)) + data
+
+
+def packed_reading(row: dict) -> bytes:
+    samples = row["samples"]
+    point = row["point"]
+    position = b"\0" if point is None else b"\1" + frame(struct.pack("<hh", point["x"], point["y"]))
+    return b"".join((
+        struct.pack("<Q", row["id"]),
+        frame(row["label"].encode()),
+        struct.pack(f"<I{len(samples)}i", len(samples), *samples),
+        frame(base64.b64decode(row["payload"])),
+        position,
+        struct.pack("<d?", row["ratio"], row["active"]),
+    ))
+
+
+def exchange(compiler: Path, work: Path) -> None:
+    program = work / ("exchange.exe" if sys.platform == "win32" else "exchange")
+    subprocess.run([compiler, "build", "-o", program, FIXTURES / "exchange.atl"], check=True)
+    rng = random.Random(123)
+    rows = []
+    for i in range(257):
+        ratio = struct.unpack("<d", rng.randbytes(8))[0]
+        if not (-sys.float_info.max <= ratio <= sys.float_info.max):
+            ratio = 0.0
+        rows.append({
+            "active": bool(i % 2),
+            "id": rng.getrandbits(64),
+            "point": None if i % 3 else {"y": -32768 + i, "x": 32767},
+            "label": str(i) + ' π🚀\n\0"\\',
+            "ratio": ratio,
+            "payload": base64.b64encode(rng.randbytes(i)).decode(),
+            "samples": [rng.randint(-(2**31), 2**31 - 1) for _ in range(i % 32)],
+        })
+    source = work / "readings.json"
+    packed = work / "readings.bin"
+    reference = work / "reference.bin"
+    decoded = work / "decoded.json"
+    source.write_text(json.dumps(rows), encoding="utf8")
+    reference.write_bytes(struct.pack("<I", len(rows)) + b"".join(
+        b"\1" + frame(packed_reading(row)) for row in rows
+    ))
+    subprocess.run([program, source, packed, reference, decoded], check=True, timeout=30)
+    if packed.read_bytes() != reference.read_bytes():
+        raise RuntimeError("JSON to ordered binary disagrees with struct.pack")
+    actual = json.loads(decoded.read_bytes())
+    if actual != rows:
+        raise RuntimeError("ordered binary to JSON disagrees with Python")
+    print("Verified JSON and ordered binary interchange with Python")
+
+
 def verify(compiler: Path, work: Path) -> None:
+    exchange(compiler, work)
     if not shutil.which("protoc"):
         print("protoc unavailable, skipping the external protobuf comparison")
         return

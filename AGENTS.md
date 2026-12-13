@@ -25,6 +25,11 @@ from root.something import (
 )
 ```
 
+## Source headers and attribution
+Start project source files with the Artoria (ATL) copyright and license header. Keep mandatory interpreter or build directives in their required position.
+For ports and direct inspiration, identify the upstream source in the header with a permanent URL pinned to a commit. Preserve original copyright notices and applicable licenses, including for tests.
+If a function or algorithm draws on a specific upstream implementation, prefer a permalink comment for it too.
+
 ## Write efficient algorithms
 It's almost impossible to write a single universal algorithm that works efficiently in **every possible situation**. For example `Map<K, V>`; smart codebases such as Linux Kernel, Unreal Engine, Godot, etc. all have different implementations of map with different classes/algorithms, so the users of the framework can use the most efficient one in their current situation.
 
@@ -105,4 +110,3 @@ Tests are kept in `./tests` folder.
 Verify compiler/runtime changes with a native rebuild and meaningful end-to-end tests.
 
 ATL tests should be smart like Go's tests, whereas if the compiler can prove a test is truly unchanged, then it simply skips it (with an optional arg to rerun all tests).
-

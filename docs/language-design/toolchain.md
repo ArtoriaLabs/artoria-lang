@@ -18,7 +18,9 @@
 
 ## Target selection
 
-Use `#platform linux || macos` on the first line to select an entire file.
+Use one `#platform linux || macos` in the file header to select the entire file.
+Comments, blank lines, `#define` and `#undef` may come first. Code, conditional
+blocks and global macros end the header.
 Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
 manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
 and `ARM64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`

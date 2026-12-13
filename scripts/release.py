@@ -58,6 +58,7 @@ def release(args):
             root = Path(directory)
             if args.dry_run:
                 shutil.copytree(ROOT / "src", root / "src")
+                shutil.copyfile(ROOT / "LICENSE", root / "LICENSE")
                 output = root / "packages"
             else:
                 tree = repository.snapshot(root)
