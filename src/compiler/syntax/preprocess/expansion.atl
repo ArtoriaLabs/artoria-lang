@@ -1,0 +1,122 @@
+from compiler.syntax.directives import Symbols
+from compiler.syntax.lexer import Kind, Token, byte_at
+from compiler.syntax.preprocess.definitions import Definitions, Definition, State, initial
+
+// Mutable state belongs to one Syntax tree. In particular a test run can
+// build many entry points in one process without sharing their definitions.
+struct Macros {
+    var globals, locals Definitions
+    var pending List<Token>
+
+    func new() Result {
+        this.globals = Definitions.new()?
+        @on_error defer this.globals.destroy()
+        this.locals = Definitions.new()?
+        @on_error defer this.locals.destroy()
+        this.pending = List<Token>.new()?
+    }
+
+    func destroy() {
+        this.pending.destroy()
+        this.locals.destroy()
+        this.globals.destroy()
+    }
+
+    // Keep command-line tokens before the first path. The source hashes
+    // still cover the exact files, and -D values are in the toolchain key.
+    func seed(symbols Symbols, @borrow_mut arena List<uint8>) Result {
+        for spec in symbols.definitions {
+            split := spec.index_byte('=') ?? spec.len
+            if split < spec.len {
+                start := arena.len
+                arena.extend(spec.drop(split.wrap_add(1)))?
+                this.globals.define(spec.prefix(split), arena.text(), start, 1, true, true)?
+            }
+        }
+    }
+
+    func begin_file() {
+        this.locals.clear()
+    }
+
+    @readonly
+    func find(name string) Result<Definition> {
+        value := this.locals.find(name)?
+        if value.state != State.absent {
+            return value
+        }
+        return this.globals.find(name)
+    }
+
+    @readonly
+    func defined(symbols Symbols, name string) Result<bool> {
+        definition := this.find(name)?
+        switch definition.state {
+            case State.absent:
+                return symbols.defined(name)
+            case State.hidden:
+                return false
+        }
+        return true
+    }
+
+    @readonly
+    func initials() uint64 {
+        return this.locals.initials | this.globals.initials
+    }
+
+    @readonly
+    func body(value Definition) Result<@borrow(this) Token[]> {
+        if value.global {
+            return this.globals.body.slice(value.start, value.end)
+        }
+        return this.locals.body.slice(value.start, value.end)
+    }
+
+}
+
+struct Expansion {
+    var remaining int64
+    @private var active int64[64]
+
+    // Only identifiers are candidates. Quoted text and the literal parts
+    // of an interpolation pass through unchanged. Keep the caller's location
+    // while the spelling still points to the definition's source bytes.
+    func expand(macros Macros, source string, input Token[], @borrow_mut out List<Token>, site Token, depth int64) Result {
+        mask := macros.initials()
+        var previous int64 = -1
+        for i, original in input {
+            token := original
+            token.joined = previous == token.start
+            previous = token.end
+            if depth {
+                token.line = site.line
+                token.column = site.column
+                if !i {
+                    token.joined = site.joined
+                }
+            }
+            if token.kind == Kind.word && (mask & initial(byte_at(source, token.start))) {
+                name := token.text(source)?
+                value := macros.find(name)?
+                if value.state == State.replacement {
+                    body := macros.body(value)?
+                    first := (body[0]?).start
+                    for j in int64(0)..depth {
+                        if this.active[j]? == first {
+                            return_err f"{token}: recursive macro {name}"
+                        }
+                    }
+                    this.remaining = this.remaining.wrap_sub(value.end.wrap_sub(value.start))
+                    if depth == this.active.len || this.remaining < 0 {
+                        return_err f"{token}: macro expansion limit exceeded at {name}"
+                    }
+                    this.active.set(depth, first)?
+                    this.expand(macros, source, body, out, token, depth.wrap_add(1))?
+                    continue
+                }
+            }
+            out.append(token)?
+        }
+    }
+}
