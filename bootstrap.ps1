@@ -60,11 +60,27 @@ if ($packed) {
 }
 
 # The ATL driver owns all stages, including target selection and verification.
+if (!$Target -and !$OutputDirectory) {
+    $OutputDirectory = Join-Path $PSScriptRoot '.local-build/toolchain'
+}
+# Windows keeps the parent executable locked until all stages return.
+if ($IsWindows -and !$packed -and $OutputDirectory) {
+    $destination = Join-Path $OutputDirectory $binary
+    if ((Test-Path -LiteralPath $destination) -and (Get-Item -LiteralPath $destination).FullName -eq $Seed) {
+        $work = Join-Path $PSScriptRoot ".local-tmp/bootstrap-$(New-Guid)"
+        $null = New-Item -ItemType Directory -Path $work
+        Copy-Item -LiteralPath $Seed -Destination $work
+        $runtime = Join-Path (Split-Path -Parent $Seed) 'runtime.o'
+        if (Test-Path -LiteralPath $runtime) {
+            Copy-Item -LiteralPath $runtime -Destination $work
+        }
+        $Seed = Join-Path $work $binary
+    }
+}
+
 $options = @('bootstrap', '-timings')
 if ($Target) {
     $options += '-target', $Target
-} elseif (!$OutputDirectory) {
-    $OutputDirectory = Join-Path $PSScriptRoot '.local-build/toolchain'
 }
 if ($OutputDirectory) {
     $options += '-o', $OutputDirectory
