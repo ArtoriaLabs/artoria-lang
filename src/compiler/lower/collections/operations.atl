@@ -12,7 +12,7 @@ from compiler.amd64.lower.collections import (
     element,
 )
 from compiler.amd64.lower.machine import address, load, store, constant, word
-from compiler.amd64.lower.values import begin_result, allocating_result, flag, failure, snapshot, payload
+from compiler.amd64.lower.values import begin_result, allocating_result, flag, preserve, snapshot, payload
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.indexes import within
 from compiler.analysis.loans import reserve, writable
@@ -21,11 +21,12 @@ from compiler.lower.call.arguments import arity, index_arg
 from compiler.lower.collections.elements import incoming_element, pop
 from compiler.lower.collections.lists import append_item, insert_item, remove_item
 from compiler.lower.ownership import drop_tail, destroy, consume
+from compiler.lower.value.checked import ResultUse
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.places import borrow_place
 from compiler.types.model import Model, Form, Mode
 
-func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) Result<Value> {
+func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, @borrow_mut use ResultUse) Result<Value> {
     lo := index_arg(m, c, args)?
     start := snapshot(m, c, lo)
     stop := index_arg(m, c, m.tree.node(args).next)?
@@ -34,14 +35,15 @@ func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) R
     if x.form != Form.text {
         target = m.qualified(Form.slice, elem, 0, element_mode(m, x), m.typ(x.typ).immutable)?
     }
-    typ := m.result(target, Mode.read)?
-    out := c.temp(m, typ)
+    out := use.prepare(m, c, target, Mode.read)?
     out.derive(x)
-    fail := c.label()
-    end := c.label()
     count := length(m, c, x)?
     start_ok := within(start, stop, true)
     stop_ok := within(stop, count, true)
+    var fail int64
+    if !start_ok || !stop_ok {
+        fail = c.label()
+    }
     if !start_ok {
         bounds(c, start, stop, fail, true)
     }
@@ -56,12 +58,7 @@ func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64) R
     load(c, stop, Reg.rax)
     c.pair(Asm.sub, Reg.rax, Reg.rcx, 8)
     store(c, out.part(8, 8))
-    constant(c, flag(m, out), 0)
-    if !start_ok || !stop_ok {
-        split := c.begin_failure(fail, end)
-        failure(m, c, out, "slice out of bounds", 3)
-        c.end_failure(end, split)?
-    }
+    use.finish(m, c, out, fail, "slice out of bounds", 3)?
     return out
 }
 
@@ -87,10 +84,10 @@ func new_list(@borrow_mut m Model, @borrow_mut c Code, typ, arg int64) Result<Va
     return allocating_result(m, c, out, "atl_list_new", start)
 }
 
-func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool) Result<Value> {
+func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool,
+          @borrow_mut use ResultUse) Result<Value> {
     count := length(m, c, x)?
-    position := index_arg(m, c, args)?
-    index := snapshot(m, c, position)
+    index := index_arg(m, c, args)?
     var item Value
     t := element_type(m, x)
     owning := m.typ(x.typ).mode == Mode.owner
@@ -98,12 +95,12 @@ func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate
         if m.typ(x.typ).mode == Mode.read || m.typ(x.typ).immutable {
             return_err m.tree.error_at(c.flow.step, "cannot replace readonly elements")
         }
-        item = incoming_element(m, c, x, m.tree.node(args).next)?
+        right := m.tree.node(args).next
+        index = preserve(m, c, index, right)
+        item = incoming_element(m, c, x, right)?
     }
-    result := m.result(0, Mode.plain)?
-    out := c.temp(m, result)
+    out := use.prepare(m, c, 0, Mode.plain)?
     fail := c.label()
-    end := c.label()
     proven := within(index, count, truncate)
     if !proven {
         bounds(c, index, count, fail, truncate)
@@ -123,20 +120,20 @@ func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate
         }
         copy(c, dst, item)
     }
-    constant(c, flag(m, out), 0)
+    use.success(m, c, out)
     if proven {
         return out
     }
+    end := c.label()
     split := c.begin_failure(fail, end)
     if owning && !truncate {
         destroy(m, c, item)?
     }
-    failure(m, c, out, "index out of bounds", 3)
-    c.end_failure(end, split)?
+    use.reject(m, c, out, "index out of bounds", 3, end, split)?
     return out
 }
 
-func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64, @borrow_mut use ResultUse) Result<Value> {
     mark := c.flow.loans.len
     switch m.tree.text(token) {
         case "set", "slice", "insert":
@@ -152,20 +149,20 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
         write := x.form != Form.text && name != "slice" && name != "prefix" && name != "drop"
         reserve(m, c.flow, x, write, mark)?
     }
-    v := operation(m, c, x, token, args)?
+    v := operation(m, c, x, token, args, use)?
     if args {
         c.flow.loans.truncate(mark)?
     }
     return v
 }
 
-func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value> {
+func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64, @borrow_mut use ResultUse) Result<Value> {
     elem := element_type(m, x)
     switch m.tree.text(token) {
         case "len":
             return length(m, c, x)
         case "slice":
-            return slice_value(m, c, x, args)
+            return slice_value(m, c, x, args, use)
         case "clone":
             if x.form != Form.text {
                 return_err m.tree.error_at(token, "clone expects a string")
@@ -226,7 +223,7 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
         writable(m, c.flow, x)?
     }
     if m.tree.text(token) == "set" {
-        return edit(m, c, x, args, false)
+        return edit(m, c, x, args, false, use)
     }
     if x.form != Form.list {
         return_err m.tree.error_at(token, "expected list")
@@ -244,14 +241,14 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
             copy(c, other, old)
             return Value{}
         case "append", "append_reserved":
-            return append_item(m, c, x, args, m.tree.text(token) == "append_reserved")
+            return append_item(m, c, x, args, m.tree.text(token) == "append_reserved", use)
         case "insert":
             return insert_item(m, c, x, args)
         case "remove", "swap_remove":
             return remove_item(m, c, x, args, m.tree.text(token) == "swap_remove")
     }
     if m.tree.text(token) == "truncate" {
-        return edit(m, c, x, args, true)
+        return edit(m, c, x, args, true, use)
     }
     if m.tree.text(token) == "pop" {
         return pop(m, c, x)
