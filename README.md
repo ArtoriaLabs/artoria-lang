@@ -28,7 +28,8 @@ $atl = ".local-build/toolchain/atl.exe"
 & $atl build -debug -o .local-build/numbers.exe examples/numbers
 ```
 
-Use `-Seed <archive-or-executable>` to select a compiler. The script checks
+The script looks in `.local-build/toolchain`, then `.local-build/release`,
+then PATH. Use `-Seed <archive-or-executable>` to override it. It checks
 archives against [pinned checksums](scripts/bootstrap.sha256). For another
 release, pass its published hash with `-Sha256`. ATL compares stages 2 and 3
 byte for byte, including both objects and the executable.

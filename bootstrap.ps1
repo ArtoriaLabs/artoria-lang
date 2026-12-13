@@ -20,9 +20,14 @@ $archive = if ($IsWindows) {
 }
 
 if (!$Seed) {
-    $local = Join-Path $PSScriptRoot ".local-build/release/$archive"
+    # Continue from the last local build when the compiler has started
+    # using syntax newer than the published archive.
+    $local = Join-Path $PSScriptRoot ".local-build/toolchain/$binary"
+    $release = Join-Path $PSScriptRoot ".local-build/release/$archive"
     if (Test-Path -LiteralPath $local -PathType Leaf) {
         $Seed = $local
+    } elseif (Test-Path -LiteralPath $release -PathType Leaf) {
+        $Seed = $release
     } else {
         $Seed = (Get-Command $binary -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     }
