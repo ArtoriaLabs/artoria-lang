@@ -44,6 +44,10 @@ Check the projects/ecosystems in `external-references` folder, all their source 
 
 if you would like to have more, you can add them to `scripts\sync-external-references.ps1` and `scripts\external-references.psd1` scripts and make them clone it for you.
 
+### Bonus point: port tests too
+As you are implementing things, e.g. let's say you implement the feature "X", and now you want to write some tests/benchmarks for it. You should also go and take a look at tests in other mature projects. Mature projects are full of experiences and their tests usually contains lots of unexpected things and edge-cases. When you port them (as in, literally rewrite it in proper ATL), you can automatically adding a way to make sure bugs can't happen in ATL.
+So tests inspirations are very important. Sure you can write tests from yourself as well, but porting tests is very important too.
+
 
 ## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
 This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.

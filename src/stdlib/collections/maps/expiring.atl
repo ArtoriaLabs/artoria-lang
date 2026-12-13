@@ -1,0 +1,143 @@
+from std.collections.map import Map
+from std.collections.maps.copy import copy_value
+from std.collections.maps.sample import Sampler
+from std.time import Duration
+
+@private
+struct Lifetime {
+    var start, ttl int64
+
+    @readonly @noheap
+    func expired(now int64) bool {
+        return now.wrap_sub(this.start) >= this.ttl
+    }
+}
+
+// The store must keep dense insertion order and use swap-removal, as Map,
+// GroupedMap, SmallMap and FixedMap do. Deadlines move with their rows.
+// Each lookup evicts a stale hit. Sweep explicitly to reclaim idle keys.
+@synchronized
+class ExpiringMap<K, V, Store = Map<K, V>> {
+    var store Store
+    var times List<Lifetime>
+    var ttl Duration
+    var sliding bool
+    var sampler Sampler
+
+    func new(ttl Duration, sliding bool = false, capacity int64 = 0) Result {
+        if ttl.ns <= 0 {
+            return_err "expiration must be positive"
+        }
+        this.ttl = ttl
+        this.sliding = sliding
+        this.times = List<Lifetime>.new(capacity)?
+        @on_error defer this.times.destroy()
+        if Store is plain {
+            if capacity < 0 || capacity > this.store.capacity() {
+                return_err errors.Bounds
+            }
+        } else {
+            this.store = Store.new(capacity)?
+        }
+    }
+
+    func destroy() {
+        this.times.destroy()
+        if Store is plain {
+            return
+        } else {
+            this.store.destroy()
+        }
+    }
+
+    func set(key K, value V, ttl Duration? = null) Result {
+        interval := ttl ?? this.ttl
+        if interval.ns <= 0 {
+            return_err "expiration must be positive"
+        }
+        if at := this.store.find(key)? {
+            this.store.set(key, value)?
+            this.times[at]? = Lifetime{start: os.monotonic_ns(), ttl: interval.ns}
+        } else {
+            this.times.reserve(this.times.len.wrap_add(1))?
+            this.store.set(key, value)?
+            this.times.append_reserved(Lifetime{start: os.monotonic_ns(), ttl: interval.ns})?
+        }
+    }
+
+    func get(key K) Result<@owned V> {
+        if at := this.store.find(key)? {
+            now := os.monotonic_ns()
+            if !(this.times[at]?).expired(now) {
+                if this.sliding {
+                    (this.times[at]?).start = now
+                }
+                return copy_value<V>(this.store.values()[at]?)
+            }
+            this.store.remove_at(at)?
+            _ = this.times.swap_remove(at)?
+        }
+        return_err errors.NotFound
+    }
+
+    func get_or_set(key K, initial V) Result<@owned V> {
+        now := os.monotonic_ns()
+        if at := this.store.find(key)? {
+            if (this.times[at]?).expired(now) {
+                this.store.set(key, initial)?
+                this.times[at]? = Lifetime{start: now, ttl: this.ttl.ns}
+            } else if this.sliding {
+                (this.times[at]?).start = now
+            }
+            return copy_value<V>(this.store.values()[at]?)
+        }
+        this.times.reserve(this.times.len.wrap_add(1))?
+        this.store.set(key, initial)?
+        this.times.append_reserved(Lifetime{start: now, ttl: this.ttl.ns})?
+        return copy_value<V>(initial)
+    }
+
+    func remove(key K) Result<bool> {
+        if at := this.store.find(key)? {
+            this.store.remove_at(at)?
+            removed := this.times.swap_remove(at)?
+            return !removed.expired(os.monotonic_ns())
+        }
+        return false
+    }
+
+    func random() Result<@owned V> {
+        now := os.monotonic_ns()
+        for this.times.len {
+            at := this.sampler.index(this.times.len)?
+            if !(this.times[at]?).expired(now) {
+                if this.sliding {
+                    (this.times[at]?).start = now
+                }
+                return copy_value<V>(this.store.values()[at]?)
+            }
+            this.store.remove_at(at)?
+            _ = this.times.swap_remove(at)?
+        }
+        return_err errors.NotFound
+    }
+
+    func sweep() Result<int64> {
+        now := os.monotonic_ns()
+        before := this.times.len
+        i := before
+        for i {
+            i = i.wrap_sub(1)
+            if (this.times[i]?).expired(now) {
+                this.store.remove_at(i)?
+                _ = this.times.swap_remove(i)?
+            }
+        }
+        return before.wrap_sub(this.times.len)
+    }
+
+    func clear() {
+        this.store.clear()
+        this.times.clear()
+    }
+}
