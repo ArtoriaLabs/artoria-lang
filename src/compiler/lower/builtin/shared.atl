@@ -3,17 +3,19 @@
 
 from compiler.amd64.code import Code
 from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.comparisons import scalar_truth
 from compiler.amd64.lower.machine import branch_zero, load, store
 from compiler.amd64.lower.values import indirect, begin_result, allocating_result, flag
 from compiler.analysis.bindings import Value, shape
 from compiler.lower.call.arguments import arity
 from compiler.lower.ownership import consume, destroy
 from compiler.lower.value.expressions import eval
+from compiler.syntax.diagnostics import Reason
 from compiler.types.model import Mode, Model, Form
 
 func adopt(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Result<Value, Error> {
     if m.tree.text(token) != "adopt" {
-        return_err m.tree.error_at(token, "use Shared<T>.adopt(move(owner))")
+        return_err m.tree.error_at(token, "use Shared<T>.adopt(move(owner)) or Tracked<T>.adopt(move(owner))")
     }
     arity(m, token, args, 1)?
     handle := m.typ(typ)
@@ -40,7 +42,8 @@ func adopt(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Resu
     } else {
         c.push(target)?
     }
-    out := allocating_result(m, c, slot, record ? "atl_shared_record" : "atl_shared_new", start)?
+    symbol := handle.form == Form.tracked ? "atl_tracked_new" : "atl_shared_new"
+    out := allocating_result(m, c, slot, record ? "atl_shared_record" : symbol, start)?
     out.inherit(target)
     ready := c.label()
     branch_zero(c, flag(m, out), ready)
@@ -49,37 +52,73 @@ func adopt(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Resu
     return out
 }
 
-func shared_method(m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value, Error> {
+@private
+func handle_call(m Model, @borrow_mut c Code, @borrow x Value, typ int64, symbol string) Value {
+    out := c.temp(m, typ)
+    load(c, x, Reg.rcx)
+    c.call(symbol)
+    store(c, out)
+    out.inherit(x)
+    return out
+}
+
+@private
+func target_value(m Model, @borrow_mut c Code, @borrow x Value, token int64) Result<Value, Error> {
+    if x.form.access_token() && (!x.local || (c.flow.locals[x.local.wrap_sub(1)]?).tag != 1) {
+        return_err m.tree.issue(token, Reason.unchecked_access, "value() requires a proven successful exists() check")
+    }
+    handle := m.typ(x.typ)
+    storage := indirect(c, x)
+    if m.typ(handle.elem).form == Form.resource {
+        storage = indirect(c, shape(m, storage, m.u64))
+    }
+    v := shape(m, storage, handle.elem)
+    mutable := x.form == Form.write_access && x.mode != Mode.read && !x.readonly && !x.immutable
+    v.mode = mutable ? Mode.write : Mode.read
+    v.readonly = !mutable
+    v.immutable = handle.immutable
+    v.derive(x)
+    v.inherit(x)
+    return v
+}
+
+func shared_method(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int64) Result<Value, Error> {
     arity(m, token, args, 0)?
     name := m.tree.text(token)
-    if name == "release" {
+    if (name == "release" && x.form.uses_release()) || (name == "destroy" && x.form == Form.tracked) {
         consume(m, c, x)?
         destroy(m, c, x)?
         return Value{}
     }
     if x.mode == Mode.owner && !x.local {
-        return_err m.tree.error_at(token, "bind the shared handle before using it")
+        return_err m.tree.error_at(token, "bind the handle before using it")
     }
-    if name == "retain" {
-        out := c.temp(m, x.typ)
-        load(c, x, Reg.rcx)
-        c.call("atl_shared_retain")
-        store(c, out)
-        out.inherit(x)
-        return out
+    if name == "retain" && (x.form == Form.shared || x.form == Form.weak) {
+        symbol := x.form == Form.shared ? "atl_shared_retain" : "atl_weak_retain"
+        return handle_call(m, c, x, x.typ, symbol)
     }
-    if name == "value" {
+    if name == "exists" && x.form.access_token() {
+        return scalar_truth(m, c, x.part(0, 8))
+    }
+    if name == "value" && (x.form == Form.shared || x.form.access_token()) {
+        return target_value(m, c, x, token)
+    }
+    if x.form == Form.weak || x.form == Form.tracked {
         handle := m.typ(x.typ)
-        storage := indirect(c, x)
-        if m.typ(handle.elem).form == Form.resource {
-            storage = indirect(c, shape(m, storage, m.u64))
+        if name == "weak" && x.form == Form.tracked {
+            typ := m.qualified(Form.weak, handle.elem, 0, Mode.owner, handle.immutable)?
+            return handle_call(m, c, x, typ, "atl_weak_retain")
         }
-        v := shape(m, storage, handle.elem)
-        v.mode = Mode.read
-        v.readonly = true
-        v.immutable = handle.immutable
-        v.derive(x)
-        return v
+        if m.tree.text(token) == "read" || m.tree.text(token) == "write" {
+            write := m.tree.text(token) == "write"
+            if write && (handle.immutable || x.immutable) {
+                return_err m.tree.issue(token, Reason.immutable_access, "immutable objects cannot grant write access")
+            }
+            form := write ? Form.write_access : Form.read_access
+            typ := m.qualified(form, handle.elem, 0, Mode.owner, handle.immutable)?
+            c.external = true
+            return handle_call(m, c, x, typ, write ? "atl_track_write" : "atl_track_read")
+        }
     }
-    return_err m.tree.error_at(token, f"unknown Shared method {name}"?)
+    return_err m.tree.error_at(token, f"invalid handle method {m.tree.text(token)}"?)
 }

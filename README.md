@@ -10,6 +10,8 @@ are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-la
 for your host can target Windows, Linux and macOS on AMD64. The macOS
 toolchain runs under Darling on Linux. Native Apple hardware is unverified.
 
+You can find benchmarks and comparisons with different programming languages in [here](https://github.com/ArtoriaLabs/atl-benchmarks).
+
 ## Build from source
 
 Use a recent ATL distribution to build the next one. Extract the archive

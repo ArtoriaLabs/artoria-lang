@@ -4,7 +4,7 @@ These notes include proposals. Use the [executable suites](../tests) for current
 
 ## Purpose
 
-- A strongly typed native language combining useful parts of Go and C#.
+- A strongly typed native language inspired from mature languages/ecosystems.
 - Add features for actual project needs. Avoid legacy features and speculative
   generality; improve heavily used features instead.
 - Fast development builds and fast generated programs are both priorities.
@@ -20,7 +20,7 @@ Intended projects:
 | Project | Local source | Motivation |
 | --- | --- | --- |
 | WGodot | `E:\woto\programming\cpp\wgodot` | Own Godot fork; C++ build times impede iteration, including after gd2cpp improved GDScript execution. |
-| freqtrade | `D:\aliwoto\programming\py\crypto\freqtrade` | Rewrite a growing Python codebase; work on `master_strategy.py` stalled despite using NumPy/pandas. |
+| freqtrade | `D:\aliwoto\programming\py\crypto\freqtrade` | Rewrite a growing Python codebase in ATL in future; work on `master_strategy.py` stalled despite using NumPy/pandas. |
 | Other backends | Various | Use Artoria for everyday project development. |
 
 ## Topics
