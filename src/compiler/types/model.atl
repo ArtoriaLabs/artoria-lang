@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 from std.encoding.schema import Field, Format
-from compiler.abi.layout import writer_size, aligned, failure_size, list_size, view_size
+from compiler.abi.layout import writer_size, aligned, list_size, view_size
 from compiler.syntax.scope import lookup
 from compiler.syntax.tree import Syntax, Op, Node
 from compiler.target.platform import Target
 from std.collections.maps.sparse import SparseTable
 
 enum Form: uint8 {
-    @default empty, boolean, signed_number, unsigned_number, real, text, decimal,
+    @default empty, unit, boolean, signed_number, unsigned_number, real, text, decimal,
     record, resource, object, contract, enumeration, union, result, optional, array, slice, list, frozen, error, writer, arena, thread, shared, socket
 
     func numeric() bool {
@@ -36,13 +36,14 @@ struct EnumRange {
 struct Type {
     var size, align int64
     var decl, elem, count, parent, division int64
+    var failure int64
     var form Form
     var mode Mode
     var first_field, field_count int64
     var formats Format
     var default_member int64
     var mask uint64
-    var flags, custom_default, needs_value, borrows bool
+    var niche, flags, custom_default, needs_value, borrows bool
     var immutable, subclassed, needs_init, needs_drop, observable, synchronized, shared_reads bool
 
     @readonly
@@ -76,7 +77,7 @@ struct Type {
                 return this.mode == Mode.plain
             case Form.union:
                 return !this.needs_drop && !this.borrows
-            case Form.boolean, Form.signed_number, Form.unsigned_number, Form.real,
+            case Form.unit, Form.boolean, Form.signed_number, Form.unsigned_number, Form.real,
                  Form.decimal, Form.record, Form.enumeration, Form.array, Form.frozen:
                 return true
         }
@@ -102,7 +103,15 @@ struct Type {
 
     @readonly
     func resource() bool {
-        return (this.form == Form.union && this.needs_drop) || this.form == Form.resource || this.form == Form.object || this.form == Form.list || this.form == Form.text || this.form == Form.arena || this.form == Form.shared || this.form == Form.socket
+        switch this.form {
+            case Form.union:
+                return this.needs_drop
+            case Form.optional:
+                return this.mode == Mode.owner
+            case Form.resource, Form.object, Form.list, Form.text, Form.arena, Form.shared, Form.socket, Form.error:
+                return true
+        }
+        return false
     }
 
     @readonly
@@ -164,12 +173,12 @@ class Model {
     var active, shift int64
     var target Target
     var external, runtime, heap_stats bool
-    var boolean, i8, i16, i32, i64 int64
+    var unit, common, boolean, i8, i16, i32, i64 int64
     var u8, u16, u32, u64 int64
     var f32, f64, text, decimal, error_type, writer, arena, socket int64
 
     @depends(tree)
-    func new(tree Syntax) Result {
+    func new(tree Syntax) {
         this.tree = tree
         this.types = List<Type>.new()?
         @on_error defer this.types.destroy()
@@ -205,7 +214,11 @@ class Model {
         this.f64 = this.primitive(Form.real, 8)?
         this.text = this.primitive(Form.text, view_size)?
         this.decimal = this.primitive(Form.decimal, 16)?
-        this.error_type = this.primitive(Form.error, failure_size)?
+        this.error_type = this.primitive(Form.error, 8)?
+        this.unit = this.define(Type{form: Form.unit, align: 1})?
+        this.common = this.define(Type{
+            form: Form.union, size: 1, align: 1, elem: this.u8, field_count: 15, needs_value: true,
+        })?
         this.writer = this.primitive(Form.writer, writer_size)?
         this.arena = this.primitive(Form.arena, list_size)?
         this.socket = this.primitive(Form.socket, 16)?
@@ -242,6 +255,8 @@ class Model {
     @readonly
     func builtin(name string) int64 {
         switch name {
+            case "void":
+                return this.unit
             case "bool":
                 return this.boolean
             case "int8":
@@ -371,16 +386,24 @@ class Model {
         return false
     }
 
-    func compound(form Form, elem, count int64, mode Mode) Result<int64> {
+    func compound(form Form, elem, count int64, mode Mode) Result<int64, Error> {
         return this.qualified(form, elem, count, mode, false)
     }
 
-    func qualified(form Form, elem, count int64, mode Mode, immutable bool) Result<int64> {
+    func qualified(form Form, elem, count int64, mode Mode, immutable bool) Result<int64, Error> {
+        var failure int64
+        if form == Form.result {
+            failure = count ? count : this.common
+            if elem == this.unit {
+                elem = 0
+            }
+            count = 0
+        }
         bucket := this.compounds[elem]?
         index := bucket.head
         for index {
             item := this.typ(index)
-            if item.form == form && item.mode == mode && item.immutable == immutable &&
+            if item.form == form && item.mode == mode && item.immutable == immutable && item.failure == failure &&
                 ((form != Form.array && form != Form.frozen) || item.count == count) {
                 return index
             }
@@ -391,16 +414,31 @@ class Model {
         if form == Form.list || form == Form.array || form == Form.slice {
             resource := inner.resource()
             if !(inner.plain() && mode == Mode.plain) && !(resource && ((form == Form.list && mode == Mode.owner) || (form == Form.slice && mode == Mode.read))) {
-                return_err "expected plain elements, owning List elements or borrowed slice elements"
+                return_err Error.literal("expected plain elements, owning List elements or borrowed slice elements")
             }
         }
         switch form {
             case Form.result:
-                t.count = inner.returns_address(mode) ? int64(8) : inner.size
-                if t.count < failure_size {
-                    t.count = failure_size
+                t.failure = failure
+                error := this.typ(failure)
+                // A code with no payload can double as the status byte. The
+                // zero word is also unavailable to a valid owning Error.
+                t.niche = (error.form == Form.union && !error.count && error.field_count < 256) ||
+                    (!elem && failure == this.error_type)
+                by_address := inner.returns_address(mode)
+                t.align = by_address ? int64(8) : inner.align
+                t.count = by_address ? int64(8) : inner.size
+                if error.align > t.align {
+                    t.align = error.align
                 }
-                t.size = aligned(t.count.wrap_add(1), 8)
+                if t.niche {
+                    t.size = aligned(t.count.try_add(error.size)?, t.align)
+                } else {
+                    if t.count < error.size {
+                        t.count = error.size
+                    }
+                    t.size = aligned(t.count.try_add(1)?, t.align)
+                }
             case Form.optional:
                 // An empty slice or string may have a null data pointer. A separate tag
                 // keeps an empty view distinct from an absent view.
@@ -421,7 +459,7 @@ class Model {
             case Form.shared:
                 record := inner.form == Form.resource && inner.formats != Format.none && immutable
                 if mode != Mode.owner || (inner.form != Form.object && !record) {
-                    return_err "Shared requires a class or an owning encoded struct"
+                    return_err Error.literal("Shared requires a class or an owning encoded struct")
                 }
                 t.size = 8
             case Form.thread, Form.slice:
@@ -432,10 +470,10 @@ class Model {
                 t.align = inner.align
                 t.size = inner.size.try_mul(count)?
                 if !count || t.size > 1048576 {
-                    return_err "invalid fixed array size"
+                    return_err Error.literal("invalid fixed array size")
                 }
             default:
-                return_err "invalid compound type"
+                return_err Error.literal("invalid compound type")
         }
         id := this.types.len
         this.types.append(t)?
@@ -445,11 +483,11 @@ class Model {
         return id
     }
 
-    func result(elem int64, mode Mode) Result<int64> {
+    func result(elem int64, mode Mode) Result<int64, Error> {
         return this.compound(Form.result, elem, 0, mode)
     }
 
-    func optional(elem int64) Result<int64> {
+    func optional(elem int64) Result<int64, Error> {
         return this.compound(Form.optional, elem, 0, Mode.plain)
     }
 }

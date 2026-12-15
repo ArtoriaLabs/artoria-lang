@@ -4,48 +4,65 @@
 from compiler.amd64.code import Code
 from compiler.amd64.ir.instructions import Asm
 from compiler.amd64.ir.registers import Reg
-from compiler.amd64.lower.blocks import zero
+from compiler.abi.layout import writer_status
+from compiler.amd64.lower.blocks import zero, copy
 from compiler.amd64.lower.literals import text_constant
-from compiler.amd64.lower.machine import address, load, store, constant, branch_zero
-from compiler.amd64.lower.values import unwrapped, flag
+from compiler.amd64.lower.machine import address, load, store, constant, branch_zero, branch_nonzero
+from compiler.amd64.lower.values import unwrapped, flag, payload
 from compiler.analysis.bindings import shape, Value
 from compiler.analysis.loans import require_complete
 from compiler.lower.call.targets import invoke_symbol
+from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Form, Mode
 
 @private
-func write_repr(m Model, @borrow_mut c Code, writer, v Value, id int64) Result {
+func write_repr(m Model, @borrow_mut c Code, writer, v Value, id int64) Result<void, Error> {
     fn := m.node(id)
     info := m.info(id)
     arg := m.first_param(id)
     param := m.param_info(id, arg)
-    if m.tree.has(fn.attrs, "private") || m.tree.has(fn.attrs, "static") || info.typ ||
+    ret := m.typ(info.typ)
+    if m.tree.has(fn.attrs, "private") || m.tree.has(fn.attrs, "static") ||
+        ret.form != Form.result || ret.elem || ret.failure != m.common ||
         (!info.readonly && v.form != Form.enumeration) || m.tree.node(arg).next ||
         param.typ != m.writer || param.mode != Mode.write || m.tree.has(m.tree.node(arg).attrs, "readonly") {
-        return_err m.tree.error_at(fn.token, "expected a public @readonly func repr(@borrow_mut out ReprWriter)")
+        return_err m.tree.error_at(fn.token, "expected a public @readonly func repr(@borrow_mut out ReprWriter) Result")
     }
     require_complete(m, c.flow, v)?
     start := c.args.len
+    status := c.temp(m, info.typ)
+    c.push(status.buffer())?
     if v.form == Form.object || v.form == Form.enumeration {
         c.push(v)?
     } else {
         c.push(v.ref())?
     }
     c.push(writer.ref())?
-    return invoke_symbol(m, c, id, start, Value{})
+    invoke_symbol(m, c, id, start, Value{})?
+    failed := c.label()
+    slot := writer.part(writer_status, 1)
+    branch_nonzero(c, slot, failed)
+    copy(c, slot, flag(m, status))
+    c.mark(failed)
 }
 
 @private
-func write_value(m Model, @borrow_mut c Code, writer, v Value) Result {
+func write_value(m Model, @borrow_mut c Code, writer, v Value) Result<void, Error> {
     if v.mode == Mode.owner && !v.local && !v.temporary {
         return_err m.tree.error_at(c.flow.step, "bind the owner before formatting it")
+    }
+    if v.typ == m.common {
+        address(c, writer, Reg.rcx)
+        load(c, v, Reg.rdx)
+        c.allocating("atl_write_common")
+        return
     }
     if m.typ(v.typ).decl {
         repr := m.field(v.typ, "repr")
         if m.node(repr).op == Op.function {
-            return write_repr(m, c, writer, v, repr)
+            return write_repr(m, c, writer, v, repr)?
         }
     }
     if v.form == Form.enumeration {
@@ -66,12 +83,13 @@ func write_value(m Model, @borrow_mut c Code, writer, v Value) Result {
     }
     address(c, writer, Reg.rcx)
     switch v.form {
-        case Form.text, Form.error, Form.decimal:
+        case Form.error:
+            load(c, v, Reg.rdx)
+            c.allocating("atl_write_error")
+        case Form.text, Form.decimal:
             address(c, v, Reg.rdx)
             if v.form == Form.text {
                 c.allocating("atl_write_text")
-            } else if v.form == Form.error {
-                c.allocating("atl_write_error")
             } else {
                 c.allocating("atl_write_decimal")
             }
@@ -92,27 +110,40 @@ func write_value(m Model, @borrow_mut c Code, writer, v Value) Result {
             c.immediate(Asm.mov, Reg.r8, v.size, 4)
             c.allocating("atl_write_float")
         default:
-            return_err m.tree.error_at(c.flow.step, "unsupported display value, define @readonly func repr(@borrow_mut out ReprWriter)")
+            return_err m.tree.error_at(c.flow.step, "unsupported display value, define @readonly func repr(@borrow_mut out ReprWriter) Result")
     }
 }
 
-func format(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<Value> {
-    out := c.temp(m, m.text)
-    out.temporary = true
-    out.mode = Mode.owner
-    zero(c, out)
-    c.temps.append(out)?
+func format(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<Value, Error> {
+    typ := m.result(m.text, Mode.owner)?
+    out := c.temp(m, typ)
+    text := payload(m, out)
+    zero(c, text)
+    // A nested interpolation may propagate before the writer finishes.
+    // Protect the partially built buffer until the Result takes ownership.
+    start := c.temps.len
+    c.temps.append(text)?
     writer := c.temp(m, m.writer)
     zero(c, writer)
-    address(c, out, Reg.rax)
+    address(c, text, Reg.rax)
     store(c, writer.part(0, 8))
     write_parts(m, c, writer, first, false)?
+    c.temps.truncate(start)?
     address(c, writer, Reg.rcx)
     c.allocating("atl_format_end")
+    store(c, flag(m, out))
     return out
 }
 
-func display(@borrow_mut m Model, @borrow_mut c Code, first int64, newline, error_output bool) Result {
+func write_result(@borrow_mut m Model, @borrow_mut c Code, writer Value, args int64) Result<Value, Error> {
+    write_parts(m, c, writer, args, false)?
+    typ := m.result(0, Mode.plain)?
+    out := c.temp(m, typ)
+    copy(c, flag(m, out), writer.part(writer_status, 1))
+    return out
+}
+
+func display(@borrow_mut m Model, @borrow_mut c Code, first int64, newline, error_output bool) Result<void, Error> {
     writer := c.temp(m, m.writer)
     zero(c, writer)
     if error_output {
@@ -125,15 +156,22 @@ func display(@borrow_mut m Model, @borrow_mut c Code, first int64, newline, erro
     }
 }
 
-func write_parts(@borrow_mut m Model, @borrow_mut c Code, writer Value, first int64, spaced bool) Result {
+func write_parts(@borrow_mut m Model, @borrow_mut c Code, writer Value, first int64, spaced bool) Result<void, Error> {
+    done := c.label()
     arg := first
     for arg {
+        if arg != first && !spaced {
+            branch_nonzero(c, writer.part(writer_status, 1), done)
+        }
+        start := c.temps.len
         value := eval(m, c, arg, 0)?
         if arg != first && spaced {
             space := text_constant(m, c, " ")
             write_value(m, c, writer, space)?
         }
         write_value(m, c, writer, value)?
+        release(c, start)?
         arg = m.tree.node(arg).next
     }
+    c.mark(done)
 }

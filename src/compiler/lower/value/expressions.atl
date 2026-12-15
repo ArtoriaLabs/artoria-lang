@@ -13,13 +13,15 @@ from compiler.amd64.lower.values import preserve, present, flag
 from compiler.analysis.bindings import Value
 from compiler.analysis.constants import boolean, integer_constant
 from compiler.analysis.flow import local_id
-from compiler.analysis.loans import reserve, check_return
+from compiler.analysis.loans import reserve
 from compiler.analysis.ranges import range_of
 from compiler.analysis.state import check_exit
 from compiler.lower.call.arguments import direct_call
 from compiler.lower.call.dispatch import call, CallContext
 from compiler.lower.collections.indexing import Read, read_at
-from compiler.lower.ownership import consume, drop_temps, release_errors
+from compiler.lower.flow.match import match_expression
+from compiler.lower.flow.patterns import test_value, variant_test
+
 from compiler.lower.value.aggregates import composite
 from compiler.lower.value.arithmetic import region, update, operand as checked_operand
 from compiler.lower.value.choices import choice
@@ -28,14 +30,14 @@ from compiler.lower.value.format import format
 from compiler.lower.value.members import member
 from compiler.lower.value.names import global_value, field_id, enum_value, lookup
 from compiler.lower.value.optional import conditional_access, coalesce
-from compiler.lower.value.results import propagate
+from compiler.lower.value.results import propagate, make_result
 from compiler.lower.value.unions import construct_variant
 from compiler.syntax.operators import Operator
 from compiler.syntax.tree import Node, Op
 from compiler.types.model import Info, Model, Form, Mode
 from compiler.types.resolve import resolve_type, named_type
 
-func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, Error> {
     if m.tree.text(n.third) == "?." {
         return conditional_access(m, c, n, 0, false)
     }
@@ -45,11 +47,18 @@ func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value
     }
     if left.op == Op.generic {
         typ := resolve_type(m, n.left)?
+        if m.typ(typ).form == Form.result {
+            return make_result(m, c, typ, n.token, 0, false)
+        }
         if m.typ(typ).form == Form.union {
             return construct_variant(m, c, typ, n.token, 0, false)
         }
     }
     if left.op == Op.name && !local_id(m, c.flow, m.tree.text(left.token)) {
+        if m.tree.text(left.token) == "Result" {
+            typ := m.result(0, Mode.plain)?
+            return make_result(m, c, typ, n.token, 0, false)
+        }
         typ := named_type(m, left.token)
         if m.typ(typ).form == Form.union {
             return construct_variant(m, c, typ, n.token, 0, false)
@@ -71,7 +80,7 @@ func select_member(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value
     return member(m, c, receiver, n.token)
 }
 
-func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value, Error> {
     child := m.tree.node(n.left)
     op := m.tree.token(n.token).operator
     if op == Operator.sub && child.op == Op.literal {
@@ -125,11 +134,14 @@ func prefix(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Res
     return value
 }
 
-func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, id, expected int64) Result<Value> {
+func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, id, expected int64) Result<Value, Error> {
     operator := m.tree.token(n.token).operator
     var hint int64 = expected
     if operator == Operator.coalesce {
         return coalesce(m, c, n, id == c.flow.returning)
+    }
+    if variant_test(m, n) {
+        return test_value(m, c, n)?
     }
     if m.tree.node(n.right).op == Op.type_name {
         input := eval(m, c, n.left, 0)?
@@ -144,7 +156,7 @@ func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, id, expected int64)
         hint = 0
     }
     if operator == Operator.logical_and || operator == Operator.logical_or {
-        return logical(m, c, id)
+        return logical(m, c, id)?
     }
     x := eval(m, c, n.left, hint)?
     if x.form == Form.optional {
@@ -201,7 +213,7 @@ func binary(@borrow_mut m Model, @borrow_mut c Code, n Node, id, expected int64)
     return arithmetic(m, c, x, y, operator)
 }
 
-func eval(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value> {
+func eval(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value, Error> {
     v := expression(m, c, id, expected)?
     if v.mode == Mode.owner && !v.local && !v.temporary && !v.pending {
         c.flow.pending = c.flow.pending.wrap_add(1)
@@ -210,7 +222,7 @@ func eval(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Va
     return v
 }
 
-func expression(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value> {
+func expression(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value, Error> {
     n := m.tree.node(id)
     switch n.op {
         case Op.name:
@@ -221,6 +233,8 @@ func expression(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Res
             return select_member(m, c, n)
         case Op.named_argument:
             return_err m.tree.error_at(n.token, "named arguments require a declared parameter")
+        case Op.match_value:
+            return match_expression(m, c, n, expected)?
         case Op.math_region:
             return region(m, c, n, expected, 0)
         case Op.update:
@@ -249,7 +263,7 @@ func expression(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Res
             }
             return read_at(m, c, x, n.token, n.right, Read.checked, 0, id == c.flow.returning)
         case Op.format:
-            return format(m, c, n.left)
+            return format(m, c, n.left)?
         case Op.prefix:
             return prefix(m, c, n, expected)
         case Op.composite:
@@ -285,26 +299,12 @@ func expression(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Res
             if v.form != Form.result {
                 return_err m.tree.error_at(n.token, "postfix ? requires a Result")
             }
-            return propagate(m, c, v, n.token, 0)
-        case Op.early_success:
-            v := eval(m, c, n.left, expected)?
-            ret := c.ret
-            if v.form != Form.result || v.typ != ret.typ {
-                return_err m.tree.error_at(n.token, "incompatible early success")
+            value := propagate(m, c, v, n.token, 0)?
+            if child.op == Op.format {
+                value.temporary = true
+                c.temps.append(value)?
             }
-            check_return(m, c.flow, v, ret)?
-            consume(m, c, v)?
-            fail := c.label()
-            branch_nonzero(c, flag(m, v), fail)
-            copy(c, ret, v)
-            check_exit(m, c.flow, false)?
-            release_errors(c)
-            drop_temps(c, 0)
-            c.leave()?
-            c.mark(fail)
-            v.local = 0
-            v.pending = false
-            return v
+            return value
     }
     return_err m.tree.error_at(n.token, "expected expression")
 }

@@ -11,24 +11,28 @@ from compiler.analysis.bindings import Value
 from compiler.analysis.coverage import useful
 from compiler.analysis.loops import record_path
 from compiler.analysis.paths import Checkpoint, save
-from compiler.analysis.state import check_scope
+from compiler.analysis.state import check_scope, result_path
 from compiler.lower.flow.patterns import pattern, Use
 from compiler.lower.flow.statements import sequence
 from compiler.lower.ownership import consume, release
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.names import enum_value
+from compiler.lower.value.results import make_result
 from compiler.lower.value.unions import construct_variant
 from compiler.syntax.operators import Operator
 from compiler.syntax.tree import Node, Op
 from compiler.types.model import Form, Mode, Model
 
 // Only a switch can supply the type omitted before a leading dot.
-func arm_value(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value> {
+func arm_value(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value, Error> {
     n := m.tree.node(id)
     called := n.op == Op.call
     member := called ? m.tree.node(n.left) : n
     if member.op != Op.member || member.left {
         return eval(m, c, id, expected)
+    }
+    if m.typ(expected).form == Form.result {
+        return make_result(m, c, expected, member.token, n.right, called)
     }
     if m.typ(expected).form == Form.union {
         return construct_variant(m, c, expected, member.token, n.right, called)
@@ -42,20 +46,20 @@ func arm_value(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Resu
     return_err m.tree.error_at(member.token, "a leading dot requires a known enum or oneof type")
 }
 
-func match_expression(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+func match_expression(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value, Error> {
     input := eval(m, c, n.left, 0)?
     var out Value
     _ = arms(m, c, input, n, true, expected, out)?
     return out
 }
 
-func match_statement(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node) Result<bool> {
+func match_statement(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node) Result<bool, Error> {
     var out Value
     return arms(m, c, input, n, false, 0, out)
 }
 
 @private
-func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, input Value, id, fail int64, @borrow_mut seen List<int64>) Result {
+func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, input Value, id, fail int64, @borrow_mut seen List<int64>) Result<void, Error> {
     key := arm_value(m, c, id, input.typ)?
     token := m.tree.node(id).token
     if input.typ != key.typ || !key.literal || (!key.immediate && key.form != Form.text) {
@@ -106,7 +110,7 @@ func complete(m Model, typ int64, seen List<int64>) bool {
 }
 
 @private
-func produce(@borrow_mut m Model, @borrow_mut c Code, arm Node, expected int64, @borrow_mut out Value) Result {
+func produce(@borrow_mut m Model, @borrow_mut c Code, arm Node, expected int64, @borrow_mut out Value) Result<void, Error> {
     start := c.temps.len
     v := arm_value(m, c, arm.right, expected)?
     value := coerce(m, c, v, expected, arm.token)?
@@ -133,7 +137,7 @@ func produce(@borrow_mut m Model, @borrow_mut c Code, arm Node, expected int64, 
 
 @private
 func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expression bool,
-          expected int64, @borrow_mut out Value) Result<bool> {
+          expected int64, @borrow_mut out Value) Result<bool, Error> {
     tagged := input.form == Form.union || input.form == Form.result
     if !tagged && !input.form.numeric() && input.form != Form.enumeration && input.form != Form.boolean && input.form != Form.text {
         return_err m.tree.error_at(n.token, "unsupported switch subject")
@@ -162,6 +166,15 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
         }
         if !item.left {
             fallback = true
+            if input.form == Form.result {
+                if !covered_errors(m, seen)? {
+                    return_err m.tree.error_at(item.token, "a default cannot discard a failure, handle .Err explicitly")
+                }
+                if use == Use.take && m.typ(input.typ).mode == Mode.owner {
+                    return_err m.tree.error_at(item.token, "a default cannot discard an owned success")
+                }
+                result_path(m, c.flow, input.local, false, false)?
+            }
             if use == Use.take && m.typ(input.typ).needs_drop {
                 return_err m.tree.error_at(item.token, "default would discard an owned payload")
             }
@@ -221,4 +234,22 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
     before.discard(c.flow)?
     c.mark(end)
     return open
+}
+
+@private
+func covered_errors(m Model, seen List<int64>) Result<bool, Error> {
+    failures := List<int64>.new()?
+    defer failures.destroy()
+    for id in seen {
+        if m.local_info(id).offset == 2 {
+            arg := m.tree.node(id).right
+            op := m.tree.node(arg).op
+            if op != Op.call && op != Op.member {
+                return true
+            }
+            failures.append(arg)?
+        }
+    }
+    failures.append(0)?
+    return !useful(m, failures, 0, 1)?
 }

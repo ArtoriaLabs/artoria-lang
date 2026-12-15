@@ -10,12 +10,14 @@ from compiler.analysis.bindings import Value
 from compiler.analysis.flow import bind, local_id
 from compiler.analysis.loops import record_path
 from compiler.analysis.paths import Checkpoint, save
-from compiler.analysis.state import refine, replacing, check_scope
+from compiler.analysis.state import refine, check_scope
 from compiler.lower.flow.assignment import assignment
 from compiler.lower.flow.bindings import declare_local
 from compiler.lower.flow.cleanup import defer_call, finish_block
 from compiler.lower.flow.inheritance import base_statement
 from compiler.lower.flow.loops import loop
+from compiler.lower.flow.match import match_statement
+from compiler.lower.flow.patterns import pattern, variant_test, Use
 from compiler.lower.flow.numbers import integer_cases
 from compiler.lower.flow.selection import CasePlan, select_case, text_cases
 from compiler.lower.flow.returns import finish_return, return_value
@@ -29,7 +31,7 @@ from compiler.types.model import Model, Form
 from compiler.types.resolve import type_argument, resolve_type
 
 @private
-func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) Result<bool> {
+func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) Result<bool, Error> {
     if yes {
         return sequence(m, c, m.tree.node(n.right).left)
     }
@@ -39,7 +41,7 @@ func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) 
     return true
 }
 
-func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error> {
     // A direct test of a type parameter selects the applicable code for
     // this specialization, including during checking. Value casts stay dynamic.
     if m.active {
@@ -53,38 +55,45 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
                     if pattern.op == Op.type_name && !pattern.left {
                         switch m.tree.text(pattern.token) {
                             case "plain":
-                                return selected_branch(m, c, n, m.typ(bound).plain())
+                                return selected_branch(m, c, n, m.typ(bound).plain())?
                             case "shared":
-                                return selected_branch(m, c, n, m.typ(bound).form == Form.shared)
+                                return selected_branch(m, c, n, m.typ(bound).form == Form.shared)?
                         }
                     }
                     target := resolve_type(m, test.right)?
-                    return selected_branch(m, c, n, bound == target)
+                    return selected_branch(m, c, n, bound == target)?
                 }
             }
         }
     }
     test := m.tree.node(n.left)
+    matching := variant_test(m, test)
     binding := test.op == Op.variable
     var path Branch
     var value Value
-    if binding {
+    if matching {
+        value = eval(m, c, test.left, 0)?
+        path = plan(c, Hint.neutral, n.third != 0)
+    } else if binding {
         path = plan(c, Hint.neutral, n.third != 0)
         value = unwrap_or_branch(m, c, test.right, path.other, Unwrap.guard)?
     } else {
         path = split(m, c, n.left, n.third != 0)?
         if yes := path.known {
-            return selected_branch(m, c, n, yes)
+            return selected_branch(m, c, n, yes)?
         }
     }
     before := save(c.flow)?
-    if binding {
+    if matching {
+        pattern(m, c, value, test.right, path.other, Use.guard)?
+        refine(m, c.flow, n.left, true)?
+    } else if binding {
         bind(m, c.flow, test.token, value)?
     } else {
         refine(m, c.flow, n.left, true)?
     }
     yes := sequence(m, c, m.tree.node(n.right).left)?
-    if binding {
+    if binding || matching {
         c.flow.leave(before.count)?
     }
     path.alternate(c, yes)?
@@ -108,14 +117,12 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     return yes || no
 }
 
-func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
+func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error> {
     input := eval(m, c, n.left, 0)?
-    errors := m.tree.text(n.token) == "switch_err"
-    if errors {
-        if input.form != Form.result || !input.local {
-            return_err m.tree.error_at(n.token, "switch_err requires a named Result")
-        }
-    } else if input.temporary || (input.form != Form.text && m.typ(input.typ).aggregate()) {
+    if input.form == Form.union || input.form == Form.result {
+        return match_statement(m, c, input, n)?
+    }
+    if input.temporary || (input.form != Form.text && m.typ(input.typ).aggregate()) {
         return_err m.tree.error_at(n.token, "switch expects a stable string or scalar")
     }
     var plan CasePlan
@@ -143,7 +150,6 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     end := c.label()
     var default_arm int64
     var open bool
-    outer := c.flow.handler
     arm := n.right
     for arm {
         item := m.tree.node(arm)
@@ -164,7 +170,7 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
             body = body.wrap_add(1)
             c.mark(body)
         } else {
-            choice := select_case(m, c, subject, item, errors)?
+            choice := select_case(m, c, subject, item)?
             if choice.certain {
                 // Earlier dynamic cases still take precedence. Later cases
                 // cannot contribute call edges.
@@ -177,14 +183,7 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
                 continue
             }
         }
-        if errors {
-            c.flow.handler = input.local
-            replacing(c.flow, input.local)?
-        }
         if sequence(m, c, item.right)? {
-            if errors && !c.flow.locals[input.local.wrap_sub(1)].return_err().dead {
-                return_err m.tree.error_at(item.token, "unhandled error in switch arm")
-            }
             if open {
                 record_path(m, c.flow, after.start, after.count, true)?
             } else {
@@ -202,9 +201,6 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
     if missing {
         c.mark(missing)
     }
-    if errors && !default_arm {
-        return_err m.tree.error_at(n.token, "switch_err needs a default arm")
-    }
     var fallback bool = true
     if default_arm {
         fallback = sequence(m, c, m.tree.node(default_arm).right)?
@@ -215,12 +211,11 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool> {
         after.restore(c.flow)?
     }
     before.discard(c.flow)?
-    c.flow.handler = outer
     c.mark(end)
     return open || fallback
 }
 
-func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
+func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool, Error> {
     n := m.tree.node(id)
     c.flow.step = n.token
     location(m, c, n.token)
@@ -233,7 +228,7 @@ func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
             return_value(m, c, n)?
             return false
         case Op.conditional:
-            return branch(m, c, n)
+            return branch(m, c, n)?
         case Op.loop:
             return loop(m, c, n)
         case Op.jump:
@@ -281,7 +276,7 @@ func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool> {
     return true
 }
 
-func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool> {
+func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool, Error> {
     mark := c.flow.locals.len
     cleanup := c.cleanup
     c.flow.depth = c.flow.depth.wrap_add(1)

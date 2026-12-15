@@ -4,10 +4,11 @@
 from compiler.amd64.code import Code
 from compiler.amd64.ir.instructions import Cond
 from compiler.amd64.lower.branches import materialize
-from compiler.amd64.lower.machine import compare_words, word
-from compiler.amd64.lower.values import snapshot
+from compiler.amd64.lower.machine import branch_nonzero, branch_zero, compare_words, word
+from compiler.amd64.lower.values import error_payload, flag, snapshot, success_value
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.flow import bind
+from compiler.analysis.state import result_path
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.unions import tag
 from compiler.syntax.operators import Operator
@@ -24,7 +25,7 @@ func variant_test(m Model, n Node) bool {
         m.tree.node(n.right).op != Op.type_name
 }
 
-func test_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+func test_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, Error> {
     subject := eval(m, c, n.left, 0)?
     no := c.label()
     pattern(m, c, subject, n.right, no, Use.inspect)?
@@ -34,7 +35,7 @@ func test_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
 }
 
 @private
-func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, fail int64, use Use) Result {
+func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, fail int64, use Use) Result<void, Error> {
     arg := m.tree.node(id)
     if arg.op == Op.member || arg.op == Op.call {
         return pattern(m, c, value, id, fail, use)
@@ -69,7 +70,7 @@ func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, 
 
 // A failed test jumps past the entire arm. Payload loads and nested tests
 // are dominated by their parent's tag check.
-func pattern(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail int64, use Use) Result {
+func pattern(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail int64, use Use) Result<void, Error> {
     n := m.tree.node(id)
     called := n.op == Op.call
     member := called ? m.tree.node(n.left) : n
@@ -86,9 +87,15 @@ func pattern(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail in
         if owner.op == Op.generic || (owner.op == Op.type_name && owner.left) {
             typ = resolve_type(m, member.left)?
         }
+        if subject.form == Form.result && m.tree.text(owner.token) == "Result" && !owner.left {
+            typ = subject.typ
+        }
         if typ != subject.typ {
             return_err m.tree.error_at(member.token, "pattern belongs to a different type")
         }
+    }
+    if subject.form == Form.result {
+        return match_result(m, c, subject, id, fail, use, member, called)
     }
     if subject.form != Form.union {
         return_err m.tree.error_at(member.token, "expected a oneof subject")
@@ -128,4 +135,36 @@ func pattern(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail in
     if field || arg {
         return_err m.tree.error_at(member.token, "wrong number of payload patterns")
     }
+}
+
+@private
+func match_result(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail int64,
+                  use Use, member Node, called bool) Result<void, Error> {
+    name := m.tree.text(member.token)
+    failed := name == "Err"
+    if !failed && name != "Success" {
+        return_err m.tree.error_at(member.token, "expected Result.Success or Result.Err")
+    }
+    code := failed ? int64(2) : int64(1)
+    m.details.set(id.wrap_add(m.shift), Info{typ: subject.typ, offset: code})?
+    if failed {
+        branch_zero(c, flag(m, subject), fail)
+    } else {
+        branch_nonzero(c, flag(m, subject), fail)
+    }
+    if use == Use.arm {
+        result_path(m, c.flow, subject.local, failed, true)?
+    }
+    value := failed ? error_payload(m, subject) : success_value(m, c, subject)
+    if !called {
+        if use == Use.take && value.mode == Mode.owner {
+            return_err m.tree.error_at(member.token, "bind the owned payload of the consumed result")
+        }
+        return
+    }
+    arg := m.tree.node(id).right
+    if !value.typ || !arg || m.tree.node(arg).next {
+        return_err m.tree.error_at(member.token, "wrong number of Result payload patterns")
+    }
+    capture(m, c, subject, value, arg, fail, use)?
 }

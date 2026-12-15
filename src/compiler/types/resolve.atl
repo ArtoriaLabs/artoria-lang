@@ -35,10 +35,10 @@ func extent_argument(m Model, token int64) int64 {
     return 0
 }
 
-func dimension(m Model, token int64) Result<int64> {
+func dimension(m Model, token int64) Result<int64, Error> {
     if m.tree.token(token).kind == Kind.integer {
         parsed := int64.parse(m.tree.text(token))
-        if parsed.is_error() {
+        if parsed is Result.Err {
             parsed.ignore_error()
             return_err m.tree.error_at(token, "invalid array capacity")
         }
@@ -74,7 +74,7 @@ func named_type(m Model, token int64) int64 {
     return 0
 }
 
-func concrete(@borrow_mut m Model, token, args int64) Result<int64> {
+func concrete(@borrow_mut m Model, token, args int64) Result<int64, Error> {
     decl := resolve_name(m.tree, m.tree.file_of(token), m.tree.text(token))
     n := m.tree.node(decl)
     if n.op != Op.record || !n.right {
@@ -93,7 +93,7 @@ func concrete(@borrow_mut m Model, token, args int64) Result<int64> {
 }
 
 @private
-func shared_type(@borrow_mut m Model, token, args int64) Result<int64> {
+func shared_type(@borrow_mut m Model, token, args int64) Result<int64, Error> {
     if !args || m.tree.node(args).next {
         return_err m.tree.error_at(token, "Shared expects a class or an owning encoded struct")
     }
@@ -105,7 +105,7 @@ func shared_type(@borrow_mut m Model, token, args int64) Result<int64> {
     return m.qualified(Form.shared, elem, 0, spec.mode, spec.immutable || record)
 }
 
-func frozen_type(@borrow_mut m Model, token, key, value int64) Result<int64> {
+func frozen_type(@borrow_mut m Model, token, key, value int64) Result<int64, Error> {
     k := m.typ(key).form
     v := m.typ(value).form
     if !k.numeric() && k != Form.enumeration && k != Form.boolean && key != m.text {
@@ -118,7 +118,7 @@ func frozen_type(@borrow_mut m Model, token, key, value int64) Result<int64> {
 }
 
 @private
-func frozen_argument(@borrow_mut m Model, id int64) Result<int64> {
+func frozen_argument(@borrow_mut m Model, id int64) Result<int64, Error> {
     typ := resolve_type(m, id)?
     mode := m.local_info(id).mode
     // String bytes are owned by the image for its entire lifetime.
@@ -128,7 +128,7 @@ func frozen_argument(@borrow_mut m Model, id int64) Result<int64> {
     return typ
 }
 
-func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
+func resolve_type(@borrow_mut m Model, id int64) Result<int64, Error> {
     if !id {
         return 0
     }
@@ -141,7 +141,9 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
     var t int64
     if n.op == Op.generic {
         name := m.tree.node(n.left).token
-        if m.tree.text(name) == "Shared" {
+        if m.tree.text(name) == "Result" {
+            t = result_type(m, name, n.right)?
+        } else if m.tree.text(name) == "Shared" {
             t = shared_type(m, name, n.right)?
         } else {
             t = concrete(m, name, n.right)?
@@ -151,7 +153,9 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
         if t && n.left {
             return_err m.tree.error_at(n.token, "this type does not accept arguments")
         }
-        if m.tree.text(n.token) == "Shared" {
+        if m.tree.text(n.token) == "Result" {
+            t = result_type(m, n.token, n.left)?
+        } else if m.tree.text(n.token) == "Shared" {
             t = shared_type(m, n.token, n.left)?
         }
         if m.tree.text(n.token) == "FrozenMap" {
@@ -206,8 +210,11 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
             t = m.qualified(Form.slice, elem, 0, mode, immutable)?
         } else if n.op == Op.nullable_type {
             inner := m.typ(elem)
-            view := access(m.tree, n.attrs, Mode.plain) != Mode.plain
-            if inner.form == Form.slice || (inner.form == Form.text && view) ||
+            requested := access(m.tree, n.attrs, Mode.plain)
+            view := requested != Mode.plain
+            if (requested == Mode.owner && inner.resource()) || (inner.form == Form.union && inner.needs_drop) {
+                t = m.compound(Form.optional, elem, 0, Mode.owner)?
+            } else if inner.form == Form.slice || (inner.form == Form.text && view) ||
                (inner.can_view() && (inner.form != Form.record || view)) {
                 t = m.compound(Form.optional, elem, 0, Mode.read)?
             } else if inner.plain() || elem == m.text {
@@ -215,12 +222,10 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
             } else {
                 return_err m.tree.error_at(n.token, "unsupported nullable type")
             }
-        } else if m.tree.text(n.token) == "Result" {
-            t = m.qualified(Form.result, elem, 0, mode, immutable)?
         } else if m.tree.text(n.token) == "List" && elem {
             t = m.qualified(Form.list, elem, 0, mode, immutable)?
         } else {
-            return_err m.tree.error_at(n.token, f"unknown type {m.tree.text(n.token)}")
+            return_err m.tree.error_at(n.token, f"unknown type {m.tree.text(n.token)}"?)
         }
     }
     mode := access(m.tree, n.attrs, m.typ(t).ownership())
@@ -243,4 +248,27 @@ func resolve_type(@borrow_mut m Model, id int64) Result<int64> {
     immutable := m.tree.has(n.attrs, "immutable")
     m.details.set(id.wrap_add(m.shift), Info{typ: t, mode: mode, immutable: immutable})?
     return t
+}
+
+@private
+func result_type(@borrow_mut m Model, token, first int64) Result<int64, Error> {
+    if !first {
+        return m.result(0, Mode.plain)
+    }
+    success := resolve_type(m, first)?
+    second := m.tree.node(first).next
+    var failure int64
+    if second {
+        if m.tree.node(second).next {
+            return_err m.tree.error_at(token, "expected Result<T, E>")
+        }
+        failure = resolve_type(m, second)?
+        error := m.typ(failure)
+        if (!error.plain() && !error.resource()) || failure == m.text ||
+            m.local_info(second).mode != error.ownership() || m.local_info(second).immutable {
+            return_err m.tree.error_at(token, "expected a self-contained error type")
+        }
+    }
+    info := m.local_info(first)
+    return m.qualified(Form.result, success, failure, info.mode, info.immutable)
 }
