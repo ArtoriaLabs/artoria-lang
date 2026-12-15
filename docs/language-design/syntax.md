@@ -12,7 +12,7 @@ to the whole group.
   precede it. Infer ownership/dependency/type qualifiers as well as the value type.
   This introduces no implicit ownership operation: `other := owner` cannot copy
   a resource-owning value, while `other := move(owner)` infers the transferred mode.
-  Use `var x, y int64` for zero values, or `var (...)` for a group with separate
+  Use `var x, y int64` for default values, or `var (...)` for a group with separate
   initializers. Redeclaration rules remain open;
   inference does not introduce an `int` type.
 - Trailing parameters can have literal, enum or null defaults, e.g.
@@ -26,7 +26,8 @@ to the whole group.
 - Functions without fallible work need no `Result`; return an ordinary value or
   nothing according to their purpose.
 - Use `this` for the receiver and `base` for the parent; no `self`/`super` aliases.
-- Constructors are named `new` and invoked as `Type.new(...)`.
+- Declare constructors as `func new(...)` with no return type. Call them
+  with `Type.new(...)?` to propagate construction failure.
 - Cleanup methods are named `destroy`.
 - Inheritance uses `class Name: Parent, Interface1, Interface2`.
 - A derived class can borrow its parent and use inherited fields and methods.
@@ -34,13 +35,13 @@ to the whole group.
   be non-generic. A derived class can be generic.
 - Place `base.new(...)` and `base.destroy()` explicitly. Required parent fields
   must be initialized, and parent resources released on every relevant exit.
-  Use `base.new(...)?` for a fallible parent and `@on_error defer base.destroy()`
-  if later work can fail.
+  Use `base.new(...)?` to initialize the parent in place and
+  `@on_error defer base.destroy()` if later work can fail.
 
 ```plaintext
 class MyClass: MyBaseClass, ISomething1, ISomething2 {
     func new() {
-        base.new("abc")
+        base.new("abc")?
     }
 
     func destroy() {
@@ -83,20 +84,89 @@ class MyClass {
 The scope of `@private`, interface declarations, detailed initialization rules,
 and the remaining expression/control-flow grammar are open.
 
-## Enums and generics
+## Integer enums
 
 An enum uses `int32` by default. A declared integer width applies to explicit
-values and implicit increments. Enum methods receive an immutable value.
+values and implicit increments. The compiler resolves members and methods
+statically. At runtime each value is just its backing integer. An instance
+method receives that integer by value as its immutable receiver.
 
 ```atl
 enum State: uint8 {
-    idle, waiting = 5, ready
+    @default
+    idle = 1
+    waiting = 5
+    ready
 
     func usable() bool {
         return this == ready
     }
 }
+
+var initial State            // State.idle
+same := State.new()?         // State.idle
+decoded := State.new(code)?  // accepts 1, 5 or 6
 ```
+
+- At most one member can have `@default`. Both `var initial State` and
+  `State.new()` require it at compile time, even when a member has value
+  zero. The former initializes directly and the latter returns a successful
+  `Result<State>`. `State?` still defaults to `null`.
+- Built-in `State.new(value)` returns `Result<State>`. Apply the backing
+  integer's conversion rules first. `State.new(257)` fails to compile because
+  257 cannot fit in `uint8`. `State.new(unchecked(uint8(257)))?` explicitly
+  wraps to 1 and succeeds. Enum authors can override the integer constructor.
+- Coalesce consecutive member values into ranges once per declaration.
+  Compare the input's proven ranges with these ranges. Reject impossible
+  inputs such as `State.new(7)?` at compile time. Elide the check if every
+  possible input is valid. Otherwise check membership at runtime and return
+  `CommonError.InvalidValue` for a gap. Invalid input never selects the default.
+- Protobuf decoding rejects unknown enum numbers, including in repeated
+  fields. A present invalid value fails decoding even if a default exists.
+
+## Bitflags
+
+`bitflags` declares a distinct set of bits stored in one unsigned integer.
+The backing width defaults to `uint32`. Choose an explicit width for a wire
+format or ABI. No import is required.
+
+```atl
+bitflags RenderOptions: uint32 {
+    None = 0
+    Shadows = 0x00000001
+    Reflections
+    Lighting = Shadows | Reflections
+    HDR = 0x00000100
+    Bloom
+    DebugGeometry = 0x80000000
+}
+
+options := RenderOptions.new(0x80000103)?
+if options.has(RenderOptions.Lighting) {
+    options |= RenderOptions.Bloom
+}
+```
+
+- A new nonzero numeric flag must be a single unused bit. An implicit flag
+  starts at 1 or takes the next bit above the highest declared bit. Reject
+  overflow. Spell aliases and combinations using earlier names and `|`.
+  A single optional zero name denotes the empty set. Zero is always the
+  default, even without a name.
+- The known mask is the union of the declared bits. Gaps stay zero.
+  `RenderOptions` has mask `0x80000303`. `RenderOptions.new(value)` returns
+  `Result<RenderOptions>`. Require a lossless conversion to the backing
+  width and reject `(value & ~known_mask) != 0`.
+  Reject proven invalid inputs at compile time. Dynamic unknown bits return
+  `CommonError.InvalidValue`. Reject unknown bits during decoding.
+  Extract the raw value with `uint32(options)`.
+- Use `|`, `&`, `^`, their compound assignments and equality only between
+  values of the same flag type. `~x` flips only known bits. No arithmetic,
+  ordering or implicit mixing with integers. An empty set is falsy.
+- `x.has(mask)` requires every requested bit. `x.has_any(mask)` requires at
+  least one. For an empty mask these return true and false respectively.
+  `x.without(mask)` returns `x & ~mask` without modifying `x`.
+
+## Generics
 
 Generic functions, structs and classes specialize for plain values and strings.
 A direct `if T is string` selects a branch at specialization time. In generic
@@ -125,7 +195,7 @@ Prefer `identity(x)` when the arguments determine the types. Write
   not introduce locking or atomic initialization.
 - Null operators do not unwrap results or suppress errors. Inside a result-returning
   function, lazy object initialization is
-  `slot ??= UserInfo.new().return_err("creating user")`. Failure leaves the slot
+  `slot ??= UserInfo.new()?`. Failure leaves the slot
   null and follows the normal error-return/cleanup path.
 - Prefer implicit truthiness checks through `if value` and `if !value`. Null,
   boolean false, numeric zero, and empty strings/arrays/maps are falsy. Non-null

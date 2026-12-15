@@ -21,7 +21,7 @@
 - `@readonly` applies to fields, variables, and instance methods. Type qualifiers
   such as `@immutable` apply at one level, not recursively to an object graph.
 - Generics use `<T>`, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
-- Members are declared inside their class/struct, not as separate receiver methods.
+- Declare methods inside the type they belong to.
 - Allow partial classes through an explicit attribute such as `@partial`, and
   nested classes/structs. Scope and merging rules remain open.
 
@@ -30,8 +30,9 @@
 - Without an expected type, integer literals infer `int32` and decimal
   floating-point literals infer `float64`. A declaration, parameter, or return
   type supplies the expected type when available; no repeated cast is needed.
-- Integer literals must fit their selected type. Reject out-of-range literals;
-  do not automatically widen an oversized default `int32` to `int64`.
+- Integer literals must fit their selected type. An explicit wrapping cast
+  such as `unchecked(uint8(257))` selects the low eight bits. Never widen or
+  truncate an out-of-range literal implicitly.
 - Use `Type(value)` for explicit numeric conversion. A widening conversion such
   as `int64(uint8_value)` produces `int64` without an error path; the compiler
   recognizes that every source value is representable.
@@ -46,10 +47,10 @@
   wrapping operation. Wrapping must remain visible in source for code review.
 - `float32` and `float64` use native IEEE arithmetic. Converting to a float can
   round. `int32.try_from(x)?` truncates a float toward zero before checking the
-  integer range. NaN reports `errors.Invalid`, infinity or a value outside the
-  destination reports `errors.Overflow`. The same rules apply to all integer widths.
+  integer range. NaN reports `CommonError.InvalidValue`, infinity or a value outside the
+  destination reports `CommonError.Overflow`. The same rules apply to all integer widths.
 - Use `Decimal("0.1")?` for exact base-10 quantities. Storage is a signed 128-bit
-  integer scaled by 10¹⁸. Checked arithmetic reports `errors.Inexact` when the
+  integer scaled by 10¹⁸. Checked arithmetic reports `CommonError.Inexact` when the
   mathematical result needs more fractional digits.
 
 ```plaintext
@@ -64,36 +65,56 @@ something := int64(my_uint8)
 
 ## Integer arithmetic
 
-- Ordinary operators require a proof that the operation is valid. Use constants,
-  type ranges, and straightforward local conditions with bounded analysis; no
-  expensive whole-program search. Invalidate facts when mutation or writable
-  aliases can change the relevant values. Acceptance is identical in debug and
-  release and does not depend on optimization settings.
-- `a.try_add(b)`, `a.try_sub(b)`, and `a.try_mul(b)` return `Result<T>` for operands
-  of type `T`, reporting overflow/underflow. `a.wrap_add(b)`, `a.wrap_sub(b)`, and
-  `a.wrap_mul(b)` explicitly select destination-width wrapping.
-- `a.try_div(b)` reports division by zero and signed minimum divided by `-1`.
-  Ordinary division requires proof that both failures are excluded.
-- These are compiler-known primitive operations, not allocating method dispatch.
-  Arithmetic failures can use static errors without allocation.
+- Ordinary operators require a proof that the operation is valid. Track
+  constants and small sets of ranges from local conditions. Bound analysis
+  cost. Widen or discard facts when wrapping or merging paths becomes complex.
+  Invalidate facts on mutation or writable aliasing. Acceptance is independent
+  of optimization settings.
+- `checked(expr)` checks each integer operation and produces one
+  `Result<T, CommonError>`. Stop at the first overflow, underflow or division
+  by zero, even if a later operation could bring the value back into range. Signed
+  minimum divided by `-1` overflows. Preserve evaluation order and evaluate
+  each operand once. A trailing `?` propagates the failure from the function.
+- Inside `checked`, an explicit integer conversion checks representability
+  and reports `Overflow` on failure. Each arithmetic operation uses its own
+  operand width. A wider final cast cannot repair an earlier overflow.
+- Built-in array, slice, list and map reads supply their values directly.
+  A bad index yields `Bounds`, a missing key yields `NotFound`. User-defined
+  indexing follows the same rules as calls. No inner `?` is needed.
+- Calls inside `checked` must be verified `@pure`. A call returning
+  `Result<T, CommonError>` supplies its success value directly. On failure
+  stop and yield that error from `checked`. Handle other error types outside
+  the expression. Only an outer `?` can convert the error via `@from_err`.
+  Explicit increments and decrements are allowed. A failed update leaves
+  its target unchanged. Earlier completed side effects remain.
+- `unchecked(expr)` requests wrapping integer arithmetic with a plain result.
+  Addition, subtraction, multiplication and explicit integer casts wrap at
+  the destination width. Reject calls returning `Result`, even with `?`.
+  Other operations require the usual proof of safety. For `/` and `%`,
+  exclude zero divisors and signed minimum with `-1`. Reject unproven
+  operations at compile time.
+- Lower primitive checks without allocation. Elide proven checks and avoid
+  materializing intermediate results.
 
 ```plaintext
-func increment(value uint8) Result<uint8> {
-    if value == 255 {
-        return_err "counter overflow"
-    }
-    return value + 1 // value is now known to be 0..254
+@pure
+func area(width, height uint32) Result<uint32> {
+    return checked(width * height)
 }
 
-func add_quantities(a, b int32) Result<int32> {
-    return a.try_add(b)
+func image_size(width, height, channels uint32) Result<uint32> {
+    return checked(area(width, height) * channels)
 }
+
+value := checked(a / b * c + d * f)?
+dot := checked(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])?
+size := checked(uint32(width * height * channels))?
+checked(all_tries++)?
+counter = unchecked(counter + 1) // uint8: 255 becomes 0
 
 func add_wide(a, b int32) int64 {
     return int64(a) + int64(b) // every possible sum fits int64
 }
-
-counter = counter.wrap_add(1) // uint8: 255 becomes 0
 ```
 
 ## Checked casts
@@ -112,12 +133,3 @@ it does not expose reflection APIs.
 - Exact-type tests can compare identities; ancestor/interface tests may traverse
   the corresponding records. Do not promise constant-time arbitrary casts or zero
   metadata cost. Record layout and cross-module identity/ABI remain open.
-- `errors.as<T>(err)` searches the error and its cause chain, returning a readonly
-  borrow tied to the root error. Ordinary `err as T` checks only that value.
-- Go-style `errors.is(err, target)` is semantic/identity matching, not just a type
-  test. Use explicit matching contracts instead of reflective struct comparison;
-  identical message text alone does not make errors equivalent.
-- Optional `IWrappedError` exposes a borrowed cause; optional error
-  matching exposes a `matches(target)` operation. Compiler-checked interface casts
-  discover these capabilities without a general reflection system. Start with
-  single-cause wrapping; multiple-cause aggregation is not required yet.

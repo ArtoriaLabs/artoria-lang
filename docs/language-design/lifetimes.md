@@ -81,8 +81,15 @@ specification. These belong in the initial design, even if implementation is sta
 
 Accepted direction:
 
-- `Type.new(...)` always returns `Result<@owned Type>`, including construction whose body
-  has no fallible work. Allocation/initialization failure publishes no object.
+- `Type.new(...)` always produces `Result<T, CommonError>`, even for an
+  infallible body. `T` is the constructed type with its ownership mode,
+  e.g. `@owned Player` for a class. `base.new(...)` initializes the existing
+  object and produces `Result<void, CommonError>`.
+- Falling through or a bare `return` completes initialization. Reject returning
+  a value. Only `CommonError` can escape via `?` or `return_err`. Handle other
+  failures explicitly inside the constructor, even if a conversion exists.
+  Use a static factory for work exposing a domain error, e.g.
+  `static func connect(host string) Result<@owned Connection, ConnectionError>`.
 - Construction obtains storage through the selected allocator; final destruction
   returns it through the matching deallocator after resource cleanup. Base
   construction/cleanup uses the existing allocation and never allocates/frees it
@@ -99,7 +106,7 @@ Accepted direction:
 A fixed-capacity `Arena` allocates one buffer. Each object starts at an 8-byte
 boundary. Construction failure restores the cursor. Destruction runs the class
 cleanup, and `reset()` reclaims all bytes once no objects remain. `used` and
-`capacity` report byte counts. Exhaustion returns `errors.OutOfMemory`.
+`capacity` report byte counts. Exhaustion returns `CommonError.OutOfMemory`.
 
 ```atl
 func run_scene() Result {
@@ -114,9 +121,8 @@ func run_scene() Result {
 - Apply `@allocator(pool)` to a direct class initializer. A factory can return
   that owner by declaring the same attribute and taking `@borrow_mut pool Arena`.
   The compiler tracks one retained dependency per owner.
-- A fallible constructor body declares `Result`; the external `Type.new(...)`
-  call still returns `Result<@owned Type>`. Success must initialize all required fields
-  and transfer their resource obligations to the completed object.
+- Success must initialize all required fields and transfer their resource
+  obligations to the completed object. Failure publishes no object.
 - On constructor failure, explicitly registered cleanup releases acquired resources
   before `.new()` frees the enclosing raw allocation through its matching allocator.
   Use `@on_error defer` or explicit cleanup branches. Reject error exits that leave

@@ -43,7 +43,7 @@ The ownership direction is accepted; detailed checking rules remain to be comple
 
 ```plaintext
 func use_buffer() Result {
-    first := Buffer.new(1024).return_err()
+    first := Buffer.new(1024)?
 
     second := move(first)
 
@@ -107,9 +107,6 @@ func something() Result<@owned @immutable SomeType> {
 - Qualify types, including generic arguments, with `@immutable`; do not add a
   separate declaration-level form or `@immutable_return`. Scalars such as `int32`
   need no such qualification.
-- Support `Result<T>` and plain `Result` for success/error without a success value.
-  Success returns need no `Result.ok(...)` wrapper. Error representation,
-  construction, and propagation are described below.
 
 Shallow qualification is a requirement:
 
@@ -145,7 +142,7 @@ Shallow qualification is a requirement:
 ```plaintext
 // Inside a result-returning function; cleanup omitted to show access rules.
 @owned
-var catalog @immutable Catalog = Catalog.new().return_err()
+var catalog @immutable Catalog = Catalog.new()?
 catalog.something = other_value          // error at the catalog level
 catalog.something.deeper_level = 120     // governed by the deeper field/type
 ```

@@ -12,7 +12,7 @@
 - `List<T>` is a small inline owner of separately allocated growable element
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@noheap` code. It reports
-  `errors.Bounds` when `.len == .capacity`. Normal `.append(x)` grows as needed.
+  `CommonError.CapacityExceeded` when `.len == .capacity`. Normal `.append(x)` grows as needed.
 - `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
   checked subrange and returns a result; bounds failures require handling. Both
   retain the backing-storage dependency without copying elements.
@@ -71,7 +71,7 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - `count := counts.entry(word, 0)?` borrows the stored value, inserting the
   initial value only on a miss. Plain values are writable in place. Strings
   stay readonly. Finish using the borrow before mutating the map again.
-- `counts[key]` returns a result with `errors.NotFound` for missing keys.
+- `counts[key]` returns a result with `CommonError.NotFound` for missing keys.
   A returned string borrows the map. `counts.find(key)?` gives a nullable index.
 - `for key, value in counts` walks pairs. A single binding iterates values.
   `@iter(keys, values)` names readonly methods returning slices borrowed from
@@ -105,9 +105,9 @@ Interpolation syntax:
 
 - Opt in with `f"text {expression}"`; ordinary string literals do not interpolate.
   Use typed formatting without reflection. Do not use `%` as string-formatting
-  syntax. Support f-strings directly in `return_err`, as in the example below.
-- F-strings produce an owning string directly, with no `Result` or per-use
-  `.return_err()`. Named results follow normal explicit cleanup/transfer rules.
+  syntax.
+- F-strings produce an owning string directly. Named results follow normal
+  explicit cleanup/transfer rules.
 - Formatting is for diagnostics/display and general textual representation, with
   no round-trip parsing guarantee. Exact conversions/serialization use separate
   APIs with explicit error handling where needed.
@@ -123,9 +123,8 @@ Interpolation syntax:
   and return a static marker such as `<formatting unavailable: out of memory>`;
   reporting this failure must not allocate. An owning string can use static fallback
   storage, for which destruction performs no deallocation.
-- `return_err f"..."` transfers the diagnostic storage to the returned error.
-  Failure to allocate required diagnostic/carrier storage uses an allocation-free
-  static fallback, rather than requiring another allocation to report failure.
+- `return_err f"..."` transfers the diagnostic storage when the declared
+  error type accepts an owned string.
 - Unnamed f-string arguments borrowed by a call are automatically destroyed at
   the end of the complete containing expression, including normal early-error
   exits. Nested calls can use derived borrows until that expression completes;
@@ -145,7 +144,7 @@ label.set_text(f"Score: {score}")
 ```
 
 ```plaintext
-func validate_quantity(quantity int32) Result<int32> {
+func validate_quantity(quantity int32) Result<int32, @owned string> {
     if quantity <= 0 {
         return_err f"quantity must be positive, got {quantity}"
     }

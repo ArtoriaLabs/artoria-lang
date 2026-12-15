@@ -26,7 +26,8 @@ Intended projects:
 ## Topics
 
 - [Compiler, runtime and native builds](language-design/toolchain.md)
-- [Declarations, enums, generics and nullable values](language-design/syntax.md)
+- [Declarations, enums, bitflags, generics and nullable values](language-design/syntax.md)
+- [Tagged unions, pattern matching and switch expressions](language-design/oneof.md)
 - [Types, numeric operations and checked casts](language-design/types.md)
 - [Ownership, borrowing, moves and returns](language-design/ownership.md)
 - [Arrays, slices, lists and strings](language-design/collections.md)

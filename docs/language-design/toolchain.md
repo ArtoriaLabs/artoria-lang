@@ -6,6 +6,9 @@
 - Each build starts from `main`, the entry file's `@test` functions, or the
   runtime exports. Calls, callbacks, cleanup and dynamic dispatch determine
   which bodies and storage are needed. The linker also prunes runtime fragments.
+- The only application entry signature is `func main() int32`. The application
+  handles failures, chooses what to report and returns an exit status. The
+  runtime passes that status to the platform.
 - `check` analyzes the entire imported program, including unused bodies.
 - Cache hits require matching compiler, target, runtime, build options, module
   manifests and imported file contents. Tests that observe external state run
