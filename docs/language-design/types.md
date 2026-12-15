@@ -74,7 +74,8 @@ something := int64(my_uint8)
   `Result<T, CommonError>`. Stop at the first overflow, underflow or division
   by zero, even if a later operation could bring the value back into range. Signed
   minimum divided by `-1` overflows. Preserve evaluation order and evaluate
-  each operand once. A trailing `?` propagates the failure from the function.
+  each operand once. A shift count outside `[0, bit_width)` yields
+  `InvalidArgument`. A trailing `?` propagates the failure from the function.
 - Inside `checked`, an explicit integer conversion checks representability
   and reports `Overflow` on failure. Each arithmetic operation uses its own
   operand width. A wider final cast cannot repair an earlier overflow.

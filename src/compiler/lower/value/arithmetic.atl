@@ -1,6 +1,8 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.analysis.copies import check_copy
+from compiler.lower.value.tracing import trace, trailer
 from compiler.syntax.diagnostics import Reason
 from std.internal.status import Fault
 from compiler.amd64.code import Arithmetic, Code
@@ -10,7 +12,7 @@ from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.blocks import copy
 from compiler.amd64.lower.machine import branch_zero, constant
 from compiler.amd64.lower.values import flag, snapshot, success_value
-from compiler.analysis.bindings import Value
+from compiler.analysis.bindings import Value, shape
 from compiler.analysis.constants import integer_constant
 from compiler.analysis.loans import invalidate, writable
 from compiler.analysis.state import check_exit
@@ -42,7 +44,7 @@ func update(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, Error
 
 // Fallible calls transfer the first failure to the expression. In particular
 // an inner call cannot jump past a caller that wants to handle checked(...).
-func operand(m Model, @borrow_mut c Code, value Value, token int64) Result<Value, Error> {
+func operand(@borrow_mut m Model, @borrow_mut c Code, value Value, token int64) Result<Value, Error> {
     if value.form != Form.result {
         return value
     }
@@ -58,12 +60,18 @@ func operand(m Model, @borrow_mut c Code, value Value, token int64) Result<Value
     }
     if !c.math.failed {
         c.math.failed = c.label()
-        c.math.error = c.temp(m, m.common)
+        // Only a debug build needs storage for the failing operand's
+        // trace. Release keeps a single status byte on the failure edge.
+        typ := c.debug && m.tracing ? m.result(0, Mode.plain)? : m.common
+        c.math.error = c.temp(m, typ)
     }
     ok := c.label()
     branch_zero(c, flag(m, value), ok)
     error := c.math.error
-    copy(c, error, flag(m, value))
+    copy(c, error.part(0, 1), flag(m, value))
+    if error.form == Form.result {
+        copy(c, trailer(error), trailer(value))
+    }
     drop_temps(c, c.math.temps)
     c.jump(c.math.failed)
     c.mark(ok)
@@ -90,11 +98,14 @@ func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question 
     }
     end := c.label()
     start := c.temps.len
-    c.math = Arithmetic{end: end, temps: start, wrapping: wrapping}
+    c.math = Arithmetic{end: end, temps: start, wrapping: wrapping, require_pure: outer.require_pure || !wrapping}
     if !wrapping && !question && !c.debug && m.tree.node(n.left).op == Op.binary {
         c.math.terminal = m.tree.node(n.left).token
     }
     value := eval(m, c, n.left, expected)?
+    if value.no_copy {
+        check_copy(m, value, n.token)?
+    }
     if value.transient || (value.mode == Mode.owner && !value.temporary) {
         return_err m.tree.error_at(n.token, "checked expressions cannot let a temporary borrow escape")
     }
@@ -126,21 +137,24 @@ func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question 
     }
     use.failure_at(m, c, out, region.overflow, Fault.overflow)?
     use.failure_at(m, c, out, region.division, Fault.division)?
+    use.failure_at(m, c, out, region.shift, Fault.argument)?
     use.failure_at(m, c, out, region.bounds, Fault.bounds)?
     use.failure_at(m, c, out, region.missing, Fault.missing)?
     use.failure_at(m, c, out, region.invalid, Fault.invalid)?
     if region.failed {
         split := c.begin_failure(region.failed, end)
         dst := use.direct ? c.ret : out
-        transfer_failure(m, c, dst, region.error)?
+        code := shape(m, region.error.part(0, 1), m.common)
+        transfer_failure(m, c, dst, code)?
         if use.direct {
-            leave_error(m, c, Value{})?
+            leave_error(m, c, region.error)?
             if split {
                 c.end_cold()?
             } else {
                 c.mark(end)
             }
         } else {
+            trace(m, c, out, region.error)
             c.end_failure(end, split)?
         }
     }

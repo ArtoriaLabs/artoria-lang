@@ -150,6 +150,8 @@ if result is Result.Success {
   `default` or `_` cannot silently discard one. Inside an error match,
   ordinary exhaustiveness rules apply. Matching never releases an owner.
 - `if result is Result.Err(err)` can handle the failure and return early.
+  A direct guard such as `if save() is Result.Err(err)` must cover every
+  failure and leave no payload requiring cleanup.
   Access `.value` only on proven success and `.error` only on proven failure.
   Reading borrows owned payloads. Moving one consumes the owning result.
 - `.ignore_error()` explicitly discards a failure and releases its diagnostics.
