@@ -1,10 +1,13 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Computing varint lengths from the high bit inspired by Go's protowire.
+// https://github.com/protocolbuffers/protobuf-go/blob/96a179180f0ad6bba9b1e7b6e38d0affb0168e9a/encoding/protowire/wire.go#L371-L398
 
 from std.errors import CommonError
-from std.internal.native.memory import Writer, Text, offset, atl_move, atl_write_bytes as write
+from std.internal.native.memory import Writer, Text, offset, atl_move, atl_claim
 from std.internal.native.encoding.input import Input, depth_limit
-from std.internal.native.encoding.output import byte, position
+from std.internal.native.encoding.output import position
 from std.encoding.protobuf.attributes import protobuf_field, Wire
 from std.internal.native.records import Field
 from std.attributes.layout import Kind
@@ -29,6 +32,18 @@ func wire_type(@borrow field Field) uint32 {
     return varint
 }
 
+// Exactly 1 + floor(highest_bit / 7). For bit positions 0..63,
+// multiplying by 37/256 rounds down to the same quotient.
+@inline
+func varint_size(value uint64) int64 {
+    if value < 128 {
+        return 1
+    }
+    high := int64(63).wrap_sub(int64.wrap(value.leading_zeros()))
+    return (high.wrap_mul(37) >> 8).wrap_add(1)
+}
+
+@inline
 func put(ptr uint64, value uint64) int64 {
     var at int64
     for value >= 128 {
@@ -52,26 +67,19 @@ func append_varint(@borrow_mut out List<uint8>, value uint64) Result {
     return out.extend(raw.view(ptr, n))
 }
 
-func write_varint(@borrow_mut writer Writer, value uint64) {
-    if value < 128 {
-        byte(writer, uint8.wrap(value))
-        return
+// A tag and its varint value (or byte length) share one output span.
+func write_pair(@borrow_mut writer Writer, tag, value uint64) {
+    count := varint_size(tag).wrap_add(varint_size(value))
+    dst := atl_claim(writer, count)
+    if likely(dst != 0) {
+        width := put(dst, tag)
+        _ = put(offset(dst, width), value)
     }
-    var bytes uint8[10]
-    ptr := raw.address(bytes)
-    length := put(ptr, value)
-    write(writer, ptr, length)
 }
 
-@inline
-func tag(@borrow_mut writer Writer, number, wire uint32) {
-    write_varint(writer, uint64((number << 3) | wire))
-}
-
-func begin(@borrow_mut writer Writer) int64 {
-    at := position(writer)
-    byte(writer, 0)
-    return at
+func begin(@borrow_mut writer Writer, tag uint64) int64 {
+    write_pair(writer, tag, 0)
+    return position(writer).wrap_sub(1)
 }
 
 // Most nested messages need one byte for length. Grow the prefix only
@@ -88,15 +96,14 @@ func finish(@borrow_mut writer Writer, start int64) Result {
         raw.store(offset(raw.load<Text>(writer.out).data, start), uint8.wrap(n))
         return
     }
-    var bytes uint8[5]
-    prefix := raw.address(bytes)
-    width := put(prefix, uint64.wrap(n))
-    write(writer, prefix, width.wrap_sub(1))
-    if !writer.code {
-        dst := offset(raw.load<Text>(writer.out).data, start)
-        atl_move(offset(dst, width), dst.wrap_add(1), n)
-        atl_move(dst, prefix, width)
+    width := varint_size(uint64.wrap(n))
+    extra := width.wrap_sub(1)
+    if !atl_claim(writer, extra) {
+        return_err CommonError.OutOfMemory
     }
+    dst := offset(raw.load<Text>(writer.out).data, start)
+    atl_move(offset(dst, width), dst.wrap_add(1), n)
+    _ = put(dst, uint64.wrap(n))
 }
 
 func read_varint(@borrow_mut src Input) Result<uint64> {

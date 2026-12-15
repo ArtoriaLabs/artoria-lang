@@ -13,6 +13,8 @@
 - Cache hits require matching compiler, target, runtime, build options, module
   manifests and imported file contents. Tests that observe external state run
   again. Use `test -force` to ignore saved passes.
+- `build -timings` reports the emitted program code and constants in bytes
+  before linking the runtime. Static descriptors are part of the constants.
 - Debug builds include DWARF functions and source lines. Release builds keep
   the type information needed for checked casts and strip debugger symbols.
 - `likely(condition)` and `unlikely(condition)` guide release code layout.
