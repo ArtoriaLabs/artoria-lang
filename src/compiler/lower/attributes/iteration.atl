@@ -1,0 +1,94 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.amd64.code import Code
+from compiler.amd64.ir.descriptors import definition
+from compiler.amd64.ir.instructions import Asm, Cond
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.machine import load, store, constant, branch_at_end
+from compiler.analysis.bindings import Value
+from compiler.analysis.flow import bind
+from compiler.analysis.indexes import bind_index
+from compiler.analysis.loans import writable, require_complete
+from compiler.analysis.loops import begin_loop
+from compiler.lower.attributes.views import attribute_type, view_type
+from compiler.lower.ownership import release
+from compiler.lower.value.places import receiver_place
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import standard
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Model, Mode
+from std.attributes.usage import AttributeUsage
+from std.attributes.layout import field_size, header_size
+
+// A projection has a fixed stride. Test its identity once at the boundary
+// of an erased view. Unrelated attributes cannot reinterpret this table.
+func fields(@borrow_mut m Model, @borrow_mut c Code, expr, item Node, start, end int64) Result<Value, Error> {
+    generic := m.tree.node(expr.left)
+    member := m.tree.node(generic.left)
+    if expr.right || !generic.right || m.tree.node(generic.right).next {
+        return_err m.tree.issue(member.token, Reason.metadata_access, "expected fields<Attribute>()")
+    }
+    marker := attribute_type(m, generic.right, AttributeUsage.field)?
+    view := receiver_place(m, c, member.left)?
+    require_complete(m, c.flow, view)?
+    mutable := view.typ == view_type(m, true)
+    if !mutable && view.typ != view_type(m, false) {
+        return_err m.tree.issue(member.token, Reason.metadata_access, "fields requires a record view")
+    }
+    if view.temporary || view.transient {
+        return_err m.tree.issue(member.token, Reason.temporary_view, "bind the source before visiting fields")
+    }
+    if mutable {
+        writable(m, c.flow, view)?
+    } else if m.tree.has(item.attrs, "borrow_mut") {
+        return_err m.tree.issue(item.token, Reason.metadata_access, "a readonly view has no writable fields")
+    }
+    stride := field_size.wrap_add(definition(m, marker).size)
+    count := c.temp(m, m.i64)
+    index := c.temp(m, m.i64)
+    constant(c, index, 0)
+    load(c, view.part(8, 8), Reg.rcx)
+    c.read(Asm.mov, Reg.rax, Reg.rcx, 16, 4)
+    c.immediate(Asm.cmp, Reg.rax, m.info(marker).typ, 4)
+    c.branch(Cond.unequal, end)
+    c.read(Asm.mov, Reg.rax, Reg.rcx, 20, 1)
+    c.pair(Asm.test, Reg.rax, Reg.rax, 1)
+    c.branch(Cond.unequal, end)
+    c.read(Asm.mov, Reg.rax, Reg.rcx, 4, 4)
+    store(c, count)
+    release(c, 0)?
+    begin_loop(m, c.flow)?
+    c.frame.begin_cycle()?
+    c.mark(start)
+    branch_at_end(c, index, count, end)
+    decl := standard(m.tree, mutable ? "MutableFieldView" : "FieldView")
+    v := c.temp(m, m.info(decl).typ)
+    copy(c, v.part(8, 8), view.part(8, 8))
+    load(c, index, Reg.rax)
+    c.immediate(Asm.imul, Reg.rax, stride, 8)
+    c.immediate(Asm.add, Reg.rax, header_size, 8)
+    load(c, view.part(8, 8), Reg.rcx)
+    c.pair(Asm.add, Reg.rax, Reg.rcx, 8)
+    store(c, v.part(16, 8))
+    c.read(Asm.mov, Reg.rax, Reg.rax, 0, 4)
+    load(c, view.part(0, 8), Reg.rcx)
+    c.pair(Asm.add, Reg.rax, Reg.rcx, 8)
+    store(c, v.part(0, 8))
+    v.derive(view)
+    v.via = view.local ? view.local : view.via
+    v.mode = mutable ? Mode.write : Mode.read
+    v.readonly = !mutable
+    bind(m, c.flow, item.token, v)?
+    i := c.flow.locals.len.wrap_sub(1)
+    local := c.flow.locals[i]?
+    local.iteration = true
+    local.marker = int32.try_from(marker)?
+    c.flow.extend_loan(i)
+    c.flow.locals.set(i, local)?
+    if item.third {
+        bind_index(m, c.flow, item.third, index, 0)?
+    }
+    return index
+}
