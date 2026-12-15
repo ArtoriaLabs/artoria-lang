@@ -7,6 +7,7 @@ from compiler.amd64.lower.values import snapshot, present
 from compiler.amd64.optimize.inline import expand
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.loans import reserve
+from compiler.analysis.dependencies import Constraint
 from compiler.analysis.ranges import singleton
 from compiler.lower.call.binding import Argument, Arguments
 from compiler.lower.call.inline import prepare_inline
@@ -16,7 +17,7 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.value.places import borrow_place
 from compiler.syntax.tree import Op
 from compiler.types.diagnostics import mismatch
-from compiler.types.model import Form, Mode, Model
+from compiler.types.model import Form, Mode, Model, Info
 
 // Nested calls use the same stack. Reserve gaps only when the caller
 // explicitly supplies arguments out of declaration order.
@@ -52,6 +53,29 @@ func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borro
     return coerce(m, c, actual, typ, token)
 }
 
+@private
+func retain_source(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow source Value, @borrow info Info,
+                   allocator bool) Result<void, Error> {
+    if source.mode == Mode.plain && source.form == Form.text && !source.source.id {
+        return
+    }
+    root := source.origin()
+    if info.retained {
+        if source.temporary || source.transient || !root.id {
+            return_err m.tree.error_at(c.flow.step, "cannot retain a temporary borrow")
+        }
+        if allocator {
+            root = c.flow.sets.single(root, Constraint.allocation)?
+            out.pooled = true
+        }
+        out.depends = c.flow.sets.combine(out.depends, root)?
+    } else {
+        out.transient = out.transient || source.transient || source.temporary || (!root.id && source.form == Form.array)
+        out.via = out.source.id ? int64(0) : source.local ? source.local : source.via
+        out.source = c.flow.sets.combine(out.source, root)?
+    }
+}
+
 func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Value, inputs Arguments) Result<Value, Error> {
     decl := m.node(fn)
     if decl.op != Op.function {
@@ -80,14 +104,17 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
     out.mode = info.mode
     out.immutable = info.immutable
     mark := c.flow.loans.len
-    var source Value
+    carries := ret.carries || (info.receiver && m.tree.text(decl.token) == "new")
     if receiver.typ {
+        if carries {
+            out.depends = receiver.depends
+        }
         if receiver.form != Form.enumeration && m.tree.text(decl.token) != "new" {
             write := !info.readonly
             reserve(m, c.flow, receiver, write, mark)?
         }
-        if info.dependency && m.tree.text(info.dependency) == "this" {
-            source = receiver
+        if info.dependency && m.tree.find(info.dependency, "this") {
+            retain_source(m, c, out, receiver, info, false)?
         }
         if receiver.form == Form.enumeration {
             this_value := snapshot(m, c, receiver)
@@ -114,7 +141,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
                 if v.immutable && !spec.immutable {
                     return_err m.tree.error_at(token, "cannot discard @immutable in argument")
                 }
-                if v.mode != Mode.owner || v.local || v.depends.id {
+                if v.mode != Mode.owner || v.local || v.pooled {
                     return_err m.tree.error_at(token, "expected an unbound owner, use move")
                 }
             case Mode.read, Mode.write:
@@ -122,8 +149,14 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
                     return_err m.tree.error_at(token, "bind the owner before borrowing it")
                 }
                 reserve(m, c.flow, v, spec.mode == Mode.write, mark)?
-                if info.dependency && m.tree.text(info.dependency) == m.tree.text(m.tree.node(arg.param).token) {
-                    source = v
+                if info.dependency || info.allocator {
+                    name := m.tree.text(m.tree.node(arg.param).token)
+                    if m.tree.find(info.dependency, name) {
+                        retain_source(m, c, out, v, info, false)?
+                    }
+                    if m.tree.find(info.allocator, name) {
+                        retain_source(m, c, out, v, info, true)?
+                    }
                 }
                 v.reference = v.form != Form.object
             case Mode.plain:
@@ -133,6 +166,9 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
                 if (m.typ(v.typ).aggregate() && !v.fresh(before)) || (inputs.arg && (v.local || v.indirect || v.global_id > 0)) {
                     v = snapshot(m, c, v)
                 }
+        }
+        if carries && v.depends.id {
+            out.depends = c.flow.sets.combine(out.depends, v.depends)?
         }
         if m.typ(v.typ).aggregate() {
             v.reference = true
@@ -149,18 +185,6 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
             consume(m, c, v)?
         }
         param = m.tree.node(param).next
-    }
-    if info.dependency && !(source.mode == Mode.plain && source.form == Form.text && !source.source.id) {
-        if info.retained {
-            if source.temporary || source.transient {
-                return_err m.tree.error_at(c.flow.step, "cannot retain a temporary borrow")
-            }
-            out.depends = source.origin()
-            out.pooled = info.pooled
-        } else {
-            out.derive(source)
-            out.via = source.local ? source.local : source.via
-        }
     }
     return out
 }
