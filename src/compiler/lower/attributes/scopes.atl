@@ -1,0 +1,143 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.lower.attributes.unique import Keys
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import applied
+from compiler.syntax.tree import Op
+from compiler.types.attributes.data import Definition, Property
+from compiler.types.model import Model, Form
+from std.attributes.usage import AttributeUsage
+
+@private
+struct Span {
+    var first, limit int64
+}
+
+@private
+struct Contribution {
+    var keys Span
+    var site int64
+}
+
+@private
+func embedded(m Model, owner, member, through int64) int64 {
+    n := m.tree.node(member)
+    current := member
+    if n.op == Op.variant {
+        current = n.left
+        if !current || m.tree.node(current).next {
+            return 0
+        }
+    }
+    typ := m.param_info(owner, current).typ
+    t := m.typ(typ)
+    if t.form == Form.optional {
+        typ = t.elem
+        t = m.typ(typ)
+    }
+    if t.form != Form.record && t.form != Form.resource && t.form != Form.union {
+        return 0
+    }
+    if through && !applied(m.tree, m.node(t.decl).attrs, through) {
+        return 0
+    }
+    return typ
+}
+
+// Cache a flat set of application offsets per concrete type and deep key.
+// Reusing a group reuses the summary. Each embedding still contributes its
+// keys separately and reports collisions at the two enclosing slots.
+@private
+struct Scopes {
+    var completed List<Span>
+    var offsets List<int64>
+    var nested List<Contribution>
+    var keys Keys
+
+    func collect(m Model, d Definition, p Property, typ, site, depth int64) Result<Span, Error> {
+        known := this.completed[typ]?
+        if known.first < 0 || depth > 256 {
+            return_err m.tree.issue(site, Reason.attribute_constraint, "recursive uniqueness scope")
+        }
+        if known.first {
+            return known
+        }
+        this.completed.set(typ, Span{first: -1})?
+        owner := m.typ(typ).decl
+        begin := this.nested.len
+        member := m.node(owner).left
+        for member {
+            n := m.tree.node(member)
+            if (n.op == Op.field && !m.tree.has(n.attrs, "static")) || n.op == Op.variant {
+                if !m.metadata.find(m.info(member).annotations, d.decl).node {
+                    inner := embedded(m, owner, member, p.through)
+                    if inner {
+                        summary := this.collect(m, d, p, inner, n.token, depth.wrap_add(1))?
+                        if summary.first < summary.limit {
+                            this.nested.append(Contribution{keys: summary, site: n.token})?
+                        }
+                    }
+                }
+            }
+            member = n.next
+        }
+
+        // Direct keys have already been checked. Only rehash them if an
+        // embedding actually adds more keys to this scope.
+        this.keys.clear()
+        start := this.offsets.len
+        member = m.node(owner).left
+        for member {
+            n := m.tree.node(member)
+            if n.op == Op.field || n.op == Op.variant {
+                entry := m.metadata.find(m.info(member).annotations, d.decl)
+                if entry.node {
+                    if begin < this.nested.len {
+                        this.keys.insert(m, d, p, entry.start, n.token)?
+                    }
+                    this.offsets.append(entry.start)?
+                }
+            }
+            member = n.next
+        }
+        for i in begin..this.nested.len {
+            child := this.nested[i]?
+            for j in child.keys.first..child.keys.limit {
+                offset := this.offsets[j]?
+                this.keys.insert(m, d, p, offset, child.site)?
+                this.offsets.append(offset)?
+            }
+        }
+        this.nested.truncate(begin)?
+        result := Span{first: start, limit: this.offsets.len}
+        this.completed.set(typ, result)?
+        return result
+    }
+}
+
+// All generic substitutions are concrete by this point. A keyed field
+// starts its own scope. Lists never embed their elements in the parent.
+func check_embeddings(m Model) Result<void, Error> {
+    for d in m.metadata.definitions {
+        if !d.usage.has_any(AttributeUsage.field | AttributeUsage.variant) {
+            continue
+        }
+        for i in int64(0)..d.count {
+            p := m.metadata.properties[d.first.wrap_add(i)]?
+            if !p.leader || !p.deep {
+                continue
+            }
+            scopes := Scopes.new()?
+            defer scopes.destroy()
+            scopes.completed.resize(m.types.len)?
+            scopes.offsets.append(0)?
+            for typ in int64(1)..m.types.len {
+                t := m.typ(typ)
+                if t.decl && (t.form.record_like() || t.form == Form.union) {
+                    _ = scopes.collect(m, d, p, typ, m.node(t.decl).token, 0)?
+                }
+            }
+        }
+    }
+}

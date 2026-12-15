@@ -1,6 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.types.records import layout
 from compiler.abi.faults import codes
 from compiler.types.attributes.data import Metadata
 from compiler.abi.layout import trace_size, writer_size, aligned, list_size, view_size
@@ -62,7 +63,7 @@ struct Type {
     var form Form
     var mode Mode
     var first_field, field_count int64
-    var automatic, custom_lifetime, construct_fields, opaque bool
+    var automatic, custom_lifetime, construct_fields, pending_lifetime, opaque bool
     var default_member int64
     var mask uint64
     var register_result, no_copy bool
@@ -148,6 +149,17 @@ struct Type {
         return false
     }
 
+    // Runtime lifetime tables handle storage alone. Use the ordinary
+    // destructor path when an owner has code or special release semantics.
+    @readonly
+    func requires_call() bool {
+        switch this.form {
+            case Form.text, Form.list, Form.resource, Form.optional, Form.union:
+                return this.custom_lifetime
+        }
+        return true
+    }
+
     @readonly
     func ownership() Mode {
         if this.form == Form.result || this.form == Form.thread || (this.resource() && this.form != Form.text) {
@@ -194,6 +206,11 @@ struct Compounds {
     var head, next int64
 }
 
+@private
+struct LifetimeEdge {
+    var parent, child int64
+}
+
 @no_copy
 class Model {
     @readonly @borrow var tree Syntax
@@ -204,6 +221,8 @@ class Model {
     var metadata Metadata
     var ranges List<EnumRange>
     var functions, instances, records List<int64>
+    @private var unresolved List<LifetimeEdge>
+    @private var resolving_elements bool
     var contracts, tables, adapters List<int64>
     var prepared, layout_depth int64
     var preparing bool
@@ -231,6 +250,8 @@ class Model {
         @on_error defer this.instances.destroy()
         this.functions = List<int64>.new()?
         @on_error defer this.functions.destroy()
+        this.unresolved = List<LifetimeEdge>.new()?
+        @on_error defer this.unresolved.destroy()
         this.records = List<int64>.new()?
         @on_error defer this.records.destroy()
         this.contracts = List<int64>.new()?
@@ -268,6 +289,7 @@ class Model {
         this.adapters.destroy()
         this.contracts.destroy()
         this.records.destroy()
+        this.unresolved.destroy()
         this.functions.destroy()
         this.instances.destroy()
         this.details.destroy()
@@ -275,6 +297,69 @@ class Model {
         this.ranges.destroy()
         this.compounds.destroy()
         this.types.destroy()
+    }
+
+    func inherit_lifetime(@borrow_mut parent Type, typ, child int64) Result {
+        inner := this.typ(child)
+        parent.custom_lifetime = parent.custom_lifetime || inner.requires_call()
+        if inner.pending_lifetime {
+            parent.pending_lifetime = true
+            this.unresolved.append(LifetimeEdge{parent: typ, child: child})?
+        }
+    }
+
+    // Lists have a fixed layout independent of their elements. Finish all
+    // inline fields before following list edges, so a tree can be declared
+    // in any order. Only unresolved ownership edges need a second visit.
+    func finish_lifetimes() Result<void, Error> {
+        if this.layout_depth || this.resolving_elements || !this.unresolved.len {
+            return
+        }
+        this.resolving_elements = true
+        var next int64
+        for next < this.unresolved.len {
+            edge := this.unresolved[next]?
+            parent := this.typ(edge.parent)
+            if parent.form == Form.list {
+                child := this.typ(edge.child)
+                if !child.size {
+                    layout(this, child.decl)?
+                    child = this.typ(edge.child)
+                }
+                if !child.plain() && !child.resource() {
+                    return_err this.tree.error_at(this.node(child.decl).token, "a list cannot retain borrowed elements")
+                }
+                parent.mode = child.ownership()
+                this.types.set(edge.parent, parent)?
+            }
+            next = next.wrap_add(1)
+        }
+        this.resolving_elements = false
+        var changed bool = true
+        for changed {
+            changed = false
+            for edge in this.unresolved {
+                child := this.typ(edge.child)
+                parent := this.typ(edge.parent)
+                if (child.custom_lifetime && !parent.custom_lifetime) || (child.carries && !parent.carries) {
+                    parent.custom_lifetime = parent.custom_lifetime || child.custom_lifetime
+                    parent.carries = parent.carries || child.carries
+                    this.types.set(edge.parent, parent)?
+                    changed = true
+                }
+            }
+        }
+        for edge in this.unresolved {
+            parent := this.typ(edge.parent)
+            if parent.pending_lifetime {
+                parent.pending_lifetime = false
+                this.types.set(edge.parent, parent)?
+                if parent.automatic && parent.custom_lifetime {
+                    this.functions.append(parent.decl)?
+                }
+            }
+        }
+        this.unresolved.clear()
     }
 
     func define(t Type) Result<int64> {
@@ -456,20 +541,24 @@ class Model {
             }
             count = 0
         }
+        inner := this.typ(elem)
         bucket := this.compounds[elem]?
         index := bucket.head
         for index {
             item := this.typ(index)
-            if item.form == form && item.mode == mode && item.immutable == immutable && item.failure == failure &&
+            if item.form == form && (item.mode == mode || (form == Form.list && item.pending_lifetime && inner.ownership() == mode)) &&
+                item.immutable == immutable && item.failure == failure &&
                 ((form != Form.array && form != Form.frozen) || item.count == count) {
                 return index
             }
             index = (this.compounds[index]?).next
         }
-        inner := this.typ(elem)
         t := Type{form: form, elem: elem, count: count, mode: mode, align: 8, immutable: immutable}
-        if mode == Mode.owner && (form == Form.list || form == Form.optional) {
-            t.custom_lifetime = inner.custom_lifetime || inner.form == Form.object
+        if form == Form.list && !inner.size && inner.decl {
+            t.pending_lifetime = true
+            this.unresolved.append(LifetimeEdge{parent: this.types.len, child: elem})?
+        } else if mode == Mode.owner && (form == Form.list || form == Form.optional) {
+            this.inherit_lifetime(t, this.types.len, elem)?
         }
         if form == Form.list || form == Form.array || form == Form.slice {
             resource := inner.resource()
