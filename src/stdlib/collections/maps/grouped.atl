@@ -39,13 +39,6 @@ struct Group {
     }
 }
 
-@private
-struct Probe {
-    var group, lane int64
-    var id uint32
-    var erased bool
-}
-
 // 0 = never used, 1 = deleted, 128..255 = live with a 7-bit fingerprint.
 // Groups follow triangular offsets modulo a power of two.
 @iter(keys, values)
@@ -89,12 +82,14 @@ struct GroupedMap<K, V> {
         return this.rows.values.view()
     }
 
+    // A slot is a linear index into the groups. Dead lanes always have
+    // ID zero, whether they are virgin or awaiting reuse.
     @private @pure @no_heap
-    func probe(key K, hash uint32) Result<Probe> {
+    func probe(key K, hash uint32) Result<int64> {
         mask := this.groups.len.wrap_sub(1)
         pos := int64(hash) & mask
         wanted := tag(hash).wrap_mul(ones)
-        vacant := Probe{group: -1}
+        var vacant int64 = -1
         var step int64
         for {
             @borrow group := this.groups[pos]?
@@ -103,16 +98,14 @@ struct GroupedMap<K, V> {
                 lane := int64(candidates.trailing_zeros() >> 3)
                 id := group.rows[lane]?
                 if this.rows.keys[int64(id).wrap_sub(1)]? == key {
-                    return Probe{group: pos, lane: lane, id: id}
+                    return (pos << 3) | lane
                 }
                 candidates &= candidates.wrap_sub(1)
             }
             free := ~group.control & highs
             if free {
-                if vacant.group < 0 {
-                    lane := int64(free.trailing_zeros() >> 3)
-                    shift := (uint64.wrap(lane) << 3) & 63
-                    vacant = Probe{group: pos, lane: lane, erased: (group.control >> shift) & 1 != 0}
+                if vacant < 0 {
+                    vacant = (pos << 3) | int64(free.trailing_zeros() >> 3)
                 }
                 if matches(group.control) {
                     return vacant
@@ -230,19 +223,24 @@ struct GroupedMap<K, V> {
     func upsert(key K, value V, replace bool = true) Result<int64> {
         hash := hash_key(key)?
         size := this.groups.len
-        var slot Probe
+        var slot int64
+        var erased bool
         if size {
             slot = this.probe(key, hash)?
-            if slot.id {
-                at := int64(slot.id).wrap_sub(1)
+            @borrow group := this.groups[slot >> 3]?
+            lane := slot & 7
+            id := group.rows[lane]?
+            if id {
+                at := int64(id).wrap_sub(1)
                 if replace {
                     this.rows.replace(at, value)?
                 }
                 return at
             }
+            erased = (group.control >> ((uint64.wrap(lane) << 3) & 63)) & 1 != 0
         }
         count := this.rows.keys.len.wrap_add(1)
-        if unlikely(!slot.erased && this.occupied == size.wrap_mul(7)) {
+        if unlikely(!erased && this.occupied == size.wrap_mul(7)) {
             if !size || count > size.wrap_mul(6) {
                 this.reserve(size.wrap_mul(7).wrap_add(1))?
             } else {
@@ -251,9 +249,9 @@ struct GroupedMap<K, V> {
             slot = this.probe(key, hash)?
         }
         this.rows.append(key, value)?
-        @borrow_mut group := this.groups[slot.group]?
-        group.put(slot.lane, tag(hash), uint32.wrap(count))?
-        if !slot.erased {
+        @borrow_mut group := this.groups[slot >> 3]?
+        group.put(slot & 7, tag(hash), uint32.wrap(count))?
+        if !erased {
             this.occupied = this.occupied.wrap_add(1)
         }
         return count.wrap_sub(1)
@@ -264,11 +262,12 @@ struct GroupedMap<K, V> {
             return_err CommonError.NotFound
         }
         slot := this.probe(key, hash_key(key)?)?
-        if !slot.id {
+        id := (this.groups[slot >> 3]?).rows[slot & 7]?
+        if !id {
             return_err CommonError.NotFound
         }
-        this.unlink(slot)?
-        return this.rows.take(int64(slot.id).wrap_sub(1))
+        this.unlink(slot, id)?
+        return this.rows.take(int64(id).wrap_sub(1))
     }
 
     func remove(key K) Result<bool> {
@@ -276,10 +275,12 @@ struct GroupedMap<K, V> {
             return false
         }
         slot := this.probe(key, hash_key(key)?)?
-        if !slot.id {
+        id := (this.groups[slot >> 3]?).rows[slot & 7]?
+        if !id {
             return false
         }
-        this.remove_slot(slot)?
+        this.unlink(slot, id)?
+        this.rows.erase(int64(id).wrap_sub(1))?
         return true
     }
 
@@ -288,27 +289,22 @@ struct GroupedMap<K, V> {
     func remove_at(index int64) Result {
         @borrow key := this.rows.keys[index]?
         slot := this.probe(key, hash_key(key)?)?
-        this.remove_slot(slot)?
+        this.unlink(slot, uint32.wrap(index.wrap_add(1)))?
+        this.rows.erase(index)?
     }
 
     @private
-    func remove_slot(slot Probe) Result {
-        this.unlink(slot)?
-        this.rows.erase(int64(slot.id).wrap_sub(1))?
-    }
-
-    @private
-    func unlink(slot Probe) Result {
-        if int64(slot.id) != this.rows.keys.len {
+    func unlink(slot int64, id uint32) Result {
+        if int64(id) != this.rows.keys.len {
             @borrow last := this.rows.keys[this.rows.keys.len - 1]?
             moved := this.probe(last, hash_key(last)?)?
-            @borrow_mut target := this.groups[moved.group]?
-            target.rows[moved.lane]? = slot.id
+            @borrow_mut target := this.groups[moved >> 3]?
+            target.rows[moved & 7]? = id
         }
-        @borrow_mut group := this.groups[slot.group]?
+        @borrow_mut group := this.groups[slot >> 3]?
         // Removing from a full group must preserve the probe sequence.
         empty := matches(group.control)
-        group.put(slot.lane, empty ? 0 : 1, 0)?
+        group.put(slot & 7, empty ? 0 : 1, 0)?
         if empty {
             this.occupied = this.occupied.wrap_sub(1)
         }
@@ -318,7 +314,7 @@ struct GroupedMap<K, V> {
         this.rows.clear()
         this.occupied = 0
         for @borrow_mut group in this.groups {
-            group.control = 0
+            group = Group{}
         }
     }
 }
