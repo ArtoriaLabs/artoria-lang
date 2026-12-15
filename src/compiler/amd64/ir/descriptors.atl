@@ -11,8 +11,12 @@ from compiler.types.model import Model, Mode, Form, Type, Info
 from compiler.analysis.bindings import Value
 from std.attributes.layout import Shape, Option, Kind, header_size, field_size
 
+struct Binding {
+    var marker, index, next int64
+}
+
 struct Projection {
-    var typ, marker, start, count, stride, next int64
+    var typ, marker, start, count, stride int64
     var first, limit, restricted int64
     var checked_write bool
 }
@@ -39,6 +43,18 @@ func group(m Model, @borrow d Definition, typ int64) int64 {
     return 0
 }
 
+// Intern complete layouts, including unselected owners needed for
+// destruction. The marker fixes property widths. String IDs denote exact
+// bytes and the table compares whole keys even when their hashes collide.
+@private
+func key_values(m Model, @borrow_mut key List<uint8>, d Definition, a Application) Result {
+    for i in int64(0)..d.count {
+        if (m.metadata.properties[d.first.wrap_add(i)]?).source != Fact.field_type {
+            key.append_le(m.metadata.values[a.start.wrap_add(i)]?)?
+        }
+    }
+}
+
 @private
 func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Result<int64, Error> {
     if typ >= arena.heads.len {
@@ -47,15 +63,21 @@ func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Resul
     head := arena.heads[typ]?
     current := head
     for current {
-        projection := arena.queue[current.wrap_sub(1)]?
-        if projection.marker == marker {
-            return current.wrap_sub(1)
+        binding := arena.bindings[current.wrap_sub(1)]?
+        if binding.marker == marker {
+            return binding.index
         }
-        current = projection.next
+        current = binding.next
     }
     d := definition(m, marker)
     t := m.typ(typ)
-    projection := Projection{typ: typ, marker: marker, next: head}
+    projection := Projection{typ: typ, marker: marker}
+    index := arena.queue.len
+    share := (t.form == Form.record || t.form == Form.resource) && !t.custom_lifetime && !t.opaque && !t.carries
+    if share {
+        arena.key.clear()
+        arena.key.append_le(marker)?
+    }
     projection.stride = field_size.wrap_add(d.size)
     var root_size int64
     if t.form.record_like() {
@@ -64,16 +86,31 @@ func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Resul
             if !required.node {
                 return_err m.tree.issue(token, Reason.metadata_access, f"record needs @{m.tree.text(m.tree.node(d.owner).token)}"?)
             }
-            root_size = definition(m, d.owner).size
+            owner := definition(m, d.owner)
+            root_size = owner.size
+            if share {
+                key_values(m, arena.key, owner, required)?
+            }
         }
         member := m.node(t.decl).left
         for member {
             n := m.tree.node(member)
-            if n.op == Op.field {
-                if m.metadata.find(m.info(member).annotations, marker).node {
+            if n.op == Op.field && !m.tree.has(n.attrs, "static") {
+                info := m.param_info(t.decl, member)
+                a := m.metadata.find(m.info(member).annotations, marker)
+                if share {
+                    arena.key.append_le(uint32.try_from(info.typ)?)?
+                    arena.key.append(uint8(info.mode))?
+                    arena.key.append(info.immutable || m.tree.has(n.attrs, "readonly") ? 1 : 0)?
+                    arena.key.append(a.node ? 1 : 0)?
+                    if a.node {
+                        key_values(m, arena.key, d, a)?
+                    }
+                }
+                if a.node {
                     projection.count = projection.count.wrap_add(1)
                 } else if d.through {
-                    id := group(m, d, m.param_info(t.decl, member).typ)
+                    id := group(m, d, info.typ)
                     if id {
                         projection.count = projection.count.try_add(m.typ(id).field_count)?
                     }
@@ -84,11 +121,18 @@ func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Resul
     } else {
         projection.count = 1
     }
-    size := projection.stride.try_mul(projection.count)?
-    projection.start = arena.reserve(m, (size.try_add(header_size)?).try_add(root_size)?)?
-    arena.queue.append(projection)?
-    arena.heads.set(typ, arena.queue.len)?
-    return arena.queue.len.wrap_sub(1)
+    if share {
+        key := arena.projections.intern(arena.key.text(), index)?
+        index = arena.projections.value(key)?
+    }
+    if index == arena.queue.len {
+        size := projection.stride.try_mul(projection.count)?
+        projection.start = arena.reserve(m, (size.try_add(header_size)?).try_add(root_size)?)?
+        arena.queue.append(projection)?
+    }
+    arena.bindings.append(Binding{marker: marker, index: index, next: head})?
+    arena.heads.set(typ, arena.bindings.len)?
+    return index
 }
 
 @private
