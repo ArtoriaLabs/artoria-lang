@@ -1,0 +1,175 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.amd64.code import Code
+from compiler.amd64.ir.descriptors import descriptor, definition
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.machine import address, load, store, invoke, branch_zero
+from compiler.amd64.lower.values import payload, flag
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import writable, require_complete
+from compiler.lower.call.arguments import arity, exact
+from compiler.lower.ownership import destroy
+from compiler.lower.value.defaults import initialize
+from compiler.lower.value.places import borrow_place
+from compiler.lower.value.tracing import trace
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import standard, schema
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Mode, Form
+from compiler.types.resolve import resolve_type
+from std.attributes.usage import AttributeUsage
+
+func attribute_type(m Model, types int64, usage AttributeUsage) Result<int64, Error> {
+    n := m.tree.node(types)
+    id := resolve_name(m.tree, m.tree.file_of(n.token), m.tree.text(n.token))
+    if n.op != Op.type_name || n.left || n.attrs || !schema(m.tree, id) || !definition(m, id).usage.has_any(usage) {
+        return_err m.tree.issue(n.token, Reason.attribute_type, "expected an attribute declaration for this target")
+    }
+    return id
+}
+
+func view_type(m Model, writing bool) int64 {
+    decl := standard(m.tree, writing ? "MutableRecordView" : "RecordView")
+    return m.info(decl).typ
+}
+
+func make_view(m Model, @borrow_mut c Code, source Value, marker, token int64, writing bool) Result<Value, Error> {
+    t := m.typ(source.typ)
+    if !t.size || t.synchronized || t.borrows || t.form == Form.attribute || t.form == Form.result {
+        return_err m.tree.issue(token, Reason.metadata_access, "expected a stable value for metadata access")
+    }
+    table := descriptor(m, c.constants.schemas, source.typ, marker, token, writing)?
+    out := c.temp(m, view_type(m, writing))
+    if source.form == Form.object {
+        load(c, source, Reg.rax)
+    } else {
+        address(c, source, Reg.rax)
+    }
+    store(c, out.part(0, 8))
+    load(c, table, Reg.rax)
+    store(c, out.part(8, 8))
+    out.derive(source)
+    out.readonly = !writing
+    out.mode = writing ? Mode.write : Mode.read
+    return out
+}
+
+@private
+func visitor(m Model, expr int64, writing bool) Result<int64, Error> {
+    n := m.tree.node(expr)
+    id := resolve_name(m.tree, m.tree.file_of(n.token), m.tree.text(n.token))
+    fn := m.tree.node(id)
+    info := m.info(id)
+    param := m.info(fn.left)
+    next := m.tree.node(fn.left).next
+    ret := m.typ(info.typ)
+    if n.op != Op.name || fn.op != Op.function || info.external || info.dependency || info.retained ||
+        param.typ != view_type(m, writing) || param.mode != (writing ? Mode.write : Mode.read) ||
+        ret.form != Form.result || ret.failure != m.common || ret.carries || ret.mode == Mode.read || ret.mode == Mode.write {
+        return_err m.tree.issue(n.token, Reason.attribute_signature, "expected a view visitor with a self-contained Result")
+    }
+    if writing {
+        if m.info(next).typ != m.text || m.info(next).mode != Mode.read || m.tree.node(next).next || ret.elem {
+            return_err m.tree.issue(n.token, Reason.attribute_signature, "initializer must take @borrow_mut MutableRecordView and string and return Result")
+        }
+    } else if next {
+        return_err m.tree.issue(n.token, Reason.attribute_signature, "visitor takes one RecordView")
+    }
+    return id
+}
+
+func visit(@borrow_mut m Model, @borrow_mut c Code, @borrow view Value, fn int64, @borrow input Value) Result<Value, Error> {
+    start := c.args.len
+    typ := m.info(fn).typ
+    t := m.typ(typ)
+    out := c.temp(m, typ)
+    var returned Value
+    if t.returns_buffer() {
+        c.push(out.buffer())?
+    } else {
+        returned = out
+        returned.split = uint8.wrap(t.count)
+    }
+    c.push(view.ref())?
+    if input.typ {
+        c.push(input.ref())?
+    }
+    invoke(c, fn, start, returned)?
+    return out
+}
+
+func create(@borrow_mut m Model, @borrow_mut c Code, typ, marker, fn, token, args int64) Result<Value, Error> {
+    t := m.typ(typ)
+    if t.needs_value || t.custom_lifetime || t.carries || t.form == Form.object ||
+        (!t.plain() && !(t.automatic || t.form == Form.list || t.form == Form.optional || typ == m.text)) {
+        return_err m.tree.issue(token, Reason.metadata_access, "fresh construction requires a structural default")
+    }
+    input := exact(m, c, args, m.text)?
+    if input.mode == Mode.owner && !input.local && !input.temporary {
+        return_err m.tree.issue(token, Reason.temporary_owner, "bind the input owner before borrowing it")
+    }
+    result := m.result(typ, t.resource() ? Mode.owner : Mode.plain)?
+    out := c.temp(m, result)
+    storage := payload(m, out)
+    initialize(m, c, storage, token, 0)?
+    view := make_view(m, c, storage, marker, token, true)?
+    status := visit(m, c, view, fn, input)?
+    copy(c, flag(m, out), flag(m, status))
+    if t.resource() || c.debug {
+        done := c.label()
+        branch_zero(c, flag(m, out), done)
+        trace(m, c, out, status)
+        if t.resource() {
+            destroy(m, c, storage)?
+        }
+        c.mark(done)
+    }
+    return out
+}
+
+func read(@borrow_mut m Model, @borrow_mut c Code, marker, fn, token, args int64, writing bool) Result<Value, Error> {
+    x := borrow_place(m, c, args, 0)?
+    require_complete(m, c.flow, x)?
+    if x.mode == Mode.owner && !x.local && !x.temporary {
+        return_err m.tree.issue(token, Reason.temporary_owner, "bind the owner before borrowing a record")
+    }
+    if writing {
+        writable(m, c.flow, x)?
+    }
+    view := make_view(m, c, x, marker, token, writing)?
+    if !fn {
+        return view
+    }
+    return visit(m, c, view, fn, Value{})
+}
+
+func operation(@borrow_mut m Model, @borrow_mut c Code, decl, token, types, args int64) Result<Value, Error> {
+    if c.math.require_pure {
+        return_err m.tree.issue(token, Reason.impure_operand, "metadata access is not a pure arithmetic operation")
+    }
+    name := m.tree.text(m.tree.node(decl).token)
+    fresh := name == "create"
+    visiting := fresh || name == "read"
+    if !visiting && name != "view" && name != "view_mut" {
+        return_err m.tree.error_at(token, "unknown metadata operation")
+    }
+    arity(m, token, args, visiting ? 2 : 1)?
+    last := fresh ? m.tree.node(types).next : types
+    if !last || m.tree.node(last).next {
+        return_err m.tree.error_at(token, "expected one field attribute after any destination type")
+    }
+    marker := attribute_type(m, last, AttributeUsage.field)?
+    var fn int64
+    if visiting {
+        fn = visitor(m, m.tree.node(args).next, fresh)?
+    }
+    writing := name == "view_mut"
+    if fresh {
+        typ := resolve_type(m, types)?
+        return create(m, c, typ, marker, fn, token, args)
+    }
+    return read(m, c, marker, fn, token, args, writing)
+}
