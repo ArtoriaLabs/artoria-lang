@@ -24,6 +24,10 @@
   `(items[i]?).x = value` to update a field. An indexed read normally copies
   a plain value. `@borrow_mut item := items[i]?` and borrowed parameters
   work directly on the element and keep its storage valid through last use.
+  For optional access, `if @borrow item := items.get(i)` skips the body on
+  a miss and borrows the actual element on a hit. `@borrow_mut` permits
+  updates in place. Both forms also work in `for` guards and with named
+  nullable values, including `@no_copy` payloads.
 - Reject destroying or relocating backing storage while a view can still be used.
   This includes moving an inline array and list operations such as `reserve` that
   can relocate storage. The restriction ends after the view's final use.
