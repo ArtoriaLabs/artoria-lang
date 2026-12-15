@@ -4,22 +4,26 @@
 from compiler.amd64.code import Code
 from compiler.amd64.ir.instructions import Asm
 from compiler.amd64.ir.registers import Reg
-from compiler.amd64.lower.machine import address, load, store
-from compiler.amd64.lower.values import allocating_result, begin_result, flag
-from compiler.analysis.bindings import Value
+from compiler.amd64.lower.blocks import copy, zero
+from compiler.amd64.lower.machine import address, load, store, word, branch_zero, constant
+from compiler.amd64.lower.values import allocating_result, begin_result, flag, payload, snapshot
+from compiler.analysis.bindings import Value, shape
 from compiler.analysis.loans import writable
 from compiler.lower.call.arguments import arity, exact
-from compiler.lower.ownership import consume
+from compiler.lower.call.targets import function_address
+from compiler.lower.diagnostics import dispatcher
+from compiler.types.resolve import resolve_type
+from compiler.lower.ownership import consume, destroy
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.failures import rich_common
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Mode, Form
 
 func make_error(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value, Error> {
-    arity(m, token, args, 1)?
     if m.tree.text(token) == "box" {
         return box(m, c, token, args)
     }
+    arity(m, token, args, 1)?
     out := c.temp(m, m.error_type)
     switch m.tree.text(token) {
         case "Common":
@@ -47,15 +51,89 @@ func make_error(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Resu
 
 @private
 func box(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value, Error> {
+    second := m.tree.node(args).next
+    arity(m, token, args, second ? int32(2) : int32(1))?
     value := eval(m, c, args, 0)?
-    if value.typ != m.text || value.mode != Mode.owner || value.depends.id {
-        return_err m.tree.error_at(token, "expected an owned diagnostic message")
+    t := m.typ(value.typ)
+    if value.depends.id || value.transient || value.pooled || value.immutable || value.form == Form.error ||
+        (!t.plain() && (!t.resource() || value.mode != Mode.owner)) || !value.size {
+        return_err m.tree.error_at(token, "box requires a plain value or a self-contained owner")
     }
-    consume(m, c, value)?
+    if value.mode == Mode.owner && value.local {
+        return_err m.tree.error_at(token, "use move to transfer an owned diagnostic")
+    }
+    if value.immediate || (second && value.mode != Mode.owner) {
+        value = snapshot(m, c, value)
+    }
+    var cause Value = word(0)
+    if second {
+        cause = eval(m, c, second, 0)?
+        if cause.typ == m.common {
+            handle := c.temp(m, m.u64)
+            rich_common(c, handle, cause)
+            cause = handle
+        } else if cause.typ == m.error_type && !cause.local {
+            consume(m, c, cause)?
+        } else {
+            return_err m.tree.error_at(token, "expected a CommonError or transferred Error cause")
+        }
+    }
+    if value.mode == Mode.owner {
+        consume(m, c, value)?
+    }
+    fn := dispatcher(m, value.typ, token)?
+    action := function_address(m, c, fn)?
     start := c.args.len
     result := begin_result(m, c, m.error_type, Mode.owner)?
     c.push(value.ref())?
-    return allocating_result(m, c, result, "atl_box_message", start)?
+    c.push(word(value.size))?
+    c.push(action)?
+    c.push(cause)?
+    return allocating_result(m, c, result, "atl_box_value", start)?
+}
+
+// Direct typed inspection never searches causes. A plain payload is
+// copied. An owning payload remains tied to the diagnostic's lifetime.
+func error_value(@borrow_mut m Model, @borrow_mut c Code, handle Value, token, types, args int64) Result<Value, Error> {
+    if handle.typ != m.error_type || !types || m.tree.node(types).next || args || (!handle.local && handle.mode == Mode.owner) {
+        return_err m.tree.error_at(token, "expected a named Error and get<T>()")
+    }
+    typ := resolve_type(m, types)?
+    t := m.typ(typ)
+    if !t.plain() && t.form != Form.object && t.form != Form.resource && t.form != Form.text {
+        return_err m.tree.error_at(token, "expected a plain value, string, class or owning struct")
+    }
+    fn := dispatcher(m, typ, token)?
+    action := function_address(m, c, fn)?
+    nullable := m.compound(Form.optional, typ, 0, t.plain() ? Mode.plain : Mode.read)?
+    out := c.temp(m, nullable)
+    if !t.plain() {
+        out.derive(handle)
+    }
+    zero(c, out)
+    load(c, handle, Reg.rcx)
+    load(c, action, Reg.rdx)
+    c.call("atl_error_value")
+    ptr := c.allocate(8)
+    store(c, ptr)
+    if t.form == Form.resource {
+        copy(c, out, ptr)
+        return out
+    }
+    end := c.label()
+    branch_zero(c, ptr, end)
+    ptr.indirect = true
+    value := shape(m, ptr, typ)
+    if t.form == Form.object {
+        copy(c, out, value)
+    } else {
+        copy(c, payload(m, out), value)
+        if !m.typ(nullable).niche {
+            constant(c, flag(m, out), 1)
+        }
+    }
+    c.mark(end)
+    return out
 }
 
 func error_method(@borrow_mut m Model, @borrow_mut c Code, value Value, token, args int64) Result<Value, Error> {
@@ -91,6 +169,10 @@ func error_method(@borrow_mut m Model, @borrow_mut c Code, value Value, token, a
             load(c, arg, Reg.rdx)
             c.call("atl_has_cause")
             store(c, out)
+            if arg.typ == m.error_type && !arg.local && arg.mode == Mode.owner {
+                consume(m, c, arg)?
+                destroy(m, c, arg)?
+            }
             return out
     }
     return_err m.tree.error_at(token, "unknown Error method")

@@ -13,11 +13,16 @@ from std.errors import CommonError
 // All supported ABIs align both heap allocations and static text descriptors
 // to at least four bytes. Only the compiler and this module create handles.
 // 00 node, 01 common code, 10 static text descriptor, 11 native int32.
+// The inline payload follows this header. A zero dispatcher identifies
+// an operation label backed by static text. All other nodes own a value.
 @private
 struct Diagnostic {
-    var next uint64
-    var message Text
-    var kind int64
+    var next, dispatch uint64
+}
+
+@private @inline
+func data(ptr uint64) uint64 {
+    return offset(ptr, raw.size<Diagnostic>())
 }
 
 @private
@@ -25,14 +30,29 @@ func is_node(handle uint64) bool {
     return handle && !(handle & 3)
 }
 
+@private
+func exhausted(handle uint64) bool {
+    return handle == uint64(Code.memory).wrap_mul(4).wrap_add(1)
+}
+
 @export
-func atl_box_message(out uint64, message string) uint8 {
-    ptr := alloc(raw.size<Diagnostic>())
+func atl_box_value(out, source uint64, size int64, dispatch, cause uint64) uint8 {
+    var ptr uint64
+    if !exhausted(cause) {
+        ptr = alloc(raw.size<Diagnostic>().wrap_add(size))
+    }
     if unlikely(!ptr) {
-        atl_free(raw.data(message))
+        // Ownership was transferred into the operation. A secondary
+        // failure must neither leak the payload nor replace its cause.
+        raw.invoke(dispatch, source, uint64(0))
+        if cause {
+            raw.store(out, cause)
+            return 0
+        }
         return uint8(Code.memory)
     }
-    raw.store(ptr, Diagnostic{kind: 1, message: Text{data: raw.data(message), len: message.len}})
+    raw.store(ptr, Diagnostic{next: cause, dispatch: dispatch})
+    atl_move(data(ptr), source, size)
     raw.store(out, ptr)
     return 0
 }
@@ -40,15 +60,16 @@ func atl_box_message(out uint64, message string) uint8 {
 @export
 func atl_wrap(root uint64, message string) uint8 {
     old := raw.load<uint64>(root)
-    if old == uint64(Code.memory).wrap_mul(4).wrap_add(1) {
+    if exhausted(old) {
         return uint8(Code.memory)
     }
-    ptr := alloc(raw.size<Diagnostic>())
+    ptr := alloc(raw.size<Diagnostic>().wrap_add(raw.size<Text>()))
     if unlikely(!ptr) {
         return uint8(Code.memory)
     }
     text := Text{data: raw.data(message), len: message.len}
-    raw.store(ptr, Diagnostic{next: old, message: text})
+    raw.store(ptr, Diagnostic{next: old})
+    raw.store(data(ptr), text)
     raw.store(root, ptr)
     return 0
 }
@@ -59,12 +80,21 @@ func atl_identity(root uint64) uint64 {
     current := root
     for is_node(current) {
         item := raw.load<Diagnostic>(current)
-        if item.kind {
+        if item.dispatch {
             break
         }
         current = item.next
     }
     return current
+}
+
+@export
+func atl_error_value(root, dispatch uint64) uint64 {
+    current := atl_identity(root)
+    if is_node(current) && raw.load<Diagnostic>(current).dispatch == dispatch {
+        return data(current)
+    }
+    return 0
 }
 
 @export
@@ -89,8 +119,8 @@ func atl_error_drop(root uint64) {
     current := root
     for is_node(current) {
         item := raw.load<Diagnostic>(current)
-        if item.kind == 1 {
-            atl_free(item.message.data)
+        if item.dispatch {
+            raw.invoke(item.dispatch, data(current), uint64(0))
         }
         atl_free(current)
         current = item.next
@@ -108,7 +138,15 @@ func atl_write_error(@borrow_mut writer Writer, root uint64) {
     ptr := root
     for is_node(ptr) {
         item := raw.load<Diagnostic>(ptr)
-        write(writer, item.message.data, item.message.len)
+        if item.dispatch {
+            raw.invoke(item.dispatch, data(ptr), raw.address(writer))
+            if writer.code {
+                return
+            }
+        } else {
+            message := raw.load<Text>(data(ptr))
+            write(writer, message.data, message.len)
+        }
         ptr = item.next
         if ptr {
             atl_write_text(writer, ": ")
