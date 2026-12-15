@@ -2,84 +2,69 @@
 
 ## Persistent references
 
-Accepted modes; implementation/API details still need specification:
+- A checked borrow has no reference count. Its source outlives every use.
+- `Shared<T>.adopt(move(item))?` takes ownership. `retain()` creates another
+  owner, `release()` consumes one, and the last release destroys the target.
+  `value()` borrows it. Copying a reference never silently retains it.
+- `Tracked<T>.adopt(move(item))?` takes an owned class. The owner can issue
+  `weak()` links. Each `Weak<T>` can be retained and must be released.
+  Destroying the owner closes access immediately. Existing access stays
+  valid until released, even on the closing thread.
+- `read()` and `write()` on the owner or a link grant concurrent readers or
+  one exclusive writer. They never wait. Release every token, including a
+  failed acquisition. `value()` requires proof that `exists()` succeeded.
+  Failed acquisition means closed or busy. Immutable targets reject writes.
+  Workers accept readonly handles to immutable or synchronized targets.
 
-| Mode | Behavior |
-| --- | --- |
-| Direct checked borrow | Native reference whose owner must outlive its declared dependents; no counter or object registry. |
-| `Tracked<T>` + `Weak<T>` | Explicitly tracked owner; weak references do not keep the target alive. Owner destruction invalidates later acquisitions. |
-| `WriteAccess<T>` | Explicit protected access acquired from a weak reference. `exists()` reports success; `value()` is usable only for successful access; `release()` consumes the token. |
-| `Shared<T>` | Explicit `retain()` creates another owner; explicit `release()` consumes one; last release destroys the target. |
-
-- `Tracked<T>.adopt(...)` and `Shared<T>.adopt(...)` consume an existing owner.
-  These describe ownership conversion, not an alternative constructor name.
-- Tracked destruction prevents new acquisitions and coordinates with active access
-  before freeing the target. A known outstanding access in the same execution
-  context must not allow a self-deadlock. Failed access tokens are released too.
-- Only selected allocations carry control metadata. Weak metadata remains alive
-  until weak references are released; no global registration or ID lookup.
-- Acquiring access combines liveness checking with protection for the entire use
-  interval. A successful check followed by unprotected pointer use is insufficient.
-- Shared/weak reference accounting does not synchronize mutable object contents.
-  Concurrent accounting requires appropriate atomics; single-thread restrictions
-  must be checked if a cheaper mode is provided. Strong cycles need non-owning links.
-- `Shared<@immutable Catalog>` accounts for the catalog/snapshot ownership, not
-  automatically each entry. Ordinary assignments never silently retain references.
-
-## Declared lifetime dependencies
-
-- Start with direct references whose validity is tied to an explicit owner. A
-  returned/stored reference must carry that dependency in its contract. Destruction
-  and relocation are rejected while dependent references can still be used. This
-  needs no universal lookup table or reference counter.
-- `@depends(catalog)` on a constructor declares that the created object
-  may retain the parameter borrow for its lifetime. A field marked `@borrow`
-  stores the non-owning reference. The constructor body must satisfy that contract;
-  a normal temporary parameter borrow cannot be retained without it.
-- Reading a count and storing the scalar requires no retained dependency. Stored
-  references do. Dependencies follow moves, owning containers, and returned values;
-  factory signatures must preserve them rather than erase them. Initially readonly
-  borrowed fields avoid needing a separate dependency-rebinding rule.
-
-```plaintext
-class Strategy {
-    @readonly
-    @borrow
-    var catalog Catalog
-
-    @depends(catalog)
-    func new(@borrow catalog Catalog) {
-        this.catalog = catalog
-    }
-
-    func destroy() {
-        // catalog is borrowed; this object does not destroy it.
+```atl
+func update(link Weak<Scene>) {
+    access := link.write()
+    defer access.release()
+    if access.exists() {
+        access.value().advance()
     }
 }
 ```
 
-Further candidate for shared-lifetime graphs:
+Only adopted objects have control metadata. Weak links keep metadata
+alive without keeping the object alive. External borrow dependencies stay
+attached to handles and access tokens. No global registration is needed.
 
-- For graphs with a shared lifetime, offer explicit lifetime groups/arenas. Stable
-  direct links can form cycles; the group owns storage and is explicitly destroyed
-  after external dependencies end. Live objects cannot be individually destroyed
-  or their storage reused while links to them may remain. Logical removal is a
-  separate operation, so this choice may retain memory until group destruction.
-- Persistent graph links and permission to read/write through them must be separate:
-  otherwise a permanent borrow would prevent future mutation. Explore checked
-  access permissions for a group, with shared reads or exclusive writes. Restrict
-  simultaneous mutable aliases unless disjointness is established. A group lifetime
-  alone does not prevent races or conflicting aliases.
-- Catalogs can share one stable owner/group lifetime without per-entry counts,
-  with worker completion required before explicit destruction. Hot-loop references
-  can use direct access while their lifetime and access permissions remain valid.
+## Declared lifetime dependencies
 
-Detailed rules for multiple dependencies and graph access permissions still need
-specification. These belong in the initial design, even if implementation is staged.
+- `@depends(source, symbols)` on a constructor or factory permits the
+  returned owner to retain those borrows. Persistent borrowed fields are
+  readonly. `@borrow(left, right)` on a return lists its possible origins.
+- `@retains(destination, input)` declares a mutating helper that can store
+  an input in a parameter or `this`. Its caller must keep the sources alive.
+- The compiler combines dependencies across moves, containers, branches,
+  returned owners and payloads. Removing an element preserves its dependencies
+  on both the result and the remaining list. Clearing a whole list releases
+  its requirements. Swapping lists exchanges their requirements.
+- Destroy dependents before their sources. Register source cleanup first
+  when using `defer`. Diagnostics show a possible path through owners.
+
+```atl
+class Strategy {
+    @readonly @borrow var catalog Catalog
+
+    @depends(catalog)
+    func new(catalog Catalog) {
+        this.catalog = catalog
+    }
+}
+```
+
+## Generational handles
+
+`Pool<T>` in `std.collections.pool` stores values densely. `add(value)?`
+returns a copyable `Handle<T>`. Use `pool[id]?` to read and `pool.edit(id)?`
+to borrow mutably. `take(id)?` transfers the value, `remove(id)?` drops it.
+A lookup after removal or in another pool returns `CommonError.NotFound`.
+Each pool uses a process-local ID. An exhausted generation retires its
+slot. Store handles for cyclic links, and keep direct borrows short.
 
 ## Allocation and destruction
-
-Accepted direction:
 
 - `Type.new(...)` always produces `Result<T, CommonError>`, even for an
   infallible body. `T` is the constructed type with its ownership mode,
@@ -120,7 +105,7 @@ func run_scene() Result {
 
 - Apply `@allocator(pool)` to a direct class initializer. A factory can return
   that owner by declaring the same attribute and taking `@borrow_mut pool Arena`.
-  The compiler tracks one retained dependency per owner.
+  The compiler tracks the allocator alongside the other dependencies.
 - Success must initialize all required fields and transfer their resource
   obligations to the completed object. Failure publishes no object.
 - On constructor failure, explicitly registered cleanup releases acquired resources
