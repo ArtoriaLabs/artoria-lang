@@ -101,54 +101,22 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
   `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
   These loops borrow slices and accept an optional leading ordinal binding.
 
-Interpolation syntax:
+### Interpolation
 
-- Opt in with `f"text {expression}"`; ordinary string literals do not interpolate.
-  Use typed formatting without reflection. Do not use `%` as string-formatting
-  syntax.
-- F-strings produce an owning string directly. Named results follow normal
-  explicit cleanup/transfer rules.
-- Formatting is for diagnostics/display and general textual representation, with
-  no round-trip parsing guarantee. Exact conversions/serialization use separate
-  APIs with explicit error handling where needed.
-- Use an `IRepr` contract: `@readonly func repr(@borrow_mut out ReprWriter)`.
-  Return nothing; handle any fallible operations internally and write diagnostic
-  markers for unavailable representations. Use direct calls or ordinary interface
-  dispatch. Unsupported formatting must be diagnosed through type checking.
-- Representation methods write directly into the destination, avoiding separately
-  allocated strings for each interpolated value. Integer formatting can use bounded
-  stack scratch space. Inputs are borrowed during formatting; internal scratch and
-  output construction buffers are managed by the formatting operation.
-- Formatting is best effort. On output allocation failure, release partial storage
-  and return a static marker such as `<formatting unavailable: out of memory>`;
-  reporting this failure must not allocate. An owning string can use static fallback
-  storage, for which destruction performs no deallocation.
-- `return_err f"..."` transfers the diagnostic storage when the declared
-  error type accepts an owned string.
-- Unnamed f-string arguments borrowed by a call are automatically destroyed at
-  the end of the complete containing expression, including normal early-error
-  exits. Nested calls can use derived borrows until that expression completes;
-  reject borrowed results escaping the temporary's lifetime.
-- Passing a fresh f-string to an owning parameter transfers responsibility to the
-  recipient; do not also destroy it at the caller's expression boundary. Named
-  owners still require explicit cleanup or transfer, e.g. `move(message)`. This
-  convenience does not introduce automatic cleanup for ordinary named resources.
-- Escaping, format options, and exact writer APIs/layout remain open.
+`f"user:{id}"` returns `Result<@owned string>`. Use `?` or handle the result.
+A failed write frees the partial output and returns the first `CommonError`.
+No placeholder becomes application data.
 
-```plaintext
-debug_log(first_line(f"Player: {name}\nScore: {score}"))
-// Both calls borrow. Destroy the formatted string after debug_log returns.
-
-label.set_text(f"Score: {score}")
-// An owning set_text parameter transfers the string into the label.
+```atl
+key := f"user:{id}"?
+defer key.destroy()
+cache.set(key, value)?
 ```
 
-```plaintext
-func validate_quantity(quantity int32) Result<int32, @owned string> {
-    if quantity <= 0 {
-        return_err f"quantity must be positive, got {quantity}"
-    }
-
-    return quantity
-}
-```
+- A public `@readonly func repr(@borrow_mut out ReprWriter) Result`
+  writes directly to the destination with `out.write(...)?`. The compiler
+  checks the signature and selects the formatter statically.
+- `log(f"score {score}"?)` borrows the temporary until the end of the
+  full expression, including early exits. An owning parameter takes it over.
+  Named owners require ordinary cleanup or transfer.
+- Plain literals do not interpolate. Use a serializer for round trips.

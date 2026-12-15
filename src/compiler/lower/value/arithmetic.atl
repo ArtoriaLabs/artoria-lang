@@ -1,6 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.syntax.diagnostics import Reason
 from compiler.abi.faults import Fault
 from compiler.amd64.code import Arithmetic, Code
 from compiler.amd64.lower.arithmetic import arithmetic
@@ -11,6 +12,7 @@ from compiler.analysis.bindings import Value
 from compiler.analysis.constants import integer_constant
 from compiler.analysis.loans import invalidate, writable
 from compiler.analysis.state import check_exit
+from compiler.lower.ownership import consume, drop_temps, finish_checks, release
 from compiler.lower.value.checked import ResultUse, leave_error
 from compiler.lower.value.failures import transfer_failure
 from compiler.lower.value.expressions import eval
@@ -43,12 +45,13 @@ func operand(m Model, @borrow_mut c Code, value Value, token int64) Result<Value
         return value
     }
     if c.math.wrapping {
-        return_err m.tree.error_at(token, "unchecked cannot contain a fallible operation")
+        return_err m.tree.issue(token, Reason.unchecked_failure, "unchecked cannot contain a fallible operation")
     }
     if m.typ(value.typ).failure != m.common {
-        return_err m.tree.error_at(token, "checked only accepts CommonError failures")
+        return_err m.tree.issue(token, Reason.region_error, "checked only accepts CommonError failures")
     }
-    if m.typ(value.typ).mode == Mode.owner || value.local {
+    owned := m.typ(value.typ).mode == Mode.owner
+    if (owned && m.typ(m.typ(value.typ).elem).form != Form.text) || value.local {
         return_err m.tree.error_at(token, "handle the owned result outside checked")
     }
     if !c.math.failed {
@@ -59,9 +62,16 @@ func operand(m Model, @borrow_mut c Code, value Value, token int64) Result<Value
     branch_zero(c, flag(m, value), ok)
     error := c.math.error
     copy(c, error, flag(m, value))
+    drop_temps(c, c.math.temps)
     c.jump(c.math.failed)
     c.mark(ok)
-    return success_value(m, c, value)
+    result := success_value(m, c, value)
+    if owned {
+        finish_checks(c)?
+        result.temporary = true
+        c.temps.append(result)?
+    }
+    return result
 }
 
 func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question int64) Result<Value, Error> {
@@ -77,13 +87,18 @@ func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question 
         expected = m.typ(expected).elem
     }
     end := c.label()
-    c.math = Arithmetic{end: end, wrapping: wrapping}
+    start := c.temps.len
+    c.math = Arithmetic{end: end, temps: start, wrapping: wrapping}
     value := eval(m, c, n.left, expected)?
+    if value.transient || (value.mode == Mode.owner && !value.temporary) {
+        return_err m.tree.error_at(n.token, "checked expressions cannot let a temporary borrow escape")
+    }
+    if value.temporary {
+        consume(m, c, value)?
+    }
+    release(c, start)?
     region := c.math
     c.math = outer
-    if value.mode == Mode.owner || value.transient || value.temporary {
-        return_err m.tree.error_at(n.token, "handle owned temporaries outside arithmetic expressions")
-    }
     if wrapping {
         return value
     }
@@ -108,7 +123,7 @@ func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question 
         dst := use.direct ? c.ret : out
         transfer_failure(m, c, dst, region.error)?
         if use.direct {
-            leave_error(c)?
+            leave_error(m, c, Value{})?
             if split {
                 c.end_cold()?
             } else {
@@ -117,6 +132,10 @@ func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question 
         } else {
             c.end_failure(end, split)?
         }
+    }
+    if value.temporary && use.direct {
+        out.temporary = true
+        c.temps.append(out)?
     }
     return out
 }

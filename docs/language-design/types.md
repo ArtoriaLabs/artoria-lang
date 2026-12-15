@@ -87,6 +87,10 @@ something := int64(my_uint8)
   the expression. Only an outer `?` can convert the error via `@from_err`.
   Explicit increments and decrements are allowed. A failed update leaves
   its target unchanged. Earlier completed side effects remain.
+- Path composition requires `checked(root / "assets" / "textures")`.
+  It returns `Result<@owned Path>`, like `root.join("assets")`.
+  Intermediate paths are released on both success and failure.
+  Apply `?` once to propagate, or match the result locally.
 - `unchecked(expr)` requests wrapping integer arithmetic with a plain result.
   Addition, subtraction, multiplication and explicit integer casts wrap at
   the destination width. Reject calls returning `Result`, even with `?`.

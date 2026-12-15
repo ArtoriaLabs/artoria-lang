@@ -1,6 +1,24 @@
 # Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 # SPDX-License-Identifier: MIT
 
+$traceSource = Join-Path $PSScriptRoot 'fixtures/trace.atl'
+$traceDebug = Join-Path $work 'debug-trace.exe'
+$traceRelease = Join-Path $work 'release-trace.exe'
+& $tool build -debug -o $traceDebug $traceSource
+& $tool build -release -o $traceRelease $traceSource
+$frames = @(& $traceDebug 2>&1)
+$releaseOutput = @(& $traceRelease 2>&1)
+$locations = @($frames | Where-Object { "$_" -match '^\s+at .+trace\.atl:\d+:\d+$' })
+if ($locations.Count -ne 4 -or ($locations | Sort-Object -Unique).Count -ne 4) {
+    throw "Missing debug locations across worker, forwarding and join in $frames"
+}
+if ($releaseOutput.Count -ne 1 -or "$releaseOutput" -ne 'out of memory' -or "$($frames[0])" -ne "$releaseOutput") {
+    throw "Debug tracing changed the failure or reached the release build"
+}
+if (Select-String -LiteralPath $traceRelease -Pattern $traceSource -SimpleMatch -Quiet -Encoding latin1) {
+    throw 'Release image contains the debug source path'
+}
+
 $project = Join-Path $work 'reachability'
 $null = New-Item -ItemType Directory -Path $project
 Set-Content "$project/atl.mod" 'module probe'
@@ -48,7 +66,7 @@ func main() int32 {
     return 0
 }
 '@
-Assert-Rejected (Get-Item "$project/hidden.atl") '-release'
+Assert-Diagnostic "$project/hidden.atl" 'E3207'
 & $tool obj $project "$work/small.o"
 # An expanded build with different unobserved values must produce the
 # same object when only membership and the constant length are needed.
@@ -86,13 +104,13 @@ if ($identity -notmatch '^[a-f0-9]{64}$' -or $pruned -ne $identity) {
 if ((& "$work/different.exe") -eq $identity) {
     throw 'Different linked images shared a build ID'
 }
-Assert-Rejected (Get-Item "$project/main.atl") '-release'
+Assert-Diagnostic "$project/main.atl" 'E3208'
 # An unrelated implementer cannot reach a cast through another interface.
 # Any traversal into a dormant body here fails with an unresolved call.
 $dynamic = Get-Item "$PSScriptRoot/fixtures/reachability.atl"
 & $tool run -cache $cache $dynamic.FullName
 & $tool run -debug -cache $cache $dynamic.FullName
-Assert-Rejected $dynamic '-release'
+Assert-Diagnostic $dynamic.FullName 'E3208'
 Write-Output 'Verified per-file compilation and dead code elimination'
 
 $dest = Join-Path $work 'ATL 工具'

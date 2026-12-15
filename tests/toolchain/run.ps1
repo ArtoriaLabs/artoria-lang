@@ -18,11 +18,12 @@ function Assert-SameFile($Left, $Right) {
     }
 }
 
-function Assert-Rejected($File, $Mode) {
+function Assert-Diagnostic([string] $Path, [string] $Rule, [switch] $WithNote) {
     $PSNativeCommandUseErrorActionPreference = $false
-    $output = & $tool check $Mode $File.FullName 2>&1
-    if ($LASTEXITCODE -ne 1 -or "$output" -notmatch '\.atl:[1-9]\d*:[1-9]\d*:') {
-        throw "Expected a located diagnostic for $File ($Mode), got $output"
+    $output = & $tool check $Path 2>&1
+    if ($LASTEXITCODE -ne 1 -or "$output" -notmatch "\.atl:\d+:\d+: $($Rule):" -or
+        ($WithNote -and "$output" -notmatch '\.atl:\d+:\d+: note:')) {
+        throw "Expected $Rule checking $Path, got $output"
     }
 }
 
@@ -35,17 +36,8 @@ try {
     foreach ($example in Get-ChildItem examples -Directory) {
         & $tool run -cache $cache $example.FullName
     }
-    $rejections = Get-ChildItem tests/rejected -Recurse -Filter '*.atl' -File
-    if (!$rejections) {
-        throw 'Missing rejection corpus'
-    }
-    foreach ($file in $rejections) {
-        # A parse error should never count as an ownership or type check.
-        $null = & $tool parse $file.FullName
-        Assert-Rejected $file '-release'
-        Assert-Rejected $file '-debug'
-    }
-    Write-Output "Verified $($rejections.Count) rejections in both modes"
+    Assert-Diagnostic 'tests/rejected/borrowing/borrowed_diagnostic.atl' 'E1103' -WithNote
+    & $tool run -cache $cache tests/toolchain/diagnostics -- tests/rejected src/stdlib
     & "$PSScriptRoot/cache.ps1"
     & "$PSScriptRoot/bench.ps1"
     if (Get-Command python -ErrorAction SilentlyContinue) {
