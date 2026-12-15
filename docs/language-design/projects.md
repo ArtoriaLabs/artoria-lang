@@ -5,6 +5,8 @@
 Import files by absolute module path. Parentheses group multiline imports.
 
 ```plaintext
+import std.testing
+import std.collections.map as tables
 from root_proj.some_module import Something, Another
 from root_proj.another_module import (
     a_func as my_func, // aliasing works
@@ -12,6 +14,9 @@ from root_proj.another_module import (
 )
 ```
 
+- `import` binds a file by its last path component or an explicit alias.
+  Use `testing.T` or `tables.Map<int32, string>`. Only exported names are
+  accessible. Locals cannot hide the file alias.
 - No relative imports or top-level script execution.
 - Cyclic imports are allowed. Collect declarations before checking bodies so
   users do not need separate C/C++-style header files.

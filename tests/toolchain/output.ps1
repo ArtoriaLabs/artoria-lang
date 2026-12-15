@@ -1,6 +1,23 @@
 # Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 # SPDX-License-Identifier: MIT
 
+# Test both immediate propagation and a recorded failure. Status alone
+# cannot tell us whether the next test ran or the cleanup order was right.
+$checks = Join-Path $PSScriptRoot 'fixtures/runner_checks.atl'
+foreach ($mode in '-debug', '-release') {
+    foreach ($kind in 'SOFT', 'DIRECT') {
+        $runner = Join-Path $work "checks$mode-$kind.exe"
+        & $tool test -c $mode -D $kind -o $runner $checks
+        $PSNativeCommandUseErrorActionPreference = $false
+        $log = @(& $runner 2>&1)
+        $PSNativeCommandUseErrorActionPreference = $true
+        $message = if ($kind -eq 'SOFT') { 'wrong size' } else { 'bad frame' }
+        if ($LASTEXITCODE -ne 1 -or "$log" -notmatch $message -or "$log" -notmatch 'cleanup verified') {
+            throw "Test runner lost a failure or skipped cleanup in $kind $mode. $log"
+        }
+    }
+}
+
 $traceSource = Join-Path $PSScriptRoot 'fixtures/trace.atl'
 $traceDebug = Join-Path $work 'debug-trace.exe'
 $traceRelease = Join-Path $work 'release-trace.exe'
@@ -25,7 +42,7 @@ Set-Content "$project/atl.mod" 'module probe'
 Set-Content "$project/main.atl" @'
 from probe.util import used
 
-#define CHECK(value) assert(value == EXPECTED)
+#define CHECK(value) assert(value == EXPECTED)?
 #ifndef EXPECTED
 #define EXPECTED 42
 #endif
@@ -41,9 +58,15 @@ const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 #define ENTRY main
 #endif
 
-DECL ENTRY() int32 {
+func check() Result {
     CHECK(used())
-    assert(choices.len == 3 && choices.contains("two"))
+    assert(choices.len == 3 && choices.contains("two"))?
+}
+
+DECL ENTRY() int32 {
+    if check() is Result.Err {
+        return 1
+    }
     println(os.build_id())
     return 0
 }

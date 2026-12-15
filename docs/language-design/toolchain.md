@@ -19,6 +19,30 @@
   Error propagation and failed bounds checks already use cold paths.
   `@cold` groups infrequent functions. `@inline` requests bounded expansion.
 
+## Tests and benchmarks
+
+```atl
+import std.testing
+
+@test
+func parse_count(@borrow_mut t testing.T) Result {
+    count := int32.parse("42")?
+    t.check(count == 42, "unexpected count")
+}
+
+@bench
+func count_items(@borrow_mut b testing.B) {
+    for b.loop() {
+        b.checksum = b.checksum.wrap_add(1)
+    }
+}
+```
+
+A test can omit its context. `t.check` and `t.fail` mark the test failed
+and continue. Use `assert(condition)?` to return early. Each test starts
+with a fresh context. The runner reports errors, runs subsequent tests
+and exits unsuccessfully if any test failed.
+
 ## Target selection
 
 Use one `#platform linux || macos` in the file header to select the entire file.

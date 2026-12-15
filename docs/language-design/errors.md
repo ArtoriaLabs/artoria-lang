@@ -37,19 +37,20 @@ oneof Result<T = void, E = CommonError> {
 oneof CommonError {
     Overflow
     DivisionByZero
-    Inexact
-    OutOfMemory
-    CapacityExceeded
     Bounds
-    InvalidArgument
+    OutOfMemory
     InvalidValue
+    Inexact
     NotFound
+    IO
+    CapacityExceeded
+    InvalidArgument
     AlreadyExists
     PermissionDenied
     Unsupported
     TimedOut
     Cancelled
-    IO
+    AssertionFailed
 }
 ```
 
@@ -159,6 +160,10 @@ if result is Result.Success {
 
 ## Recoverable failures and purity
 
+- `assert(condition)` returns `Result` with `CommonError.AssertionFailed`
+  on failure. `assert(count > 0, "empty batch")?` prints the optional literal
+  on failure and propagates through normal cleanup. Assertions run in all builds.
+
 - Recoverable failures, including invalid indexing and missing dictionary keys,
   require an explicit error path through `Result`.
 - Static checking enforces handling of declared failures. A critical runtime
@@ -201,8 +206,13 @@ if result is Result.Success {
 - With at most 255 variants, `CommonError` can reserve one byte pattern for
   success in `Result<void, CommonError>`. A raw `Result<void, uint8>` has
   257 states and needs more than one byte.
-- A richer owning `Error` could fit in one word where the target permits it.
-  Encode a common or OS code, a static descriptor pointer or a pointer to an
-  allocated record with type-specific formatting, cleanup and an optional cause.
-  Use compiler-managed pointer tagging only where target and layout guarantees
-  prove it safe. Keep an ordinary tagged union as the portable fallback.
+- On AMD64, `Error` occupies a single word. Two low bits distinguish an
+  aligned owner, a common code, a static literal descriptor and a native
+  `int32`. The runtime owns the tag operations. Zero encodes success in
+  `Result<void, Error>`.
+- `Error.box(value, move(cause))?` attaches a cause explicitly. Inspect the
+  public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
+  are borrowed from the diagnostic. Boxing a bare common code needs no heap.
+- Debug results include a bounded trace of up to eight propagation sites.
+  Use `result.print_trace()` after proving failure. Release results contain
+  no trace storage.

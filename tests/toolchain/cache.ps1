@@ -40,11 +40,11 @@ func unused() int32 {
 }
 
 @test
-func check_answer() {
+func check_answer() Result {
 #ifdef ALTERNATIVE
-    assert(false)
+    assert(false)?
 #else
-    assert(answer() == EXPECTED)
+    assert(answer() == EXPECTED)?
 #endif
 }
 '@
