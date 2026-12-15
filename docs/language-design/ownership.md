@@ -4,10 +4,9 @@
 
 Use one owner per resource, borrowed access tied to an owner/access token, and
 explicit mechanisms for persistent references. Check functions against contracts.
-The ownership direction is accepted; detailed checking rules remain to be completed:
 
 - `@owned`: responsibility for a resource. Resource-owning values cannot be copied
-  by ordinary assignment; plain values without owned resources can be copied.
+  by ordinary assignment. Resource-free values are copyable unless marked `@no_copy`.
 - Parameters of classes, strings, containers, and resource-owning structs default
   to readonly borrowing. Scalars and plain self-contained resource-free structs
   use value copies. Explicit `@borrow` can avoid copying a large plain value;
@@ -62,6 +61,37 @@ Function contracts must preserve ownership, access, and thread requirements thro
 globals, callbacks, interfaces, generics, and foreign calls. This is not a complete
 memory-safety specification. Compiler speed must be measured; attribute syntax
 alone does not make checking cheap.
+
+## Preventing implicit copies
+
+`@no_copy` on a struct, class or oneof rejects implicit duplication at compile
+time. It follows inline fields, variants, arrays and nullable values through
+generic specialization. Reading a scalar field is fine. A class parameter
+already borrows a pointer to the object.
+
+```atl
+@no_copy
+struct Page {
+    var bytes uint8[4096]
+}
+
+func inspect(@borrow page Page) int64 {
+    return page.bytes.len
+}
+
+func enqueue(@borrow_mut pages List<Page>) Result {
+    var page Page
+    _ = inspect(page)
+    pages.append(move(page))?
+    @borrow first := pages[0]?
+    _ = inspect(first)
+}
+```
+
+`copy := page`, `pages.append(page)` and `pages.extend(other)` would copy
+existing pages. Use a borrow, construct a new value or explicitly transfer a
+whole local with `move`. The source becomes unavailable. Moves and container
+growth can relocate storage. The attribute adds no runtime state.
 
 ## Return ownership and dependencies
 

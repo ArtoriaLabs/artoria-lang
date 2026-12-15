@@ -113,7 +113,7 @@ func check_rate(delay Duration) Result<void, LoginError> {
   error types forward unchanged, including existing causes and ownership.
 - For propagation between different error types, the destination declares
   an infallible `@from_err` static method taking the source error and returning
-  the destination error. `@from_err` implies `@noheap`, including callees.
+  the destination error. `@from_err` implies `@no_heap`, including callees.
   Resolve one direct conversion statically and run it only on
   failure. Reject missing or ambiguous conversions. Do not search through
   intermediate types or apply conversions to ordinary assignments.
@@ -167,7 +167,7 @@ if result is Result.Success {
 - `@pure` guarantees that output depends only on explicit input values and the
   function has no externally observable side effects. Exclude mutable-global
   reads, clocks/randomness, I/O and caller-visible mutation. Local computation is
-  allowed. This is stronger than shallow `@readonly`, independent of `@noheap`,
+  allowed. This is stronger than shallow `@readonly`, independent of `@no_heap`,
   and not needed for ownership checking. No implicit memoization is proposed.
 
 ## Diagnostics

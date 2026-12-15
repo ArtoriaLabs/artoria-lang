@@ -11,7 +11,7 @@
   view and `T?[]?` permits both. An empty view can still be present.
 - `List<T>` is a small inline owner of separately allocated growable element
   storage. Methods can grow that storage; operations requiring allocation expose
-  failure through `Result`. Use `.append_reserved(x)` in `@noheap` code. It reports
+  failure through `Result`. Use `.append_reserved(x)` in `@no_heap` code. It reports
   `CommonError.CapacityExceeded` when `.len == .capacity`. Normal `.append(x)` grows as needed.
 - `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
   checked subrange and returns a result; bounds failures require handling. Both

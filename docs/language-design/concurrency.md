@@ -36,7 +36,7 @@ Artoria's no-GC requirement stands.
 Proposed architectural consequences, to decide when designing the runtime:
 
 - Core code can run without an OS or scheduler; runtime facilities are optional.
-- Allow explicit allocators and fixed-capacity storage. A possible `@noheap`
+- Allow explicit allocators and fixed-capacity storage. A possible `@no_heap`
   function contract must cover callees too, including indirect calls; unknown
   allocation effects cannot silently pass as allocation-free.
 - Support target memory layouts, ROM/flash constants, startup, interrupts, and
