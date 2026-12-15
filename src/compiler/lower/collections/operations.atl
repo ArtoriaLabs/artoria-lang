@@ -7,6 +7,7 @@ from compiler.amd64.code import Code
 from compiler.amd64.ir.instructions import Asm
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.blocks import copy, zero
+from compiler.amd64.lower.bytes import byte_mask
 from compiler.amd64.lower.collections import (
     length,
     cut,
@@ -23,12 +24,12 @@ from compiler.analysis.indexes import within
 from compiler.analysis.loans import reserve, writable
 from compiler.analysis.retention import emptied, retain
 from compiler.lower.builtin.text import text_method
-from compiler.lower.call.arguments import arity, index_arg
+from compiler.lower.call.arguments import arity, exact, index_arg
 from compiler.lower.collections.elements import incoming_element, pop
 from compiler.lower.collections.lists import append_item, insert_item, remove_item
 from compiler.lower.ownership import drop_tail, destroy, consume
 from compiler.lower.value.checked import ResultUse
-from compiler.lower.value.defaults import initial_image
+from compiler.lower.value.defaults import initialize, initial_image
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.places import borrow_place
 from compiler.types.model import Model, Form, Mode
@@ -151,7 +152,7 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
     switch m.tree.text(token) {
         case "set", "slice", "insert":
             arity(m, token, args, 2)?
-        case "append", "append_reserved", "reserve", "extend", "truncate", "resize", "remove", "swap_remove", "swap",
+        case "append", "append_reserved", "reserve", "extend", "truncate", "resize", "remove", "swap_remove", "swap", "match_mask", "take",
              "starts_with", "ends_with", "index_byte", "index_of", "contains", "split", "repeat", "prefix", "drop":
             arity(m, token, args, 1)?
         default:
@@ -159,7 +160,7 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
     }
     if args {
         name := m.tree.text(token)
-        write := x.form != Form.text && name != "slice" && name != "prefix" && name != "drop"
+        write := x.form != Form.text && name != "match_mask" && name != "slice" && name != "prefix" && name != "drop"
         reserve(m, c.flow, x, write, mark)?
     }
     v := operation(m, c, x, token, args, use)?
@@ -173,6 +174,15 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
                @borrow_mut use ResultUse) Result<Value, Error> {
     elem := element_type(m, x)
     switch m.tree.text(token) {
+        case "match_mask", "high_mask":
+            if x.form != Form.array || elem != m.u8 || x.size != 16 {
+                return_err m.tree.error_at(token, "byte masks require uint8[16]")
+            }
+            var expected Value
+            if args {
+                expected = exact(m, c, args, m.u8)?
+            }
+            return byte_mask(m, c, x, expected)
         case "len":
             return length(m, c, x)
         case "slice":
@@ -267,6 +277,23 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
             return append_item(m, c, x, args, m.tree.text(token) == "append_reserved", use)?
         case "insert":
             return insert_item(m, c, x, args)?
+        case "take":
+            // Replace the transferred slot with its ordinary default. An
+            // empty owned string has no allocation and can always be dropped.
+            t := m.typ(x.typ)
+            if t.immutable || !((t.mode == Mode.plain && m.typ(elem).plain()) ||
+                (t.mode == Mode.owner && elem == m.text)) {
+                return_err m.tree.error_at(token, "take requires plain elements or owned strings")
+            }
+            index := index_arg(m, c, args)?
+            out := use.prepare(m, c, elem, t.mode)?
+            fail := c.label()
+            bounds(c, index, x.part(8, 8), fail, false)
+            slot := element(m, c, data(x), index, elem)
+            copy(c, use.value(m, out), slot)
+            initialize(m, c, slot, token, 0)?
+            use.finish(m, c, out, fail, Fault.bounds)?
+            return out
         case "remove", "swap_remove":
             return remove_item(m, c, x, args, m.tree.text(token) == "swap_remove", use)?
     }
@@ -311,12 +338,16 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
             c.push(width)?
             return use.update(m, c, out, "atl_extend", start, width.bits != 0)
         case "resize":
-            if m.typ(x.typ).mode != Mode.plain || !m.typ(elem).plain() {
-                return_err m.tree.error_at(token, "resize requires a list of plain values")
+            strings := m.typ(x.typ).mode == Mode.owner && elem == m.text
+            if !strings && (m.typ(x.typ).mode != Mode.plain || !m.typ(elem).plain()) {
+                return_err m.tree.error_at(token, "resize requires plain elements or owned strings")
             }
             size := index_arg(m, c, args)?
             c.push(size)?
             c.push(width)?
+            if strings {
+                return use.update(m, c, out, "atl_resize_strings", start)
+            }
             if m.typ(elem).custom_default {
                 image := initial_image(m, c, elem, token, 0)?
                 c.push(image.ref())?
