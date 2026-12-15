@@ -1,0 +1,171 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.amd64.code import Code
+from compiler.lower.attributes.constants import value
+from compiler.lower.attributes.definitions import definitions, bounds
+from compiler.lower.attributes.unique import check_records
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import schema, control
+from compiler.syntax.tree import Node, Op
+from compiler.types.attributes.data import Application, Definition, Fact, Property
+from compiler.types.model import Model, Form
+from std.attributes.usage import AttributeUsage
+
+@private
+func matches(m Model, target, signature int64) bool {
+    required := m.typ(m.info(signature).typ)
+    fn := m.info(target)
+    if required.elem != fn.typ || required.mode != fn.mode || fn.dependency || fn.retained || fn.stores || fn.external {
+        return false
+    }
+    param := m.tree.node(target).left
+    other := m.tree.node(signature).left
+    for param && other {
+        a := m.info(param)
+        b := m.info(other)
+        if a.typ != b.typ || a.mode != b.mode || a.immutable != b.immutable {
+            return false
+        }
+        param = m.tree.node(param).next
+        other = m.tree.node(other).next
+    }
+    return !param && !other
+}
+
+@private
+func supplied(@borrow_mut m Model, @borrow_mut c Code, @borrow p Property, target, index, token int64) Result<int64, Error> {
+    switch p.source {
+        case Fact.field_name, Fact.type_name, Fact.function_name:
+            c.decoded.clear()
+            c.decoded.extend(m.tree.text(m.tree.node(target).token))?
+            return m.metadata.intern(c.decoded.text())?
+        case Fact.field_index:
+            return index
+        case Fact.field_type, Fact.return_type:
+            // The descriptor writer resolves the concrete type after specialization.
+            return target
+    }
+    if !p.optional {
+        key := m.tree.text(m.tree.node(p.decl).token)
+        return_err m.tree.issue(token, Reason.attribute_argument, f"missing required attribute property {key}"?, m.tree.node(p.decl).token)
+    }
+    return p.fallback
+}
+
+@private
+func apply(@borrow_mut m Model, @borrow_mut c Code, id, target, index int64, site AttributeUsage) Result<void, Error> {
+    a := m.tree.node(id)
+    t := m.typ(m.info(a.right).typ)
+    if t.form != Form.attribute || control(m.tree, a.right) {
+        return_err m.tree.issue(a.token, Reason.attribute_site, "this attribute is only valid in an attribute declaration")
+    }
+    d := m.metadata.definitions[t.first_field]?
+    if !d.usage.has(site) || !site || m.tree.has(m.tree.node(target).attrs, "static") && site == AttributeUsage.field {
+        return_err m.tree.issue(a.token, Reason.attribute_site, "attribute cannot be applied here", m.tree.node(a.right).token)
+    }
+    if d.signature && !matches(m, target, d.signature) {
+        return_err m.tree.issue(m.tree.node(target).token, Reason.attribute_signature, "handler signature does not match the required function type", m.tree.node(d.signature).token)
+    }
+    info := m.info(target)
+    other := m.metadata.find(info.annotations, a.right)
+    if other.node {
+        return_err m.tree.issue(a.token, Reason.attribute_duplicate, "duplicate attribute", m.tree.node(other.node).token)
+    }
+    arg := a.left
+    for arg {
+        item := m.tree.node(arg)
+        name := m.tree.text(item.token)
+        if !m.field(m.info(a.right).typ, name) || m.tree.find(item.next, name) {
+            return_err m.tree.issue(item.token, Reason.attribute_argument, f"unknown or repeated attribute property {name}"?)
+        }
+        arg = item.next
+    }
+    entry := Application{node: id, schema: a.right, start: m.metadata.values.len, next: info.annotations}
+    for i in int64(0)..d.count {
+        p := m.metadata.properties[d.first.wrap_add(i)]?
+        key := m.tree.node(p.decl).token
+        item := m.tree.node(m.tree.find(a.left, m.tree.text(key)))
+        var bits int64
+        if item.left {
+            if p.source != Fact.none && p.source != Fact.field_name {
+                return_err m.tree.issue(item.token, Reason.attribute_argument, "this property is supplied by the compiler", key)
+            }
+            bits = value(m, c, item.left, p.typ)?
+        } else {
+            bits = supplied(m, c, p, target, index, a.token)?
+        }
+        if p.bounded {
+            bounds(m, p, bits, item.token ? item.token : a.token)?
+        }
+        m.metadata.values.append(bits)?
+    }
+    m.metadata.applications.append(entry)?
+    info.annotations = m.metadata.applications.len
+    m.details.set(target, info)?
+}
+
+@private
+func inspect(@borrow_mut m Model, @borrow_mut c Code, target, index int64, usage AttributeUsage) Result<void, Error> {
+    current := m.tree.node(target).attrs
+    for current {
+        attr := m.tree.node(current)
+        if attr.op == Op.annotation {
+            apply(m, c, current, target, index, usage)?
+        }
+        current = attr.next
+    }
+}
+
+@private
+func record(@borrow_mut m Model, @borrow_mut c Code, id int64, decl Node) Result<void, Error> {
+    if schema(m.tree, id) {
+        if m.tree.node(decl.attrs).next {
+            return_err m.tree.issue(decl.token, Reason.attribute_site, "attribute definitions require a single @attribute marker")
+        }
+        return
+    }
+    var usage AttributeUsage
+    switch m.tree.text(decl.third) {
+        case "struct":
+            usage = AttributeUsage.structure
+        case "class":
+            usage = AttributeUsage.class_type
+        case "oneof":
+            usage = AttributeUsage.union
+    }
+    inspect(m, c, id, 0, usage)?
+    var index int64
+    member := decl.left
+    for member {
+        n := m.tree.node(member)
+        if n.op == Op.function {
+            inspect(m, c, member, 0, AttributeUsage.method)?
+        } else if n.op == Op.variant || n.op == Op.field {
+            inspect(m, c, member, index, n.op == Op.field ? AttributeUsage.field : AttributeUsage.variant)?
+            if !m.tree.has(n.attrs, "static") {
+                index = index.wrap_add(1)
+            }
+        }
+        member = n.next
+    }
+}
+
+func annotate(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
+    c.reset(0, 0)
+    definitions(m, c)?
+    for file in int64(0)..m.tree.files.len {
+        id := m.tree.node(m.tree.unit(file).root).left
+        for id {
+            n := m.tree.node(id)
+            switch n.op {
+                case Op.record, Op.enumeration:
+                    record(m, c, id, n)?
+                case Op.function:
+                    inspect(m, c, id, 0, AttributeUsage.function)?
+            }
+            id = n.next
+        }
+    }
+    return check_records(m)
+}

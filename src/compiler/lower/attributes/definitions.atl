@@ -1,0 +1,219 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.abi.layout import aligned
+from compiler.amd64.code import Code
+from compiler.analysis.ranges import less
+from compiler.lower.attributes.constants import argument, decl_argument, options, value
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import applied, control, standard, schema
+from compiler.syntax.tree import Op, Node
+from compiler.types.attributes.data import Property, Definition, Fact
+from compiler.types.model import Model, Form, Info
+from compiler.types.resolve import resolve_type
+from std.attributes.usage import AttributeUsage
+
+@private
+func constraint(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow_mut p Property) Result<void, Error> {
+    if control(m.tree, item.right) == "range" {
+        options(m, item.left, "min", "max")?
+        lo := argument(m, item.left, "min")
+        hi := argument(m, item.left, "max")
+        t := m.typ(p.typ)
+        if p.bounded || !lo || !hi || !t.numeric() {
+            return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected one inclusive @range(min: ..., max: ...) on an integer")
+        }
+        p.bounded = true
+        p.lower = value(m, c, lo, p.typ)?
+        p.upper = value(m, c, hi, p.typ)?
+        if less(uint64.wrap(p.upper), uint64.wrap(p.lower), t.form == Form.signed_number) {
+            return_err m.tree.issue(item.token, Reason.attribute_range, "empty attribute range")
+        }
+        return
+    }
+    deep := control(m.tree, item.right) == "deep_unique"
+    if deep || control(m.tree, item.right) == "unique" {
+        if p.unique {
+            return_err m.tree.issue(item.token, Reason.attribute_constraint, "a property can belong to one uniqueness key")
+        }
+        p.unique = true
+        p.deep = deep
+        options(m, item.left, "group", p.deep ? "through" : "")?
+        group := argument(m, item.left, "group")
+        if group {
+            p.key = value(m, c, group, m.text)?
+            if !(m.metadata.strings.key(p.key)?) {
+                return_err m.tree.issue(item.token, Reason.attribute_constraint, "empty uniqueness group")
+            }
+        } else {
+            p.key = int64(0).wrap_sub(p.decl)
+        }
+        through := argument(m, item.left, "through")
+        if through {
+            p.through = decl_argument(m, through)?
+            if !schema(m.tree, p.through) {
+                return_err m.tree.issue(item.token, Reason.attribute_constraint, "through must name an attribute")
+            }
+        }
+        return
+    }
+    if p.source != Fact.none || item.left {
+        return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected a single compiler-provided property source")
+    }
+    switch control(m.tree, item.right) {
+        case "field_name":
+            p.source = Fact.field_name
+        case "field_index":
+            p.source = Fact.field_index
+        case "field_type":
+            p.source = Fact.field_type
+        case "type_name":
+            p.source = Fact.type_name
+        case "function_name":
+            p.source = Fact.function_name
+        case "return_type":
+            p.source = Fact.return_type
+        default:
+            return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected an attribute property constraint")
+    }
+}
+
+func bounds(m Model, @borrow p Property, bits, token int64) Result<void, Error> {
+    signed := m.typ(p.typ).form == Form.signed_number
+    if less(uint64.wrap(bits), uint64.wrap(p.lower), signed) || less(uint64.wrap(p.upper), uint64.wrap(bits), signed) {
+        return_err m.tree.issue(token, Reason.attribute_range, "attribute value outside the declared range", m.tree.node(p.decl).token)
+    }
+}
+
+@private
+func property(@borrow_mut m Model, @borrow_mut c Code, id int64, @borrow_mut d Definition) Result<void, Error> {
+    field := m.tree.node(id)
+    if field.op != Op.field || m.tree.node(field.left).attrs {
+        return_err m.tree.issue(field.token, Reason.attribute_type, "attribute declarations contain only data properties")
+    }
+    typ := resolve_type(m, field.left)?
+    t := m.typ(typ)
+    p := Property{decl: id, typ: typ}
+    current := field.attrs
+    for current {
+        item := m.tree.node(current)
+        constraint(m, c, item, p)?
+        current = item.next
+    }
+    var width int64 = t.size
+    var required AttributeUsage
+    var valid bool
+    switch p.source {
+        case Fact.none:
+            valid = t.numeric() || t.form == Form.real || t.form == Form.boolean || typ == m.text || t.form == Form.enumeration
+            if field.right {
+                p.fallback = value(m, c, field.right, typ)?
+                p.optional = true
+                if p.bounded {
+                    bounds(m, p, p.fallback, field.token)?
+                }
+            }
+        case Fact.field_name:
+            required = AttributeUsage.field | AttributeUsage.variant
+            valid = typ == m.text
+        case Fact.function_name:
+            required = AttributeUsage.function | AttributeUsage.method
+            valid = typ == m.text
+        case Fact.type_name:
+            required = AttributeUsage.record | AttributeUsage.union
+            valid = typ == m.text
+        case Fact.field_index:
+            required = AttributeUsage.field | AttributeUsage.variant
+            valid = typ == m.i64 || typ == m.u32 || typ == m.u64 || typ == m.i32
+        case Fact.field_type, Fact.return_type:
+            required = p.source == Fact.field_type ? AttributeUsage.field | AttributeUsage.variant :
+                AttributeUsage.function | AttributeUsage.method
+            valid = t.decl == standard(m.tree, "FieldType") && !p.unique
+            width = 4
+    }
+    if !valid || (required && (!required.has(d.usage) || field.right)) {
+        return_err m.tree.issue(field.token, Reason.attribute_type, "incompatible attribute property type, target or initializer")
+    }
+    if typ == m.text {
+        width = 4
+    }
+    if p.unique {
+        p.leader = true
+        for i in d.first..m.metadata.properties.len {
+            other := m.metadata.properties[i]?
+            if p.key == other.key {
+                p.leader = false
+            }
+            if p.key == other.key && (p.deep != other.deep || p.through != other.through) {
+                return_err m.tree.issue(field.token, Reason.attribute_constraint, "all members of a grouped key need the same scope")
+            }
+        }
+    }
+    p.offset = d.size
+    d.size = d.size.try_add(width)?
+    m.details.set(id, Info{typ: typ, offset: p.offset, size: width, receiver: m.info(d.decl).typ, readonly: true})?
+    m.metadata.properties.append(p)?
+}
+
+@private
+func define(@borrow_mut m Model, @borrow_mut c Code, id, marker int64) Result<void, Error> {
+    decl := m.tree.node(id)
+    attr := m.tree.node(marker)
+    if decl.right || decl.op != Op.record || m.tree.text(decl.third) != "struct" {
+        return_err m.tree.issue(attr.token, Reason.attribute_site, "@attribute requires a non-generic struct")
+    }
+    options(m, attr.left, "usage", "signature")?
+    usage := argument(m, attr.left, "usage")
+    if !usage {
+        return_err m.tree.issue(attr.token, Reason.attribute_argument, "attribute requires usage")
+    }
+    mask := value(m, c, usage, m.info(standard(m.tree, "AttributeUsage")).typ)?
+    d := Definition{decl: id, first: m.metadata.properties.len, usage: AttributeUsage.new(uint16.wrap(mask))?}
+    if !d.usage {
+        return_err m.tree.issue(attr.token, Reason.attribute_argument, "empty attribute target mask")
+    }
+    signature := argument(m, attr.left, "signature")
+    if signature {
+        d.signature = decl_argument(m, signature)?
+        if m.tree.node(d.signature).op != Op.prototype || !(AttributeUsage.function | AttributeUsage.method).has(d.usage) {
+            return_err m.tree.issue(attr.token, Reason.attribute_signature, "signature requires callable targets and a function type")
+        }
+    }
+    member := decl.left
+    for member {
+        property(m, c, member, d)?
+        member = m.tree.node(member).next
+    }
+    d.size = aligned(d.size, 4)
+    d.count = m.metadata.properties.len.wrap_sub(d.first)
+    typ := m.info(id).typ
+    t := m.typ(typ)
+    t.first_field = m.metadata.definitions.len
+    m.metadata.definitions.append(d)?
+    m.types.set(typ, t)?
+}
+
+func definitions(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
+    marker := standard(m.tree, "attribute")
+    current := m.tree.applications
+    for current {
+        a := m.tree.node(current)
+        if !control(m.tree, a.right) && !schema(m.tree, a.right) {
+            return_err m.tree.issue(a.token, Reason.attribute_name, "expected a struct declared with @attribute")
+        }
+        current = a.third
+    }
+    for index in int64(0)..m.tree.files.len {
+        id := m.tree.node(m.tree.unit(index).root).left
+        for id {
+            n := m.tree.node(id)
+            if n.op == Op.record && n.attrs {
+                a := applied(m.tree, n.attrs, marker)
+                if a {
+                    define(m, c, id, a)?
+                }
+            }
+            id = n.next
+        }
+    }
+}

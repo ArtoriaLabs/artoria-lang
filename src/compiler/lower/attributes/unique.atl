@@ -1,0 +1,191 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import applied
+from compiler.syntax.tree import Op
+from compiler.types.attributes.data import Application, Definition, Property
+from compiler.types.model import Model, Form
+from std.attributes.usage import AttributeUsage
+
+struct Key {
+    var hash, site, start, property int64
+}
+
+// The common case is a small record. Reuse one table across scopes, with
+// generation stamps so a large catalog doesn't slow down later records.
+@private
+struct Slot {
+    var generation, index int64
+}
+
+struct Keys {
+    @private var entries List<Key>
+    @private var slots List<Slot>
+    @private var generation int64
+
+    func new() {
+        this.entries = List<Key>.new()?
+        @on_error defer this.entries.destroy()
+        this.slots = List<Slot>.new()?
+        this.generation = 1
+    }
+
+    func destroy() {
+        this.slots.destroy()
+        this.entries.destroy()
+    }
+
+    func clear() {
+        this.entries.clear()
+        this.generation = this.generation.wrap_add(1)
+    }
+
+    @private
+    func grow() Result {
+        size := this.slots.len ? this.slots.len.try_mul(2)? : int64(16)
+        this.slots.resize(size)?
+        this.generation = this.generation.wrap_add(1)
+        mask := size.wrap_sub(1)
+        for i, key in this.entries {
+            pos := key.hash & mask
+            for (this.slots[pos]?).generation == this.generation {
+                pos = pos.wrap_add(1) & mask
+            }
+            this.slots.set(pos, Slot{generation: this.generation, index: i})?
+        }
+    }
+
+    func insert(m Model, @borrow d Definition, @borrow p Property, start, site int64) Result<void, Error> {
+        if this.entries.len >= this.slots.len >> 1 {
+            this.grow()?
+        }
+        hash := p.decl
+        for i in int64(0)..d.count {
+            if (m.metadata.properties[d.first.wrap_add(i)]?).key == p.key {
+                bits := m.metadata.values[start.wrap_add(i)]?
+                hash = (hash ^ bits ^ (bits >> 32)).wrap_mul(16777619)
+            }
+        }
+        mask := this.slots.len.wrap_sub(1)
+        pos := hash & mask
+        for {
+            slot := this.slots[pos]?
+            if slot.generation != this.generation {
+                this.slots.set(pos, Slot{generation: this.generation, index: this.entries.len})?
+                this.entries.append(Key{hash: hash, site: site, start: start, property: p.decl})?
+                return
+            }
+            other := this.entries[slot.index]?
+            if other.property == p.decl && other.hash == hash {
+                var different bool
+                for i in int64(0)..d.count {
+                    if (m.metadata.properties[d.first.wrap_add(i)]?).key == p.key &&
+                        m.metadata.values[start.wrap_add(i)]? != m.metadata.values[other.start.wrap_add(i)]? {
+                        different = true
+                        break
+                    }
+                }
+                if !different {
+                    name := m.tree.text(m.tree.node(d.decl).token)
+                    field := m.tree.text(m.tree.node(p.decl).token)
+                    return_err m.tree.issue(site, Reason.attribute_duplicate, f"duplicate @{name} key containing {field}"?, other.site)
+                }
+            }
+            pos = pos.wrap_add(1) & mask
+        }
+    }
+
+    func check(m Model, a Application, site int64) Result<void, Error> {
+        schema := m.typ(m.info(a.schema).typ)
+        d := m.metadata.definitions[schema.first_field]?
+        for i in int64(0)..d.count {
+            p := m.metadata.properties[d.first.wrap_add(i)]?
+            if p.leader {
+                this.insert(m, d, p, a.start, site)?
+            }
+        }
+    }
+}
+
+@private
+func nested(m Model, id int64) int64 {
+    field := m.tree.node(id)
+    var current int64 = id
+    if field.op == Op.variant {
+        current = field.left
+        if !current || m.tree.node(current).next {
+            return 0
+        }
+    }
+    t := m.typ(m.info(current).typ)
+    if t.form == Form.optional {
+        t = m.typ(t.elem)
+    }
+    if t.form == Form.record || t.form == Form.resource || t.form == Form.union {
+        return m.original(t.decl)
+    }
+    return 0
+}
+
+@private
+func descend(m Model, @borrow_mut keys Keys, @borrow d Definition, @borrow p Property,
+             record, embedding, depth int64) Result<void, Error> {
+    if depth > 256 {
+        return_err m.tree.issue(embedding, Reason.attribute_constraint, "recursive uniqueness scope")
+    }
+    member := m.tree.node(record).left
+    for member {
+        n := m.tree.node(member)
+        if (n.op == Op.field && !m.tree.has(n.attrs, "static")) || n.op == Op.variant {
+            entry := m.metadata.find(m.info(member).annotations, d.decl)
+            if entry.node {
+                if embedding {
+                    keys.insert(m, d, p, entry.start, embedding)?
+                }
+            } else {
+                child := nested(m, member)
+                if child && (!p.through || applied(m.tree, m.tree.node(child).attrs, p.through)) {
+                    descend(m, keys, d, p, child, n.token, depth.wrap_add(1))?
+                }
+            }
+        }
+        member = n.next
+    }
+}
+
+func check_records(m Model) Result<void, Error> {
+    keys := Keys.new()?
+    defer keys.destroy()
+    for file in m.tree.files {
+        id := m.tree.node(file.root).left
+        for id {
+            n := m.tree.node(id)
+            if n.op == Op.record && m.typ(m.info(id).typ).form != Form.attribute {
+                keys.clear()
+                member := n.left
+                for member {
+                    current := m.info(member).annotations
+                    for current {
+                        entry := m.metadata.application(current)
+                        keys.check(m, entry, m.tree.node(member).token)?
+                        current = entry.next
+                    }
+                    member = m.tree.node(member).next
+                }
+                for d in m.metadata.definitions {
+                    if !d.usage.has_any(AttributeUsage.field | AttributeUsage.variant) {
+                        continue
+                    }
+                    for i in int64(0)..d.count {
+                        p := m.metadata.properties[d.first.wrap_add(i)]?
+                        if p.leader && p.deep {
+                            descend(m, keys, d, p, id, 0, 0)?
+                        }
+                    }
+                }
+            }
+            id = n.next
+        }
+    }
+}
