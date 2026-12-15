@@ -10,9 +10,10 @@
 import datetime
 import json
 import random
-import subprocess
 import sys
 from pathlib import Path
+
+from native import run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures" / "arithmetic.atl"
 SECOND = 10**9
@@ -43,8 +44,8 @@ def verify(compiler, work):
     corpus.write_text(json.dumps(dict(products=products, windows=windows)), encoding="ascii")
     program = work / ("arithmetic.exe" if sys.platform == "win32" else "arithmetic")
     for mode in ("-release", "-debug"):
-        subprocess.run([compiler, "build", mode, "-o", program, SOURCE], check=True)
-        subprocess.run([program, corpus], check=True, timeout=15)
+        run([compiler, "build", mode, "-o", program, SOURCE])
+        run([program, corpus], timeout=15)
     print("Verified wide arithmetic and absolute time rounding against Python")
 
 

@@ -7,11 +7,12 @@ import contextlib
 import http.server
 import socket
 import socketserver
-import subprocess
 import sys
 import threading
 import time
 from pathlib import Path
+
+from native import run
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "network"
 
@@ -130,7 +131,7 @@ def ipv6_available():
 
 def build(compiler, work, name):
     program = work / (name + (".exe" if sys.platform == "win32" else ""))
-    subprocess.run([compiler, "build", "-o", program, FIXTURES / f"{name}.atl"], check=True)
+    run([compiler, "build", "-o", program, FIXTURES / f"{name}.atl"])
     return program
 
 
@@ -141,13 +142,13 @@ def verify(compiler, work):
         addresses.append("::1")
     for address in addresses:
         with serve(address, Stream) as tcp, serve(address, Datagram) as udp:
-            subprocess.run([client, address, tcp, udp], check=True, timeout=25)
+            run([client, address, tcp, udp], timeout=25)
     print("Verified concurrent TCP and UDP on", ", ".join(addresses))
     client = build(compiler, work, "http")
     for address in addresses:
         host = address if address == "127.0.0.1" else "[::1]"
         with serve(address, HTTP) as port:
-            subprocess.run([client, f"http://{host}:{port}", port], check=True, timeout=20)
+            run([client, f"http://{host}:{port}", port], timeout=20)
     print("Verified HTTP framing and persistent connections")
 
 

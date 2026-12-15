@@ -12,6 +12,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from native import run
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "encoding"
 
 
@@ -45,7 +47,7 @@ def packed_reading(row: dict) -> bytes:
 
 def exchange(compiler: Path, work: Path) -> None:
     program = work / ("exchange.exe" if sys.platform == "win32" else "exchange")
-    subprocess.run([compiler, "build", "-o", program, FIXTURES / "exchange.atl"], check=True)
+    run([compiler, "build", "-o", program, FIXTURES / "exchange.atl"])
     rng = random.Random(123)
     rows = []
     for i in range(257):
@@ -69,7 +71,7 @@ def exchange(compiler: Path, work: Path) -> None:
     reference.write_bytes(struct.pack("<I", len(rows)) + b"".join(
         b"\1" + frame(packed_reading(row)) for row in rows
     ))
-    subprocess.run([program, source, packed, reference, decoded], check=True, timeout=30)
+    run([program, source, packed, reference, decoded], timeout=30)
     if packed.read_bytes() != reference.read_bytes():
         raise RuntimeError("JSON to ordered binary disagrees with struct.pack")
     actual = json.loads(decoded.read_bytes())
@@ -84,8 +86,8 @@ def verify(compiler: Path, work: Path) -> None:
         print("protoc unavailable, skipping the external protobuf comparison")
         return
     program = work / ("wire.exe" if sys.platform == "win32" else "wire")
-    subprocess.run(
-        [compiler, "build", "-o", program, FIXTURES / "protobuf.atl"], check=True
+    run(
+        [compiler, "build", "-o", program, FIXTURES / "protobuf.atl"]
     )
     cases = [
         'id: 150 numbers: [3, 270, 86942] index: 0',
@@ -118,7 +120,7 @@ def verify(compiler: Path, work: Path) -> None:
     for text in cases:
         wire = protoc("encode", text.encode())
         incoming.write_bytes(wire)
-        subprocess.run([program, incoming, outgoing], check=True, timeout=30)
+        run([program, incoming, outgoing], timeout=30)
         if protoc("decode", wire) != protoc("decode", outgoing.read_bytes()):
             raise RuntimeError(f"protobuf mismatch in {outgoing}")
     print("Verified ATL packet exchange with protoc")
