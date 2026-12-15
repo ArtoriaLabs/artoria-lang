@@ -1,204 +1,186 @@
 # Imported attributes and static metadata
 
-Design target. JSON, Protobuf, binary and INI belong in `std.encoding`.
-Third-party packages use the same facilities. The compiler and runtime have
-no format names, codec entry points, wire rules or format-specific layouts.
-
-## Declarations
-
 ```atl
-from std.attributes import (
-    attribute, AttributeUsage, field_name, field_type, FieldType, unique,
-)
+import std.encoding.json
 
-@attribute(usage: AttributeUsage.record)
-struct json_serializable {
-    var allow_unknown_fields bool = true
-}
-
-@attribute(usage: AttributeUsage.field)
-struct json_field {
-    @unique
-    @field_name
-    var name string
-
-    @field_type
-    var kind FieldType
-
-    var required bool = false
-    var omit_empty bool = false
-    var quoted bool = false
-}
-```
-
-Resolve attributes by imported declaration identity. Aliases preserve identity.
-Different packages can export the same spelling. Even compiler-recognized
-metadata facilities require explicit imports from `std.attributes`. Give them
-navigable source declarations with documented signatures, empty bodies where
-appropriate and comments identifying compiler behavior. No new global names.
-
-- `AttributeUsage` is a bitflags type. Check targets at compile time.
-  `record` covers structs and classes. Other targets include fields, oneofs,
-  variants, functions and methods.
-- Attribute structs describe immutable metadata. Reject ordinary variables,
-  literals and `.new()` for these types. Consumers read immutable views.
-- Accept only named arguments. Reject unknown, repeated, mistyped or missing
-  required arguments. A property needs a value unless it has a default or
-  the compiler supplies it. Omit parentheses when no arguments are needed.
-- Allow integers, booleans, floats, static strings, enums and bitflags.
-  Evaluate constant expressions with ordinary ATL conversion and overflow
-  rules, including imported constants. Reject runtime variables. Fixed-size
-  constant arrays remain a possible extension.
-
-```atl
-from std.encoding.json import json_serializable, json_field
-
-@json_serializable
+@json.json_serializable
 struct Player {
-    @json_field(
-        name: "player_id",
-        required: true,
-    )
+    @json.json_field(name: "player_id", required: true)
     var id uint64
 
-    @json_field
+    @json.json_field
     @owned var username string
 
-    @json_field(omit_empty: true)
+    @json.json_field(omit_empty: true)
     var level uint32
 
-    var internal_id uint64
+    var session uint64
 }
 ```
 
-Only explicitly selected members participate. JSON omits `internal_id` in both
-directions. There is no `skip` option. `@json_field(required)` and
-`@json_field("player_id")` are errors.
+Only marked fields participate. `json.encode(player)?` and
+`json.decode<Player>(bytes)?` share the library's codec. Neither reads
+`session` from the wire. Module aliases and selective imports work too.
+The declaration determines an attribute's identity, so unrelated packages
+can use the same spelling.
 
-## Requested information
+## Define a projection
 
-- `@field_name` supplies the source name unless the application provides an
-  override. Here the effective names are `player_id`, `username` and `level`.
-- `@field_type`, `@field_index`, `@type_name`, `@function_name` and `@return_type`
-  request compiler facts. Reject attempts to supply those facts as arguments.
-  No implicit name strings for consumers that only request numbers or types.
-- `FieldType` describes the kind, size, element type, optionality and ownership
-  as needed. Preserve nested structure such as `List<Player?>`. Knowing a
-  type grants no implicit enumeration of its fields or methods.
+```atl
+import std.attributes as meta
+
+@meta.attribute(usage: meta.AttributeUsage.structure)
+struct pair {}
+
+@meta.attribute(
+    usage: meta.AttributeUsage.field,
+    owner: pair,
+    kinds: meta.FieldKinds.uint32,
+)
+struct word {
+    @meta.range(min: 0, max: 1) @meta.unique
+    var index int64
+}
+
+@pair
+struct Point {
+    @word(index: 1) var y uint32
+    @word(index: 0) var x uint32
+    var cache uint32
+}
+
+@no_heap
+func pack(view meta.RecordView) Result<uint64> {
+    var bits uint64
+    for field in view.fields<word>() {
+        shift := field.attribute.index == 0 ? uint64(0) : uint64(32)
+        bits = bits | (field.value().as_uint64()? << shift)
+    }
+    return bits
+}
+
+@inline
+func encode<T>(@borrow value T) Result<uint64> {
+    return meta.read<word>(value, pack)
+}
+```
+
+An attribute is a non-generic struct of immutable properties. It cannot be
+constructed, stored in a user field or declared as an ordinary variable.
+`AttributeUsage` combines `structure`, `class_type`, `union` (oneof), `field`,
+`variant`, `function` and `method`. `record` combines structs and classes.
+`owner` requires an enclosing marker. `kinds` restricts the selected fields.
+`values: true` also permits standalone values such as a JSON list.
+
+Supply named constant arguments, including imported constants and checked
+constant expressions. Integers, booleans, floats, static strings, enums and
+bitflags are supported. Each property needs an argument, a default or one
+of these imported compiler facts.
+
+| Property marker | Value |
+| --- | --- |
+| `@field_name` | Source name unless explicitly overridden |
+| `@field_index` | Zero-based declaration index, including unmarked instance fields |
+| `@type_name`, `@function_name` | Name of the target |
+| `@field_type`, `@return_type` | `FieldType` with kind, size, ownership and element details |
+
+Only `@field_name` accepts an override. Inspect nested optional and list
+layers with `element()`. A type fact grants no access to unrelated members.
+Names cost no storage unless requested.
 
 ## Compile-time constraints
 
-Import `range`, `unique` and `deep_unique` from `std.attributes`. Apply them to
-attribute properties. Check effective values after filling defaults and names.
+Import constraints from `std.attributes` and place them on properties.
 
-- `@range(min: 1, max: 100)` includes both endpoints.
-- `@unique` compares applications of the same attribute among direct siblings
-  in one declaration. Separate structs may reuse the same key.
-- `@deep_unique` also compares members nested within the same structural
-  scope. Embedded groups share the enclosing keys. Independently scoped child
-  records start fresh. Check each embedding, even when two fields reuse the
-  same group type. Bound recursive traversal and reuse checked summaries.
-  The proposed `@deep_unique(through: protobuf_group)` includes keys from
-  embedded types marked `@protobuf_group` (including nullable slots). Stop at
-  a member with its own key. Other nested types keep independent keys.
-  Resolve `through` to an imported or local attribute declaration at compile
-  time. It adds no runtime data and is independent of the tuple option `group`.
-- Either form accepts `group: "name"`. Properties in one group form a tuple.
-  Compare the whole tuple. Each other group and each ungrouped property has
-  its own check. Groups are local to their attribute declaration.
+- `@range(min: 1, max: 100)` includes both integer endpoints.
+  `@exclude_range` reserves an interval.
+- `@unique` compares effective values among siblings. Properties with
+  the same `group` form one tuple. Separate groups are independent.
+- `@deep_unique` also follows unkeyed embedded structs and oneofs, including
+  nullable slots. A keyed child or a list starts a separate scope.
+  `through: marker` limits traversal to types carrying that marker.
+  Each embedding contributes its keys, even when two slots reuse a type.
+- `@accepts(kinds: meta.FieldKinds.scalar, repeated: true)` allows a true
+  option only on a list of scalars. Other filters include `element` and
+  `nullable`. Use `when: value` for a specific option value and `exact: true`
+  to require that value whenever the shape matches.
+- `@conflicts(with: marker.property)` excludes two enabled boolean options
+  on the same attribute or its owner. Defaults count.
 
-For callable catalogs, the explicitly selected declarations form the set
-checked for duplicates. Diagnose both conflicting sites. Keep checks bounded
-and reusable. Add common static constraints as real use cases arise. No
-user validation scripts or startup schema validation pass. Decoders still
-validate incoming bytes and values at runtime.
+For example, Protobuf uses `@deep_unique(through: protobuf_group)`.
+An unannotated `var choice Choice?` embeds the annotated variants of
+`@protobuf_group oneof Choice` into its message. Each variant carries one
+non-nullable, singular payload. A variant numbered 8 conflicts with a
+field numbered 8 in that message. A numbered child message can reuse 8
+internally. Unknown incoming enum values fail decoding.
 
-## Signatures and discovery
+## Access and lifetime
+
+`meta.view<word>(point)` borrows a value. `view_mut` requires exclusive
+access. Field and value views inherit the borrow. Read `field.attribute`
+and `field.value()` inside `view.fields<word>()`. A mismatched projection
+selects no fields. Use `meta.matches<word>(view)` to reject a mismatch and
+`meta.options<word>(view)` to read the optional enclosing marker.
+
+Mutable fields support checked setters and list appends. They validate
+ranges, enums, flags and ownership before replacing values.
+`meta.create<T, word>(bytes, fill)` initializes a fresh value and calls
+`func fill(@borrow_mut view meta.MutableRecordView, bytes string) Result`.
+Failure cleans up partially initialized owners. Structs with defaultable
+owning fields get automatic construction and destruction. A custom
+lifetime requires both `new` and `destroy`.
+
+For an existing instance, `meta.replace(view, bytes, fill)?` parses into
+scratch storage and commits selected fields on success. The standard
+`decode_into` functions use this path. Hidden state survives replacement.
+Unsupported initialization and readonly writes are rejected.
+
+## Callable and record catalogs
 
 ```atl
-from std.attributes import attribute, AttributeUsage, unique
+type Handler = func(@borrow_mut ctx Context) Result
 
-type Handler = func(@borrow_mut ctx HttpContext) Result
-
-@attribute(usage: AttributeUsage.function, signature: Handler)
+@meta.attribute(usage: meta.AttributeUsage.function, signature: Handler)
 struct route {
-    @unique(group: "http_path")
-    var path string
+    @meta.unique(group: "http") var path string
+    @meta.unique(group: "http") var method Method = Method.get
+}
 
-    @unique(group: "http_path")
-    var method HttpMethod = HttpMethod.get
+@route(path: "/users", method: Method.post)
+func create(@borrow_mut ctx Context) Result {
+    ctx.create_user()?
 }
 ```
 
-Check the full callable signature, including parameter modes and result, at
-the application site. No separate return category or runtime signature check.
-GET and POST can share `"/users"`. A second GET conflicts even when one handler
-uses the default method.
+The compiler checks parameter types, ownership modes and results when
+applying `@route`. A signature is required to call an entry. Import the
+handler module explicitly and use `const routes = meta.functions<route>(handlers)`.
+Each entry exposes `entry.attribute` and `entry.function`. The selected
+public declarations share one uniqueness scope. GET and POST can reuse
+a path. A duplicate GET fails. `meta.methods<action>(Store)` selects
+unbound methods with an explicit first receiver.
 
 ```atl
-import std.attributes
-import app.handlers
+import std.encoding.protobuf as pb
 import app.protocol
-from app.http import route, Router
-from app.network import packet
 
-const packets = attributes.records<packet>(protocol)
-
-func register_handlers(@borrow_mut router Router) Result {
-    for entry in attributes.functions<route>(handlers) {
-        options := entry.attribute
-        router.register(options.method, options.path, entry.function)?
-    }
-}
+const packets = meta.records<protocol.packet, pb.protobuf_field>(protocol)
 ```
 
-Module arguments are compile-time references. A query produces an immutable
-catalog of matching declarations in its explicit scope. No program-wide scan,
-hidden registration or execution before `main`. Method registration requires
-an explicit receiver whose lifetime covers its use. A packet dispatcher can
-index IDs to descriptors and share a decoder across the entire catalog.
+A record entry exposes its marker and `entry.record`. Omit the second
+type argument for layout information alone. With a writable projection,
+`record := pb.decode_dynamic(entry.record, bytes)?` creates a
+`DynamicRecord`. Use `record.view()` and `defer record.destroy()`.
 
-## Safe access and storage
+## Code and data
 
-```atl
-func encode_record(@borrow_mut writer Writer, record RecordView) Result {
-    for field in record.fields<json_field>() {
-        options := field.attribute
-        if options.omit_empty && field.is_empty() {
-            continue
-        }
-        writer.write_key(options.name)?
-        write_value(writer, field.value())?
-    }
-}
-```
+Attributes never change instance layout. The linker retains reachable
+tables and handlers. The compiler shares equivalent layouts and uses
+relative references to immutable data. Reading metadata needs no startup
+registration or heap allocation. Decoding owned values can allocate.
 
-- Bind a borrowed record and its matching descriptor in `RecordView`.
-  Field and nested value views inherit that borrow. Never expose unchecked
-  offsets, copy owners, box each field or accept a mismatched record.
-- `MutableRecordView` requires exclusive access. Writes enforce numeric bounds,
-  enum membership, flag masks, optional and oneof state, list initialization
-  and ownership transfer. Release replaced owners and respect readonly fields.
-- Fresh decode requires valid initialization. Clean up partially decoded owners
-  on every failure. Never bypass a custom constructor. Where appropriate,
-  `decode_into` updates an explicitly initialized destination. Dynamic dispatch
-  requires suitable storage, alignment and cleanup for the selected type.
-- Metadata never changes instance size, alignment, ownership, construction,
-  destruction or copy rules. Emit only reachable data per type and requested
-  attribute. A live function catalog retains its handlers. A JSON query
-  alone retains no editor descriptions. Applying an attribute alone roots nothing.
-- Store immutable tables in read-only image sections. Share nested descriptors
-  and static strings, use relative offsets and pack flags where profitable.
-  Physical layout is private. Metadata access needs no heap or startup work.
-
-## Shared codecs
-
-Keep `json.encode(player)` and `json.decode<Player>(data)?` as typed entry
-points. Limit type-specific work to storage, views and typed results. Share
-the actual codec over descriptors. Avoid instantiating thousands of bodies
-before optimization. Measure compiler work as well as emitted code and data.
-
-ATL codecs always use metadata. Expose ordinary stdlib wire primitives for
-handwritten codecs and external tools. CCL can emit annotated declarations
-by default and direct ATL code for selected hot messages such as an envelope
-or position update. Run CCL separately from ATL compilation.
+Keep a single implementation over views. Direct `@inline` forwarding
+through `read` or `create` avoids a generic codec body per type. A catalog
+shares the dispatch path as well. The standard codecs use descriptors.
+Handwritten code and external generators can use `std.encoding.json.wire`
+and `std.encoding.protobuf.wire` for selected hot messages.

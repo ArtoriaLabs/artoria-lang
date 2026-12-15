@@ -6,7 +6,7 @@ from compiler.lower.attributes.constants import argument, decl_argument, options
 from compiler.syntax.diagnostics import Reason
 from compiler.syntax.metadata import standard, control
 from compiler.syntax.tree import Node, Op
-from compiler.types.attributes.data import Property, Definition, Application, Constraint
+from compiler.types.attributes.data import Property, Definition, Application, Constraint, Conflict
 from compiler.types.model import Model, Form, Info
 from std.attributes.usage import AttributeUsage, FieldKinds
 
@@ -19,7 +19,6 @@ func kinds(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<FieldKinds,
 }
 
 func restrict(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow_mut p Property, d Definition) Result<void, Error> {
-    rule := Constraint{site: item.token, next: p.constraints}
     if control(m.tree, item.right) == "conflicts" {
         options(m, item.left, "with")?
         target := m.tree.node(argument(m, item.left, "with"))
@@ -27,53 +26,63 @@ func restrict(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow_mut p 
             return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected a boolean option in with: Attribute.property")
         }
         owner := decl_argument(m, target.left)?
-        rule.conflict = m.tree.find(m.tree.node(owner).left, m.tree.text(target.token))
-        if (owner != d.decl && owner != d.owner) || !rule.conflict || rule.conflict == p.decl ||
-            m.tree.text(m.tree.node(m.tree.node(rule.conflict).left).token) != "bool" {
+        if owner != d.decl && owner != d.owner {
+            return_err m.tree.issue(target.token, Reason.attribute_constraint, "expected this attribute or its owner")
+        }
+        // Both arguments are constant. Resolve their indices once, even
+        // for a forward reference to an enclosing attribute.
+        pair := Conflict{option: m.metadata.properties.len.wrap_sub(d.first), enclosing: owner != d.decl}
+        other := m.tree.node(owner).left
+        for other && m.tree.text(m.tree.node(other).token) != m.tree.text(target.token) {
+            other = m.tree.node(other).next
+            pair.other = pair.other.wrap_add(1)
+        }
+        if !other || other == p.decl || m.tree.text(m.tree.node(m.tree.node(other).left).token) != "bool" {
             return_err m.tree.issue(target.token, Reason.attribute_constraint, "expected another boolean option here or on the enclosing attribute")
         }
+        m.metadata.conflicts.append(pair)?
+        return
+    }
+    rule := Constraint{site: item.token, next: p.constraints}
+    if !(AttributeUsage.field | AttributeUsage.variant).has(d.usage) {
+        return_err m.tree.issue(item.token, Reason.attribute_constraint, "field constraints require a field or variant target")
+    }
+    options(m, item.left, "kinds", "when", "repeated", "nullable", "element", "exact")?
+    mask := argument(m, item.left, "kinds")
+    when := argument(m, item.left, "when")
+    repeated := argument(m, item.left, "repeated")
+    nullable := argument(m, item.left, "nullable")
+    element := argument(m, item.left, "element")
+    exact := argument(m, item.left, "exact")
+    if !mask && !repeated && !nullable && !element {
+        return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected a field constraint")
+    }
+    if when {
+        rule.when_value = value(m, c, when, p.typ)?
+    } else if p.typ == m.boolean {
         rule.when_value = 1
     } else {
-        if !(AttributeUsage.field | AttributeUsage.variant).has(d.usage) {
-            return_err m.tree.issue(item.token, Reason.attribute_constraint, "field constraints require a field or variant target")
+        return_err m.tree.issue(item.token, Reason.attribute_constraint, "specify when: value for a non-boolean option")
+    }
+    if mask {
+        rule.kinds = kinds(m, c, mask)?
+    }
+    if repeated {
+        rule.match_repeated = true
+        rule.repeated = value(m, c, repeated, m.boolean)? != 0
+    }
+    if nullable {
+        rule.match_nullable = true
+        rule.nullable = value(m, c, nullable, m.boolean)? != 0
+    }
+    if element {
+        rule.element = decl_argument(m, element)?
+        if m.tree.node(rule.element).op != Op.record {
+            return_err m.tree.issue(item.token, Reason.attribute_constraint, "element must name a record")
         }
-        options(m, item.left, "kinds", "when", "repeated", "nullable", "element", "exact")?
-        mask := argument(m, item.left, "kinds")
-        when := argument(m, item.left, "when")
-        repeated := argument(m, item.left, "repeated")
-        nullable := argument(m, item.left, "nullable")
-        element := argument(m, item.left, "element")
-        exact := argument(m, item.left, "exact")
-        if !mask && !repeated && !nullable && !element {
-            return_err m.tree.issue(item.token, Reason.attribute_constraint, "expected a field constraint")
-        }
-        if when {
-            rule.when_value = value(m, c, when, p.typ)?
-        } else if p.typ == m.boolean {
-            rule.when_value = 1
-        } else {
-            return_err m.tree.issue(item.token, Reason.attribute_constraint, "specify when: value for a non-boolean option")
-        }
-        if mask {
-            rule.kinds = kinds(m, c, mask)?
-        }
-        if repeated {
-            rule.match_repeated = true
-            rule.repeated = value(m, c, repeated, m.boolean)? != 0
-        }
-        if nullable {
-            rule.match_nullable = true
-            rule.nullable = value(m, c, nullable, m.boolean)? != 0
-        }
-        if element {
-            rule.element = decl_argument(m, element)?
-            if m.tree.node(rule.element).op != Op.record {
-                return_err m.tree.issue(item.token, Reason.attribute_constraint, "element must name a record")
-            }
-        }
-        if exact {
-            rule.exact = value(m, c, exact, m.boolean)? != 0
-        }
+    }
+    if exact {
+        rule.exact = value(m, c, exact, m.boolean)? != 0
     }
     m.metadata.constraints.append(rule)?
     p.constraints = m.metadata.constraints.len
@@ -144,23 +153,29 @@ func classify(m Model, typ int64) Field {
     return result
 }
 
-@private
-func enabled(m Model, a Application, prop int64) bool {
-    if !a.node {
-        return false
-    }
-    d := m.metadata.definitions.get(m.typ(m.info(a.schema).typ).first_field) ?? Definition{}
-    for i in int64(0)..d.count {
-        p := m.metadata.properties.get(d.first.wrap_add(i)) ?? Property{}
-        if p.decl == prop {
-            return (m.metadata.values.get(a.start.wrap_add(i)) ?? 0) != 0
+// Check conflicts when binding the application, including declarations
+// whose generic types are never instantiated.
+func check_conflicts(m Model, @borrow d Definition, @borrow a Application, parent, token int64) Result<void, Error> {
+    for i in d.first_conflict..d.end_conflict {
+        rule := m.metadata.conflicts[i]?
+        if !m.metadata.values[a.start.wrap_add(rule.option)]? {
+            continue
+        }
+        other := a
+        if rule.enclosing {
+            other = m.metadata.find(m.info(parent).annotations, d.owner)
+        }
+        if other.node && m.metadata.values[other.start.wrap_add(rule.other)]? {
+            p := m.metadata.properties[d.first.wrap_add(rule.option)]?
+            name := m.tree.text(m.tree.node(p.decl).token)
+            key := m.tree.node(m.tree.find(m.tree.node(a.node).left, name)).token
+            return_err m.tree.issue(key ? key : token, Reason.attribute_constraint, f"incompatible attribute option {name}"?)
         }
     }
-    return false
 }
 
 @private
-func check(m Model, @borrow d Definition, @borrow a Application, record, token, typ int64, variant bool) Result<void, Error> {
+func check(m Model, @borrow d Definition, @borrow a Application, token, typ int64, variant bool) Result<void, Error> {
     f := classify(m, typ)
     if d.kinds && !d.kinds.has(f.kind) {
         return_err m.tree.issue(token, Reason.attribute_constraint, "field type is outside the accepted kinds")
@@ -178,19 +193,12 @@ func check(m Model, @borrow d Definition, @borrow a Application, record, token, 
             if !selected && !rule.exact {
                 continue
             }
-            if rule.conflict {
-                if !enabled(m, a, rule.conflict) &&
-                    !enabled(m, m.metadata.find(m.info(record).annotations, d.owner), rule.conflict) {
-                    continue
-                }
-            } else {
-                compatible := (!rule.kinds || rule.kinds.has(f.kind)) &&
-                    (!rule.match_repeated || f.repeated == rule.repeated) &&
-                    (!rule.match_nullable || f.nullable == rule.nullable) &&
-                    (!rule.element || f.decl == rule.element)
-                if compatible == selected {
-                    continue
-                }
+            compatible := (!rule.kinds || rule.kinds.has(f.kind)) &&
+                (!rule.match_repeated || f.repeated == rule.repeated) &&
+                (!rule.match_nullable || f.nullable == rule.nullable) &&
+                (!rule.element || f.decl == rule.element)
+            if compatible == selected {
+                continue
             }
             name := m.tree.text(m.tree.node(p.decl).token)
             key := m.tree.node(m.tree.find(m.tree.node(a.node).left, name)).token
@@ -218,7 +226,7 @@ func check_fields(m Model, id int64) Result<void, Error> {
                 } else if n.left && !m.tree.node(n.left).next {
                     typ = m.param_info(id, n.left).typ
                 }
-                check(m, d, a, root, n.token, typ, n.op == Op.variant)?
+                check(m, d, a, n.token, typ, n.op == Op.variant)?
             }
         }
         member = n.next
