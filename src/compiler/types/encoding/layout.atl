@@ -7,7 +7,6 @@ from compiler.types.encoding.annotations import main_section, options, name, arr
 from compiler.types.model import Model, Info, Form, Type, Mode
 from std.encoding.schema import Kind, Field, Option, Format
 
-@private
 func shape(m Model, info Info, token int64) Result<Field, Error> {
     spec := Field{offset: uint32.wrap(info.offset)}
     id := info.typ
@@ -28,6 +27,7 @@ func shape(m Model, info Info, token int64) Result<Field, Error> {
     spec.width = uint32.wrap(t.size)
     if t.form == Form.enumeration {
         spec.options |= Option.enumeration
+        spec.child = int32.wrap(id)
         t = m.typ(t.elem)
     }
     switch t.form {
@@ -110,14 +110,11 @@ func check_nested(m Model, bits Format, spec Field, token int64) Result<void, Er
 }
 
 @private
-func unique(m Model, first, token int64, aliases bool, @borrow_mut spec Field) Result<void, Error> {
+func unique(m Model, first, token int64, aliases bool, @borrow spec Field) Result<void, Error> {
     for i in first..m.schema.len {
         previous := m.schema[i]?
         if spec.number && spec.number == previous.number {
             return_err m.tree.error_at(token, "duplicate protobuf field number")
-        }
-        if spec.group && previous.group && name(m.tree, spec.group) == name(m.tree, previous.group) {
-            spec.group = previous.group
         }
         if aliases && !spec.options.has(Option.json_skip) && !previous.options.has(Option.json_skip) &&
             name(m.tree, spec.json_name) == name(m.tree, previous.json_name) {
@@ -139,6 +136,52 @@ func unique(m Model, first, token int64, aliases bool, @borrow_mut spec Field) R
     }
 }
 
+// Validate the variants once even if this group is never embedded.
+// The enclosing schema expands them without any additional field number.
+func describe_group(@borrow_mut m Model, typ int64) Result<void, Error> {
+    owner := m.typ(typ)
+    decl := m.node(owner.decl)
+    if owner.formats != Format.protobuf || m.tree.node(m.tree.attr(decl.attrs, "protobuf")).left {
+        return_err m.tree.error_at(decl.token, "expected @protobuf on a oneof group")
+    }
+    owner.first_field = m.schema.len
+    member := decl.left
+    for member {
+        variant := m.tree.node(member)
+        if variant.op == Op.variant {
+            info := m.local_info(variant.left)
+            spec := shape(m, info, variant.token)?
+            options(m.tree, variant, Format.protobuf, false, spec)?
+            if !spec.number || spec.options.has_any(Option.nullable | Option.repeated) {
+                return_err m.tree.error_at(variant.token, "a protobuf variant needs one non-nullable, non-repeated field")
+            }
+            if spec.kind == Kind.record {
+                check_nested(m, Format.protobuf, spec, variant.token)?
+            }
+            unique(m, owner.first_field, variant.token, false, spec)?
+            spec.group = uint32.try_from(typ)?
+            m.schema.append(spec)?
+        }
+        member = variant.next
+    }
+    m.types.set(typ, owner)?
+}
+
+@private
+func check_number(m Model, first, token int64, aliases bool, @borrow_mut small uint64, @borrow spec Field) Result<void, Error> {
+    number := uint64(spec.number)
+    if number && number < 64 {
+        bit := uint64(1) << number
+        if small & bit {
+            return_err m.tree.error_at(token, "duplicate protobuf field number")
+        }
+        small |= bit
+    }
+    if aliases || spec.ini_name || number >= 64 {
+        unique(m, first, token, aliases, spec)?
+    }
+}
+
 // Validate every declaration, including records excluded by reachability.
 // The lowerer only materializes names and offsets for live schemas.
 func describe(@borrow_mut m Model, decl Node, @borrow_mut owner Type) Result<void, Error> {
@@ -152,6 +195,24 @@ func describe(@borrow_mut m Model, decl Node, @borrow_mut owner Type) Result<voi
         n := m.tree.node(member)
         if n.op == Op.field && !m.tree.has(n.attrs, "static") {
             info := m.local_info(member)
+            field := m.typ(info.typ)
+            if field.form == Form.optional && m.typ(field.elem).form == Form.union {
+                group := m.typ(field.elem)
+                if owner.formats != Format.protobuf || group.formats != Format.protobuf || m.tree.has(n.attrs, "protobuf") {
+                    return_err m.tree.error_at(n.token, "use an unnumbered nullable @protobuf oneof in a protobuf message")
+                }
+                for i in int64(0)..group.field_count {
+                    entry := m.schema[group.first_field.wrap_add(i)]?
+                    entry.offset = uint32.wrap(info.offset)
+                    check_number(m, owner.first_field, n.token, false, small_numbers, entry)?
+                    m.schema.append(entry)?
+                }
+                member = n.next
+                continue
+            }
+            if field.needs_value {
+                return_err m.tree.error_at(n.token, "a missing encoded field needs a valid @default or a nullable type")
+            }
             spec := shape(m, info, n.token)?
             options(m.tree, n, owner.formats, positional, spec)?
             if spec.kind == Kind.record {
@@ -168,17 +229,7 @@ func describe(@borrow_mut m Model, decl Node, @borrow_mut owner Type) Result<voi
             if spec.json_name && spec.json_name != uint32.wrap(n.token) && !spec.options.has(Option.json_skip) {
                 aliases = true
             }
-            number := uint64(spec.number)
-            if number && number < 64 {
-                bit := uint64(1) << number
-                if small_numbers & bit {
-                    return_err m.tree.error_at(n.token, "duplicate protobuf field number")
-                }
-                small_numbers = small_numbers | bit
-            }
-            if aliases || spec.ini_name || spec.group || spec.number >= 64 {
-                unique(m, owner.first_field, n.token, aliases, spec)?
-            }
+            check_number(m, owner.first_field, n.token, aliases, small_numbers, spec)?
             m.schema.append(spec)?
         }
         member = n.next
@@ -190,7 +241,7 @@ func describe(@borrow_mut m Model, decl Node, @borrow_mut owner Type) Result<voi
 // cleanup path. Optional list elements have their own stride and tag.
 func describe_json_value(@borrow_mut m Model, typ, token int64) Result<void, Error> {
     t := m.typ(typ)
-    if t.field_count {
+    if t.form == Form.enumeration || t.field_count {
         return
     }
     if t.form == Form.optional && (t.mode != Mode.plain || !m.typ(t.elem).plain()) {

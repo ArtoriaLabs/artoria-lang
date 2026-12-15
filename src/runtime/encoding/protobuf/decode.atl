@@ -5,7 +5,7 @@
 // https://github.com/protocolbuffers/protocolbuffers.github.io/blob/7ebe57b81235ff57a7eff85c1938666c0f319be2/content/programming-guides/encoding.md
 
 from std.errors import CommonError
-from rt.core.memory import atl_zero, atl_move
+from rt.core.memory import atl_move
 from rt.encoding.input import Input, input, store_bytes, depth_limit
 from rt.encoding.numbers import store_signed, store_unsigned
 from rt.encoding.output import decoded
@@ -16,7 +16,7 @@ from std.encoding.schema import Field, Kind, Wire, Option
 from std.text.utf8 import validate
 
 @private
-func read_scalar(@borrow_mut src Input, ptr uint64, @borrow field Field, wire uint32) Result {
+func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field, wire uint32) Result {
     if wire != varint {
         size := int64(field.width)
         data := src.take(size)?
@@ -24,6 +24,11 @@ func read_scalar(@borrow_mut src Input, ptr uint64, @borrow field Field, wire ui
         return
     }
     value := read_varint(src)?
+    if field.options.has(Option.enumeration) {
+        // Validate the original varint before any narrowing can alias a
+        // valid member. Negative enum values have a sign-extended varint.
+        schema.validate_code(field, value)?
+    }
     if field.kind == Kind.boolean {
         raw.store(ptr, value != 0)
     } else if field.kind == Kind.signed {
@@ -45,7 +50,7 @@ func read_scalar(@borrow_mut src Input, ptr uint64, @borrow field Field, wire ui
 }
 
 @private
-func packed(@borrow_mut src Input, ptr uint64, @borrow field Field) Result {
+func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field) Result {
     size := length(src)?
     wire := wire_type(field)
     width := int64(field.width)
@@ -59,22 +64,9 @@ func packed(@borrow_mut src Input, ptr uint64, @borrow field Field) Result {
     src.end = src.pos.wrap_add(size)
     for src.remaining() {
         item := src.append(ptr, width, false)?
-        read_scalar(src, item, field, wire)?
+        read_scalar(src, schema, item, field, wire)?
     }
     src.end = end
-}
-
-@private
-func select_member(schema Schema, dst uint64, @borrow field Field) {
-    for i in int64(0)..schema.count() {
-        previous := schema.field(i)
-        if previous.group == field.group && previous.number != field.number {
-            ptr := location(dst, previous)
-            if present(ptr, previous) {
-                schema.clear_field(ptr, previous)
-            }
-        }
-    }
 }
 
 @private
@@ -82,21 +74,23 @@ func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field 
     wire := tag & 7
     ptr := location(dst, field)
     if field.options.has(Option.repeated) && field.scalar() && wire == delimited {
-        return packed(src, ptr, field)
+        return packed(src, schema, ptr, field)
     }
     if wire != wire_type(field) {
         return skip(src, tag, depth)
     }
+    var fresh bool
     if field.group {
-        select_member(schema, dst, field)
-    }
-    if field.options.has(Option.repeated) {
+        fresh = schema.select_member(ptr, field)
+    } else if field.options.has(Option.repeated) {
         ptr = src.append(ptr, int64(field.width), wire == delimited)?
-    } else {
+        fresh = true
+    } else if field.options.has(Option.nullable) {
+        fresh = !present(ptr, field)
         mark(ptr, field)
     }
     if wire != delimited {
-        return read_scalar(src, ptr, field, wire)
+        return read_scalar(src, schema, ptr, field, wire)
     }
     size := length(src)?
     if field.kind == Kind.record {
@@ -104,7 +98,11 @@ func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field 
         // current contents, while a fresh list element starts zeroed.
         end := src.end
         src.end = src.pos.wrap_add(size)
-        read_record(src, schema.child(field), ptr, depth.wrap_add(1))?
+        child := schema.child(field)
+        if fresh {
+            child.apply_defaults(ptr)
+        }
+        read_record(src, child, ptr, depth.wrap_add(1))?
         src.end = end
     } else {
         text := raw.view(src.take(size)?, size)
@@ -162,7 +160,7 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
 func atl_protobuf_decode(out, descriptor uint64, bytes string) uint8 {
     schema := Schema{ptr: descriptor}
     src := input(bytes)
-    atl_zero(out, schema.size())
+    schema.initialize(out)
     status := read_record(src, schema, out, 0)
     return decoded(out, schema, move(status), src.pos)
 }

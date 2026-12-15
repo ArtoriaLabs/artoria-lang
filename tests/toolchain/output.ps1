@@ -23,10 +23,11 @@ const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 #define ENTRY main
 #endif
 
-DECL ENTRY() {
+DECL ENTRY() int32 {
     CHECK(used())
     assert(choices.len == 3 && choices.contains("two"))
     println(os.build_id())
+    return 0
 }
 '@
 Set-Content "$project/util.atl" @'
@@ -42,8 +43,9 @@ func used() int32 {
 '@
 Set-Content "$project/hidden.atl" @'
 from probe.util import answer
-func main() {
+func main() int32 {
     println(answer)
+    return 0
 }
 '@
 Assert-Rejected (Get-Item "$project/hidden.atl") '-release'

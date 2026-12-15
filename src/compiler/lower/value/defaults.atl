@@ -5,65 +5,10 @@ from compiler.amd64.code import Code
 from compiler.amd64.lower.blocks import copy, zero
 from compiler.amd64.lower.machine import constant
 from compiler.amd64.lower.values import indirect
-from compiler.analysis.bindings import Value
+from compiler.analysis.bindings import Value, shape
 from compiler.syntax.tree import Op
-from compiler.types.model import Model, Form
-
-// Zero is already the complete default for most types. Only visit fields
-// that need a nonzero initializer or an explicit value.
-func defaults(m Model, typ, token, supplied, start int64, @borrow_mut bytes List<uint8>) Result<void, Error> {
-    t := m.typ(typ)
-    if !t.custom_default {
-        return
-    }
-    if t.form == Form.union {
-        if !t.default_member {
-            return_err m.tree.error_at(token, "oneof needs an explicit value or @default")
-        }
-        bits := uint64.wrap(m.info(t.default_member).offset)
-        for i in int64(0)..m.typ(t.elem).size {
-            bytes.set(start.wrap_add(t.count).wrap_add(i), uint8.wrap(bits))?
-            bits = bits >> 8
-        }
-        return
-    }
-    if t.form == Form.enumeration {
-        if !t.default_member {
-            return_err m.tree.error_at(token, f"{m.tree.text(m.node(t.decl).token)} needs an explicit value or @default"?)
-        }
-        bits := uint64.wrap(m.info(t.default_member).offset)
-        for i in int64(0)..t.size {
-            bytes.set(start.wrap_add(i), uint8.wrap(bits))?
-            bits = bits >> 8
-        }
-        return
-    }
-    if t.form == Form.array {
-        var count int64
-        item := supplied
-        for item {
-            item = m.tree.node(item).next
-            count = count.wrap_add(1)
-        }
-        width := m.typ(t.elem).size
-        for i in count..t.count {
-            defaults(m, t.elem, token, 0, start.wrap_add(i.wrap_mul(width)), bytes)?
-        }
-        return
-    }
-    shift := t.decl.wrap_sub(m.original(t.decl))
-    id := m.node(t.decl).left
-    for id {
-        field := m.tree.node(id)
-        if field.op == Op.field && !m.tree.has(field.attrs, "static") {
-            info := m.info(id.wrap_add(shift))
-            if m.typ(info.typ).custom_default && !m.tree.find(supplied, m.tree.text(field.token)) {
-                defaults(m, info.typ, token, 0, start.wrap_add(info.offset), bytes)?
-            }
-        }
-        id = field.next
-    }
-}
+from compiler.types.defaults import defaults
+from compiler.types.model import Model, Form, Mode
 
 func initialize(m Model, @borrow_mut c Code, dst Value, token, supplied int64) Result<void, Error> {
     t := m.typ(dst.typ)
@@ -78,14 +23,47 @@ func initialize(m Model, @borrow_mut c Code, dst Value, token, supplied int64) R
         constant(c, dst, m.info(t.default_member).offset)
         return
     }
-    c.decoded.clear()
-    c.decoded.resize(dst.size)?
-    defaults(m, dst.typ, token, supplied, 0, c.decoded)?
+    data := initial_image(m, c, dst.typ, token, supplied)?
     if !c.checking {
-        label := c.constants.intern(c.decoded.text())?
-        descriptor := Value{global_id: int64(0).wrap_sub(label), size: 8}
-        data := indirect(c, descriptor)
-        data.size = dst.size
         copy(c, dst, data)
+    }
+}
+
+// Keep large defaults in the constant image. A resize reads directly from
+// it, without creating a stack copy of the prototype element.
+func initial_image(m Model, @borrow_mut c Code, typ, token, supplied int64) Result<Value, Error> {
+    c.decoded.clear()
+    c.decoded.resize(m.typ(typ).size)?
+    defaults(m, typ, token, supplied, 0, c.decoded)?
+    if c.checking {
+        return Value{}
+    }
+    label := c.constants.intern(c.decoded.text())?
+    descriptor := Value{global_id: int64(0).wrap_sub(label), size: 8}
+    data := indirect(c, descriptor)
+    data.size = m.typ(typ).size
+    return data
+}
+
+// Constructor storage is already zeroed. Fields without defaults are
+// tracked separately by definite initialization in the constructor.
+func initialize_fields(m Model, @borrow_mut c Code, typ int64, @borrow storage Value) Result<void, Error> {
+    t := m.typ(typ)
+    if t.parent && m.typ(t.parent).custom_default {
+        initialize_fields(m, c, t.parent, storage)?
+    }
+    shift := t.decl.wrap_sub(m.original(t.decl))
+    member := m.node(t.decl).left
+    for member {
+        field := m.tree.node(member)
+        if field.op == Op.field && !m.tree.has(field.attrs, "static") {
+            info := m.info(member.wrap_add(shift))
+            target := m.typ(info.typ)
+            if target.custom_default && !target.needs_value && (info.mode == Mode.plain || t.formats) {
+                dst := shape(m, storage.part(info.offset, 0), info.typ)
+                initialize(m, c, dst, field.token, 0)?
+            }
+        }
+        member = field.next
     }
 }
