@@ -3,3 +3,4 @@
 
 module platform
 require ../..
+require ../../../stdlib

@@ -3,9 +3,9 @@
 
 module platform
 require ../..
+require ../../../stdlib
 #ifdef LINUX
 require ../linux
-require ../../../stdlib
 #endif
 #ifdef MACOS
 require ../macos
