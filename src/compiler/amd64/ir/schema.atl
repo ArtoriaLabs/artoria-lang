@@ -4,196 +4,158 @@
 from compiler.abi.layout import aligned
 from compiler.amd64.ir.unit import Unit
 from compiler.analysis.bindings import Value
-from compiler.types.encoding.annotations import name, main_section, array_record
-from compiler.types.model import Model, Type, Form, Info
-from compiler.types.encoding.layout import shape as field_shape
-from compiler.types.defaults import defaults
-from std.encoding.schema import header_size, field_size, Field, Option, JsonShape
+from compiler.syntax.tree import Op
+from compiler.types.model import Model, Type, Form, Mode
+from std.internal.lifetime import layout_size, entry_size, Drop
 
-@private
-struct Positions {
-    var schema, numeric int64
-}
-
-// One relocatable byte range per compilation, including only schemas
-// reached from real calls. Relative child offsets allow recursive lists
-// and shared subgraphs without pointers or a runtime registration phase.
+// A single read-only arena. Reserve before following edges so recursive
+// element types share the same entry. Offset zero is a valid location.
 struct Schemas {
     var symbol int64
-    @private var bytes List<uint8>
-    @private var offsets List<Positions>
+    var bytes List<uint8>
+    @private var layouts List<int64>
     @private var pending List<int64>
 
     func new() {
         this.bytes = List<uint8>.new()?
         @on_error defer this.bytes.destroy()
-        this.offsets = List<Positions>.new()?
-        @on_error defer this.offsets.destroy()
+        this.layouts = List<int64>.new()?
+        @on_error defer this.layouts.destroy()
         this.pending = List<int64>.new()?
     }
 
     func destroy() {
         this.pending.destroy()
-        this.offsets.destroy()
+        this.layouts.destroy()
         this.bytes.destroy()
     }
 
-    @private
-    func reserve(m Model, typ int64, numeric bool) Result<int64, Error> {
-        if typ >= this.offsets.len {
-            this.offsets.resize(typ.wrap_add(1))?
+    func reserve(m Model, size int64) Result<int64, Error> {
+        if !this.symbol {
+            this.symbol = m.tree.unit(0).root
         }
-        entry := this.offsets[typ]?
-        stored := numeric ? entry.numeric : entry.schema
-        if stored {
-            return stored.wrap_sub(1)
-        }
-        t := m.typ(typ)
-        if numeric {
-            start := this.enum_table(m, t)?
-            entry.numeric = start.wrap_add(1)
-            this.offsets.set(typ, entry)?
-            return start
-        }
-        count := t.form == Form.enumeration ? int64(1) : t.field_count
         start := aligned(this.bytes.len, 4)
-        end := start.wrap_add(header_size).wrap_add(field_size.wrap_mul(count))
+        end := start.try_add(size)?
         if end > 2147483647 {
-            return_err Error.literal("encoding metadata exceeds 2 GiB")
+            return_err Error.literal("static metadata exceeds 2 GiB")
         }
         this.bytes.resize(end)?
-        entry.schema = start.wrap_add(1)
-        this.offsets.set(typ, entry)?
-        this.pending.append(typ)?
-        return start
-    }
-
-    // Only live schemas need numeric tables. Named flags are one mask.
-    // Enum bounds are stored as (base, span) for one unsigned range test.
-    @private
-    func enum_table(m Model, @borrow t Type) Result<int64> {
-        start := aligned(this.bytes.len, 8)
-        this.bytes.resize(start)?
-        if t.flags {
-            this.bytes.append_le(int64(-1))?
-            this.bytes.append_le(t.mask)?
-        } else {
-            this.bytes.append_le(t.field_count)?
-            for i in int64(0)..t.field_count {
-                span := m.ranges[t.first_field.wrap_add(i)]?
-                this.bytes.append_le(span.lo)?
-                this.bytes.append_le(span.hi.wrap_sub(span.lo))?
-            }
-        }
         return start
     }
 
     @private
-    func selection(m Model, @borrow t Type, first, index, start int64) Result<uint32> {
-        full := t.field_count == 256 || t.field_count == 65536
-        position := aligned(this.bytes.len, 4)
-        this.bytes.resize(position)?
-        this.bytes.append_le(uint32.wrap(t.count))?
-        this.bytes.append_le(uint32.wrap(m.typ(t.elem).size))?
-        this.bytes.append_le(uint32.wrap(full ? index : index.wrap_add(1)))?
-        this.bytes.append_le(uint32.wrap(first))?
-        this.bytes.append_le(full ? uint32.wrap(t.size) : uint32(0))?
-        return uint32.try_from(position.wrap_sub(start))
-    }
-
-    @private
-    func put_name(m Model, start int64, token uint32) Result<uint32> {
-        if !token {
-            return 0
+    func layout(m Model, typ int64) Result<int64, Error> {
+        if typ >= this.layouts.len {
+            this.layouts.resize(typ.wrap_add(1))?
         }
-        text := name(m.tree, token)
-        where := this.bytes.len.wrap_sub(start)
-        this.bytes.append_le(uint16.try_from(text.len)?)?
-        this.bytes.extend(text)?
-        return uint32.try_from(where)
-    }
-
-    @private
-    func write(m Model, typ int64) Result<void, Error> {
+        known := this.layouts[typ]?
+        if known {
+            return known.wrap_sub(1)
+        }
         t := m.typ(typ)
-        start := (this.offsets[typ]?).schema.wrap_sub(1)
-        count := t.form == Form.enumeration ? int64(1) : t.field_count
-        var section uint32
-        var required Option
-        var shape JsonShape
-        if t.formats {
-            attrs := m.node(t.decl).attrs
-            section = this.put_name(m, start, main_section(m.tree, attrs)?)?
-            if array_record(m.tree, attrs) {
-                shape = JsonShape.array
-            }
-        } else {
-            shape = JsonShape.value
-        }
-        this.bytes.write_le(start, uint32.wrap(t.size))?
-        this.bytes.write_le(start.wrap_add(4), uint32.wrap(count))?
-        this.bytes.write_le(start.wrap_add(8), section)?
-        if t.formats && t.custom_default {
-            image := this.bytes.len
-            this.bytes.resize(image.try_add(t.size)?)?
-            defaults(m, typ, m.node(t.decl).token, 0, image, this.bytes)?
-            this.bytes.write_le(start.wrap_add(16), uint32.try_from(image.wrap_sub(start))?)?
-        }
-        var first, next int64
-        pos := start.wrap_add(header_size)
-        for i in int64(0)..count {
-            var spec Field
-            if t.form == Form.enumeration {
-                spec = field_shape(m, Info{typ: typ}, m.node(t.decl).token)?
-            } else {
-                spec = m.schema[t.first_field.wrap_add(i)]?
-            }
-            if spec.group {
-                group := m.typ(int64(spec.group))
-                if i >= next {
-                    first = i
-                    next = i.wrap_add(group.field_count)
+        var count int64
+        if t.form == Form.resource || t.form == Form.union {
+            first := m.node(t.decl).left
+            for first {
+                item := m.tree.node(first)
+                if item.op == Op.field && m.param_info(t.decl, first).mode == Mode.owner {
+                    count = count.wrap_add(1)
+                } else if item.op == Op.variant {
+                    arg := item.left
+                    for arg {
+                        if m.param_info(t.decl, arg).mode == Mode.owner {
+                            count = count.wrap_add(1)
+                        }
+                        arg = m.tree.node(arg).next
+                    }
                 }
-                spec.group = this.selection(m, group, first, i.wrap_sub(first), start)?
+                first = item.next
             }
-            if spec.child {
-                spec.width = uint32.wrap(m.typ(int64(spec.child)).size)
-                child := this.reserve(m, int64(spec.child), spec.options.has(Option.enumeration))?
-                spec.child = int32.try_from(child.wrap_sub(start))?
-            }
-            json := this.put_name(m, start, spec.json_name)?
-            ini := json
-            if spec.json_name != spec.ini_name {
-                ini = this.put_name(m, start, spec.ini_name)?
-            }
-            required |= spec.options & (Option.json_required | Option.ini_required)
-            this.bytes.write_le(pos, spec.offset)?
-            this.bytes.write_le(pos.wrap_add(4), spec.width)?
-            this.bytes.write_le(pos.wrap_add(8), spec.child)?
-            this.bytes.write_le(pos.wrap_add(12), spec.number)?
-            this.bytes.write_le(pos.wrap_add(16), json)?
-            this.bytes.write_le(pos.wrap_add(20), ini)?
-            this.bytes.write_le(pos.wrap_add(24), spec.group)?
-            this.bytes.write_le(pos.wrap_add(28), uint16(spec.options))?
-            this.bytes.write_le(pos.wrap_add(30), uint8(spec.kind))?
-            this.bytes.write_le(pos.wrap_add(31), uint8(spec.wire))?
-            pos = pos.wrap_add(field_size)
         }
-        this.bytes.write_le(start.wrap_add(12), uint16(required))?
-        this.bytes.write_le(start.wrap_add(14), uint16(shape))?
+        start := this.reserve(m, layout_size.wrap_add(count.wrap_mul(entry_size)))?
+        this.layouts.set(typ, start.wrap_add(1))?
+        this.pending.append(typ)?
+        this.bytes.write_le(start, uint32.try_from(t.size)?)?
+        this.bytes.write_le(start.wrap_add(8), uint32.try_from(count)?)?
+        return start
+    }
+
+    @private
+    func members(m Model, @borrow t Type, start int64) Result<void, Error> {
+        pos := start.wrap_add(layout_size)
+        member := m.node(t.decl).left
+        for member {
+            n := m.tree.node(member)
+            if n.op == Op.variant || n.op == Op.field {
+                var tag int64
+                current := member
+                if n.op == Op.variant {
+                    tag = m.param_info(t.decl, member).offset
+                    current = n.left
+                }
+                for current {
+                    info := m.param_info(t.decl, current)
+                    if info.mode == Mode.owner {
+                        child := this.layout(m, info.typ)?
+                        this.bytes.write_le(pos, uint32.try_from(info.offset)?)?
+                        this.bytes.write_le(pos.wrap_add(4), int32.try_from(child.wrap_sub(start))?)?
+                        this.bytes.write_le(pos.wrap_add(8), uint32.try_from(tag)?)?
+                        pos = pos.wrap_add(entry_size)
+                    }
+                    if n.op == Op.field {
+                        break
+                    }
+                    current = m.tree.node(current).next
+                }
+            }
+            member = n.next
+        }
+    }
+
+    @private
+    func write_lifetime(m Model, typ int64) Result<void, Error> {
+        t := m.typ(typ)
+        start := (this.layouts[typ]?).wrap_sub(1)
+        var op Drop
+        var child, width int64
+        switch t.form {
+            case Form.text:
+                op = Drop.text
+            case Form.list:
+                if t.mode == Mode.owner {
+                    op = Drop.list
+                    child = (this.layout(m, t.elem)?).wrap_sub(start)
+                } else {
+                    op = Drop.buffer
+                }
+            case Form.optional:
+                op = Drop.optional
+                child = (this.layout(m, t.elem)?).wrap_sub(start)
+                width = t.niche ? m.typ(m.typ(t.elem).elem).size : int64(1)
+                this.bytes.write_le(start.wrap_add(8), uint32.try_from(t.count)?)?
+            case Form.resource, Form.union:
+                if t.form == Form.union {
+                    op = Drop.choice
+                    child = t.count
+                    width = m.typ(t.elem).size
+                } else if !t.automatic {
+                    return_err Error.literal("custom lifetime requires a destructor call")
+                }
+                this.members(m, t, start)?
+            default:
+                return_err Error.literal("unsupported structural cleanup")
+        }
+        this.bytes.write_le(start.wrap_add(4), int32.try_from(child)?)?
+        this.bytes.set(start.wrap_add(12), uint8(op))?
+        this.bytes.set(start.wrap_add(13), uint8.try_from(width)?)?
     }
 
     func reference(m Model, typ int64) Result<Value, Error> {
-        if !this.symbol {
-            // Primitives have no declaration. The file root is unique and never
-            // doubles as a function, literal or global variable.
-            this.symbol = m.tree.unit(0).root
-        }
-        start := this.reserve(m, typ, false)?
+        start := this.layout(m, typ)?
         var i int64
         for i < this.pending.len {
-            record := this.pending[i]?
-            this.write(m, record)?
+            current := this.pending[i]?
+            this.write_lifetime(m, current)?
             i = i.wrap_add(1)
         }
         this.pending.clear()

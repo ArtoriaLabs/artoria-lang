@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.syntax.diagnostics import Reason
-from compiler.types.encoding.annotations import formats
-from compiler.types.encoding.layout import describe, describe_json_value, describe_group
 from compiler.abi.layout import aligned
 from compiler.syntax.attributes import Site, validate
 from compiler.syntax.tree import Node, Op
@@ -17,16 +15,10 @@ from compiler.types.unions import layout_union
 
 func record_type(m Model, id, origin int64) Result<Type, Error> {
     decl := m.tree.node(origin)
-    t := Type{decl: id, form: Form.record, formats: formats(m.tree, decl.attrs)}
+    t := Type{decl: id, form: Form.record}
     t.no_copy = m.tree.has(decl.attrs, "no_copy")
     if m.tree.text(decl.third) == "oneof" {
         t.form = Form.union
-        return t
-    }
-    if t.formats {
-        // A recursive List<Self> needs the owner's mode during layout.
-        // Records containing only plain fields become values below.
-        t.form = Form.resource
         return t
     }
     if m.tree.text(decl.third) == "class" {
@@ -62,6 +54,9 @@ func record_type(m Model, id, origin int64) Result<Type, Error> {
         }
         if destructor {
             t.form = Form.resource
+            t.custom_lifetime = true
+        } else {
+            t.automatic = true
         }
     }
     return t
@@ -74,24 +69,30 @@ func field_type(@borrow_mut m Model, decl Node, owner int64, n Node) Result<Info
     typ := resolve_type(m, n.left)?
     spec := m.local_info(n.left)
     field := m.typ(typ)
-    if m.typ(owner).formats {
-        if m.tree.has(n.attrs, "borrow") || m.tree.has(n.attrs, "readonly") ||
-            m.tree.has(m.tree.node(n.left).attrs, "borrow") || spec.mode == Mode.write {
-            return_err m.tree.issue(n.token, Reason.encoded_borrow, "encoded fields must own their dynamic storage")
-        }
-        // Allocate unnamed element descriptors before the contiguous
-        // range of the containing record's fields.
-        if field.form == Form.list {
-            inner := m.typ(field.elem)
-            if inner.form == Form.optional || (inner.form == Form.list && inner.elem != m.u8) {
-                describe_json_value(m, field.elem, n.token)?
-            }
-        }
-        if field.form == Form.optional && m.typ(field.elem).resource() {
+    if m.typ(owner).automatic {
+        spec.mode = access(m.tree, n.attrs, spec.mode)
+        if spec.mode == Mode.owner && field.form == Form.optional && m.typ(field.elem).resource() {
             spec.typ = m.compound(Form.optional, field.elem, 0, Mode.owner)?
-            spec.mode = Mode.owner
-        } else if field.resource() {
-            spec.mode = Mode.owner
+            field = m.typ(spec.typ)
+        }
+        if spec.mode == Mode.owner && field.resource() {
+            if field.form != Form.text && field.form != Form.list && field.form != Form.optional &&
+                field.form != Form.union && field.form != Form.resource && field.form != Form.object {
+                return_err m.tree.issue(n.token, Reason.missing_destructor, "field requires an explicit constructor and destructor")
+            }
+            if field.form == Form.object || (field.form == Form.resource && !field.automatic) {
+                ctor := m.tree.node(m.field(spec.typ, "new"))
+                if ctor.left && !m.tree.node(ctor.left).right || field.carries {
+                    return_err m.tree.issue(n.token, Reason.missing_destructor, "field needs explicit constructor arguments or dependencies")
+                }
+            }
+            if field.form == Form.union && field.needs_value {
+                return_err m.tree.issue(n.token, Reason.missing_destructor, "an owning union field needs @default or an explicit constructor")
+            }
+            return spec
+        }
+        if spec.mode != Mode.plain || (!field.plain() && field.form != Form.text) {
+            return_err m.tree.issue(n.token, Reason.missing_destructor, "a borrowed field needs an explicit constructor with @depends")
         }
         return spec
     }
@@ -146,13 +147,17 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
     t := m.typ(meta.typ)
     if t.form == Form.union {
         layout_union(m, id, meta, t)?
-        if t.formats {
-            describe_group(m, meta.typ)?
-        }
         m.active = active
         m.shift = previous
         m.layout_depth = m.layout_depth.wrap_sub(1)
         return
+    }
+    if t.automatic {
+        // Recursive lists can refer to their owning record during layout.
+        // Restore value semantics below if no field actually owns storage.
+        provisional := t
+        provisional.form = Form.resource
+        m.types.set(meta.typ, provisional)?
     }
     if t.parent {
         layout(m, m.typ(t.parent).decl)?
@@ -185,7 +190,7 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
             if field.form != Form.object && field.no_copy {
                 t.no_copy = true
             }
-            if info.mode == Mode.plain || t.formats {
+            if info.mode == Mode.plain || t.automatic {
                 t.custom_default = t.custom_default || field.custom_default
                 t.needs_value = t.needs_value || field.needs_value
                 t.needs_init = t.needs_init || field.needs_value
@@ -196,6 +201,11 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
             if info.mode == Mode.owner {
                 t.carries = t.carries || field.carries
                 t.needs_drop = true
+                if t.automatic {
+                    t.custom_lifetime = t.custom_lifetime || field.custom_lifetime || field.form == Form.object
+                    t.construct_fields = t.construct_fields || field.construct_fields || field.form == Form.object ||
+                        (field.form == Form.resource && !field.automatic)
+                }
                 t.needs_init = true
             } else if info.mode == Mode.read {
                 t.carries = true
@@ -225,11 +235,12 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
     if t.form == Form.object && t.needs_init && !m.tree.find(decl.left, "new") {
         return_err m.tree.error_at(decl.token, "class needs a constructor to initialize its fields or base")
     }
-    if t.formats {
-        if !t.needs_drop {
-            t.form = Form.record
+    if t.automatic {
+        if t.needs_drop {
+            t.form = Form.resource
+        } else {
+            t.automatic = false
         }
-        describe(m, decl, t)?
     }
     m.types.set(meta.typ, t)?
     m.active = active
