@@ -7,41 +7,75 @@
 from std.errors import CommonError
 from std.encoding.protobuf.wire import zigzag
 from std.internal.native.views import RecordView, address, descriptor
-from std.internal.native.memory import Writer, Text, Buffer, atl_write_bytes as write
+from std.internal.native.memory import Writer, Text, Buffer, offset, atl_write_bytes as write
 from std.internal.native.encoding.input import depth_limit
 from std.internal.native.integers import bits, signed_value
 from std.internal.native.encoding.output import encoded
-from std.internal.native.encoding.protobuf.wire import varint, delimited, wire_type, tag, write_varint, begin, finish
+from std.internal.native.encoding.protobuf.wire import varint, delimited, wire_type, tag, write_varint, put, begin, finish
 from std.internal.native.records import Schema, location, element, text_at, Field
 from std.encoding.protobuf.attributes import protobuf_field, Wire
 from std.attributes.layout import Kind, Option
 from std.text.utf8 import validate
 
+@private @inline
+func integer(ptr uint64, width uint32, signed, transform bool) uint64 {
+    if !signed {
+        return bits(ptr, width)
+    }
+    value := signed_value(ptr, width)
+    return transform ? zigzag(value) : uint64.wrap(value)
+}
+
 @private
 func write_scalar(@borrow_mut writer Writer, ptr uint64, @borrow field Field, wire uint32) {
     if wire != varint {
         write(writer, ptr, int64(field.shape.width))
-    } else if field.shape.kind == Kind.signed {
-        signed := signed_value(ptr, field.shape.width)
-        value := uint64.wrap(signed)
-        if raw.attribute<protobuf_field>(field.args).wire == Wire.zigzag {
-            value = zigzag(signed)
-        }
-        write_varint(writer, value)
-    } else {
-        write_varint(writer, bits(ptr, field.shape.width))
+        return
     }
+    transform := raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag
+    write_varint(writer, integer(ptr, field.shape.width, field.shape.kind == Kind.signed, transform))
+}
+
+// Batch packed varints in a fixed amount of stack storage. Keep enough
+// space for a full ten-byte value, even at the end of a batch.
+@private
+func write_packed(@borrow_mut writer Writer, @borrow list Buffer, @borrow field Field) {
+    width := field.shape.width
+    signed := field.shape.kind == Kind.signed
+    transform := raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag
+    var bytes uint8[256]
+    buffer := raw.address(bytes)
+    var used int64
+    src := list.data
+    for i in int64(0)..list.len {
+        value := integer(src, width, signed, transform)
+        src = src.wrap_add(uint64(width))
+        if value < 128 {
+            raw.store(offset(buffer, used), uint8.wrap(value))
+            used = used.wrap_add(1)
+        } else {
+            used = used.wrap_add(put(offset(buffer, used), value))
+        }
+        if used > 246 {
+            write(writer, buffer, used)
+            if writer.code {
+                return
+            }
+            used = 0
+        }
+    }
+    write(writer, buffer, used)
 }
 
 @private
 func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
     wire := wire_type(field)
-    tag(writer, raw.attribute<protobuf_field>(field.args).number, wire)
+    tag(writer, raw.attribute<protobuf_field>(field.args()).number, wire)
     if wire != delimited {
         write_scalar(writer, ptr, field, wire)
     } else if field.shape.kind == Kind.record {
         start := begin(writer)
-        write_record(writer, schema.child(field), ptr, depth.wrap_add(1), raw.attribute<protobuf_field>(field.args).map_entries)?
+        write_record(writer, schema.child(field), ptr, depth.wrap_add(1), raw.attribute<protobuf_field>(field.args()).map_entries)?
         finish(writer, start)?
     } else {
         text := text_at(ptr)
@@ -61,14 +95,12 @@ func write_list(@borrow_mut writer Writer, schema Schema, @borrow list Buffer, @
     if !list.len {
         return
     }
-    if field.shape.scalar() && !raw.attribute<protobuf_field>(field.args).unpacked {
-        tag(writer, raw.attribute<protobuf_field>(field.args).number, delimited)
+    if field.shape.scalar() && !raw.attribute<protobuf_field>(field.args()).unpacked {
+        tag(writer, raw.attribute<protobuf_field>(field.args()).number, delimited)
         start := begin(writer)
         wire := wire_type(field)
         if wire == varint {
-            for i in int64(0)..list.len {
-                write_scalar(writer, element(list, field, i), field, wire)
-            }
+            write_packed(writer, list, field)
         } else {
             write(writer, list.data, list.len.wrap_mul(int64(field.shape.width)))
         }
@@ -86,8 +118,8 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
         return_err CommonError.CapacityExceeded
     }
     for i in int64(0)..schema.count() {
-        field := schema.field(i)
-        if !raw.attribute<protobuf_field>(field.args).number {
+        @borrow field := schema.field(i)
+        if !raw.attribute<protobuf_field>(field.args()).number {
             continue
         }
         ptr := location(source, field)

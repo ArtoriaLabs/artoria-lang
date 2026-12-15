@@ -7,7 +7,7 @@
 from std.errors import CommonError
 from std.encoding.protobuf.wire import unzigzag
 from std.internal.native.views import MutableRecordView, destination, layout
-from std.internal.native.memory import atl_move
+from std.internal.native.memory import atl_move, offset
 from std.internal.native.encoding.input import Input, input, store_bytes, depth_limit
 from std.internal.native.integers import store_signed, store_unsigned
 from std.internal.native.encoding.protobuf.maps import normalize
@@ -34,7 +34,7 @@ func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field
     if field.shape.kind == Kind.boolean {
         raw.store(ptr, value != 0)
     } else if field.shape.kind == Kind.signed {
-        if raw.attribute<protobuf_field>(field.args).wire == Wire.zigzag {
+        if raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag {
             value = uint64.wrap(unzigzag(value))
         }
         // int32 accepts the sign-extended ten-byte representation as
@@ -51,6 +51,27 @@ func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field
     }
 }
 
+// Each complete varint has one terminal byte. Count the continuation
+// bits eight bytes at a time to reserve exactly once, including mixed
+// widths. The scalar reader still validates lengths and overflow.
+@private
+func count_values(data uint64, size int64) Result<int64> {
+    if raw.load<uint8>(offset(data, size.wrap_sub(1))) >= 128 {
+        return_err CommonError.InvalidValue
+    }
+    var i, extra int64
+    for size.wrap_sub(i) >= 8 {
+        mask := (raw.load<uint64>(offset(data, i)) >> 7) & 0x0101010101010101
+        extra = extra.wrap_add(int64.wrap(mask.wrap_mul(0x0101010101010101) >> 56))
+        i = i.wrap_add(8)
+    }
+    for i < size {
+        extra = extra.wrap_add(int64(raw.load<uint8>(offset(data, i)) >> 7))
+        i = i.wrap_add(1)
+    }
+    return size.wrap_sub(extra)
+}
+
 @private
 func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field) Result {
     size := length(src)?
@@ -62,11 +83,31 @@ func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Fiel
         }
         return src.fixed(ptr, size.try_div(width)?, width)
     }
+    if !size {
+        return
+    }
+    data := offset(src.data, src.pos)
+    count := count_values(data, size)?
+    item := src.append_scalars(ptr, count, width)?
+    if count == size && (width == 4 || width == 8) &&
+        !field.shape.options.has(Option.enumeration) && raw.attribute<protobuf_field>(field.args()).wire == Wire.standard {
+        for i in int64(0)..size {
+            value := raw.load<uint8>(offset(data, i))
+            if width == 4 {
+                raw.store(item, uint32(value))
+            } else {
+                raw.store(item, uint64(value))
+            }
+            item = offset(item, width)
+        }
+        src.pos = src.pos.wrap_add(size)
+        return
+    }
     end := src.end
     src.end = src.pos.wrap_add(size)
-    for src.remaining() {
-        item := src.append(ptr, width, false)?
+    for i in int64(0)..count {
         read_scalar(src, schema, item, field, wire)?
+        item = offset(item, width)
     }
     src.end = end
 }
@@ -120,11 +161,11 @@ func find(schema Schema, number uint32) int64 {
     // Dense schemas conventionally start with tag 1. Sparse and reordered
     // declarations still match solely by field number.
     likely_index := int64(number).wrap_sub(1)
-    if likely_index < schema.count() && raw.attribute<protobuf_field>(schema.field(likely_index).args).number == number {
+    if likely_index < schema.count() && raw.attribute<protobuf_field>(schema.field(likely_index).args()).number == number {
         return likely_index
     }
     for i in int64(0)..schema.count() {
-        if raw.attribute<protobuf_field>(schema.field(i).args).number == number {
+        if raw.attribute<protobuf_field>(schema.field(i).args()).number == number {
             return i
         }
     }
@@ -143,15 +184,15 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
         if at < 0 {
             skip(src, tag, depth)?
         } else {
-            field := schema.field(at)
+            @borrow field := schema.field(at)
             read_field(src, schema, dst, field, tag, depth)?
-            maps = maps || raw.attribute<protobuf_field>(field.args).map_entries
+            maps = maps || raw.attribute<protobuf_field>(field.args()).map_entries
         }
     }
     if maps {
         for i in int64(0)..schema.count() {
-            field := schema.field(i)
-            if raw.attribute<protobuf_field>(field.args).map_entries {
+            @borrow field := schema.field(i)
+            if raw.attribute<protobuf_field>(field.args()).map_entries {
                 normalize(location(dst, field), schema.child(field))?
             }
         }
