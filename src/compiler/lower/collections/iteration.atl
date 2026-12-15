@@ -13,9 +13,11 @@ from compiler.analysis.indexes import bind_index
 from compiler.analysis.loans import writable, reserve
 from compiler.analysis.loops import begin_loop
 from compiler.analysis.ranges import singleton, induction
-from compiler.lower.call.arguments import direct_call, arity
+from compiler.lower.call.arguments import bound_call, arity
+from compiler.lower.call.binding import Arguments
 from compiler.lower.call.dispatch import call, CallContext, Scan
 from compiler.lower.collections.scanning import scan_text, stable_text
+from compiler.lower.collections.sparse import Filter, Cursor
 from compiler.lower.frozen.lookup import column
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
@@ -24,7 +26,14 @@ from compiler.syntax.tree import Node, Op
 from compiler.types.model import Model, Mode, Form
 
 @private
-func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool, @borrow_mut left Value, @borrow_mut context CallContext) Result<Value, Error> {
+struct Selection {
+    var first, last Filter
+    var zipped bool
+}
+
+@private
+func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool,
+            @borrow_mut left Value, @borrow_mut filter Filter, @borrow_mut context CallContext) Result<Value, Error> {
     expr := m.tree.node(id)
     var value Value
     if expr.op == Op.call {
@@ -54,18 +63,23 @@ func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool, @borro
     if view.next {
         if pair {
             first := m.field(x.typ, m.tree.text(view.token))
-            left = direct_call(m, c, first, x, 0, false)?
+            left = bound_call(m, c, first, x, Arguments{iteration: true})?
         }
         view = m.tree.node(view.next)
     }
     last := m.field(x.typ, m.tree.text(view.token))
-    return direct_call(m, c, last, x, 0, false)
+    if view.next {
+        filter.receiver = x
+        filter.method = m.field(x.typ, m.tree.text(m.tree.node(view.next).token))
+    }
+    return bound_call(m, c, last, x, Arguments{iteration: true})
 }
 
 // Both zip operands and user-defined iteration views are evaluated once,
 // left to right, before any loop variables are introduced.
 @private
-func sources(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool, @borrow_mut left Value, @borrow_mut context CallContext) Result<Value, Error> {
+func sources(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool,
+             @borrow_mut left Value, @borrow_mut selection Selection, @borrow_mut context CallContext) Result<Value, Error> {
     expr := m.tree.node(id)
     if expr.op == Op.call {
         callee := m.tree.node(expr.left)
@@ -75,19 +89,20 @@ func sources(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool, @borr
             }
             arity(m, callee.token, expr.right, 2)?
             var unused Value
-            left = source(m, c, expr.right, false, unused, context)?
+            selection.zipped = true
+            left = source(m, c, expr.right, false, unused, selection.first, context)?
             if left.form == Form.text {
                 left = stable_text(m, c, left)
             }
             mark := c.flow.loans.len
             reserve(m, c.flow, left, false, mark)?
-            right := source(m, c, m.tree.node(expr.right).next, false, unused, context)?
+            right := source(m, c, m.tree.node(expr.right).next, false, unused, selection.last, context)?
             c.flow.loans.truncate(mark)?
             return right
         }
     }
     context.scan = Scan.sequence
-    return source(m, c, id, pair, left, context)
+    return source(m, c, id, pair, left, selection.last, context)
 }
 
 // Keep one loop test even when the two lengths are known only at runtime.
@@ -144,7 +159,8 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
     item := m.tree.node(n.third)
     var left Value
     var context CallContext
-    x := sources(m, c, n.left, item.third != 0, left, context)?
+    var selection Selection
+    x := sources(m, c, n.left, item.third != 0, left, selection, context)?
     if context.scan != Scan.sequence && context.scan != Scan.none {
         return scan_text(m, c, n, start, end, x, context.scan)
     }
@@ -153,6 +169,10 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
     ptr := pointer(m, c, x)
     typ := element_type(m, x)
     stride := m.typ(typ).size
+    if selection.first.method || selection.last.method {
+        filtered(m, c, item, selection, x, left, count, ptr, start, end, mutable)?
+        return Value{}
+    }
     if !item.third && !c.debug && stride && !x.indirect && x.global_id <= 0 {
         step = stride
         var stop Value
@@ -192,4 +212,41 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
         bind_index(m, c.flow, item.third, index, collection)?
     }
     return index
+}
+
+@private
+func filtered(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow selection Selection,
+              @borrow x, left, count, ptr Value, start, end int64, mutable bool) Result<void, Error> {
+    var first, last Cursor
+    var other, size, first_size Value
+    if left.typ {
+        other = pointer(m, c, left)
+    }
+    if selection.zipped {
+        other_count := length(m, c, left)?
+        first_size = snapshot(m, c, other_count)
+        size = snapshot(m, c, count)
+        first.init(m, c, selection.first)
+    } else {
+        size = limit(m, c, count, left)?
+    }
+    last.init(m, c, selection.last)
+    release(c, 0)?
+    begin_loop(m, c.flow)?
+    c.frame.begin_cycle()?
+    c.mark(start)
+    var key_index Value
+    if selection.zipped {
+        key_index = first.next(m, c, selection.first, first_size, end)?
+    }
+    index := last.next(m, c, selection.last, size, end)?
+    if left.typ {
+        if !selection.zipped {
+            key_index = index
+        }
+        key := element(m, c, other, key_index, element_type(m, left))
+        bind_element(m, c, item.third, left, key, mutable)?
+    }
+    value := element(m, c, ptr, index, element_type(m, x))
+    bind_element(m, c, item.token, x, value, mutable)?
 }
