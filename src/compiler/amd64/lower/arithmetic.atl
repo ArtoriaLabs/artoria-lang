@@ -6,6 +6,7 @@
 
 from compiler.syntax.diagnostics import Reason
 from compiler.amd64.code import Code
+from std.internal.status import Fault
 from compiler.amd64.ir.instructions import fits_imm32, Inst, Asm, Cond
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.comparisons import compare, load_floats
@@ -78,7 +79,7 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
         if proof := prove(t, x.bounds, y.bounds, op) {
             bounds = proof
         } else if c.math.end && !c.math.wrapping && op != Operator.shl && op != Operator.shr {
-            return guarded(m, c, x, y, op)?
+            return guarded(m, c, x, y, op, token)?
         } else {
             message := arithmetic_error(t, range_of(x.bounds, t), range_of(y.bounds, t), op)?
             defer message.destroy()
@@ -211,7 +212,7 @@ func mul_mod(@borrow_mut c Code, @borrow x, y, modulus, dst Value, zero int64) {
 // A checked expression shares one failure edge per error. Omit each
 // division guard independently when local range information suffices.
 @private
-func guarded(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Result<Value, Error> {
+func guarded(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, token int64) Result<Value, Error> {
     var zero int64
     overflow := true
     if op == Operator.div || op == Operator.mod {
@@ -226,6 +227,12 @@ func guarded(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Resul
         }
         overflow = signed && b.contains(uint64.wrap(-1), true) && range_of(x.bounds, t).lo == limits(t).lo
     }
+    if uint8(Fault.overflow) == 1 && token && token == c.math.terminal && c.temps.len == c.math.temps &&
+        op != Operator.div && op != Operator.mod {
+        // The last arithmetic operation can materialize the status byte
+        // directly. Earlier failures must still short circuit evaluation.
+        overflow = false
+    }
     if overflow && !c.math.overflow {
         c.math.overflow = c.label()
     }
@@ -234,12 +241,23 @@ func guarded(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Resul
     return out
 }
 
+@private
+func on_overflow(@borrow_mut c Code, cc Cond, fail int64) {
+    if fail {
+        c.branch(cc, fail)
+        return
+    }
+    // The ABI assigns 0 to success and 1 to overflow.
+    c.math.status = true
+    c.set_if(cc, Reg.rcx)
+}
+
 func checked_operation(@borrow_mut c Code, @borrow x, y, dst Value, op Operator, fail, zero int64) Result<void, Error> {
     signed := x.form == Form.signed_number
     if op == Operator.mul && y.immediate && y.bits == 2 {
         load(c, x, Reg.rax)
         c.pair(Asm.add, Reg.rax, Reg.rax, x.size)
-        c.branch(signed ? Cond.overflow : Cond.below, fail)
+        on_overflow(c, signed ? Cond.overflow : Cond.below, fail)
         store(c, dst)
         return
     }
@@ -253,11 +271,7 @@ func checked_operation(@borrow_mut c Code, @borrow x, y, dst Value, op Operator,
         case Operator.add, Operator.sub:
             operation := op == Operator.add ? Asm.add : Asm.sub
             c.pair(operation, Reg.rax, Reg.rcx, x.size)
-            if signed {
-                c.branch(Cond.overflow, fail)
-            } else {
-                c.branch(Cond.below, fail)
-            }
+            on_overflow(c, signed ? Cond.overflow : Cond.below, fail)
         case Operator.mul:
             if signed && x.size != 1 {
                 c.pair(Asm.imul, Reg.rax, Reg.rcx, x.size)
@@ -265,7 +279,7 @@ func checked_operation(@borrow_mut c Code, @borrow x, y, dst Value, op Operator,
                 operation := signed ? Asm.imul : Asm.mul
                 c.unary(operation, Reg.rcx, x.size)
             }
-            c.branch(Cond.overflow, fail)
+            on_overflow(c, Cond.overflow, fail)
         case Operator.div, Operator.mod:
             if signed && fail {
                 safe := c.label()

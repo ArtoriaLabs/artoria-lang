@@ -22,6 +22,14 @@ struct Slot {
     var first, past, width, offset int64
     var reg Reg
     var pinned, used, floating, escaped, across_call, returning bool
+    var split uint8
+    var weight int32
+}
+
+@private
+struct Occupant {
+    var index, past int64
+    var weight int32
 }
 
 struct Home {
@@ -95,12 +103,35 @@ struct Frame {
         this.slots.set(index, place)?
     }
 
+    // A small Result can be two independent live intervals. A pointer,
+    // a copy of the whole value or any overlapping access keeps its
+    // contiguous layout. Adjacent slot IDs preserve loop scope.
+    @private
+    func check_splits() Result {
+        for use in this.moves {
+            if use.global_id {
+                continue
+            }
+            @borrow_mut slot := this.slots[use.slot.wrap_sub(1)]?
+            split := int64(slot.split)
+            if !split {
+                continue
+            }
+            if use.indirect || (use.action != Action.write && use.action != Action.read) ||
+                (use.offset ? (use.offset != split || use.width != 1) : use.width != split) {
+                slot.split = 0
+            }
+        }
+    }
+
     @private
     func intervals(body List<Inst>, cold List<ColdRange>, @borrow_mut scratch Scratch) Result {
         var prev Transfer
         var next int64
         block := cold.get(0) ?? ColdRange{end: -1}
-        for i, use in this.moves {
+        this.check_splits()?
+        for i in int64(0)..this.moves.len {
+            use := this.moves[i]?
             // Cold ranges move to the end of the function. When no label
             // separates the hot transfers, use the real predecessor for
             // forwarding. Allocation and call liveness keep their full spans.
@@ -122,6 +153,17 @@ struct Frame {
             }
             index := use.slot.wrap_sub(1)
             slot := this.slots[index]?
+            if slot.split {
+                if use.offset {
+                    use.slot = use.slot.wrap_add(1)
+                    use.offset = 0
+                    this.moves.set(i, use)?
+                    index = index.wrap_add(1)
+                    slot = this.slots[index]?
+                } else {
+                    slot.width = int64(slot.split)
+                }
+            }
             if !slot.past {
                 slot.first = i
             } else if scratch.crosses_call(slot.first) {
@@ -138,6 +180,9 @@ struct Frame {
             }
             if use.action != Action.write || use.indirect {
                 slot.used = true
+            }
+            if block.end < 0 || i < block.moves {
+                slot.weight = slot.weight.wrap_add(use.cycle ? int32(16) : int32(1))
             }
             past := i + 1
             // Only values allocated before the header survive its back edge.
@@ -174,7 +219,7 @@ struct Frame {
     func assign(body List<Inst>, cold List<ColdRange>) Result {
         var scratch Scratch
         this.intervals(body, cold, scratch)?
-        var until int64[17]
+        var active Occupant[17]
         var homes Home[32]
         var vectors, saved, stack int64
         for i, use in this.moves {
@@ -206,25 +251,44 @@ struct Frame {
                     }
                 }
                 first := slot.floating ? int64(7) : int64(0)
-                limit := slot.floating ? until.len : int64(7)
+                limit := slot.floating ? active.len : int64(7)
+                // Allocation precedes rendering. A hot loop interval may
+                // displace an entire colder interval without inserting
+                // spill and reload instructions at control-flow joins.
+                rank := limit
+                weight := slot.weight
                 for r in first..limit {
-                    if until[r]? > slot.first {
-                        continue
+                    occupant := active[r]?
+                    if occupant.past <= i {
+                        rank = r
+                        break
                     }
-                    until.set(r, slot.past)?
+                    if occupant.weight < weight {
+                        rank = r
+                        weight = occupant.weight
+                    }
+                }
+                if rank < limit {
+                    victim := active[rank]?
+                    if victim.past > i {
+                        @borrow_mut older := this.slots[victim.index]?
+                        older.reg = Reg.memory
+                        stack = stack.wrap_add(8)
+                        older.offset = stack
+                    }
+                    active.set(rank, Occupant{index: index, past: slot.past, weight: slot.weight})?
                     if slot.floating {
-                        rank := r.wrap_sub(first)
-                        slot.reg = saved_vector(rank)
-                        if rank >= vectors {
-                            vectors = rank.wrap_add(1)
+                        vector := rank.wrap_sub(first)
+                        slot.reg = saved_vector(vector)
+                        if vector >= vectors {
+                            vectors = vector.wrap_add(1)
                         }
                     } else {
-                        slot.reg = saved_reg(r)
-                        if r >= saved {
-                            saved = r.wrap_add(1)
+                        slot.reg = saved_reg(rank)
+                        if rank >= saved {
+                            saved = rank.wrap_add(1)
                         }
                     }
-                    break
                 }
             }
             if slot.reg == Reg.memory {

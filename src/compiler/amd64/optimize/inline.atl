@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.amd64.code import Code
-from compiler.amd64.frame.allocation import Transfer
-from compiler.amd64.ir.instructions import Asm, ColdRange
+from compiler.amd64.frame.allocation import Transfer, Action
+from compiler.amd64.ir.instructions import Asm, Args, ColdRange
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.machine import load, store, store_float, receive
 from compiler.amd64.optimize.templates import Template
@@ -28,6 +28,10 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
         parameters: source.parameters, header: source.header, outgoing: source.outgoing, cost: cost,
         label: source.done, labels: source.serial.wrap_sub(source.done).wrap_add(1),
     }
+    // A direct return needs no ABI shuffle when expanded. Bind the
+    // template's result slot directly to the call's destination.
+    item.result = source.inline_slot
+    item.alias_start = readonly_inputs(source)?
     // A candidate has a private lowering context. Only symbol and literal
     // references have to be interned in the surrounding compilation unit.
     for i in source.header..source.body.len {
@@ -55,8 +59,38 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
     return c.templates.items.len
 }
 
+// With no calls or externally visible stores, a read-only scalar
+// parameter can read the caller's slot directly. Reject address-taking
+// and assignments even in a cold branch.
 @private
-func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64) Result<void, Error> {
+func readonly_inputs(source Code) Result<int64> {
+    if !source.parameters || source.parameters > 4 {
+        return 0
+    }
+    first := (source.frame.moves[0]?).slot
+    limit := first.wrap_add(source.parameters)
+    for i in int64(0)..source.parameters {
+        if (source.frame.moves[i]?).slot != first.wrap_add(i) {
+            return 0
+        }
+    }
+    for ins in source.body {
+        if ins.op == Asm.direct || ins.op == Asm.call || ins.op == Asm.dispatch || ins.op == Asm.import_call ||
+            ins.args == Args.store || ins.args == Args.memory_immediate {
+            return 0
+        }
+    }
+    for i in source.parameters..source.frame.moves.len {
+        use := source.frame.moves[i]?
+        if use.action != Action.read && (use.global_id || use.indirect || (use.slot >= first && use.slot < limit)) {
+            return 0
+        }
+    }
+    return first
+}
+
+@private
+func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases int64[4]) Result<void, Error> {
     if c.args.len.wrap_sub(first) != item.parameters {
         return_err Error.literal("inline argument count mismatch")
     }
@@ -64,6 +98,11 @@ func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64) Re
         param := c.templates.moves[item.offset.wrap_add(i)]?
         dst := Value{slot: slots.wrap_add(param.slot), size: param.width}
         arg := c.args[first.wrap_add(i)]?
+        if item.alias_start && arg.slot && !arg.indirect && !arg.reference && !arg.immediate &&
+            !arg.offset && !arg.global_id && arg.size == param.width {
+            aliases.set(i, arg.slot)?
+            continue
+        }
         if arg.form == Form.real && !arg.reference {
             load(c, arg, Reg.xmm0)
             store_float(c, dst, Reg.xmm0)
@@ -82,11 +121,15 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
     if item.cost > c.budget || (item.cold_start != item.cold_end && !c.can_outline()) {
         return false
     }
+    if item.result && (!dst.slot || dst.offset || dst.indirect || dst.global_id || dst.typ != info.typ) {
+        return false
+    }
     c.budget = c.budget.wrap_sub(item.cost)
     slots := c.next_slot
     c.frame.slots.extend(c.templates.slots.slice(item.slots, item.slots.wrap_add(item.count))?)?
     c.next_slot = c.next_slot.wrap_add(item.count)
-    arguments(c, item, start, slots)?
+    var aliases int64[4]
+    arguments(c, item, start, slots, aliases)?
 
     // Every copied branch, slot and transfer is local to this invocation.
     distance := c.serial.wrap_add(1).wrap_sub(item.label)
@@ -114,7 +157,15 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
         use.at = use.at.wrap_add(offset)
         use.cycle = c.frame.cycle
         if use.slot {
-            use.slot = use.slot.wrap_add(slots)
+            var alias int64
+            if item.alias_start && use.slot >= item.alias_start && use.slot < item.alias_start.wrap_add(item.parameters) {
+                alias = aliases[use.slot.wrap_sub(item.alias_start)]?
+            }
+            if item.result == use.slot {
+                use.slot = dst.slot
+            } else {
+                use.slot = alias ? alias : use.slot.wrap_add(slots)
+            }
         }
         if use.global_id {
             c.constants.reference(use)?
@@ -133,6 +184,8 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
         target := c.calls[edge]?
         c.calls.append(target)?
     }
-    receive(c, dst)
+    if !item.result {
+        receive(c, dst)
+    }
     return true
 }
