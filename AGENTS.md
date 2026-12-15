@@ -75,7 +75,7 @@ ATL benchmarks are in a separate repo/directory: `./atl-benchmarks`; Rules:
             - `c/` // or any other lang you would like.
             - README.md <- put their results in here when the benchmark is run/updated. you can update the results for the current os/hardware that the bench is running for.
 
-also very important: the language compiler itself is also very important, both in testing and benchmarking (its speed, stats, etc). don't just get satisfied by saying "yeah the compiler generates identical bytes it's ok". actually write proper benchmarks for the compiler as well, see its speed, save its results in the git-tracked README.md file so we can see how it has changed, whether improved/regressed, etc. Though you don't need to compare our compiler's speed to Rust's compiler speed because Rust's compiler is very very slow, it will take ages for us if you keep invoking it. but comparing it to Go's compiler speed is good.
+also very important: the language compiler itself is also very important, both in testing and benchmarking (its speed, stats, etc). don't just get satisfied by saying "yeah the compiler generates identical bytes it's ok". actually write proper benchmarks for the compiler as well, see its speed, save its results in the git-tracked README.md file so we can see how it has changed, whether improved/regressed, etc.
 Always try to find bottlenecks/improvements etc in the compiler code as well as the stdlib/runtime code.
 
 ## Code/folder organization is very important
