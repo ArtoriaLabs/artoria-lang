@@ -4,11 +4,13 @@
 from compiler.amd64.code import Code
 from compiler.amd64.ir.descriptors import descriptor, definition
 from compiler.amd64.ir.registers import Reg
+from compiler.amd64.ir.instructions import Asm, Cond
 from compiler.amd64.lower.blocks import copy
-from compiler.amd64.lower.machine import address, load, store, invoke, branch_zero
+from compiler.amd64.lower.machine import address, load, store, invoke, branch_zero, constant
 from compiler.amd64.lower.values import payload, flag
 from compiler.analysis.bindings import Value
 from compiler.analysis.loans import writable, require_complete
+from compiler.lower.attributes.catalogs import catalog_type, materialize
 from compiler.lower.call.arguments import arity, exact
 from compiler.lower.ownership import destroy
 from compiler.lower.value.defaults import initialize
@@ -21,6 +23,7 @@ from compiler.syntax.tree import Op
 from compiler.types.model import Model, Mode, Form
 from compiler.types.resolve import resolve_type
 from std.attributes.usage import AttributeUsage
+from std.attributes.layout import header_size, field_size
 
 func attribute_type(m Model, types int64, usage AttributeUsage) Result<int64, Error> {
     n := m.tree.node(types)
@@ -52,6 +55,7 @@ func make_view(m Model, @borrow_mut c Code, source Value, marker, token int64, w
     load(c, table, Reg.rax)
     store(c, out.part(8, 8))
     out.derive(source)
+    out.via = source.local ? source.local : source.via
     out.readonly = !writing
     out.mode = writing ? Mode.write : Mode.read
     return out
@@ -148,9 +152,61 @@ func read(@borrow_mut m Model, @borrow_mut c Code, marker, fn, token, args int64
     return visit(m, c, view, fn, Value{})
 }
 
+// The identity also determines the owner. A synthetic row for a scalar
+// has no record annotation, even if its field projection matches.
+@private
+func metadata_query(@borrow_mut m Model, @borrow_mut c Code, types, args, token int64, options bool) Result<Value, Error> {
+    arity(m, token, args, 1)?
+    if !types || m.tree.node(types).next {
+        return_err m.tree.issue(token, Reason.metadata_access, "expected one field attribute")
+    }
+    marker := attribute_type(m, types, AttributeUsage.field)?
+    view := borrow_place(m, c, args, 0)?
+    if view.typ != view_type(m, false) && view.typ != view_type(m, true) {
+        return_err m.tree.issue(token, Reason.metadata_access, "expected a record view")
+    }
+    require_complete(m, c.flow, view)?
+    d := definition(m, marker)
+    typ := m.boolean
+    if options {
+        if !d.owner {
+            return_err m.tree.issue(token, Reason.metadata_access, "this field attribute has no owner marker")
+        }
+        typ = m.compound(Form.optional, m.info(d.owner).typ, 0, Mode.plain)?
+    }
+    out := c.temp(m, typ)
+    status := options ? flag(m, out) : out
+    constant(c, status, 0)
+    done := c.label()
+    load(c, view.part(8, 8), Reg.rcx)
+    c.read(Asm.mov, Reg.rax, Reg.rcx, 16, 4)
+    c.immediate(Asm.cmp, Reg.rax, m.info(marker).typ, 4)
+    c.branch(Cond.unequal, done)
+    if options {
+        c.read(Asm.mov, Reg.rax, Reg.rcx, 20, 1)
+        c.pair(Asm.test, Reg.rax, Reg.rax, 1)
+        c.branch(Cond.unequal, done)
+        c.read(Asm.mov, Reg.rax, Reg.rcx, 4, 4)
+        c.immediate(Asm.imul, Reg.rax, field_size.wrap_add(d.size), 8)
+        c.immediate(Asm.add, Reg.rax, header_size, 8)
+        c.pair(Asm.add, Reg.rax, Reg.rcx, 8)
+        store(c, payload(m, out))
+    }
+    constant(c, status, 1)
+    c.mark(done)
+    return out
+}
+
 func operation(@borrow_mut m Model, @borrow_mut c Code, decl, token, types, args int64) Result<Value, Error> {
     if c.math.require_pure {
         return_err m.tree.issue(token, Reason.impure_operand, "metadata access is not a pure arithmetic operation")
+    }
+    if decl == standard(m.tree, "records") || decl == standard(m.tree, "functions") || decl == standard(m.tree, "methods") {
+        typ := catalog_type(m, decl, types, args, token)?
+        return materialize(m, c, typ)
+    }
+    if decl == standard(m.tree, "matches") || decl == standard(m.tree, "options") {
+        return metadata_query(m, c, types, args, token, decl == standard(m.tree, "options"))
     }
     name := m.tree.text(m.tree.node(decl).token)
     fresh := name == "create"

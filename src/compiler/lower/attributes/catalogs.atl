@@ -1,0 +1,284 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.abi.layout import aligned
+from compiler.amd64.code import Code
+from compiler.amd64.ir.descriptors import definition, descriptor, properties, shape as describe, store_shape
+from compiler.amd64.ir.instructions import Asm
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.ir.schema import Handler
+from compiler.amd64.lower.machine import load, store, branch_at_end, constant
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.flow import bind
+from compiler.analysis.indexes import bind_index
+from compiler.analysis.loops import begin_loop
+from compiler.lower.attributes.unique import Keys
+from compiler.lower.attributes.views import attribute_type
+from compiler.lower.ownership import release
+from compiler.syntax.diagnostics import Reason
+from compiler.syntax.metadata import standard
+from compiler.syntax.scope import resolve_name
+from compiler.syntax.tree import Syntax, Node, Op
+from compiler.types.attributes.data import Catalog, CatalogKind, Selection, Fact
+from compiler.types.model import Model, Form, Type, Info
+from std.attributes.layout import field_size
+from std.attributes.usage import AttributeUsage
+
+func query(s Syntax, expr int64) int64 {
+    if !s.attribute_scope {
+        return 0
+    }
+    body := s.node(expr)
+    generic := s.node(body.left)
+    callee := s.node(generic.left)
+    if body.op != Op.call || generic.op != Op.generic || callee.op != Op.name {
+        return 0
+    }
+    decl := resolve_name(s, s.file_of(callee.token), s.text(callee.token))
+    if decl && (decl == standard(s, "functions") || decl == standard(s, "methods") || decl == standard(s, "records")) {
+        return decl
+    }
+    return 0
+}
+
+@private
+func select(@borrow_mut m Model, @borrow_mut keys Keys, @borrow catalog Catalog, target int64) Result<void, Error> {
+    n := m.tree.node(target)
+    if m.tree.has(n.attrs, "private") || (catalog.kind == CatalogKind.records ? n.op != Op.record : n.op != Op.function) {
+        return
+    }
+    a := m.metadata.find(m.info(target).annotations, catalog.marker)
+    if !a.node {
+        return
+    }
+    if (n.op == Op.record && n.right) || m.tree.node(n.left).op == Op.type_param {
+        return_err m.tree.issue(n.token, Reason.attribute_constraint, "catalog entries require a concrete declaration")
+    }
+    keys.check(m, a, n.token)?
+    m.metadata.selections.append(Selection{target: target, application: a})?
+}
+
+@private
+func collect(@borrow_mut m Model, @borrow catalog Catalog) Result<void, Error> {
+    keys := Keys.new()?
+    defer keys.destroy()
+    id := m.tree.node(catalog.scope).left
+    for id {
+        n := m.tree.node(id)
+        if n.op == Op.import_decl {
+            name := n.left
+            for name {
+                item := m.tree.node(name)
+                if item.third {
+                    select(m, keys, catalog, item.right)?
+                }
+                name = item.next
+            }
+        } else {
+            select(m, keys, catalog, id)?
+        }
+        id = n.next
+    }
+}
+
+// Resolve the explicit selection once. Constant declarations only retain
+// this plan. Allocation in the image waits for a live use.
+func catalog_type(@borrow_mut m Model, decl, types, args, token int64) Result<int64, Error> {
+    arg := m.tree.node(args)
+    if !args || arg.next || arg.op != Op.name || !types {
+        return_err m.tree.issue(token, Reason.metadata_access, "expected one imported module or method receiver type")
+    }
+    var catalog Catalog
+    var usage AttributeUsage
+    if decl == standard(m.tree, "records") {
+        catalog.kind = CatalogKind.records
+        usage = AttributeUsage.record
+    } else if decl == standard(m.tree, "methods") {
+        catalog.kind = CatalogKind.methods
+        usage = AttributeUsage.method
+    } else {
+        usage = AttributeUsage.function
+    }
+    catalog.marker = attribute_type(m, types, usage)?
+    projection := m.tree.node(types).next
+    if projection {
+        if catalog.kind != CatalogKind.records || m.tree.node(projection).next {
+            return_err m.tree.issue(token, Reason.attribute_argument, "only record catalogs take a field projection")
+        }
+        catalog.projection = attribute_type(m, projection, AttributeUsage.field)?
+    }
+    scope := resolve_name(m.tree, m.tree.file_of(arg.token), m.tree.text(arg.token))
+    source := m.tree.node(scope)
+    if catalog.kind == CatalogKind.methods {
+        if source.op != Op.record || source.right || !m.typ(m.info(scope).typ).form.record_like() {
+            return_err m.tree.issue(arg.token, Reason.metadata_access, "methods requires a concrete receiver type")
+        }
+        catalog.scope = scope
+    } else {
+        if source.op != Op.module_name {
+            return_err m.tree.issue(arg.token, Reason.metadata_access, "expected an imported module name")
+        }
+        catalog.scope = m.tree.unit(m.tree.node(source.left).third).root
+    }
+    for previous in m.metadata.catalogs {
+        if previous.marker == catalog.marker && previous.scope == catalog.scope &&
+            previous.kind == catalog.kind && previous.projection == catalog.projection {
+            return previous.typ
+        }
+    }
+    catalog.first = m.metadata.selections.len
+    collect(m, catalog)?
+    catalog.count = m.metadata.selections.len.wrap_sub(catalog.first)
+    d := definition(m, catalog.marker)
+    width := d.size.wrap_add(catalog.kind == CatalogKind.records ? 16 : 8)
+    for i in int64(0)..d.count {
+        if (m.metadata.properties[d.first.wrap_add(i)]?).source == Fact.return_type {
+            catalog.return_info = true
+            width = width.wrap_add(field_size)
+            break
+        }
+    }
+    catalog.stride = aligned(width, 8)
+    index := m.metadata.catalogs.len
+    entry := m.define(Type{form: Form.entry, size: 8, align: 8, first_field: index})?
+    catalog.typ = m.define(Type{form: Form.catalog, size: 8, align: 8, elem: entry, count: catalog.count, first_field: index})?
+    m.metadata.catalogs.append(catalog)?
+    return catalog.typ
+}
+
+func plan(@borrow_mut m Model, id, decl int64) Result<void, Error> {
+    n := m.tree.node(id)
+    call := m.tree.node(n.right)
+    if n.left || !m.tree.has(n.attrs, "const") {
+        return_err m.tree.issue(n.token, Reason.metadata_access, "declare a catalog as an inferred const")
+    }
+    typ := catalog_type(m, decl, m.tree.node(call.left).right, call.right, n.token)?
+    m.details.set(id, Info{typ: typ})?
+}
+
+@private
+func write_entry(m Model, @borrow_mut c Code, catalog Catalog, selection Selection, pos int64) Result<void, Error> {
+    target := selection.target
+    info := m.info(target)
+    var at, shape_at int64
+    if catalog.kind == CatalogKind.records {
+        t := m.typ(info.typ)
+        size := t.form == Form.object ? info.size : t.size
+        c.constants.schemas.bytes.write_le(pos, uint32.try_from(size)?)?
+        c.constants.schemas.bytes.write_le(pos.wrap_add(4), uint32.try_from(t.align)?)?
+        c.constants.schemas.bytes.write_le(pos.wrap_add(12), uint32.try_from(info.typ)?)?
+        if catalog.projection {
+            if t.form == Form.object || t.needs_value || t.custom_lifetime || t.carries || t.borrows {
+                return_err m.tree.issue(m.tree.node(target).token, Reason.metadata_access, "dynamic storage requires a default-initializable structural record")
+            }
+            table := descriptor(m, c.constants.schemas, info.typ, catalog.projection, m.tree.node(target).token, true)?
+            relative := int32.try_from(table.offset.wrap_sub(pos))?
+            c.constants.schemas.bytes.write_le(pos.wrap_add(8), relative)?
+        }
+        at = pos.wrap_add(16)
+    } else {
+        // Keep the handler alive without attributing its effects to the
+        // code enumerating the catalog. Calls use their signature's edges.
+        c.calls.append(int64(0).wrap_sub(target))?
+        signature := definition(m, catalog.marker).signature
+        c.constants.schemas.handlers.append(Handler{offset: pos, target: target, signature: signature})?
+        at = pos.wrap_add(8)
+        if catalog.return_info {
+            shape_at = at.wrap_add(definition(m, catalog.marker).size)
+            field := describe(m, info)
+            store_shape(c.constants.schemas.bytes, shape_at, field)?
+        }
+    }
+    properties(m, c.constants.schemas, selection.application, at, shape_at)?
+}
+
+func materialize(m Model, @borrow_mut c Code, typ int64) Result<Value, Error> {
+    index := m.typ(typ).first_field
+    catalog := m.metadata.catalogs[index]?
+    if index >= c.constants.schemas.catalogs.len {
+        c.constants.schemas.catalogs.resize(m.metadata.catalogs.len)?
+    }
+    start := c.constants.schemas.catalogs[index]?
+    if !start {
+        size := catalog.count.try_mul(catalog.stride)?
+        padding := aligned(c.constants.schemas.bytes.len, 8)
+        c.constants.schemas.bytes.resize(padding)?
+        start = c.constants.schemas.reserve(m, size ? size : 8)?
+        for i in int64(0)..catalog.count {
+            selection := m.metadata.selections[catalog.first.wrap_add(i)]?
+            pos := start.wrap_add(i.wrap_mul(catalog.stride))
+            write_entry(m, c, catalog, selection, pos)?
+        }
+        c.constants.schemas.catalogs.set(index, start.wrap_add(1))?
+    } else {
+        start = start.wrap_sub(1)
+    }
+    return shape(m, Value{
+        global_id: c.constants.schemas.symbol, offset: start,
+        reference: true, literal: true, readonly: true,
+    }, typ)
+}
+
+func begin(m Model, @borrow_mut c Code, x Value, item Node, start, end int64) Result<Value, Error> {
+    if m.tree.has(item.attrs, "borrow_mut") {
+        return_err m.tree.issue(item.token, Reason.metadata_access, "catalogs are immutable")
+    }
+    t := m.typ(x.typ)
+    catalog := m.metadata.catalogs[t.first_field]?
+    index := c.temp(m, m.i64)
+    constant(c, index, 0)
+    release(c, 0)?
+    begin_loop(m, c.flow)?
+    c.frame.begin_cycle()?
+    c.mark(start)
+    count := shape(m, Value{immediate: true, bits: t.count}, m.i64)
+    branch_at_end(c, index, count, end)
+    entry := entry_at(m, c, x, index, catalog)
+    bind(m, c.flow, item.token, entry)?
+    if item.third {
+        bind_index(m, c.flow, item.third, index, 0)?
+    }
+    return index
+}
+
+func entry_at(m Model, @borrow_mut c Code, x, index Value, catalog Catalog) Value {
+    t := m.typ(x.typ)
+    out := c.temp(m, t.elem)
+    load(c, index, Reg.rax)
+    c.immediate(Asm.imul, Reg.rax, catalog.stride, 8)
+    load(c, x, Reg.rcx)
+    c.pair(Asm.add, Reg.rax, Reg.rcx, 8)
+    store(c, out)
+    out.readonly = true
+    return out
+}
+
+func member(m Model, @borrow_mut c Code, x Value, token int64) Result<Value, Error> {
+    catalog := m.metadata.catalogs[m.typ(x.typ).first_field]?
+    records := catalog.kind == CatalogKind.records
+    name := m.tree.text(token)
+    if name == "attribute" {
+        out := c.temp(m, m.info(catalog.marker).typ)
+        load(c, x, Reg.rax)
+        c.immediate(Asm.add, Reg.rax, records ? 16 : 8, 8)
+        store(c, out)
+        out.readonly = true
+        return out
+    }
+    if name == "record" && records {
+        return shape(m, x, m.info(standard(m.tree, "RecordType")).typ)
+    }
+    if name == "function" && !records {
+        signature := definition(m, catalog.marker).signature
+        if !signature {
+            return_err m.tree.issue(token, Reason.attribute_signature, "calling a catalog entry requires an explicit signature")
+        }
+        out := c.temp(m, m.info(signature).typ)
+        load(c, x, Reg.rax)
+        c.read(Asm.mov, Reg.rax, Reg.rax, 0, 8)
+        store(c, out)
+        out.readonly = true
+        return out
+    }
+    return_err m.tree.issue(token, Reason.metadata_access, "unknown catalog entry property")
+}

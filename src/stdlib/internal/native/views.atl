@@ -1,10 +1,11 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from std.attributes.layout import Shape, Kind, Option, field_size
+from std.attributes.layout import Shape, Kind, Option, Record, field_size
 from std.errors import CommonError
+from std.internal.native.mutable import MutableFieldView
 from std.internal.native.field_type import FieldType, field_type
-from std.internal.native.memory import Buffer, Text, offset
+from std.internal.native.memory import Buffer, Text, offset, atl_allocate, atl_zero, atl_free
 from std.internal.native.records import Field, Schema, element, text_at
 from std.internal.native.integers import bits, signed_value
 
@@ -188,13 +189,14 @@ func empty(ptr uint64, schema Schema, @borrow field Field) bool {
     return field.shape.scalar() && !bits(ptr, field.shape.width)
 }
 
-struct MutableFieldView {
-    @private var address, descriptor, row uint64
+@inline
+func value_view(field MutableFieldView, ptr, table, row uint64) @borrow(field) ValueView {
+    return raw.lend(field, ValueView{address: ptr, descriptor: table, row: row})
+}
 
-    @readonly
-    func kind() Kind {
-        return raw.load<Shape>(this.row).kind
-    }
+@inline
+func mutable_view(@borrow_mut field MutableFieldView, ptr, table uint64) @borrow_mut(field) MutableRecordView {
+    return raw.lend_mut(field, MutableRecordView{address: ptr, descriptor: table})
 }
 
 @inline
@@ -215,4 +217,86 @@ func destination(@borrow_mut view MutableRecordView) uint64 {
 @inline
 func layout(@borrow_mut view MutableRecordView) uint64 {
     return view.descriptor
+}
+
+struct RecordType {
+    @private var descriptor uint64
+
+    @readonly
+    func size() int64 {
+        return int64(raw.load<Record>(this.descriptor).size)
+    }
+
+    @readonly
+    func alignment() int64 {
+        return int64(raw.load<Record>(this.descriptor).alignment)
+    }
+
+    @readonly
+    func has_projection() bool {
+        return raw.load<Record>(this.descriptor).projection != 0
+    }
+}
+
+// Selected only for dynamic dispatch. Typed calls initialize their
+// destination directly and do not allocate an extra record.
+struct DynamicRecord {
+    @private var data, table uint64
+
+    func new(layout RecordType) {
+        relative := raw.load<Record>(layout.descriptor).projection
+        if !relative {
+            return_err CommonError.InvalidArgument
+        }
+        this.table = offset(layout.descriptor, int64(relative))
+        this.data = atl_allocate(layout.size())
+        if !this.data {
+            return_err CommonError.OutOfMemory
+        }
+        atl_zero(this.data, layout.size())
+        schema := Schema{ptr: this.table}
+        schema.apply_defaults(this.data)
+    }
+
+    func destroy() {
+        schema := Schema{ptr: this.table}
+        schema.drop(this.data)
+        atl_free(this.data)
+    }
+
+    @readonly
+    func view() @borrow(this) RecordView {
+        return raw.lend(this, RecordView{address: this.data, descriptor: this.table})
+    }
+
+    func view_mut() @borrow_mut(this) MutableRecordView {
+        return raw.lend_mut(this, MutableRecordView{address: this.data, descriptor: this.table})
+    }
+}
+
+type Reader = func(@borrow_mut output MutableRecordView, bytes string) Result
+
+func decode_record(layout RecordType, bytes string, reader Reader) Result<DynamicRecord> {
+    record := DynamicRecord.new(layout)?
+    @on_error defer record.destroy()
+    view := record.view_mut()
+    reader(view, bytes)?
+    return record
+}
+
+// The scratch buffer owns just the projected fields. Parse errors leave
+// the original instance unchanged, including its hidden state.
+func replace(@borrow_mut view MutableRecordView, bytes string, reader Reader) Result {
+    schema := Schema{ptr: view.descriptor}
+    scratch := atl_allocate(schema.size())
+    if !scratch {
+        return_err CommonError.OutOfMemory
+    }
+    defer atl_free(scratch)
+    atl_zero(scratch, schema.size())
+    schema.apply_defaults(scratch)
+    @on_error defer schema.drop_selected(scratch)
+    output := raw.lend_mut(view, MutableRecordView{address: scratch, descriptor: view.descriptor})
+    reader(output, bytes)?
+    schema.commit(view.address, scratch)
 }

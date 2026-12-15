@@ -13,6 +13,7 @@ from std.attributes.layout import Shape, Option, Kind, header_size, field_size
 
 struct Projection {
     var typ, marker, start, count, stride, next int64
+    var first, limit, restricted int64
     var checked_write bool
 }
 
@@ -39,7 +40,7 @@ func group(m Model, @borrow d Definition, typ int64) int64 {
 }
 
 @private
-func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64, writable bool) Result<int64, Error> {
+func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Result<int64, Error> {
     if typ >= arena.heads.len {
         arena.heads.resize(typ.wrap_add(1))?
     }
@@ -47,14 +48,14 @@ func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64, writa
     current := head
     for current {
         projection := arena.queue[current.wrap_sub(1)]?
-        if projection.marker == marker && (!writable || projection.checked_write) {
-            return projection.start
+        if projection.marker == marker {
+            return current.wrap_sub(1)
         }
         current = projection.next
     }
     d := definition(m, marker)
     t := m.typ(typ)
-    projection := Projection{typ: typ, marker: marker, next: head, checked_write: writable}
+    projection := Projection{typ: typ, marker: marker, next: head}
     projection.stride = field_size.wrap_add(d.size)
     var root_size int64
     if t.form.record_like() {
@@ -87,7 +88,7 @@ func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64, writa
     projection.start = arena.reserve(m, (size.try_add(header_size)?).try_add(root_size)?)?
     arena.queue.append(projection)?
     arena.heads.set(typ, arena.queue.len)?
-    return projection.start
+    return arena.queue.len.wrap_sub(1)
 }
 
 @private
@@ -211,6 +212,8 @@ func shape(m Model, @borrow info Info) Shape {
             field.kind = Kind.array
         case Form.slice:
             field.kind = Kind.slice
+        case Form.result:
+            field.kind = Kind.result
         case Form.unit, Form.empty:
             field.kind = Kind.unit
         default:
@@ -229,7 +232,7 @@ func store_shape(@borrow_mut bytes List<uint8>, pos int64, @borrow field Shape) 
 }
 
 @private
-func write_field(m Model, @borrow_mut arena Schemas, @borrow row Projection, @borrow info Info, @borrow a Application,
+func write_field(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, @borrow info Info, @borrow a Application,
                  pos, token, selection int64) Result<void, Error> {
     field := shape(m, info)
     field.group = uint32.try_from(selection)?
@@ -237,29 +240,39 @@ func write_field(m Model, @borrow_mut arena Schemas, @borrow row Projection, @bo
     if field.options.has(Option.nullable) {
         if m.typ(id).optional_ref() {
             field.kind = Kind.opaque
+            field.options = Option.restricted
         }
         id = m.typ(id).elem
     }
     if field.options.has(Option.repeated) {
+        if m.typ(m.typ(id).elem).resource() && m.typ(id).mode != Mode.owner {
+            field.options |= Option.restricted
+        }
         id = m.typ(id).elem
     }
+    if field.options.has_any(Option.readonly | Option.borrowed) ||
+        (m.typ(info.typ).resource() && info.mode != Mode.owner) ||
+        ((field.kind == Kind.text || field.kind == Kind.bytes) && !field.options.has(Option.owned)) ||
+        m.typ(id).custom_lifetime || m.typ(id).opaque || (field.kind == Kind.record && m.typ(id).needs_value) {
+        field.options |= Option.restricted
+    }
     if definition(m, row.marker).owner {
-        if field.kind == Kind.opaque || field.kind == Kind.object || field.kind == Kind.choice ||
+        if field.kind == Kind.opaque || field.kind == Kind.result || field.kind == Kind.unit || field.kind == Kind.object || field.kind == Kind.choice ||
             field.kind == Kind.array || field.kind == Kind.slice || field.options.has(Option.nullable | Option.repeated) {
             return_err m.tree.issue(token, Reason.metadata_access, "unsupported structural field shape")
         }
-        if row.checked_write && (field.options.has_any(Option.readonly | Option.borrowed) ||
-            (m.typ(info.typ).resource() && info.mode != Mode.owner) ||
-            (field.kind == Kind.text && !field.options.has(Option.owned))) {
-            return_err m.tree.issue(token, Reason.metadata_access, "writing this field requires mutable owned storage")
+        if field.options.has(Option.restricted) {
+            row.restricted = token
         }
     }
     if field.options.has(Option.enumeration) {
         child := enum_table(m, arena, id)?
         field.child = int32.try_from(child.wrap_sub(pos))?
     } else if field.kind == Kind.record {
-        child := reserve(m, arena, id, row.marker, token, row.checked_write)?
-        field.child = int32.try_from(child.wrap_sub(pos))?
+        index := reserve(m, arena, id, row.marker, token)?
+        arena.edges.append(index)?
+        child := arena.queue[index]?
+        field.child = int32.try_from(child.start.wrap_sub(pos))?
     }
     store_shape(arena.bytes, pos, field)?
     if a.node {
@@ -268,7 +281,7 @@ func write_field(m Model, @borrow_mut arena Schemas, @borrow row Projection, @bo
 }
 
 @private
-func write_group(m Model, @borrow_mut arena Schemas, @borrow row Projection, owner, index int64, @borrow slot Info) Result<void, Error> {
+func write_group(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, owner, index int64, @borrow slot Info) Result<void, Error> {
     t := m.typ(owner)
     tag_size := m.typ(t.elem).size
     presence := m.typ(slot.typ).niche ? int64(0) : t.size
@@ -283,6 +296,7 @@ func write_group(m Model, @borrow_mut arena Schemas, @borrow row Projection, own
             }
             info := m.param_info(t.decl, n.left)
             info.offset = slot.offset
+            info.readonly = slot.readonly || slot.immutable
             if m.typ(info.typ).form == Form.optional || (m.typ(info.typ).form == Form.list && m.typ(info.typ).elem != m.u8) {
                 return_err m.tree.issue(n.token, Reason.attribute_constraint, "embedded alternative must be singular and non-nullable")
             }
@@ -301,7 +315,7 @@ func write_group(m Model, @borrow_mut arena Schemas, @borrow row Projection, own
 }
 
 @private
-func emit(m Model, @borrow_mut arena Schemas, @borrow row Projection, token int64) Result<void, Error> {
+func emit(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, token int64) Result<void, Error> {
     t := m.typ(row.typ)
     decl := m.original(t.decl)
     d := definition(m, row.marker)
@@ -315,8 +329,8 @@ func emit(m Model, @borrow_mut arena Schemas, @borrow row Projection, token int6
         defaults(m, row.typ, token, 0, image, arena.bytes)?
         arena.bytes.write_le(start.wrap_add(12), int32.try_from(image.wrap_sub(start))?)?
     }
-    if row.checked_write && d.owner && (t.needs_value || t.custom_lifetime || t.form == Form.object) {
-        return_err m.tree.issue(token, Reason.metadata_access, "fresh projection requires a valid structural default")
+    if d.owner && (t.needs_value || t.form == Form.object) {
+        row.restricted = token
     }
     if !t.form.record_like() {
         arena.bytes.set(start.wrap_add(20), 1)?
@@ -351,13 +365,52 @@ func emit(m Model, @borrow_mut arena Schemas, @borrow row Projection, token int6
     }
 }
 
+// A read and a later write share the same rows. Only writers require a
+// structural cleanup image. Visit each reachable child once, including
+// through recursive lists, without recursive compiler calls.
+@private
+func writable_projection(m Model, @borrow_mut arena Schemas, index int64) Result<void, Error> {
+    arena.writes.clear()
+    arena.writes.append(index)?
+    var i int64
+    for i < arena.writes.len {
+        current := arena.writes[i]?
+        i = i.wrap_add(1)
+        row := arena.queue[current]?
+        if row.checked_write {
+            continue
+        }
+        if row.restricted {
+            return_err m.tree.issue(row.restricted, Reason.metadata_access, "fresh writes require mutable owned storage and a structural default")
+        }
+        row.checked_write = true
+        arena.queue.set(current, row)?
+        t := m.typ(row.typ)
+        if t.resource() && !t.custom_lifetime && !t.carries && t.form != Form.object {
+            layout := arena.reference(m, row.typ)?
+            arena.bytes.write_le(row.start.wrap_add(24), int32.try_from(layout.offset.wrap_sub(row.start))?)?
+        }
+        for j in row.first..row.limit {
+            child := arena.edges[j]?
+            arena.writes.append(child)?
+        }
+    }
+}
+
 func descriptor(m Model, @borrow_mut arena Schemas, typ, marker, token int64, writable bool) Result<Value, Error> {
     next := arena.queue.len
-    start := reserve(m, arena, typ, marker, token, writable)?
+    index := reserve(m, arena, typ, marker, token)?
     for next < arena.queue.len {
         row := arena.queue[next]?
+        row.first = arena.edges.len
         emit(m, arena, row, token)?
+        row.limit = arena.edges.len
+        arena.queue.set(next, row)?
         next = next.wrap_add(1)
     }
+    if writable {
+        writable_projection(m, arena, index)?
+    }
+    start := (arena.queue[index]?).start
     return Value{global_id: arena.symbol, offset: start, reference: true}
 }
