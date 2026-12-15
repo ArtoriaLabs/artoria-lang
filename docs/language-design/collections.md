@@ -13,6 +13,9 @@
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@no_heap` code. It reports
   `CommonError.CapacityExceeded` when `.len == .capacity`. Normal `.append(x)` grows as needed.
+- `items.take(i)?` transfers a plain element or owned string and replaces it
+  with its default without changing the length. Resizing an owned string list
+  releases removed strings and creates empty strings in new slots.
 - `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
   checked subrange and returns a result; bounds failures require handling. Both
   retain the backing-storage dependency without copying elements.
@@ -76,12 +79,26 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - `for key, value in counts` walks pairs. A single binding iterates values.
   `@iter(keys, values)` names readonly methods returning slices borrowed from
   the receiver. `@iter(values)` uses integer indices for a two-binding loop.
+  Sparse tables can use `@iter(keys, values, mask)`. A pure method such as
+  `func mask(first int64) uint16` selects the next 16 slots, low bit first.
+  The unsigned result width sets the stride. Bits beyond either selected
+  view are ignored. The methods may be private.
 - `keys()` and `values()` borrow dense views in matching order. `remove(key)?`
   reports whether a key existed and can move the last pair into the gap.
 - Other structs and classes can opt into brackets with `@operator(index)`
   on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
   Both return results. An `@operator(len) @pure func len() int64` method
   also supplies `x.len`, `len(x)` and the nonempty test `if x`.
+
+Use `GroupedMap` from `std.collections.maps.grouped` for grouped probing
+with dense iteration. `FlatMap` from `std.collections.maps.flat` keeps
+plain values in their hash slots. It favors lookup and repeated deletion
+over scanning sparse tables. Treat indices from `find` as valid until the
+next mutation. Neither hash order nor `hash.table(text)` is stable storage.
+
+`uint8[16].match_mask(byte)` and `.high_mask()` produce a `uint32` with
+bit i set for equal lanes or lanes with the high bit set, respectively.
+For two `uint64` values, `a.mul_fold(b)` XORs the halves of the full product.
 
 ## Strings
 

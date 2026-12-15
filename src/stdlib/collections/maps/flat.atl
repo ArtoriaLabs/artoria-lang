@@ -3,16 +3,19 @@
 //
 // Direct slot storage and 16-byte fingerprint matching are inspired by
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/hashbrown/src/raw.rs#L1802-L1866
-// Whole-group probing and deletion follow
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L478-L539
+// Group probing and the invariant for stopping a search are adapted from
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L552-L608
 
 from std.collections.maps.keys import hash_key
 from std.errors import CommonError
 
 @private
 struct Block {
-    // High bit set for occupied lanes. Zero stops a search, one is deleted.
+    // Zero is free. Occupied lanes have their high bit set.
     var tags uint8[16]
+    // Number of live probe paths crossing this block to reach a later one.
+    // Deletion can immediately free its lane, even in a full block.
+    var displaced uint32
 }
 
 @private @pure @inline
@@ -20,7 +23,7 @@ func tag(hash uint32) uint8 {
     return uint8.wrap(hash >> 25) | 128
 }
 
-@private @pure @no_heap
+@private @pure @no_heap @inline
 func available(blocks List<Block>, hash uint32) Result<int64> {
     mask := blocks.len.wrap_sub(1)
     pos := int64(hash) & mask
@@ -36,6 +39,25 @@ func available(blocks List<Block>, hash uint32) Result<int64> {
     }
 }
 
+// A key visits each group at most once, so a count fits in uint32 even
+// at maximum capacity. Only displaced insertions and removals need a walk.
+@private @no_heap
+func adjust(@borrow_mut blocks List<Block>, hash uint32, group int64, insert bool) Result {
+    mask := blocks.len.wrap_sub(1)
+    pos := int64(hash) & mask
+    var step int64
+    for pos != group {
+        @borrow_mut block := blocks[pos]?
+        if insert {
+            block.displaced = block.displaced.wrap_add(1)
+        } else {
+            block.displaced = block.displaced.wrap_sub(1)
+        }
+        step = step.wrap_add(1)
+        pos = pos.wrap_add(step) & mask
+    }
+}
+
 // Plain values and integer, boolean or owned string keys. Each occupied
 // tag selects the same index in both columns. Deletion moves no other row.
 @iter(key_slots, value_slots, occupied_mask)
@@ -43,7 +65,7 @@ struct FlatMap<K, V> {
     @private var blocks List<Block>
     @private var keys List<@owned K>
     @private var values List<V>
-    @private var used, occupied int64
+    @private var used int64
 
     func new(capacity int64 = 0) {
         this.blocks = List<Block>.new()?
@@ -101,13 +123,15 @@ struct FlatMap<K, V> {
                 }
                 values[slot]? = this.values[old]?
                 (blocks[slot >> 4]?).tags[slot & 15]? = tag(hash)
+                if slot >> 4 != (int64(hash) & size.wrap_sub(1)) {
+                    adjust(blocks, hash, slot >> 4, true)?
+                }
                 live &= live.wrap_sub(1)
             }
         }
         this.blocks.swap(blocks)
         this.keys.swap(keys)
         this.values.swap(values)
-        this.occupied = this.used
     }
 
     func reserve(count int64) Result {
@@ -123,14 +147,11 @@ struct FlatMap<K, V> {
         }
     }
 
-    // A hit names its slot. A miss complements the first available lane
-    // along the same probe path, including a tombstone before a later hit.
-    @private @pure @no_heap
+    @private @pure @no_heap @inline
     func probe(key K, hash uint32) Result<int64> {
         mask := this.blocks.len.wrap_sub(1)
         pos := int64(hash) & mask
         marker := tag(hash)
-        var next int64 = -1
         var step int64
         for {
             @borrow block := this.blocks[pos]?
@@ -142,14 +163,8 @@ struct FlatMap<K, V> {
                 }
                 candidates &= candidates.wrap_sub(1)
             }
-            if next < 0 {
-                free := block.tags.high_mask() ^ 0xffff
-                if free {
-                    next = (pos << 4) | int64(free.trailing_zeros())
-                }
-            }
-            if block.tags.match_mask(0) {
-                return ~next
+            if !block.displaced {
+                return -1
             }
             step = step.wrap_add(1)
             pos = pos.wrap_add(step) & mask
@@ -181,26 +196,17 @@ struct FlatMap<K, V> {
     @operator(set)
     func set(key K, value V) Result {
         hash := hash_key(key)
-        var slot int64
-        var reused bool
-        if this.blocks.len {
-            slot = this.probe(key, hash)?
-            if slot >= 0 {
-                this.values[slot]? = value
+        if this.used {
+            existing := this.probe(key, hash)?
+            if existing >= 0 {
+                this.values[existing]? = value
                 return
             }
-            slot = ~slot
-            reused = (this.blocks[slot >> 4]?).tags[slot & 15]? == 1
         }
-        if !reused && this.occupied == this.capacity() {
-            // Purge tombstones without growing when a quarter is free.
-            if this.blocks.len && this.used < this.blocks.len.wrap_mul(12) {
-                this.rebuild(this.blocks.len)?
-            } else {
-                this.reserve(this.capacity().wrap_add(1))?
-            }
-            slot = available(this.blocks, hash)?
+        if this.used == this.capacity() {
+            this.reserve(this.used.wrap_add(1))?
         }
+        slot := available(this.blocks, hash)?
         if K is string {
             this.keys[slot]? = key.clone()?
         } else {
@@ -208,8 +214,8 @@ struct FlatMap<K, V> {
         }
         this.values[slot]? = value
         (this.blocks[slot >> 4]?).tags[slot & 15]? = tag(hash)
-        if !reused {
-            this.occupied = this.occupied.wrap_add(1)
+        if slot >> 4 != (int64(hash) & this.blocks.len.wrap_sub(1)) {
+            adjust(this.blocks, hash, slot >> 4, true)?
         }
         this.used = this.used.wrap_add(1)
     }
@@ -219,7 +225,8 @@ struct FlatMap<K, V> {
         if !this.used {
             return false
         }
-        slot := this.probe(key, hash_key(key))?
+        hash := hash_key(key)
+        slot := this.probe(key, hash)?
         if slot < 0 {
             return false
         }
@@ -227,13 +234,9 @@ struct FlatMap<K, V> {
             old := this.keys.take(slot)?
             old.destroy()
         }
-        @borrow_mut block := this.blocks[slot >> 4]?
-        // Only a group without any empty lane can have displaced entries.
-        if block.tags.match_mask(0) {
-            block.tags[slot & 15]? = 0
-            this.occupied = this.occupied.wrap_sub(1)
-        } else {
-            block.tags[slot & 15]? = 1
+        (this.blocks[slot >> 4]?).tags[slot & 15]? = 0
+        if slot >> 4 != (int64(hash) & this.blocks.len.wrap_sub(1)) {
+            adjust(this.blocks, hash, slot >> 4, false)?
         }
         this.used = this.used.wrap_sub(1)
         return true
@@ -251,10 +254,10 @@ struct FlatMap<K, V> {
 
     @private @pure @no_heap @inline
     func occupied_mask(first int64) uint16 {
-        return switch this.blocks[first >> 4] {
-            .Success(block) => uint16.wrap(block.tags.high_mask()),
-            .Err => 0,
+        if block := this.blocks.get(first >> 4) {
+            return uint16.wrap(block.tags.high_mask())
         }
+        return 0
     }
 
     @private @pure @no_heap @inline
