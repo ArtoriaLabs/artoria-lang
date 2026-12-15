@@ -66,6 +66,13 @@ slot. Store handles for cyclic links, and keep direct borrows short.
 
 ## Allocation and destruction
 
+- An owning data struct without custom lifetime methods gets `new()` and
+  `destroy()` when every field has a valid default initialization and every
+  owned field has known cleanup. Initialize in declaration order. On failure,
+  release only completed fields in reverse order. Destruction releases all
+  owned fields in reverse order, including fields omitted from every codec.
+  Keep explicit methods for custom invariants. The caller still transfers or
+  destroys the owner, e.g. `player := Player.new()?` and `defer player.destroy()`.
 - `Type.new(...)` always produces `Result<T, CommonError>`, even for an
   infallible body. `T` is the constructed type with its ownership mode,
   e.g. `@owned Player` for a class. `base.new(...)` initializes the existing

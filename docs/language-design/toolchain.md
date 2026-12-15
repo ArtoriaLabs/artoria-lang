@@ -53,7 +53,10 @@ manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
 and `ARM64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
 for project symbols. Source analysis accepts custom OS names.
 
-## Macros
+## Existing preprocessor macros
+
+The language design excludes macros. These directives describe the current
+toolchain. Attribute processing never expands source or runs user code.
 
 `#define LIMIT 256` replaces identifier tokens until `#undef LIMIT` or file end.
 Omit the body for a flag used by `#ifdef`. Quoted text stays literal. Expressions

@@ -132,24 +132,35 @@ func take_text(@owned input Input) @owned string? {
   A nullable union can use a spare tag for absence. Avoid constructing a
   temporary when control flow already determines the variant.
 
-## Protobuf
+## Protobuf metadata
 
 ```atl
-@protobuf
+from std.encoding.protobuf import protobuf_message, protobuf_group, protobuf_field
+
+@protobuf_group
 oneof Choice {
-    @protobuf(8) Name(string)
-    @protobuf(9) Index(int32)
+    @protobuf_field(number: 8) Name(@owned string)
+    @protobuf_field(number: 9) Index(int32)
 }
 
-@protobuf
+@protobuf_message
+struct Child {
+    @protobuf_field(number: 1) var id uint64
+}
+
+@protobuf_message
 struct Packet {
-    @protobuf(1) var id int32
+    @protobuf_field(number: 1) var id int32
+    @protobuf_field(number: 2) var child Child?
     var choice Choice?
 }
 ```
 
-The group has no field number or extra annotation. Its variants use field
-numbers unique across the enclosing message. Only the group is nullable.
-`null` encodes no member. `Choice.Index(0)` and `Choice.Name("")` each encode
-a present member. Decoding a different member replaces the previous one.
+The group declaration explicitly selects its variants. Its slot has no field
+number or extra annotation. Use `@deep_unique` on the number property to check
+the variants alongside ordinary fields in the same message. A second field
+numbered 8 in `Packet` conflicts with `Choice.Name`. `Child` starts a separate
+message and can reuse 1. The group slot is nullable. Variant payloads are
+non-nullable. `null` encodes no member. A selected zero or empty string still
+encodes a present member. Decoding a different member replaces the previous one.
 Repeated occurrences of the same message-valued member merge.

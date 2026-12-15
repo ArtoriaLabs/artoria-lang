@@ -1,9 +1,9 @@
 # Declaration syntax
 
 C-family braces and expressions, with Go-like `name type` declarations.
-`@attribute` is preferred over `[attribute]`; final attribute grammar is open.
-Prioritize simple, readable, searchable syntax. Express secondary modes through
-compiler-recognized attributes; reserve new keywords for major language features.
+Use `@name` for attributes. Imported metadata attributes take named constant
+arguments. Language attributes keep their own grammar, e.g. `@depends(target)`.
+Reserve new keywords for major language features.
 Declarations are public by default. An attribute on a declaration group applies
 to the whole group.
 

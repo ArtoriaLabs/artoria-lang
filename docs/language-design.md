@@ -8,6 +8,8 @@ These notes include proposals. Use the [executable suites](../tests) for current
 - Add features for actual project needs. Avoid legacy features and speculative
   generality; improve heavily used features instead.
 - Fast development builds and fast generated programs are both priorities.
+- Keep algorithms shared when only the data varies. Avoid specializing a
+  whole algorithm for each schema, even if the optimizer can merge it later.
 - Write less while retaining explicit control. Infer obvious information, such as
   a local's type, and avoid temporary variables or wrappers with no useful purpose.
 - Explicitness should expose meaningful choices, not repetitive syntax. Frequently
@@ -27,6 +29,7 @@ Intended projects:
 
 - [Compiler, runtime and native builds](language-design/toolchain.md)
 - [Declarations, enums, bitflags, generics and nullable values](language-design/syntax.md)
+- [Imported attributes, static metadata and discovery](language-design/attributes.md)
 - [Tagged unions, pattern matching and switch expressions](language-design/oneof.md)
 - [Types, numeric operations and checked casts](language-design/types.md)
 - [Ownership, borrowing, moves and returns](language-design/ownership.md)
