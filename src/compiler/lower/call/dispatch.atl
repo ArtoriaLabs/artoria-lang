@@ -6,7 +6,8 @@ from compiler.lower.builtin.encoding import format, codec_call
 from compiler.amd64.code import Code
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.collections import length
-from compiler.amd64.lower.conversions import convert
+from compiler.amd64.lower.conversions import convert, checked_integer
+from compiler.analysis.ranges import range_of
 from compiler.amd64.lower.floats import bitcast, unary_float
 from compiler.amd64.lower.literals import site, text_constant
 from compiler.amd64.lower.machine import constant, load, address, branch_nonzero, invoke_runtime, word
@@ -14,6 +15,7 @@ from compiler.amd64.lower.values import preserve, present, begin_result, native_
 from compiler.analysis.bindings import Value, shape
 from compiler.analysis.flow import local_id
 from compiler.analysis.loans import writable
+from compiler.lower.builtin.enums import new_enum
 from compiler.lower.builtin.flags import flag_method
 from compiler.lower.builtin.integers import integer_method, try_convert
 from compiler.lower.builtin.memory import raw_call
@@ -34,6 +36,7 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.value.format import write_parts, display
 from compiler.lower.value.optional import conditional_access
 from compiler.lower.value.places import receiver_place
+from compiler.lower.value.unions import construct_variant
 from compiler.lower.value.results import result_method, error_match
 from compiler.syntax.tree import Op, Node
 from compiler.types.model import Form, Mode, Model
@@ -45,12 +48,6 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
     fn := function_id(m, c, target, args)?
     typ := m.builtin(m.tree.text(token))
     if fn {
-        if m.node(fn).op == Op.enumeration && m.typ(m.info(fn).typ).flag_enum {
-            typ = m.info(fn).typ
-            arity(m, token, args, 1)?
-            word := exact(m, c, args, m.typ(typ).elem)?
-            return shape(m, word, typ)
-        }
         if m.node(fn).op != Op.record || m.typ(m.info(fn).typ).form != Form.text {
             return direct_call(m, c, fn, Value{}, args, forward)
         }
@@ -82,9 +79,28 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
         operand := m.tree.node(args)
         if operand.op == Op.literal || (operand.op == Op.prefix && m.tree.node(operand.left).op == Op.literal) {
             hint = typ
+            if c.math.end && m.typ(typ).numeric() {
+                hint = operand.op == Op.prefix ? m.i64 : m.u64
+            }
         }
         x := eval(m, c, args, hint)?
+        if c.math.end && x.form.numeric() && m.typ(typ).numeric() {
+            if c.math.wrapping {
+                return convert(m, c, x, typ, true)
+            }
+            if !range_of(x.bounds, m.typ(x.typ)).fits(x.form == Form.signed_number, m.typ(typ)) {
+                if !c.math.overflow {
+                    c.math.overflow = c.label()
+                }
+                out := c.temp(m, typ)
+                checked_integer(c, x, out, c.math.overflow)
+                return out
+            }
+        }
         return convert(m, c, x, typ, false)
+    }
+    if c.math.end && !c.math.wrapping && m.tree.text(token) != "len" {
+        return_err m.tree.error_at(token, "calls inside checked require @pure")
     }
     switch m.tree.text(token) {
         case "move":
@@ -144,7 +160,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 // The enclosing expression may consume a builtin directly. Resolve the
 // receiver first so a user method with the same spelling is an ordinary call.
 enum Scan {
-    none, sequence, lines, fields, split
+    @default none, sequence, lines, fields, split
 }
 
 struct CallContext {
@@ -221,6 +237,9 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
             return hash_call(m, c, callee.token, args)
         }
         if m.tree.text(operand.token) == "os" {
+            if c.math.end && !c.math.wrapping {
+                return_err m.tree.error_at(callee.token, "calls inside checked require @pure")
+            }
             return system_call(m, c, n.left, args)
         }
         if m.tree.text(operand.token) == "math" {
@@ -263,6 +282,9 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
             bits := exact(m, c, args, word_type)?
             return bitcast(m, c, bits, typ)
         }
+        if m.typ(typ).form == Form.enumeration && m.tree.text(callee.token) == "new" {
+            return new_enum(m, c, typ, callee.token, args, context.result)
+        }
         if typ && m.tree.text(callee.token) == "wrap" {
             arity(m, callee.token, args, 1)?
             arg := eval(m, c, args, 0)?
@@ -302,6 +324,9 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 }
 
 func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64, forward bool) Result<Value> {
+    if m.typ(typ).form == Form.union && m.node(m.field(typ, m.tree.text(token))).op == Op.variant {
+        return construct_variant(m, c, typ, token, args, true)
+    }
     if m.typ(typ).form == Form.shared {
         return adopt(m, c, typ, token, args)
     }
@@ -320,6 +345,11 @@ func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64
 
 func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args int64, @borrow_mut context CallContext) Result<Value> {
     forward := context.forward
+    if c.math.end && !c.math.wrapping && !x.form.record_like() && !x.form.numeric() &&
+        x.form != Form.real && x.form != Form.enumeration && x.form != Form.contract &&
+        x.form != Form.decimal && x.form != Form.frozen && m.tree.text(callee.token) != "get" {
+        return_err m.tree.error_at(callee.token, "calls inside checked require @pure")
+    }
     if x.form == Form.shared {
         return shared_method(m, c, x, callee.token, args)
     }
@@ -402,9 +432,9 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
                 case "try_div":
                     return native_result(m, c, out, "atl_decimal_div", start)
             }
-        case Form.object, Form.record, Form.resource, Form.contract, Form.enumeration:
+        case Form.object, Form.record, Form.resource, Form.contract, Form.enumeration, Form.union:
             fn := m.field(x.typ, m.tree.text(callee.token))
-            if !fn && x.form == Form.enumeration && m.typ(x.typ).flag_enum {
+            if !fn && x.form == Form.enumeration && m.typ(x.typ).flags {
                 return flag_method(m, c, x, callee.token, args)
             }
             if m.node(fn).op == Op.function && !m.tree.has(m.node(fn).attrs, "static") && m.tree.text(callee.token) != "new" {

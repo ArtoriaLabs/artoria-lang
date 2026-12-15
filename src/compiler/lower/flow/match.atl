@@ -1,0 +1,224 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.amd64.code import Code
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.casts import coerce
+from compiler.amd64.lower.comparisons import compare
+from compiler.amd64.lower.machine import branch_zero
+from compiler.amd64.lower.values import snapshot
+from compiler.analysis.bindings import Value
+from compiler.analysis.coverage import useful
+from compiler.analysis.loops import record_path
+from compiler.analysis.paths import Checkpoint, save
+from compiler.analysis.state import check_scope
+from compiler.lower.flow.patterns import pattern, Use
+from compiler.lower.flow.statements import sequence
+from compiler.lower.ownership import consume, release
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.names import enum_value
+from compiler.lower.value.unions import construct_variant
+from compiler.syntax.operators import Operator
+from compiler.syntax.tree import Node, Op
+from compiler.types.model import Form, Mode, Model
+
+// Only a switch can supply the type omitted before a leading dot.
+func arm_value(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Result<Value> {
+    n := m.tree.node(id)
+    called := n.op == Op.call
+    member := called ? m.tree.node(n.left) : n
+    if member.op != Op.member || member.left {
+        return eval(m, c, id, expected)
+    }
+    if m.typ(expected).form == Form.union {
+        return construct_variant(m, c, expected, member.token, n.right, called)
+    }
+    if m.typ(expected).form == Form.enumeration && !called {
+        field := m.field(expected, m.tree.text(member.token))
+        if m.node(field).op == Op.enum_member {
+            return enum_value(m, field)
+        }
+    }
+    return_err m.tree.error_at(member.token, "a leading dot requires a known enum or oneof type")
+}
+
+func match_expression(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value> {
+    input := eval(m, c, n.left, 0)?
+    var out Value
+    _ = arms(m, c, input, n, true, expected, out)?
+    return out
+}
+
+func match_statement(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node) Result<bool> {
+    var out Value
+    return arms(m, c, input, n, false, 0, out)
+}
+
+@private
+func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, input Value, id, fail int64, @borrow_mut seen List<int64>) Result {
+    key := arm_value(m, c, id, input.typ)?
+    token := m.tree.node(id).token
+    if input.typ != key.typ || !key.literal || (!key.immediate && key.form != Form.text) {
+        return_err m.tree.error_at(token, "switch expression requires a constant of the subject type")
+    }
+    bits := key.form == Form.text ? key.global_id : key.bits
+    if key.form == Form.text && c.checking {
+        bits = c.constants.intern(m.tree.text(token))?
+    }
+    for value in seen {
+        if value == bits {
+            return_err m.tree.error_at(token, "duplicate switch case")
+        }
+    }
+    seen.append(bits)?
+    condition := compare(m, c, input, key, Operator.equal)
+    branch_zero(c, condition, fail)
+}
+
+@private
+func complete(m Model, typ int64, seen List<int64>) bool {
+    t := m.typ(typ)
+    if t.form == Form.boolean {
+        return seen.len == 2
+    }
+    if t.form != Form.enumeration || t.flags {
+        return false
+    }
+    member := m.node(t.decl).left
+    for member {
+        n := m.tree.node(member)
+        if n.op == Op.enum_member {
+            bits := m.info(member).offset
+            var found bool
+            for value in seen {
+                if value == bits {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+        member = n.next
+    }
+    return true
+}
+
+@private
+func produce(@borrow_mut m Model, @borrow_mut c Code, arm Node, expected int64, @borrow_mut out Value) Result {
+    start := c.temps.len
+    v := arm_value(m, c, arm.right, expected)?
+    value := coerce(m, c, v, expected, arm.token)?
+    if !value.typ || value.transient || value.mode == Mode.write {
+        return_err m.tree.error_at(arm.token, "switch arm needs a stable value")
+    }
+    if !out.typ {
+        out = c.temp(m, value.typ)
+        out.mode = value.mode
+        out.source = value.source
+        out.depends = value.depends
+        out.immutable = value.immutable
+    }
+    if out.typ != value.typ || out.mode != value.mode || out.source.id != value.source.id ||
+        out.depends.id != value.depends.id || out.immutable != value.immutable {
+        return_err m.tree.error_at(arm.token, "incompatible switch arm values")
+    }
+    if value.mode == Mode.owner {
+        consume(m, c, value)?
+    }
+    copy(c, out, value)
+    release(c, start)?
+}
+
+@private
+func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expression bool,
+          expected int64, @borrow_mut out Value) Result<bool> {
+    tagged := input.form == Form.union || input.form == Form.result
+    if !tagged && !input.form.numeric() && input.form != Form.enumeration && input.form != Form.boolean && input.form != Form.text {
+        return_err m.tree.error_at(n.token, "unsupported switch subject")
+    }
+    use := Use.arm
+    if input.mode == Mode.owner && !input.local {
+        consume(m, c, input)?
+        input.pending = false
+        use = Use.take
+    } else if !tagged && !input.immediate {
+        input = snapshot(m, c, input)
+    }
+
+    before := save(c.flow)?
+    var after Checkpoint
+    var open, fallback bool
+    seen := List<int64>.new()?
+    defer seen.destroy()
+    end := c.label()
+    arm := n.right
+    for arm {
+        item := m.tree.node(arm)
+        next := c.label()
+        if fallback {
+            return_err m.tree.error_at(item.token, "unreachable arm after default")
+        }
+        if !item.left {
+            fallback = true
+            if use == Use.take && m.typ(input.typ).needs_drop {
+                return_err m.tree.error_at(item.token, "default would discard an owned payload")
+            }
+            if !tagged && complete(m, input.typ, seen) {
+                return_err m.tree.error_at(item.token, "unreachable default")
+            }
+        } else if tagged {
+            if m.tree.node(item.left).next {
+                return_err m.tree.error_at(item.token, "use a separate arm for each variant")
+            }
+            pattern(m, c, input, item.left, next, use)?
+        } else {
+            scalar_pattern(m, c, input, item.left, next, seen)?
+        }
+        if tagged {
+            seen.append(item.left)?
+            if !useful(m, seen, 0, 1)? {
+                return_err m.tree.error_at(item.token, "duplicate or unreachable variant pattern")
+            }
+        }
+        var continues bool = true
+        if expression {
+            produce(m, c, item, expected, out)?
+        } else {
+            continues = sequence(m, c, item.right)?
+        }
+        if continues {
+            check_scope(m, c.flow, before.count, false, false)?
+        }
+        c.flow.leave(before.count)?
+        if continues {
+            if open {
+                record_path(m, c.flow, after.start, after.count, true)?
+            } else {
+                after = save(c.flow)?
+            }
+            open = true
+            c.jump(end)
+        }
+        before.restore(c.flow)?
+        c.mark(next)
+        arm = item.next
+    }
+    if !fallback {
+        if tagged {
+            seen.append(0)?
+            if useful(m, seen, 0, 1)? {
+                return_err m.tree.error_at(n.token, "non-exhaustive switch, handle the remaining variants")
+            }
+        } else if !complete(m, input.typ, seen) {
+            return_err m.tree.error_at(n.token, "non-exhaustive switch expression, add a _ arm")
+        }
+    }
+    if open {
+        after.restore(c.flow)?
+    }
+    before.discard(c.flow)?
+    c.mark(end)
+    return open
+}

@@ -1,0 +1,119 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.abi.layout import failure_size
+from compiler.amd64.code import Arithmetic, Code
+from compiler.amd64.lower.arithmetic import arithmetic
+from compiler.amd64.lower.blocks import copy
+from compiler.amd64.lower.machine import branch_zero, constant
+from compiler.amd64.lower.values import flag, snapshot, success_value
+from compiler.analysis.bindings import Value
+from compiler.analysis.constants import integer_constant
+from compiler.analysis.loans import invalidate, writable
+from compiler.analysis.state import check_exit
+from compiler.lower.value.checked import ResultUse, leave_error
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.places import borrow_place
+from compiler.syntax.operators import Operator
+from compiler.syntax.tree import Node
+from compiler.types.model import Form, Mode, Model
+
+func update(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value> {
+    if !c.math.end {
+        return_err m.tree.error_at(n.token, "use checked or unchecked for an increment or decrement")
+    }
+    target := borrow_place(m, c, n.left, 0)?
+    if !target.form.numeric() {
+        return_err m.tree.error_at(n.token, "expected an integer variable")
+    }
+    writable(m, c.flow, target)?
+    before := snapshot(m, c, target)
+    op := m.tree.text(n.token) == "++" ? Operator.add : Operator.sub
+    next := arithmetic(m, c, before, integer_constant(m, target.typ, 1), op)?
+    copy(c, target, next)
+    invalidate(c.flow, target)?
+    return before
+}
+
+// Fallible calls transfer the first failure to the expression. In particular
+// an inner call cannot jump past a caller that wants to handle checked(...).
+func operand(m Model, @borrow_mut c Code, value Value, token int64) Result<Value> {
+    if value.form != Form.result {
+        return value
+    }
+    if c.math.wrapping {
+        return_err m.tree.error_at(token, "unchecked cannot contain a fallible operation")
+    }
+    if m.typ(value.typ).mode == Mode.owner || value.local {
+        return_err m.tree.error_at(token, "handle the owned result outside checked")
+    }
+    if !c.math.failed {
+        c.math.failed = c.label()
+        c.math.error = c.allocate(failure_size)
+    }
+    ok := c.label()
+    branch_zero(c, flag(m, value), ok)
+    error := c.math.error
+    copy(c, error, value.part(0, failure_size))
+    c.jump(c.math.failed)
+    c.mark(ok)
+    return success_value(m, c, value)
+}
+
+func region(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, question int64) Result<Value> {
+    outer := c.math
+    wrapping := m.tree.text(n.token) == "unchecked"
+    if outer.end && !wrapping {
+        return_err m.tree.error_at(n.token, "handle nested checked expressions separately")
+    }
+    if question && wrapping {
+        return_err m.tree.error_at(question, "unchecked produces a plain value")
+    }
+    if m.typ(expected).form == Form.result {
+        expected = m.typ(expected).elem
+    }
+    end := c.label()
+    c.math = Arithmetic{end: end, wrapping: wrapping}
+    value := eval(m, c, n.left, expected)?
+    region := c.math
+    c.math = outer
+    if value.mode == Mode.owner || value.transient || value.temporary {
+        return_err m.tree.error_at(n.token, "handle owned temporaries outside arithmetic expressions")
+    }
+    if wrapping {
+        return value
+    }
+    if question {
+        check_exit(m, c.flow, true)?
+    }
+    var use ResultUse = ResultUse{question: question}
+    out := use.prepare(m, c, value.typ, value.mode)?
+    out.source = value.source
+    out.depends = value.depends
+    if value.size {
+        copy(c, use.value(m, out), value)
+    }
+    use.success(m, c, out)
+    use.failure_at(m, c, out, region.overflow, "integer overflow", 1)?
+    use.failure_at(m, c, out, region.division, "division by zero", 2)?
+    use.failure_at(m, c, out, region.bounds, "index out of bounds", 3)?
+    use.failure_at(m, c, out, region.missing, "key not found", 7)?
+    use.failure_at(m, c, out, region.invalid, "invalid conversion", 5)?
+    if region.failed {
+        split := c.begin_failure(region.failed, end)
+        dst := use.direct ? c.ret : out
+        copy(c, dst.part(0, failure_size), region.error)
+        constant(c, flag(m, dst), 1)
+        if use.direct {
+            leave_error(c)?
+            if split {
+                c.end_cold()?
+            } else {
+                c.mark(end)
+            }
+        } else {
+            c.end_failure(end, split)?
+        }
+    }
+    return out
+}

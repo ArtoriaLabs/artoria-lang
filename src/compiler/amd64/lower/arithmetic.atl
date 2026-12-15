@@ -14,7 +14,8 @@ from compiler.amd64.lower.strength import power_of_two
 from compiler.analysis.bindings import Value
 from compiler.analysis.constants import fold_integer, integer_constant
 from compiler.analysis.proofs import prove
-from compiler.analysis.ranges import Interval
+from compiler.analysis.ranges import Interval, range_of, limits
+from compiler.analysis.numeric_diagnostics import arithmetic_error
 from compiler.syntax.operators import Operator
 from compiler.types.diagnostics import mismatch
 from compiler.types.model import Model, Form
@@ -24,6 +25,9 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Re
         return_err mismatch(m, c.flow.step, x.typ, y.typ)?
     }
     if op.comparison() {
+        if x.form == Form.enumeration && m.typ(x.typ).flags && op != Operator.equal && op != Operator.unequal {
+            return_err m.tree.error_at(c.flow.step, "bitflags have no ordering")
+        }
         if (m.typ(x.typ).aggregate() && x.form != Form.text && x.form != Form.decimal) || x.form == Form.object || (x.form == Form.boolean && op != Operator.equal && op != Operator.unequal) {
             return_err m.tree.error_at(c.flow.step, "incompatible comparison")
         }
@@ -48,22 +52,34 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Re
         return out
     }
     t := m.typ(x.typ)
-    if t.flag_enum {
+    if t.flags {
         if op != Operator.bit_and && op != Operator.bit_or && op != Operator.bit_xor {
             return_err m.tree.error_at(c.flow.step, "flags support only bitwise operations")
         }
     } else if !t.numeric() {
         return_err m.tree.error_at(c.flow.step, f"invalid integer operation {op.symbol()}")
     }
-    var bounds Interval
-    if !op.wrapping() && !t.flag_enum {
-        proof := prove(t, x.bounds, y.bounds, op)
-        if proof.is_error() {
-            msg := m.tree.error_at(c.flow.step, proof.error.error())
-            proof.ignore_error()
-            return_err msg
+    if c.math.wrapping {
+        switch op {
+            case Operator.add:
+                op = Operator.wrap_add
+            case Operator.sub:
+                op = Operator.wrap_sub
+            case Operator.mul:
+                op = Operator.wrap_mul
         }
-        bounds = proof.value
+    }
+    var bounds Interval
+    if !op.wrapping() && !t.flags {
+        if proof := prove(t, x.bounds, y.bounds, op) {
+            bounds = proof
+        } else if c.math.end && !c.math.wrapping && op != Operator.shl && op != Operator.shr {
+            return guarded(m, c, x, y, op)
+        } else {
+            message := arithmetic_error(t, range_of(x.bounds, t), range_of(y.bounds, t), op)
+            defer message.destroy()
+            return_err m.tree.error_at(c.flow.step, message)
+        }
     }
     if x.immediate && y.immediate {
         n := fold_integer(uint64.wrap(x.bits), uint64.wrap(y.bits), x.form == Form.signed_number, op)?
@@ -182,7 +198,33 @@ func mul_mod(@borrow_mut c Code, @borrow x, y, modulus, dst Value, zero int64) {
     store(c, dst)
 }
 
-func checked(@borrow_mut c Code, @borrow x, y, dst Value, op Operator, fail, zero int64) Result {
+// A checked expression shares one failure edge per error. Omit each
+// division guard independently when local range information suffices.
+@private
+func guarded(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator) Result<Value> {
+    var zero int64
+    overflow := true
+    if op == Operator.div || op == Operator.mod {
+        t := m.typ(x.typ)
+        signed := x.form == Form.signed_number
+        b := range_of(y.bounds, t)
+        if b.contains(0, signed) {
+            if !c.math.division {
+                c.math.division = c.label()
+            }
+            zero = c.math.division
+        }
+        overflow = signed && b.contains(uint64.wrap(-1), true) && range_of(x.bounds, t).lo == limits(t).lo
+    }
+    if overflow && !c.math.overflow {
+        c.math.overflow = c.label()
+    }
+    out := c.temp(m, x.typ)
+    checked_operation(c, x, y, out, op, overflow ? c.math.overflow : int64(0), zero)?
+    return out
+}
+
+func checked_operation(@borrow_mut c Code, @borrow x, y, dst Value, op Operator, fail, zero int64) Result {
     signed := x.form == Form.signed_number
     load(c, y, Reg.rcx)
     if zero {
@@ -208,7 +250,7 @@ func checked(@borrow_mut c Code, @borrow x, y, dst Value, op Operator, fail, zer
             }
             c.branch(Cond.overflow, fail)
         case Operator.div, Operator.mod:
-            if signed {
+            if signed && fail {
                 safe := c.label()
                 c.immediate(Asm.cmp, Reg.rcx, -1, 8)
                 c.branch(Cond.unequal, safe)

@@ -1,28 +1,23 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.abi.layout import aligned
 from compiler.amd64.code import Code, Cleanup
-from compiler.amd64.ir.instructions import Asm, Cond
-from compiler.amd64.ir.registers import Reg
-from compiler.amd64.lower.blocks import copy
-from compiler.amd64.lower.machine import address, load, store, constant, branch_zero
+from compiler.amd64.lower.machine import branch_zero
 from compiler.amd64.lower.values import snapshot, flag
 from compiler.analysis.bindings import Value
 from compiler.analysis.loans import lock, require_complete
 from compiler.lower.builtin.threads import discard_thread
-from compiler.lower.call.arguments import evaluate_argument, put_argument
+from compiler.lower.call.arguments import evaluate_argument, put_argument, invoke_prepared
 from compiler.lower.call.binding import Arguments
 from compiler.lower.call.inference import function_id
-from compiler.lower.call.targets import invoke_symbol
 from compiler.lower.flow.inheritance import destroy_base, base_owner
 from compiler.lower.ownership import destroy
 from compiler.lower.value.expressions import eval
 from compiler.syntax.tree import Op, Node
 from compiler.types.model import Model, Form, Mode
 
-// Actions registered before the first loop need only one active byte. After
-// that point all sites share the same dynamic stack to preserve LIFO order.
+// Registration is lexical. A loop reuses the same capture slots on each
+// iteration. Only the compiler needs to track the chain of active actions.
 func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     call := m.tree.node(n.left)
     fn := m.tree.node(call.left)
@@ -32,9 +27,6 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
     action := Cleanup{first: c.saved.len, on_error: m.tree.has(n.attrs, "on_error")}
     if action.on_error && c.ret.form != Form.result {
         return_err m.tree.error_at(n.token, "@on_error requires a Result return type")
-    }
-    if c.branches.end && !c.defer_stack.slot {
-        c.defer_stack = c.allocate(24)
     }
     joining := m.tree.text(fn.token) == "join_discard"
     releasing := m.tree.text(fn.token) == "release"
@@ -54,14 +46,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
         if joining != (item.form == Form.thread) {
             return_err m.tree.error_at(n.token, "use join_discard() for a thread and destroy() for other owners")
         }
-        if joining {
-            if action.on_error && c.branches.end {
-                return_err m.tree.error_at(n.token, "join the worker within the iteration before leaving the loop")
-            }
-            if !action.on_error && item.depends.id && c.flow.depth > 1 {
-                return_err m.tree.error_at(n.token, "a deferred join cannot outlive a borrowed input's scope")
-            }
-        } else {
+        if !joining {
             check_join_order(m, c, item)?
             lock(c.flow, item.depends)?
         }
@@ -73,23 +58,12 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
             if local.locked {
                 return_err m.tree.error_at(n.token, "a previously deferred call still needs this owner")
             }
-            if local.deferred || local.on_error || item.local <= c.branches.outer {
+            if local.deferred || local.on_error {
                 return_err m.tree.error_at(n.token, "duplicate or repeated deferred cleanup")
             }
             local.deferred = !action.on_error
             local.on_error = action.on_error
-            if c.defer_stack.slot && (item.form == Form.list || item.form == Form.resource) {
-                local.locked = true
-                if local.value.source.id {
-                    c.flow.extend_loan(index)
-                }
-            }
             c.flow.locals.set(index, local)?
-        }
-        if c.defer_stack.slot && !(joining && action.on_error) {
-            action.item = snapshot(m, c, item)
-            action.item.pooled = item.pooled
-            c.saved.append(action.item)?
         }
     } else {
         if fn.op == Op.member {
@@ -112,22 +86,19 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result {
             if v.temporary || v.transient || (v.mode == Mode.owner && !v.local) || info.mode == Mode.owner || info.mode == Mode.write {
                 return_err m.tree.error_at(n.token, "defer needs a stable argument of the parameter type")
             }
-            if info.mode == Mode.read {
-                lock(c.flow, v.origin())?
-            }
             saved := snapshot(m, c, v)
+            if info.mode == Mode.read {
+                saved.source = v.origin()
+                lock(c.flow, saved.source)?
+            }
             saved.reference = m.typ(v.typ).aggregate() || (info.mode == Mode.read && v.form != Form.object)
             put_argument(c.saved, first.wrap_add(arg.slot), saved)?
         }
     }
     action.count = c.saved.len.wrap_sub(action.first)
-    if c.defer_stack.slot {
-        push(c, action)?
-    } else {
-        action.active = c.allocate(1)
-        constant(c, action.active, 1)
-    }
+    action.previous = c.cleanup
     c.cleanups.append(action)?
+    c.cleanup = c.cleanups.len
 }
 
 // Capture a stable receiver now, just like any other deferred argument.
@@ -146,51 +117,18 @@ func save_receiver(@borrow_mut m Model, @borrow_mut c Code, method Node) Result<
         return_err m.tree.error_at(method.token, "defer requires a stable readonly receiver")
     }
     require_complete(m, c.flow, v)?
-    if !m.typ(v.typ).plain() {
-        lock(c.flow, v.origin())?
-    }
     saved := snapshot(m, c, v)
+    if !m.typ(v.typ).plain() {
+        saved.source = v.origin()
+        lock(c.flow, saved.source)?
+    }
     saved.reference = m.typ(v.typ).aggregate()
     c.saved.append(saved)?
     return id
 }
 
-func captures(@borrow_mut c Code, action Cleanup, record Value, save bool) Result {
-    var offset int64 = 8
-    for i in int64(0)..action.count {
-        v := c.saved[action.first.wrap_add(i)]?
-        v.reference = false
-        field := record.part(offset, v.size)
-        if save {
-            copy(c, field, v)
-        } else {
-            copy(c, v, field)
-        }
-        offset = offset.wrap_add(aligned(v.size, 8))
-    }
-}
-
-func push(@borrow_mut c Code, action Cleanup) Result {
-    var size int64 = 8
-    for i in int64(0)..action.count {
-        v := c.saved[action.first.wrap_add(i)]?
-        size = size.wrap_add(aligned(v.size, 8))
-    }
-    stack := c.defer_stack
-    address(c, stack, Reg.rcx)
-    c.immediate(Asm.mov, Reg.rdx, size, 8)
-    c.immediate(Asm.mov, Reg.r8, c.cleanups.len, 8)
-    c.allocating("atl_defer_push")
-    record := c.allocate(8)
-    store(c, record)
-    record.indirect = true
-    captures(c, action, record, true)?
-}
-
-func perform(m Model, @borrow_mut c Code, action Cleanup, skip int64) Result {
-    if action.on_error {
-        branch_zero(c, flag(m, c.ret), skip)
-    }
+@private
+func perform(@borrow_mut m Model, @borrow_mut c Code, action Cleanup) Result {
     if action.parent {
         return destroy_base(m, c, action.item)
     }
@@ -206,50 +144,64 @@ func perform(m Model, @borrow_mut c Code, action Cleanup, skip int64) Result {
         v := c.saved[action.first.wrap_add(i)]?
         c.push(v)?
     }
-    invoke_symbol(m, c, action.fn, start, Value{})?
+    invoke_prepared(m, c, action.fn, start, Value{})?
 }
 
-func cleanup(m Model, @borrow_mut c Code) Result {
-    index := c.cleanups.len
-    stack := c.defer_stack
-    if stack.slot {
-        next := c.label()
-        done := c.label()
-        record := c.allocate(8)
-        c.frame.begin_cycle()?
-        c.mark(next)
-        address(c, stack, Reg.rcx)
-        c.call("atl_defer_pop")
-        store(c, record)
-        branch_zero(c, record, done)
-        record.indirect = true
-        load(c, record, Reg.rax)
-        for index {
-            action := c.cleanups[index.wrap_sub(1)]?
-            if action.active.slot {
-                break
-            }
-            index = index.wrap_sub(1)
-            skip := c.label()
-            c.immediate(Asm.cmp, Reg.rax, index, 8)
-            c.branch(Cond.unequal, skip)
-            captures(c, action, record, false)?
-            perform(m, c, action, next)?
-            c.jump(next)
-            c.mark(skip)
-        }
-        c.frame.end_cycle(c.body.len)?
-        c.mark(done)
-        address(c, stack, Reg.rcx)
-        c.call("atl_list_drop")
+@private
+func unlock(@borrow_mut c Code, source int64) Result {
+    if source > 0 {
+        @borrow_mut local := c.flow.locals[source.wrap_sub(1)]?
+        local.locked = local.locked.wrap_sub(1)
     }
+}
+
+// Fallthrough, break and continue are successful exits. End the loans
+// and cleanup reservations in exactly the scopes crossed by this edge.
+func finish_block(@borrow_mut m Model, @borrow_mut c Code, stop int64) Result {
+    index := c.cleanup
+    for index != stop {
+        action := c.cleanups[index.wrap_sub(1)]?
+        if !action.on_error {
+            perform(m, c, action)?
+        }
+        if action.drop {
+            if action.item.form != Form.thread {
+                unlock(c, action.item.depends.id)?
+            }
+            @borrow_mut local := c.flow.locals[action.item.local.wrap_sub(1)]?
+            local.deferred = false
+            local.on_error = false
+            if !action.on_error {
+                local.dead = true
+            }
+        }
+        for i in action.first..action.first.wrap_add(action.count) {
+            saved := c.saved[i]?
+            unlock(c, saved.source.id)?
+        }
+        index = action.previous
+    }
+}
+
+// A return or propagated failure can share the entire remaining suffix of
+// an earlier exit. Each reachable action is emitted once, in reverse order.
+func cleanup(@borrow_mut m Model, @borrow_mut c Code) Result {
+    index := c.cleanups.len
     for index {
         index = index.wrap_sub(1)
         action := c.cleanups[index]?
-        skip := c.label()
-        branch_zero(c, action.active, skip)
-        perform(m, c, action, skip)?
-        c.mark(skip)
+        if !action.entry {
+            continue
+        }
+        c.mark(action.entry)
+        next := c.exit_label(action.previous)?
+        if action.on_error {
+            branch_zero(c, flag(m, c.ret), next)
+        }
+        perform(m, c, action)?
+        if action.previous != index {
+            c.jump(next)
+        }
     }
 }
 
