@@ -2,200 +2,43 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.lower.attributes.unique import Keys
-from compiler.syntax.diagnostics import Reason
-from compiler.syntax.metadata import applied
 from compiler.syntax.tree import Op
-from compiler.types.attributes.data import Definition, Property
-from compiler.types.model import Model, Form
-from std.attributes.usage import AttributeUsage
+from compiler.types.attributes.groups import alternative, group_type
+from compiler.types.model import Model
 
-@private
-struct Span {
-    var property, first, limit int64
-}
-
-@private
-struct Root {
-    var typ, next int64
-}
-
-@private
-struct Contribution {
-    var keys Span
-    var site int64
-}
-
-@private
-func embedded(m Model, owner, member, through int64) int64 {
-    n := m.tree.node(member)
-    current := member
-    if n.op == Op.variant {
-        current = n.left
-        if !current || m.tree.node(current).next {
-            return 0
-        }
-    }
-    typ := m.param_info(owner, current).typ
-    t := m.typ(typ)
-    if t.form == Form.optional {
-        typ = t.elem
-        t = m.typ(typ)
-    }
-    if t.form != Form.record && t.form != Form.resource && t.form != Form.union {
-        return 0
-    }
-    if through && !applied(m.tree, m.node(t.decl).attrs, through) {
-        return 0
-    }
-    return typ
-}
-
-// Cache a flat set of application offsets per concrete type and deep key.
-// Reusing a group reuses the summary. Each embedding still contributes its
-// keys separately and reports collisions at the two enclosing slots.
-@private
-struct Scopes {
-    var completed List<Span>
-    var offsets List<int64>
-    var nested List<Contribution>
-    var keys Keys
-    var heads List<int64>
-    var roots List<Root>
-
-    // A single key already visits each type once. For several owner-scoped
-    // keys, build reverse lists once, retaining declaration order and each
-    // concrete specialization of an annotated generic record.
-    func index_owners(m Model) Result {
-        this.heads.resize(m.metadata.definitions.len)?
-        typ := m.types.len
-        for typ > 1 {
-            typ = typ.wrap_sub(1)
-            @borrow t := m.types[typ]?
-            if !t.decl || (!t.form.record_like() && t.form != Form.union) {
-                continue
-            }
-            id := m.info(m.original(t.decl)).annotations
-            for id {
-                entry := m.metadata.application(id)
-                owner := m.typ(m.info(entry.schema).typ).first_field
-                this.roots.append(Root{typ: typ, next: this.heads[owner]?})?
-                this.heads.set(owner, this.roots.len)?
-                id = entry.next
-            }
-        }
-    }
-
-    func collect(m Model, @borrow d Definition, @borrow p Property, typ, site, depth int64) Result<Span, Error> {
-        known := this.completed[typ]?
-        if (known.property == p.decl && known.first < 0) || depth > 256 {
-            return_err m.tree.issue(site, Reason.attribute_constraint, "recursive uniqueness scope")
-        }
-        if known.property == p.decl {
-            return known
-        }
-        this.completed.set(typ, Span{property: p.decl, first: -1})?
-        owner := m.typ(typ).decl
-        begin := this.nested.len
+// Compare ordinary fields first so a collision with a group points at the
+// slot that imported the key. A second use of the same union is a new slot.
+func check_groups(m Model, owner int64, @borrow_mut keys Keys) Result<void, Error> {
+    keys.clear()
+    for pass in int64(0)..2 {
         member := m.node(owner).left
         for member {
             n := m.tree.node(member)
-            if (n.op == Op.field && !m.tree.has(n.attrs, "static")) || n.op == Op.variant {
-                if !m.metadata.find(m.info(member).annotations, d.decl).node {
-                    inner := embedded(m, owner, member, p.through)
-                    if inner {
-                        if p.through && d.usage.has(AttributeUsage.variant) && m.typ(inner).form == Form.union &&
-                            n.op == Op.field && m.typ(m.param_info(owner, member).typ).form != Form.optional {
-                            return_err m.tree.issue(n.token, Reason.attribute_constraint, "an embedded oneof slot must be nullable")
-                        }
-                        summary := this.collect(m, d, p, inner, n.token, depth.wrap_add(1))?
-                        if summary.first < summary.limit {
-                            this.nested.append(Contribution{keys: summary, site: n.token})?
-                        }
+            head := n.op == Op.field ? m.info(member).annotations : int64(0)
+            for head {
+                entry := m.metadata.application(head)
+                head = entry.next
+                if entry.is_group() != (pass == 1) {
+                    continue
+                }
+                @borrow d := m.metadata.definitions[m.typ(m.info(entry.schema).typ).first_field]?
+                if !entry.is_group() {
+                    keys.check(m, d, entry, n.token)?
+                    continue
+                }
+                typ := group_type(m, m.param_info(owner, member).typ, n.token)?
+                union := m.typ(typ).decl
+                variant := m.node(union).left
+                for variant {
+                    item := m.tree.node(variant)
+                    if item.op == Op.variant {
+                        child := alternative(m, union, variant, entry.schema, item)?
+                        keys.check(m, d, child, n.token)?
                     }
+                    variant = item.next
                 }
             }
             member = n.next
-        }
-
-        // Direct keys have already been checked. Only rehash them if an
-        // embedding actually adds more keys to this scope.
-        this.keys.clear()
-        start := this.offsets.len
-        member = m.node(owner).left
-        for member {
-            n := m.tree.node(member)
-            if n.op == Op.field || n.op == Op.variant {
-                entry := m.metadata.find(m.info(member).annotations, d.decl)
-                if entry.node {
-                    if begin < this.nested.len {
-                        this.keys.insert(m, d, p, entry.start, n.token)?
-                    }
-                    this.offsets.append(entry.start)?
-                }
-            }
-            member = n.next
-        }
-        for i in begin..this.nested.len {
-            child := this.nested[i]?
-            for j in child.keys.first..child.keys.limit {
-                offset := this.offsets[j]?
-                this.keys.insert(m, d, p, offset, child.site)?
-                this.offsets.append(offset)?
-            }
-        }
-        this.nested.truncate(begin)?
-        result := Span{property: p.decl, first: start, limit: this.offsets.len}
-        this.completed.set(typ, result)?
-        return result
-    }
-}
-
-// All generic substitutions are concrete by this point. A keyed field
-// starts its own scope. Lists never embed their elements in the parent.
-func check_embeddings(m Model) Result<void, Error> {
-    scopes := Scopes.new()?
-    defer scopes.destroy()
-    if m.metadata.scoped_keys > 1 {
-        scopes.index_owners(m)?
-    }
-    for @borrow d in m.metadata.definitions {
-        if !d.usage.has_any(AttributeUsage.field | AttributeUsage.variant) {
-            continue
-        }
-        for i in int64(0)..d.count {
-            @borrow p := m.metadata.properties[d.first.wrap_add(i)]?
-            if !p.leader || !p.deep {
-                continue
-            }
-            if !scopes.completed.len {
-                scopes.completed.resize(m.types.len)?
-            }
-            // The property ID stamps completed spans. A new key can
-            // reuse both buffers without clearing the whole type table.
-            scopes.offsets.clear()
-            if d.owner && scopes.heads.len {
-                head := scopes.heads[m.typ(m.info(d.owner).typ).first_field]?
-                for head {
-                    root := scopes.roots[head.wrap_sub(1)]?
-                    decl := m.node(m.typ(root.typ).decl)
-                    _ = scopes.collect(m, d, p, root.typ, decl.token, 0)?
-                    head = root.next
-                }
-                continue
-            }
-            for typ in int64(1)..m.types.len {
-                @borrow t := m.types[typ]?
-                if !t.decl || (!t.form.record_like() && t.form != Form.union) {
-                    continue
-                }
-                decl := m.node(t.decl)
-                // Explicit owner markers delimit the roots. Merely keeping
-                // two annotated values in unrelated storage selects nothing.
-                if d.owner && !applied(m.tree, decl.attrs, d.owner) {
-                    continue
-                }
-                _ = scopes.collect(m, d, p, typ, decl.token, 0)?
-            }
         }
     }
 }

@@ -137,7 +137,6 @@ func take_text(@owned input Input) @owned string? {
 ```atl
 from std.encoding.protobuf import protobuf_message, protobuf_group, protobuf_field
 
-@protobuf_group
 oneof Choice {
     @protobuf_field(number: 8) Name(@owned string)
     @protobuf_field(number: 9) Index(int32)
@@ -152,13 +151,12 @@ struct Child {
 struct Packet {
     @protobuf_field(number: 1) var id int32
     @protobuf_field(number: 2) var child Child?
-    var choice Choice?
+    @protobuf_group var choice Choice?
 }
 ```
 
-The group declaration explicitly selects its variants. Its slot has no field
-number or extra annotation. Use `@deep_unique` on the number property to check
-the variants alongside ordinary fields in the same message. A second field
+The group slot has no field number. Its annotated variants share the
+message's field numbers, so a second field
 numbered 8 in `Packet` conflicts with `Choice.Name`. `Child` starts a separate
 message and can reuse 1. The group slot is nullable. Variant payloads are
 non-nullable. `null` encodes no member. A selected zero or empty string still

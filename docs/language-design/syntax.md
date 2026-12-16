@@ -175,6 +175,27 @@ of `@borrow(this) T` borrows text and copies plain values.
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 
+
+### Explicit phantom parameters (planned)
+
+```atl
+from std.attributes import phantom
+
+struct Handle<@phantom T> {
+    var id uint64
+}
+```
+
+An unused ordinary record type parameter is a compile error. Mark it
+`@phantom` to distinguish types without storing a value. The declaration
+body cannot reference that parameter, including in fields, method
+signatures or `if T is Texture`. Remove `@phantom` to use it normally.
+
+`Handle<Texture>` and `Handle<Mesh>` remain distinct through type checking.
+They share a layout and type-independent method code. No tag, instance
+storage or runtime type check is added. An attribute declaration may be
+passed as a phantom argument. It still cannot be stored or constructed.
+
 ## Nullable values
 
 - Use `null` and suffix `T?`; ordinary `T` cannot be null. Nullable declarations

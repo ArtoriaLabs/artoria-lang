@@ -94,12 +94,9 @@ Import constraints from `std.attributes` and place them on properties.
 
 - `@range(min: 1, max: 100)` includes both integer endpoints.
   `@exclude_range` reserves an interval.
-- `@unique` compares effective values among siblings. Properties with
-  the same `group` form one tuple. Separate groups are independent.
-- `@deep_unique` also follows unkeyed embedded structs and oneofs, including
-  nullable slots. A keyed child or a list starts a separate scope.
-  `through: marker` limits traversal to types carrying that marker.
-  Each embedding contributes its keys, even when two slots reuse a type.
+- `@unique` compares the effective fields of one record, including explicitly
+  grouped alternatives. Properties with the same `group` form a tuple.
+  Separate groups are independent. Nested records have their own keys.
 - `@accepts(kinds: meta.FieldKinds.scalar, repeated: true)` allows a true
   option only on a list of scalars. Other filters include `element` and
   `nullable`. Use `when: value` for a specific option value and `exact: true`
@@ -107,12 +104,40 @@ Import constraints from `std.attributes` and place them on properties.
 - `@conflicts(with: marker.property)` excludes two enabled boolean options
   on the same attribute or its owner. Defaults count.
 
-For example, Protobuf uses `@deep_unique(through: protobuf_group)`.
-An unannotated `var choice Choice?` embeds the annotated variants of
-`@protobuf_group oneof Choice` into its message. Each variant carries one
-non-nullable, singular payload. A variant numbered 8 conflicts with a
-field numbered 8 in that message. A numbered child message can reuse 8
-internally. Unknown incoming enum values fail decoding.
+## Field groups
+
+A library can declare an empty marker with `@group_of`. Its argument
+must be an attribute that accepts both fields and variants.
+
+```atl
+@meta.attribute(
+    usage: meta.AttributeUsage.field | meta.AttributeUsage.variant,
+    owner: protobuf_message,
+)
+struct protobuf_field {
+    @meta.unique var number uint32
+}
+
+@meta.group_of(protobuf_field)
+struct protobuf_group {}
+
+oneof Destination {
+    @protobuf_field(number: 10) Player(uint64)
+    @protobuf_field(number: 11) Guild(uint64)
+}
+
+@protobuf_message
+struct SendMessage {
+    @protobuf_group var destination Destination?
+    var cached_destination Destination?
+}
+```
+
+Only `destination` contributes alternatives to the message. A group
+requires a nullable oneof whose variants each have the selected attribute
+and one singular, non-nullable payload. A field or another group in the
+message cannot reuse 10 or 11. Removing `@unique` permits duplicate keys
+without changing which fields participate. The unmarked cache is ignored.
 
 ## Access and lifetime
 
