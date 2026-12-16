@@ -58,6 +58,12 @@ So tests inspirations are very important. Sure you can write tests from yourself
 This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.
 
 ## Benchmarks
+During development, run only the affected workloads using the topic README commands. Select a narrower case with `--only` where supported. Reserve full-suite runs for explicit requests or release-wide checks.
+
+- Use `--atl-only` when iterating on ATL performance or comparing two ATL builds.
+- For cross-language comparisons, use the default Python runner options. ATL always runs. Go and Rust reuse matching measurements independently. Keep the workload options and sample count consistent, and preserve `atl-benchmarks/.local-build/comparisons` across runs. In temporary VM checkouts, point `--cache-dir` at a persistent directory on that VM.
+- Use `--force` only when fresh external measurements are needed, such as investigating a checksum mismatch. Check the JSON `comparisons` section for cache hits and original measurement times before reporting results.
+
 Actually measure/benchmark things instead of assuming using a specific technique is good.
 Numbers alone are too "absolute" to act like "good". for example, let's say "compiling this X project takes 844ms". is that good? we don't really know. Then you can just go and create a similar-complexity project in Go and try to compile it, and let's say for example that gets compiled in 60ms (make sure the comparison is actually fair!). Now you can see the number 844ms that may have sounded good by itself, is horrible compared to Go's 60ms. (this was obviously just an example with illustrative numbers, the point is fair comparison in benchmarks, not simple absolute numbers).
 
