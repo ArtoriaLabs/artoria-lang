@@ -6,7 +6,7 @@
 
 from compiler.syntax.diagnostics import Reason
 from compiler.syntax.tree import Op
-from compiler.types.model import Model, Info, Mode, Form
+from compiler.types.model import Model, Info, Mode, Form, Specialization
 from compiler.types.records import prepare_records, record_type
 from compiler.types.resolve import resolve_type, extent_argument, dimension
 from compiler.types.signatures import signature
@@ -65,7 +65,7 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 // are positive, so opposite signs keep their domains disjoint. The table
 // compares full keys on hash collisions and never changes discovery order.
 @private
-func instance_key(@borrow_mut m Model, fn, id, view int64, types List<Evidence>) Result<int64> {
+func instance_key(@borrow_mut m Model, fn, id, view, token int64, types List<Evidence>) Result<int64> {
     m.instance_key.clear()
     m.instance_key.append_le(fn)?
     if view {
@@ -76,7 +76,7 @@ func instance_key(@borrow_mut m Model, fn, id, view int64, types List<Evidence>)
             m.instance_key.append_le(arg.typ ? arg.typ : int64(0).wrap_sub(arg.extent))?
         }
     }
-    return m.instances.intern(m.instance_key.text(), id)
+    return m.instances.intern(m.instance_key.text(), Specialization{id: id, token: uint32.try_from(token)?})
 }
 
 func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, view int64 = 0) Result<int64, Error> {
@@ -115,21 +115,21 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
     }
     shift := m.details.limit().wrap_sub(first)
     id := fn.wrap_add(shift)
-    key := instance_key(m, fn, id, view, types)?
-    existing := m.instances.value(key)?
-    if existing != id {
-        return existing
+    key := instance_key(m, fn, id, view, token, types)?
+    entry := m.instances.value(key)?
+    if entry.id != id {
+        return entry.id
     }
 
-    // A wide set of independent calls is cheap. Limit chains that keep
-    // creating new types across work-list turns. Also bound fan-out from
-    // a small source that grows several distinct types per step.
+    var root uint32
     var depth uint8 = 1
     if m.active && m.shift {
-        depth = m.info(m.active.wrap_add(m.shift)).specialization_depth.wrap_add(1)
+        parent := m.info(m.active.wrap_add(m.shift))
+        root = parent.specialization_root
+        depth = parent.specialization_depth.wrap_add(1)
     }
-    if depth > 128 || (m.instances.len() > 4096 && m.instances.len() > m.tree.nodes.len) {
-        return_err m.tree.issue(token, Reason.specialization_limit, "generic specialization limit exceeded")
+    if depth > 128 {
+        return_err m.tree.issue(token, Reason.specialization_limit, "generic specialization depth exceeds 128")
     }
     var layout int64
     if decl.op == Op.record && m.info(fn).share_layout {
@@ -153,10 +153,27 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
                 layout = canonical
                 // Reserve argument records only, never a second method body.
                 id = last.wrap_add(shift).wrap_add(1)
-                m.instances.set(key, id)?
+                entry.id = id
+                m.instances.set(key, entry)?
             }
         }
     }
+    // A branching recursion can exhaust memory well before the depth limit.
+    // Charge only new descendants, after layout sharing. A million sparse
+    // slots cost 4 MiB in indices alone, plus all populated Info records.
+    if root {
+        origin := m.instances.value(int64(root))?
+        slots := int64(origin.slots).wrap_add(id.wrap_add(1).wrap_sub(m.details.limit()))
+        if slots > 1048576 {
+            return_err m.tree.issue(token, Reason.specialization_limit,
+                "generic expansion exceeds 1048576 analysis slots for one request", int64(origin.token))
+        }
+        origin.slots = uint32.try_from(slots)?
+        m.instances.set(int64(root), origin)?
+    } else {
+        root = uint32.try_from(key)?
+    }
+
     m.details.grow(id.wrap_add(1))?
     param = first
     for arg in types {
@@ -167,26 +184,29 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
         t := m.typ(m.info(layout).typ)
         t.argument_shift = uint32.try_from(shift)?
         index := m.define(t)?
-        m.details.set(id, Info{typ: index, origin: fn, specialization_depth: depth})?
+        m.details.set(id, Info{typ: index, origin: fn, specialization_root: root, specialization_depth: depth})?
         m.shared_records = m.shared_records.wrap_add(1)
         return id
     }
     if decl.op == Op.record {
         t := record_type(m, id, fn)?
         index := m.define(t)?
-        m.details.set(id, Info{typ: index, origin: fn, specialization_depth: depth})?
+        m.details.set(id, Info{typ: index, origin: fn, specialization_root: root, specialization_depth: depth})?
         m.records.append(id)?
         prepare_records(m)?
         return id
     }
     active := m.active
     previous := m.shift
+    // Resolving the signature can itself request record specializations.
+    m.details.set(id, Info{origin: fn, specialization_root: root, specialization_depth: depth})?
     m.active = fn
     m.shift = shift
     signature(m, fn, 0)?
     m.active = active
     m.shift = previous
     info := m.info(id)
+    info.specialization_root = root
     info.specialization_depth = depth
     if view {
         info.projection = m.info(fn).projection
