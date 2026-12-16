@@ -109,7 +109,8 @@ Import constraints from `std.attributes` and place them on properties.
   `nullable`. Use `when: value` for a specific option value and `exact: true`
   to require that value whenever the shape matches.
 - `@conflicts(with: marker.property)` excludes two enabled boolean options
-  on the same attribute or its owner. Defaults count.
+  on the same attribute or its owner. Defaults count. For a grouped
+  variant, the compiler checks the owner at each field that selects it.
 
 ## Field groups
 
@@ -219,7 +220,12 @@ tables and handlers. The compiler shares equivalent layouts and uses
 relative references to immutable data. Reading metadata needs no startup
 registration or heap allocation. Decoding owned values can allocate.
 
-Keep a single implementation over views. Direct `@inline` forwarding
+A borrowed input used only through the same projection can share one
+implementation across record types, even when the function requests that
+view several times. Reading a concrete field or testing type identity
+keeps the specializations separate.
+
+Direct `@inline` forwarding
 through `read` or `create` avoids a generic codec body per type. A catalog
 shares the dispatch path as well. The standard codecs use descriptors.
 Handwritten code and external generators can use `std.encoding.json.wire`
