@@ -33,10 +33,14 @@ to the whole group.
 - A derived class can borrow its parent and use inherited fields and methods.
   Methods are direct unless called through an interface. Parent classes must
   be non-generic. A derived class can be generic.
-- Place `base.new(...)` and `base.destroy()` explicitly. Required parent fields
-  must be initialized, and parent resources released on every relevant exit.
-  Use `base.new(...)?` to initialize the parent in place and
-  `@on_error defer base.destroy()` if later work can fail.
+- A class that omits `new` forwards its parent's constructor arguments and
+  dependencies. If `Parent.new(id int32)` requires an ID, `Child.new(12)?`
+  constructs a child and `Child.new()?` fails to compile. An omitted `destroy`
+  likewise uses the parent's cleanup. Both run on the same allocation.
+- A class adding owned fields must declare its own `new` and `destroy`.
+  In explicit methods, call `base.new(...)?` to initialize a required parent
+  and `base.destroy()` to release it. Use `@on_error defer base.destroy()`
+  if later work can fail. Even an implicit default base constructor takes `?`.
 
 ```plaintext
 class MyClass: MyBaseClass, ISomething1, ISomething2 {
