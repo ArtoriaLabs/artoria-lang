@@ -85,8 +85,17 @@ def verify_version(native, version):
 def install_native(output, destination, version):
     # Refresh only the project-local toolchain. A seed on PATH or passed
     # with --compiler may be shared by several checkouts.
-    shutil.unpack_archive(output / archive_name(HOST), destination)
-    verify_version(destination, version)
+    with tempfile.TemporaryDirectory(dir=output) as directory:
+        staged = Path(directory)
+        shutil.unpack_archive(output / archive_name(HOST), staged)
+        verify_version(staged, version)
+        shutil.copytree(staged, destination, dirs_exist_ok=True)
+        # Direct files shadow directory modules. Preserve unrelated files,
+        # including direct modules explicitly shipped alongside export.atl.
+        for entry in (staged / "stdlib").rglob("export.atl"):
+            direct = entry.parent.with_suffix(".atl")
+            if not direct.exists():
+                (destination / direct.relative_to(staged)).unlink(missing_ok=True)
 
 
 def build(compiler, root, output, version):
