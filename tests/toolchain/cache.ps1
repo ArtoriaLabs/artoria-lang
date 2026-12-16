@@ -42,7 +42,7 @@ func unused() int32 {
 @test
 func check_answer() Result {
 #ifdef ALTERNATIVE
-    assert(false)?
+    assert(answer() != EXPECTED)?
 #else
     assert(answer() == EXPECTED)?
 #endif
@@ -126,6 +126,37 @@ Assert-TestRun $true $true
 Set-Dependency "$library/atl.mod" "module library`nrequire ../v2 as api"
 Assert-TestRun $false $false
 Set-Dependency "$project/v2/data.atl" 'func value() int32 { return 42 }'
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+# Both spellings of a directory entry must share state. Adding a direct
+# file redirects the short import even when every old dependency is unchanged.
+$null = New-Item -ItemType Directory -Path "$project/counts"
+Set-Content "$project/counts/export.atl" @'
+from std.time import Duration
+
+var counter int32 = 41
+
+func increment() {
+    counter = counter.wrap_add(1)
+}
+
+func current() int32 {
+    return counter
+}
+'@
+Set-Content "$project/lib.atl" @'
+import project.counts
+from project.counts.export import increment
+func read() int32 {
+    increment()
+    return counts.current()
+}
+'@
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Set-Content "$project/counts.atl" 'func current() int32 { return 40 }'
+Assert-TestRun $false $false
+Set-Dependency "$project/counts.atl" 'func current() int32 { return 42 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
 Write-Output 'Verified test caching and dependency changes'

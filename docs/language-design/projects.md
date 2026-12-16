@@ -23,8 +23,13 @@ from root_proj.another_module import (
 - Static fields initialize at process startup, not at first use.
 - Each file is a compilation unit. Load files breadth-first from the entry, following imports in source order.
   Repeated imports of a file share one set of declarations and globals.
-- `from app.net.client import Client` resolves to `net/client.atl` under the root
-  of module `app`. Imported names stay local to the importing file.
+- `import app.net` looks for `net.atl`, then `net/export.atl` if the file
+  is absent. A read error or a platform exclusion does not select another file.
+  The same rule applies to `from app.net import Client`.
+- An optional `export.atl` can define names directly or publish them with
+  `from app.net.client export Client`. Normal imports stay local.
+- Every imported name or module alias must be used in the active source,
+  except in `export.atl`. An explicit re-export already publishes the name.
 
 ## Project manifest and dependencies
 
