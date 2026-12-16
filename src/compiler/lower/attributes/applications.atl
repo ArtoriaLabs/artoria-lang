@@ -4,9 +4,9 @@
 from compiler.amd64.code import Code
 from compiler.lower.attributes.catalogs import plan, query
 from compiler.lower.attributes.constants import value
-from compiler.lower.attributes.constraints import check_conflicts
+from compiler.lower.attributes.constraints import check_conflicts, check_member
 from compiler.lower.attributes.definitions import definitions, bounds
-from compiler.lower.attributes.unique import check_records
+from compiler.lower.attributes.unique import Keys
 from compiler.syntax.diagnostics import Reason
 from compiler.syntax.metadata import schema, applied
 from compiler.syntax.tree import Node, Op
@@ -60,15 +60,43 @@ func supplied(@borrow_mut m Model, @borrow_mut c Code, @borrow p Property, targe
             // The descriptor writer resolves the concrete type after specialization.
             return target
     }
-    if !p.optional {
-        key := m.tree.text(m.tree.node(p.decl).token)
-        return_err m.tree.issue(token, Reason.attribute_argument, f"missing required attribute property {key}"?, m.tree.node(p.decl).token)
+    key := m.tree.text(m.tree.node(p.decl).token)
+    return_err m.tree.issue(token, Reason.attribute_argument, f"missing required attribute property {key}"?, m.tree.node(p.decl).token)
+}
+
+// Use the reserved value slots for argument nodes until they are folded.
+// Resolve each supplied name once, even if most properties are omitted.
+@private
+func bind_arguments(@borrow_mut m Model, @borrow d Definition, args, start int64) Result<void, Error> {
+    m.metadata.values.resize(start.try_add(d.count)?)?
+    current := args
+    for current {
+        item := m.tree.node(current)
+        name := m.tree.text(item.token)
+        var i int64
+        for i < d.count {
+            @borrow p := m.metadata.properties[d.first.wrap_add(i)]?
+            if m.tree.text(m.tree.node(p.decl).token) == name {
+                break
+            }
+            i = i.wrap_add(1)
+        }
+        slot := start.wrap_add(i)
+        if i == d.count {
+            return_err m.tree.issue(item.token, Reason.attribute_argument, f"unknown attribute property {name}"?)
+        }
+        previous := m.metadata.values[slot]?
+        if previous {
+            return_err m.tree.issue(m.tree.node(previous).token, Reason.attribute_argument, f"repeated attribute property {name}"?)
+        }
+        m.metadata.values.set(slot, current)?
+        current = item.next
     }
-    return p.fallback
 }
 
 @private
-func apply(@borrow_mut m Model, @borrow_mut c Code, id, target, parent, index int64, site AttributeUsage) Result<void, Error> {
+func apply(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
+           id, target, parent, index int64, site AttributeUsage) Result<void, Error> {
     a := m.tree.node(id)
     typ := m.info(a.right).typ
     if !schema(m.tree, a.right) {
@@ -88,45 +116,47 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, id, target, parent, index in
             return_err m.tree.issue(a.token, Reason.attribute_duplicate, "duplicate attribute", m.tree.node(other.node).token)
         }
     }
-    arg := a.left
-    for arg {
-        item := m.tree.node(arg)
-        name := m.tree.text(item.token)
-        if !m.field(typ, name) || m.tree.find(item.next, name) {
-            return_err m.tree.issue(item.token, Reason.attribute_argument, f"unknown or repeated attribute property {name}"?)
-        }
-        arg = item.next
-    }
     entry := Application{node: id, schema: a.right, start: m.metadata.values.len, next: info.annotations}
+    if d.count || a.left {
+        bind_arguments(m, d, a.left, entry.start)?
+    }
     for i in int64(0)..d.count {
         p := m.metadata.properties[d.first.wrap_add(i)]?
-        var item Node
-        if a.left {
-            name := m.tree.text(m.tree.node(p.decl).token)
-            item = m.tree.node(m.tree.find(a.left, name))
-        }
+        slot := entry.start.wrap_add(i)
+        arg := m.metadata.values[slot]?
+        var token int64 = a.token
         var bits int64
-        if item.left {
+        if arg {
+            item := m.tree.node(arg)
+            token = item.token
             if p.source != Fact.none && p.source != Fact.field_name {
                 return_err m.tree.issue(item.token, Reason.attribute_argument, "this property is supplied by the compiler", m.tree.node(p.decl).token)
             }
             bits = value(m, c, item.left, p.typ)?
+        } else if p.optional {
+            bits = p.fallback
         } else {
             bits = supplied(m, c, p, target, index, a.token)?
         }
         if p.bounded || p.excluded {
-            bounds(m, p, bits, item.token ? item.token : a.token)?
+            bounds(m, p, bits, token)?
         }
-        m.metadata.values.append(bits)?
+        m.metadata.values.set(slot, bits)?
     }
     if d.first_conflict != d.end_conflict {
         check_conflicts(m, d, entry, parent, m.tree.node(target).token)?
     }
     if site == AttributeUsage.field || site == AttributeUsage.variant {
+        owner := m.tree.node(parent)
         required := site == AttributeUsage.variant ? d.through : d.owner
-        if required && !applied(m.tree, m.tree.node(parent).attrs, required) {
+        if required && !applied(m.tree, owner.attrs, required) {
             return_err m.tree.issue(m.tree.node(target).token, Reason.attribute_constraint, "missing attribute on enclosing type", m.tree.node(required).token)
         }
+        member := m.tree.node(target)
+        if !owner.right {
+            check_member(m, d, entry, parent, target, member)?
+        }
+        keys.check(m, d, entry, member.token)?
     }
     m.metadata.applications.append(entry)?
     info.annotations = m.metadata.applications.len
@@ -134,25 +164,27 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, id, target, parent, index in
 }
 
 @private
-func inspect(@borrow_mut m Model, @borrow_mut c Code, target, parent, index int64, usage AttributeUsage) Result<void, Error> {
+func inspect(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
+             target, parent, index int64, usage AttributeUsage) Result<void, Error> {
     current := m.tree.node(target).attrs
     for current {
         attr := m.tree.node(current)
         if attr.op == Op.annotation {
-            apply(m, c, current, target, parent, index, usage)?
+            apply(m, c, keys, current, target, parent, index, usage)?
         }
         current = attr.next
     }
 }
 
 @private
-func record(@borrow_mut m Model, @borrow_mut c Code, id int64, decl Node) Result<void, Error> {
+func record(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys, id int64, decl Node) Result<void, Error> {
     if schema(m.tree, id) {
         if m.tree.node(decl.attrs).next {
             return_err m.tree.issue(decl.token, Reason.attribute_site, "attribute definitions require a single @attribute marker")
         }
         return
     }
+    keys.clear()
     var usage AttributeUsage
     switch m.tree.text(decl.third) {
         case "struct":
@@ -162,19 +194,19 @@ func record(@borrow_mut m Model, @borrow_mut c Code, id int64, decl Node) Result
         case "oneof":
             usage = AttributeUsage.union
     }
-    inspect(m, c, id, 0, 0, usage)?
+    inspect(m, c, keys, id, 0, 0, usage)?
     var index int64
     member := decl.left
     for member {
         n := m.tree.node(member)
         if n.op == Op.function {
-            inspect(m, c, member, id, 0, AttributeUsage.method)?
+            inspect(m, c, keys, member, id, 0, AttributeUsage.method)?
         } else if n.op == Op.variant || n.op == Op.field {
             var site AttributeUsage
             if !m.tree.has(n.attrs, "static") {
                 site = n.op == Op.field ? AttributeUsage.field : AttributeUsage.variant
             }
-            inspect(m, c, member, id, index, site)?
+            inspect(m, c, keys, member, id, index, site)?
             if site {
                 index = index.wrap_add(1)
             }
@@ -186,20 +218,21 @@ func record(@borrow_mut m Model, @borrow_mut c Code, id int64, decl Node) Result
 func annotate(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
     c.reset(0, 0)
     definitions(m, c)?
+    keys := Keys.new()?
+    defer keys.destroy()
     for file in int64(0)..m.tree.files.len {
         id := m.tree.node(m.tree.unit(file).root).left
         for id {
             n := m.tree.node(id)
             switch n.op {
                 case Op.record, Op.enumeration:
-                    record(m, c, id, n)?
+                    record(m, c, keys, id, n)?
                 case Op.function:
-                    inspect(m, c, id, 0, 0, AttributeUsage.function)?
+                    inspect(m, c, keys, id, 0, 0, AttributeUsage.function)?
             }
             id = n.next
         }
     }
-    check_records(m)?
     for i in int64(0)..m.tree.files.len {
         id := m.tree.node(m.tree.unit(i).root).left
         for id {
