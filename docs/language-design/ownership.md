@@ -62,6 +62,31 @@ globals, callbacks, interfaces, generics, and foreign calls. This is not a compl
 memory-safety specification. Compiler speed must be measured; attribute syntax
 alone does not make checking cheap.
 
+## Unsafe blocks
+
+Import `std.raw` to access low-level operations. Calls require a lexical
+`unsafe` block, including calls through aliases or re-exports. A block
+ends its local lifetimes and runs its defers on every exit. Calling a
+function from it gives that function no additional permissions.
+
+```atl
+import std.raw
+
+func replace_word(@borrow_mut word uint32, value uint32) uint32 {
+    unsafe {
+        ptr := raw.address(word)
+        old := raw.load<uint32>(ptr)
+        raw.store(ptr, value)
+        return old
+    }
+}
+```
+
+The caller guarantees valid storage, bounds, representation, lifetime
+and exclusive writes. An address does not pin its owner. An unsafe block
+keeps ordinary ownership, error handling and effect checks in force.
+`std.raw` documents each operation's requirements.
+
 ## Preventing implicit copies
 
 `@no_copy` on a struct, class or oneof rejects implicit duplication at compile

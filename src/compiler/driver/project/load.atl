@@ -6,14 +6,17 @@ from compiler.driver.project.modules import Project
 from compiler.syntax.tree import diagnostic
 from compiler.syntax.declarations import parse_file
 from compiler.syntax.directives import Symbols, Suite
+from compiler.syntax.intrinsics import Raw
 from compiler.syntax.names import bind_imports
 from compiler.syntax.tree import Syntax, Node, Op
 from std.fs.lexical import key_byte, separator
+from std.errors import CommonError
 from std.fs.path import Path
 from std.collections.string_table import StringTable
 
 // Token spans are byte offsets, so the source arena can grow between files.
-func read_source(@borrow_mut s Syntax, path Path, symbols Symbols) Result<void, Error> {
+func read_source(@borrow_mut s Syntax, path Path, symbols Symbols,
+                 optional bool = false, documentation bool = false) Result<bool, Error> {
     if !s.files.len && symbols.definitions.len {
         s.preprocessor.seed(symbols, s.bytes)?
     }
@@ -21,17 +24,23 @@ func read_source(@borrow_mut s Syntax, path Path, symbols Symbols) Result<void, 
     s.bytes.extend(path)?
     stop := s.bytes.len
     result := path.read_into(s.bytes)
+    if optional && result is Result.Err(CommonError.NotFound) {
+        result.ignore_error()
+        s.bytes.truncate(start)?
+        return false
+    }
     if result is Result.Err {
         message := f"reading {path}: {result.error}"
         result.ignore_error()
         return_err diagnostic(move(message))
     }
-    parsed := s.feed(start, stop, symbols)
+    parsed := s.feed(start, stop, symbols, documentation)
     if parsed is Result.Err {
         message := f"{path}:{parsed.error}"
         parsed.ignore_error()
         return_err diagnostic(move(message))
     }
+    return true
 }
 
 @private
@@ -53,8 +62,8 @@ func import_path(s Syntax, decl Node, project Project, owner int64, standard Pat
     buffer.extend(".atl")?
 }
 
-// Table IDs follow first discovery. The path used for I/O and diagnostics
-// retains its original spelling, including the case of the module directory.
+// Path entries point to compilation units. An implicit directory import
+// and a direct reference to its export.atl must share the same globals.
 @private
 struct Sources {
     var paths StringTable<int64>
@@ -71,27 +80,78 @@ struct Sources {
         this.paths.destroy()
     }
 
-    func load(@borrow_mut s Syntax, path Path, owner int64, symbols Symbols) Result<int64, Error> {
+    func load(@borrow_mut s Syntax, path Path, owner int64, symbols Symbols,
+              project Project, standard Path, optional bool = false) Result<int64, Error> {
 #ifdef WINDOWS
         this.key.clear()
         this.key.extend(path)?
         for @borrow_mut c in this.key {
             c = key_byte(c)
         }
-        id := this.paths.intern(this.key.text(), owner)?
+        id := this.paths.intern(this.key.text(), s.files.len)?
 #else
-        id := this.paths.intern(string(path), owner)?
+        id := this.paths.intern(string(path), s.files.len)?
 #endif
-        index := id.wrap_sub(1)
+        index := this.paths.value(id)?
         if index < s.files.len {
-            if this.paths.value(id)? != owner {
+            if s.unit(index).owner != owner {
                 return_err Error.box(f"ambiguous module for {path}"?)?
             }
             return index
         }
-        read_source(s, path, symbols)?
-        _ = parse_file(s)?
+        // Ordinary files need one open. Only a missing file permits a
+        // directory fallback, never a read error or an excluded platform.
+        var raw_stubs, documentation bool
+        if path.ends_with("raw.atl") || path.ends_with("export.atl") {
+            parent := path.parent()
+            attributes := path.name() == "export.atl" && parent.name() == "attributes"
+            root := attributes ? parent.parent() : parent
+            sdk := owner < 0 && root.same_spelling(standard)
+            if owner >= 0 {
+                @borrow module := project.modules[owner]?
+                sdk = module.name == "std" && root.same_spelling(module.root)
+            }
+            raw_stubs = sdk && path.name() == "raw.atl"
+            documentation = sdk && attributes
+        }
+        if !read_source(s, path, symbols, optional, documentation)? {
+            folder := Path(path.prefix(path.len.wrap_sub(4)))
+            entry := folder.join("export.atl")?
+            defer entry.destroy()
+            resolved := this.load(s, entry, owner, symbols, project, standard)?
+            this.paths.set(id, resolved)?
+            (s.files[resolved]?).folder_import = true
+            return resolved
+        }
+        root := parse_file(s)?
+        (s.files[index]?).owner = owner
+        if raw_stubs {
+            mark_intrinsics(s, root)?
+        }
+        if documentation {
+            s.attribute_scope = root
+        }
         return index
+    }
+}
+
+// The std.raw stubs have source signatures for tools, but no callable
+// bodies or addresses. Resolve the defining module once, before imports
+// can alias or re-export individual functions.
+@private
+func mark_intrinsics(@borrow_mut s Syntax, root int64) Result<void, Error> {
+    id := s.node(root).left
+    for id {
+        stub := s.node(id)
+        if stub.op == Op.function {
+            stub.intrinsic = Raw.named(s.text(stub.token))
+            if stub.intrinsic == Raw.none {
+                return_err s.error_at(stub.token, "unknown std.raw intrinsic")
+            }
+            stub.op = Op.raw_function
+            s.nodes.set(id, stub)?
+        }
+        id = stub.next
     }
 }
 
@@ -100,10 +160,10 @@ func load_project(@borrow_mut s Syntax, entry, standard Path, @borrow_mut projec
     defer sources.destroy()
     name := List<uint8>.new()?
     defer name.destroy()
-    index := sources.load(s, entry, 0, symbols)?
+    index := sources.load(s, entry, 0, symbols, project, standard)?
     for index < s.files.len {
         file := s.unit(index)
-        owner := sources.paths.value(index.wrap_add(1))?
+        owner := file.owner
         id := s.node(file.root).left
         for id {
             decl := s.node(id)
@@ -123,16 +183,15 @@ func load_project(@borrow_mut s Syntax, entry, standard Path, @borrow_mut projec
             }
             target := resolved.value
             import_path(s, decl, project, target, standard, name)?
-            // Native implementation files belong to the selected SDK. Keep
-            // them behind ordinary stdlib declarations. Module names alone
-            // cannot grant permission to issue raw memory operations.
+            // Only SDK internals may import private native implementations.
+            // Public raw operations have a separate lexical permission.
             pos := decl.token.wrap_add(2)
             native := decl.right > pos.wrap_add(2) && s.text(pos) == "internal" && s.text(pos.wrap_add(2)) == "native"
             sdk := target < 0 || Path(name.text()).is_relative_to(standard)
             if native && sdk && !symbols.runtime && owner >= 0 && !Path(s.path(index)).is_relative_to(standard) {
                 return_err s.error_at(decl.token, "native standard library implementation is private")
             }
-            decl.third = sources.load(s, Path(name.text()), target, symbols)?
+            decl.third = sources.load(s, Path(name.text()), target, symbols, project, standard, true)?
             if native && sdk {
                 (s.files[decl.third]?).native = true
             }

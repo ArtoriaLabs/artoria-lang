@@ -4,6 +4,7 @@
 // Protocol wire format inspired by
 // https://github.com/protocolbuffers/protocolbuffers.github.io/blob/7ebe57b81235ff57a7eff85c1938666c0f319be2/content/programming-guides/encoding.md
 
+import std.raw
 from std.errors import CommonError
 from std.encoding.protobuf.wire import unzigzag
 from std.internal.native.views import MutableRecordView, destination, layout
@@ -31,23 +32,25 @@ func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field
         // valid member. Negative enum values have a sign-extended varint.
         schema.validate_code(field, value)?
     }
-    if field.shape.kind == Kind.boolean {
-        raw.store(ptr, value != 0)
-    } else if field.shape.kind == Kind.signed {
-        if raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag {
-            value = uint64.wrap(unzigzag(value))
-        }
-        // int32 accepts the sign-extended ten-byte representation as
-        // well as the low 32 bits of a varint, like other protobuf readers.
-        if field.shape.width == 4 {
-            raw.store(ptr, int32.wrap(value))
+    unsafe {
+        if field.shape.kind == Kind.boolean {
+            raw.store(ptr, value != 0)
+        } else if field.shape.kind == Kind.signed {
+            if raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag {
+                value = uint64.wrap(unzigzag(value))
+            }
+            // int32 accepts the sign-extended ten-byte representation as
+            // well as the low 32 bits of a varint, like other protobuf readers.
+            if field.shape.width == 4 {
+                raw.store(ptr, int32.wrap(value))
+            } else {
+                store_signed(ptr, field.shape.width, int64.wrap(value))?
+            }
+        } else if field.shape.width == 4 {
+            raw.store(ptr, uint32.wrap(value))
         } else {
-            store_signed(ptr, field.shape.width, int64.wrap(value))?
+            store_unsigned(ptr, field.shape.width, value)?
         }
-    } else if field.shape.width == 4 {
-        raw.store(ptr, uint32.wrap(value))
-    } else {
-        store_unsigned(ptr, field.shape.width, value)?
     }
 }
 
@@ -56,20 +59,22 @@ func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field
 // widths. The scalar reader still validates lengths and overflow.
 @private
 func count_values(data uint64, size int64) Result<int64> {
-    if raw.load<uint8>(offset(data, size.wrap_sub(1))) >= 128 {
-        return_err CommonError.InvalidValue
+    unsafe {
+        if raw.load<uint8>(offset(data, size.wrap_sub(1))) >= 128 {
+            return_err CommonError.InvalidValue
+        }
+        var i, extra int64
+        for size.wrap_sub(i) >= 8 {
+            mask := (raw.load<uint64>(offset(data, i)) >> 7) & 0x0101010101010101
+            extra = extra.wrap_add(int64.wrap(mask.wrap_mul(0x0101010101010101) >> 56))
+            i = i.wrap_add(8)
+        }
+        for i < size {
+            extra = extra.wrap_add(int64(raw.load<uint8>(offset(data, i)) >> 7))
+            i = i.wrap_add(1)
+        }
+        return size.wrap_sub(extra)
     }
-    var i, extra int64
-    for size.wrap_sub(i) >= 8 {
-        mask := (raw.load<uint64>(offset(data, i)) >> 7) & 0x0101010101010101
-        extra = extra.wrap_add(int64.wrap(mask.wrap_mul(0x0101010101010101) >> 56))
-        i = i.wrap_add(8)
-    }
-    for i < size {
-        extra = extra.wrap_add(int64(raw.load<uint8>(offset(data, i)) >> 7))
-        i = i.wrap_add(1)
-    }
-    return size.wrap_sub(extra)
 }
 
 @private
@@ -89,19 +94,21 @@ func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Fiel
     data := offset(src.data, src.pos)
     count := count_values(data, size)?
     item := src.append_scalars(ptr, count, width)?
-    if count == size && (width == 4 || width == 8) &&
-        !field.shape.options.has(Option.enumeration) && raw.attribute<protobuf_field>(field.args()).wire == Wire.standard {
-        for i in int64(0)..size {
-            value := raw.load<uint8>(offset(data, i))
-            if width == 4 {
-                raw.store(item, uint32(value))
-            } else {
-                raw.store(item, uint64(value))
+    unsafe {
+        if count == size && (width == 4 || width == 8) &&
+            !field.shape.options.has(Option.enumeration) && raw.attribute<protobuf_field>(field.args()).wire == Wire.standard {
+            for i in int64(0)..size {
+                value := raw.load<uint8>(offset(data, i))
+                if width == 4 {
+                    raw.store(item, uint32(value))
+                } else {
+                    raw.store(item, uint64(value))
+                }
+                item = offset(item, width)
             }
-            item = offset(item, width)
+            src.pos = src.pos.wrap_add(size)
+            return
         }
-        src.pos = src.pos.wrap_add(size)
-        return
     }
     end := src.end
     src.end = src.pos.wrap_add(size)
@@ -136,23 +143,25 @@ func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field 
         return read_scalar(src, schema, ptr, field, wire)
     }
     size := length(src)?
-    if field.shape.kind == Kind.record {
-        // Repeated occurrences of a singular message merge into its
-        // current contents, while a fresh list element starts zeroed.
-        end := src.end
-        src.end = src.pos.wrap_add(size)
-        child := schema.child(field)
-        if fresh {
-            child.apply_defaults(ptr)
+    unsafe {
+        if field.shape.kind == Kind.record {
+            // Repeated occurrences of a singular message merge into its
+            // current contents, while a fresh list element starts zeroed.
+            end := src.end
+            src.end = src.pos.wrap_add(size)
+            child := schema.child(field)
+            if fresh {
+                child.apply_defaults(ptr)
+            }
+            read_record(src, child, ptr, depth.wrap_add(1))?
+            src.end = end
+        } else {
+            text := raw.view(src.take(size)?, size)
+            if field.shape.kind == Kind.text {
+                validate(text)?
+            }
+            store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
         }
-        read_record(src, child, ptr, depth.wrap_add(1))?
-        src.end = end
-    } else {
-        text := raw.view(src.take(size)?, size)
-        if field.shape.kind == Kind.text {
-            validate(text)?
-        }
-        store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
     }
 }
 
@@ -161,12 +170,14 @@ func find(schema Schema, number uint32) int64 {
     // Dense schemas conventionally start with tag 1. Sparse and reordered
     // declarations still match solely by field number.
     likely_index := int64(number).wrap_sub(1)
-    if likely_index < schema.count() && raw.attribute<protobuf_field>(schema.field(likely_index).args()).number == number {
-        return likely_index
-    }
-    for i in int64(0)..schema.count() {
-        if raw.attribute<protobuf_field>(schema.field(i).args()).number == number {
-            return i
+    unsafe {
+        if likely_index < schema.count() && raw.attribute<protobuf_field>(schema.field(likely_index).args()).number == number {
+            return likely_index
+        }
+        for i in int64(0)..schema.count() {
+            if raw.attribute<protobuf_field>(schema.field(i).args()).number == number {
+                return i
+            }
         }
     }
     return -1
@@ -178,22 +189,24 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
         return_err CommonError.CapacityExceeded
     }
     var maps bool
-    for src.remaining() {
-        tag := read_tag(src)?
-        at := find(schema, tag >> 3)
-        if at < 0 {
-            skip(src, tag, depth)?
-        } else {
-            @borrow field := schema.field(at)
-            read_field(src, schema, dst, field, tag, depth)?
-            maps = maps || raw.attribute<protobuf_field>(field.args()).map_entries
+    unsafe {
+        for src.remaining() {
+            tag := read_tag(src)?
+            at := find(schema, tag >> 3)
+            if at < 0 {
+                skip(src, tag, depth)?
+            } else {
+                @borrow field := schema.field(at)
+                read_field(src, schema, dst, field, tag, depth)?
+                maps = maps || raw.attribute<protobuf_field>(field.args()).map_entries
+            }
         }
-    }
-    if maps {
-        for i in int64(0)..schema.count() {
-            @borrow field := schema.field(i)
-            if raw.attribute<protobuf_field>(field.args()).map_entries {
-                normalize(location(dst, field), schema.child(field))?
+        if maps {
+            for i in int64(0)..schema.count() {
+                @borrow field := schema.field(i)
+                if raw.attribute<protobuf_field>(field.args()).map_entries {
+                    normalize(location(dst, field), schema.child(field))?
+                }
             }
         }
     }
