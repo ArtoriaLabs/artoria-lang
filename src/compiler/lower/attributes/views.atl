@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.amd64.code import Code
-from compiler.amd64.ir.descriptors import descriptor, definition
+from compiler.amd64.ir.descriptors import descriptor
 from compiler.amd64.ir.registers import Reg
-from compiler.amd64.ir.instructions import Asm, Cond
 from compiler.amd64.lower.blocks import copy
-from compiler.amd64.lower.machine import address, load, store, invoke, branch_zero, constant
-from compiler.amd64.lower.values import payload, flag
+from compiler.amd64.lower.machine import address, load, store, invoke, branch_zero, branch_nonzero
+from compiler.amd64.lower.values import payload, flag, snapshot
 from compiler.analysis.bindings import Value
-from compiler.analysis.loans import writable, require_complete
+from compiler.analysis.loans import writable, require_complete, reserve
+from compiler.lower.attributes.handles import attribute_type, dynamic_type, view_type, selected, mutable_view, project, options
 from compiler.lower.attributes.catalogs import catalog_type, materialize
 from compiler.lower.call.arguments import arity, exact
 from compiler.lower.ownership import destroy
@@ -17,36 +17,21 @@ from compiler.lower.value.defaults import initialize
 from compiler.lower.value.places import borrow_place
 from compiler.lower.value.tracing import trace
 from compiler.syntax.diagnostics import Reason
-from compiler.syntax.metadata import standard, schema
+from compiler.syntax.metadata import standard
 from compiler.syntax.scope import resolve_name
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Mode, Form
 from compiler.types.resolve import resolve_type
 from std.attributes.usage import AttributeUsage
-from std.attributes.layout import header_size, field_size
 
-func attribute_type(m Model, types int64, usage AttributeUsage) Result<int64, Error> {
-    n := m.tree.node(types)
-    id := resolve_name(m.tree, m.tree.file_of(n.token), m.tree.text(n.token))
-    if n.op != Op.type_name || n.left || n.attrs || !schema(m.tree, id) ||
-        definition(m, id).group_of || !definition(m, id).usage.has_any(usage) {
-        return_err m.tree.issue(n.token, Reason.attribute_type, "expected an attribute declaration for this target")
-    }
-    return id
-}
-
-func view_type(m Model, writing bool) int64 {
-    decl := standard(m.tree, writing ? "MutableRecordView" : "RecordView")
-    return m.info(decl).typ
-}
-
-func make_view(m Model, @borrow_mut c Code, source Value, marker, token int64, writing bool) Result<Value, Error> {
+func make_view(@borrow_mut m Model, @borrow_mut c Code, source Value, marker, token int64, writing bool, expected int64 = 0) Result<Value, Error> {
     t := m.typ(source.typ)
     if !t.size || t.synchronized || t.borrows || t.form == Form.attribute || t.form == Form.result {
         return_err m.tree.issue(token, Reason.metadata_access, "expected a stable value for metadata access")
     }
     table := descriptor(m, c.constants.schemas, source.typ, marker, token, writing)?
-    out := c.temp(m, view_type(m, writing))
+    typ := expected ? expected : view_type(m, marker, writing)?
+    out := c.temp(m, typ)
     if source.form == Form.object {
         load(c, source, Reg.rax)
     } else {
@@ -62,7 +47,23 @@ func make_view(m Model, @borrow_mut c Code, source Value, marker, token int64, w
     return out
 }
 
-func visitor(m Model, expr int64, writing bool) Result<int64, Error> {
+// Visitors are ordinary functions. One optional scalar parameter carries
+// per-call policy without allocating a closure or specializing on the record.
+struct Visitor {
+    var fn, param, expr int64
+    var first bool
+
+    @readonly
+    func argument(@borrow_mut m Model, @borrow_mut c Code) Result<Value, Error> {
+        v := exact(m, c, this.expr, m.info(this.param).typ)?
+        if this.first && (v.local || v.indirect || v.global_id > 0) {
+            return snapshot(m, c, v)
+        }
+        return v
+    }
+}
+
+func visitor(m Model, expr, marker, extra int64, writing bool) Result<Visitor, Error> {
     n := m.tree.node(expr)
     id := resolve_name(m.tree, m.tree.file_of(n.token), m.tree.text(n.token))
     fn := m.tree.node(id)
@@ -71,21 +72,31 @@ func visitor(m Model, expr int64, writing bool) Result<int64, Error> {
     next := m.tree.node(fn.left).next
     ret := m.typ(info.typ)
     if n.op != Op.name || fn.op != Op.function || info.external || info.dependency || info.retained ||
-        param.typ != view_type(m, writing) || param.mode != (writing ? Mode.write : Mode.read) ||
+        param.mode != (writing ? Mode.write : Mode.read) ||
         ret.form != Form.result || ret.failure != m.common || ret.carries || ret.mode == Mode.read || ret.mode == Mode.write {
         return_err m.tree.issue(n.token, Reason.attribute_signature, "expected a view visitor with a self-contained Result")
     }
-    if writing {
-        if m.info(next).typ != m.text || m.info(next).mode != Mode.read || m.tree.node(next).next || ret.elem {
-            return_err m.tree.issue(n.token, Reason.attribute_signature, "initializer must take @borrow_mut MutableRecordView and string and return Result")
-        }
-    } else if next {
-        return_err m.tree.issue(n.token, Reason.attribute_signature, "visitor takes one RecordView")
+    if param.typ != dynamic_type(m, writing) && (selected(m, param.typ) != marker || mutable_view(m, param.typ) != writing) {
+        return_err m.tree.issue(n.token, Reason.attribute_signature, "visitor view does not match the selected field attribute")
     }
-    return id
+    if writing {
+        if m.info(next).typ != m.text || m.info(next).mode != Mode.read || ret.elem {
+            return_err m.tree.issue(n.token, Reason.attribute_signature, "initializer must take a mutable record view and string and return Result")
+        }
+        next = m.tree.node(next).next
+    }
+    if next || extra {
+        spec := m.info(next)
+        t := m.typ(spec.typ)
+        if !next || !extra || m.tree.node(next).next || spec.mode != Mode.plain ||
+            !(t.numeric() || t.form == Form.enumeration || t.form == Form.boolean || t.form == Form.real) {
+            return_err m.tree.issue(n.token, Reason.attribute_signature, "expected one matching scalar argument for the visitor")
+        }
+    }
+    return Visitor{fn: id, param: next, expr: extra}
 }
 
-func visit(@borrow_mut m Model, @borrow_mut c Code, @borrow view Value, fn int64, @borrow input Value) Result<Value, Error> {
+func visit(@borrow_mut m Model, @borrow_mut c Code, @borrow view Value, fn int64, @borrow input, context Value) Result<Value, Error> {
     start := c.args.len
     typ := m.info(fn).typ
     t := m.typ(typ)
@@ -101,26 +112,40 @@ func visit(@borrow_mut m Model, @borrow_mut c Code, @borrow view Value, fn int64
     if input.typ {
         c.push(input.ref())?
     }
+    if context.typ {
+        c.push(context)?
+    }
     invoke(c, fn, start, returned)?
     return out
 }
 
-func create(@borrow_mut m Model, @borrow_mut c Code, typ, marker, fn, token, args int64) Result<Value, Error> {
+func create(@borrow_mut m Model, @borrow_mut c Code, typ, marker int64, @borrow callback Visitor, token, args int64) Result<Value, Error> {
     t := m.typ(typ)
     if t.needs_value || t.custom_lifetime || t.carries || t.form == Form.object ||
         (!t.plain() && !(t.automatic || t.form == Form.list || t.form == Form.optional || typ == m.text)) {
         return_err m.tree.issue(token, Reason.metadata_access, "fresh construction requires a structural default")
     }
+    var context Value
+    if callback.first {
+        context = callback.argument(m, c)?
+    }
     input := exact(m, c, args, m.text)?
     if input.mode == Mode.owner && !input.local && !input.temporary {
         return_err m.tree.issue(token, Reason.temporary_owner, "bind the input owner before borrowing it")
+    }
+    if callback.expr && !callback.first {
+        mark := c.flow.loans.len
+        reserve(m, c.flow, input, false, mark)?
+        context = callback.argument(m, c)?
+        c.flow.loans.truncate(mark)?
     }
     result := m.result(typ, t.resource() ? Mode.owner : Mode.plain)?
     out := c.temp(m, result)
     storage := payload(m, out)
     initialize(m, c, storage, token, 0)?
-    view := make_view(m, c, storage, marker, token, true)?
-    status := visit(m, c, view, fn, input)?
+    expected := m.info(m.tree.node(callback.fn).left).typ
+    view := make_view(m, c, storage, marker, token, true, expected)?
+    status := visit(m, c, view, callback.fn, input, context)?
     copy(c, flag(m, out), flag(m, status))
     if t.resource() || c.debug {
         done := c.label()
@@ -134,7 +159,11 @@ func create(@borrow_mut m Model, @borrow_mut c Code, typ, marker, fn, token, arg
     return out
 }
 
-func read(@borrow_mut m Model, @borrow_mut c Code, marker, fn, token, args int64, writing bool, expected int64 = 0) Result<Value, Error> {
+func read(@borrow_mut m Model, @borrow_mut c Code, marker int64, @borrow callback Visitor, token, args int64, writing bool, expected int64 = 0) Result<Value, Error> {
+    var context Value
+    if callback.first {
+        context = callback.argument(m, c)?
+    }
     x := borrow_place(m, c, args, expected)?
     if expected && x.typ != expected {
         return_err m.tree.issue(token, Reason.metadata_access, "mismatched projection type")
@@ -146,12 +175,19 @@ func read(@borrow_mut m Model, @borrow_mut c Code, marker, fn, token, args int64
     if writing {
         writable(m, c.flow, x)?
     }
-    if m.active && x.local == 1 && x.typ == view_type(m, writing) &&
+    if callback.expr && !callback.first {
+        mark := c.flow.loans.len
+        reserve(m, c.flow, x, false, mark)?
+        context = callback.argument(m, c)?
+        c.flow.loans.truncate(mark)?
+    }
+    fn := callback.fn
+    if m.active && x.local == 1 && selected(m, x.typ) == marker &&
         int64(m.info(m.active.wrap_add(m.shift)).projection) == marker {
         // Shared wrappers receive the projected borrow as their first parameter.
         // The caller formed the view while the concrete type was known.
         if fn {
-            return visit(m, c, x, fn, Value{})
+            return visit(m, c, x, fn, Value{}, context)
         }
         shared := c.temp(m, x.typ)
         copy(c, shared, x)
@@ -161,54 +197,52 @@ func read(@borrow_mut m Model, @borrow_mut c Code, marker, fn, token, args int64
         shared.mode = writing ? Mode.write : Mode.read
         return shared
     }
-    view := make_view(m, c, x, marker, token, writing)?
+    handle := fn ? m.info(m.tree.node(fn).left).typ : int64(0)
+    view := make_view(m, c, x, marker, token, writing, handle)?
     if !fn {
         return view
     }
-    return visit(m, c, view, fn, Value{})
+    return visit(m, c, view, fn, Value{}, context)
 }
 
-// The identity also determines the owner. A synthetic row for a scalar
-// has no record annotation, even if its field projection matches.
+// Run the same checked visitor on scratch storage. The library owns the
+// allocation and the commit/drop policy. All arguments are evaluated first.
 @private
-func metadata_query(@borrow_mut m Model, @borrow_mut c Code, types, args, token int64, options bool) Result<Value, Error> {
-    arity(m, token, args, 1)?
-    if !types || m.tree.node(types).next {
-        return_err m.tree.issue(token, Reason.metadata_access, "expected one field attribute")
+func replace(@borrow_mut m Model, @borrow_mut c Code, args, token int64) Result<Value, Error> {
+    bytes := m.tree.node(args).next
+    reader := m.tree.node(bytes).next
+    extra := m.tree.node(reader).next
+    arity(m, token, args, extra ? 4 : 3)?
+    target := borrow_place(m, c, args, 0)?
+    marker := selected(m, target.typ)
+    if !marker || !mutable_view(m, target.typ) {
+        return_err m.tree.issue(token, Reason.metadata_access, "replacement requires a typed mutable record view")
     }
-    marker := attribute_type(m, types, AttributeUsage.field)?
-    view := borrow_place(m, c, args, 0)?
-    if view.typ != view_type(m, false) && view.typ != view_type(m, true) {
-        return_err m.tree.issue(token, Reason.metadata_access, "expected a record view")
+    require_complete(m, c.flow, target)?
+    callback := visitor(m, reader, marker, extra, true)?
+    mark := c.flow.loans.len
+    reserve(m, c.flow, target, true, mark)?
+    input := exact(m, c, bytes, m.text)?
+    var context Value
+    if extra {
+        reserve(m, c.flow, input, false, mark)?
+        context = callback.argument(m, c)?
     }
-    require_complete(m, c.flow, view)?
-    d := definition(m, marker)
-    typ := m.boolean
-    if options {
-        if !d.owner {
-            return_err m.tree.issue(token, Reason.metadata_access, "this field attribute has no owner marker")
-        }
-        typ = m.compound(Form.optional, m.info(d.owner).typ, 0, Mode.plain)?
-    }
-    out := c.temp(m, typ)
-    status := options ? flag(m, out) : out
-    constant(c, status, 0)
+    c.flow.loans.truncate(mark)?
+
+    begin := standard(m.tree, "begin_replace")
+    finish := standard(m.tree, "finish_replace")
+    start := c.args.len
+    scratch := snapshot(m, c, target)
+    out := visit(m, c, scratch, begin, Value{}, Value{})?
     done := c.label()
-    load(c, view.part(8, 8), Reg.rcx)
-    c.read(Asm.mov, Reg.rax, Reg.rcx, 16, 4)
-    c.immediate(Asm.cmp, Reg.rax, m.info(marker).typ, 4)
-    c.branch(Cond.unequal, done)
-    if options {
-        c.read(Asm.mov, Reg.rax, Reg.rcx, 20, 1)
-        c.pair(Asm.test, Reg.rax, Reg.rax, 1)
-        c.branch(Cond.unequal, done)
-        c.read(Asm.mov, Reg.rax, Reg.rcx, 4, 4)
-        c.immediate(Asm.imul, Reg.rax, field_size.wrap_add(d.size), 8)
-        c.immediate(Asm.add, Reg.rax, header_size, 8)
-        c.pair(Asm.add, Reg.rax, Reg.rcx, 8)
-        store(c, payload(m, out))
-    }
-    constant(c, status, 1)
+    branch_nonzero(c, flag(m, out), done)
+    status := visit(m, c, scratch, callback.fn, input, context)?
+    copy(c, out, status)
+    c.push(target.ref())?
+    c.push(scratch.ref())?
+    c.push(flag(m, out))?
+    invoke(c, finish, start, Value{})?
     c.mark(done)
     return out
 }
@@ -221,29 +255,54 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, decl, token, types, args
         typ := catalog_type(m, decl, types, args, token)?
         return materialize(m, c, typ)
     }
-    if decl == standard(m.tree, "matches") || decl == standard(m.tree, "options") {
-        return metadata_query(m, c, types, args, token, decl == standard(m.tree, "options"))
+    if decl == m.tree.replace_operation || decl == m.tree.options_operation {
+        if types {
+            return_err m.tree.issue(token, Reason.metadata_access, "the field attribute is determined by the view")
+        }
+        if decl == m.tree.replace_operation {
+            return replace(m, c, args, token)
+        }
+        arity(m, token, args, 1)?
+        return options(m, c, args, token)
     }
-    name := m.tree.text(m.tree.node(decl).token)
-    fresh := name == "create"
-    visiting := fresh || name == "read"
-    if !visiting && name != "view" && name != "view_mut" {
-        return_err m.tree.error_at(token, "unknown metadata operation")
+    var fresh, visiting, writing, checking, probe bool
+    switch m.tree.text(m.tree.node(decl).token) {
+        case "read":
+            visiting = true
+        case "create":
+            fresh = true
+            visiting = true
+        case "project":
+            checking = true
+        case "project_mut":
+            checking = true
+            writing = true
+        case "matches":
+            checking = true
+            probe = true
+        case "view_mut":
+            writing = true
+        case "view":
+        default:
+            return_err m.tree.error_at(token, "unknown metadata operation")
     }
-    arity(m, token, args, visiting ? 2 : 1)?
+    extra := m.tree.node(m.tree.node(args).next).next
+    arity(m, token, args, visiting ? (extra ? 3 : 2) : 1)?
     last := fresh ? m.tree.node(types).next : types
     if !last || m.tree.node(last).next {
         return_err m.tree.error_at(token, "expected one field attribute after any destination type")
     }
     marker := attribute_type(m, last, AttributeUsage.field)?
-    var fn int64
-    if visiting {
-        fn = visitor(m, m.tree.node(args).next, fresh)?
+    if checking {
+        return project(m, c, marker, args, token, writing, probe)
     }
-    writing := name == "view_mut"
+    var callback Visitor
+    if visiting {
+        callback = visitor(m, m.tree.node(args).next, marker, extra, fresh)?
+    }
     if fresh {
         typ := resolve_type(m, types)?
-        return create(m, c, typ, marker, fn, token, args)
+        return create(m, c, typ, marker, callback, token, args)
     }
-    return read(m, c, marker, fn, token, args, writing)
+    return read(m, c, marker, callback, token, args, writing)
 }

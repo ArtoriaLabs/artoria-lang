@@ -24,6 +24,13 @@ Only marked fields participate. `json.encode(player)?` and
 The declaration determines an attribute's identity, so unrelated packages
 can use the same spelling.
 
+JSON operations accept an optional per-call limit, for example
+`json.decode<Player>(bytes, max_depth: 16)?`. Each open object or array
+counts once, including unknown members and raw fragments. The default and
+ceiling are 96. A limit outside 1–96 returns `CommonError.InvalidArgument`.
+Deeper input or output returns `CommonError.CapacityExceeded`. The same
+rules apply to `decode_into`, dynamic records and `wire.read_value`.
+
 ## Define a projection
 
 ```atl
@@ -50,9 +57,9 @@ struct Point {
 }
 
 @no_heap
-func pack(view meta.RecordView) Result<uint64> {
+func pack(view meta.RecordView<word>) Result<uint64> {
     var bits uint64
-    for field in view.fields<word>() {
+    for field in view.fields() {
         shift := field.attribute.index == 0 ? uint64(0) : uint64(32)
         bits = bits | (field.value().as_uint64()? << shift)
     }
@@ -141,16 +148,22 @@ without changing which fields participate. The unmarked cache is ignored.
 
 ## Access and lifetime
 
-`meta.view<word>(point)` borrows a value. `view_mut` requires exclusive
-access. Field and value views inherit the borrow. Read `field.attribute`
-and `field.value()` inside `view.fields<word>()`. A mismatched projection
-selects no fields. Use `meta.matches<word>(view)` to reject a mismatch and
-`meta.options<word>(view)` to read the optional enclosing marker.
+`meta.view<word>(point)` returns a borrowed `RecordView<word>`. The
+phantom argument fixes the type of `field.attribute` in `view.fields()`.
+A different marker fails type checking. `meta.options(view)` reads the
+optional enclosing marker. Field and value views inherit the borrow.
 
-Mutable fields support checked setters and list appends. They validate
-ranges, enums, flags and ownership before replacing values.
+A dynamic record or nested field has an erased view. Recover the type
+with `meta.project<word>(record.view())?` or `meta.project_mut<word>(view)?`.
+A mismatch returns `CommonError.InvalidArgument` before iteration.
+
+`view_mut` requires exclusive access. Mutable fields check ranges, enums,
+flags and ownership before changing a value. For plain integer and
+floating-point lists, `field.value().as_packed_le()?` borrows the bytes.
+`field.set_packed_le(bytes)?` replaces whole elements in one operation.
+
 `meta.create<T, word>(bytes, fill)` initializes a fresh value and calls
-`func fill(@borrow_mut view meta.MutableRecordView, bytes string) Result`.
+`func fill(@borrow_mut view meta.MutableRecordView<word>, bytes string) Result`.
 Failure cleans up partially initialized owners. Structs with defaultable
 owning fields get automatic construction and destruction. A custom
 lifetime requires both `new` and `destroy`.
@@ -158,7 +171,9 @@ lifetime requires both `new` and `destroy`.
 For an existing instance, `meta.replace(view, bytes, fill)?` parses into
 scratch storage and commits selected fields on success. The standard
 `decode_into` functions use this path. Hidden state survives replacement.
-Unsupported initialization and readonly writes are rejected.
+Unsupported initialization and readonly writes are rejected. A visitor
+may take one extra scalar argument, e.g. `meta.read<word>(value, pack, scale)`
+when `pack` declares a matching second parameter.
 
 ## Callable and record catalogs
 
