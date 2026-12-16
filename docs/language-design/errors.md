@@ -203,8 +203,12 @@ if result is Result.Success {
   success. Failure leaves the original error intact. Reporting and
   destruction walk the chain iteratively.
 
-- With at most 255 variants, `CommonError` can reserve one byte pattern for
-  success in `Result<void, CommonError>`. A raw `Result<void, uint8>` has
+- A one-byte `oneof` tag with at most 255 variants has room for success.
+  If the success value fits in the error payload, they share that space.
+  For example, `Result<uint32, QueueError>` with `Closed` and `Retry(uint32)`
+  occupies 8 bytes in release builds.
+- `Result<void, CommonError>` occupies one byte in release builds. A raw
+  `Result<void, uint8>` has
   257 states and needs more than one byte.
 - On AMD64, `Error` occupies a single word. Two low bits distinguish an
   aligned owner, a common code, a static literal descriptor and a native
