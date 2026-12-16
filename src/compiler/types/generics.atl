@@ -48,7 +48,7 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
     for param {
         if index == types.len {
             node := m.tree.node(param)
-            fallback := resolve_type(m, node.right)?
+            fallback := resolve_type(m, node.right, false, node.attrs != 0)?
             types.append(Evidence{typ: fallback})?
         }
         arg := types[index]?
@@ -65,7 +65,7 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 // are positive, so opposite signs keep their domains disjoint. The table
 // compares full keys on hash collisions and never changes discovery order.
 @private
-func instance_id(@borrow_mut m Model, fn, id, view int64, types List<Evidence>) Result<int64> {
+func instance_key(@borrow_mut m Model, fn, id, view int64, types List<Evidence>) Result<int64> {
     m.instance_key.clear()
     m.instance_key.append_le(fn)?
     if view {
@@ -76,15 +76,16 @@ func instance_id(@borrow_mut m Model, fn, id, view int64, types List<Evidence>) 
             m.instance_key.append_le(arg.typ ? arg.typ : int64(0).wrap_sub(arg.extent))?
         }
     }
-    key := m.instances.intern(m.instance_key.text(), id)?
-    return m.instances.value(key)
+    return m.instances.intern(m.instance_key.text(), id)
 }
 
 func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, view int64 = 0) Result<int64, Error> {
     decl := m.tree.node(fn)
     first := decl.op == Op.record ? decl.right : decl.left
     param := first
+    var last int64
     for arg in types {
+        last = param
         if m.tree.node(param).op != Op.type_param {
             return_err m.tree.error_at(token, "too many type arguments")
         }
@@ -96,7 +97,9 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
             if !arg.extent {
                 return_err m.tree.error_at(token, "expected a constant capacity")
             }
-        } else {
+        } else if arg.extent {
+            return_err m.tree.error_at(token, "expected a type argument")
+        } else if !m.tree.node(param).attrs {
             t := m.typ(arg.typ)
             // Owning structs keep their normal move and borrow checks in
             // specialized functions just as they do in specialized records.
@@ -112,7 +115,8 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
     }
     shift := m.details.limit().wrap_sub(first)
     id := fn.wrap_add(shift)
-    existing := instance_id(m, fn, id, view, types)?
+    key := instance_key(m, fn, id, view, types)?
+    existing := m.instances.value(key)?
     if existing != id {
         return existing
     }
@@ -127,11 +131,45 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
     if depth > 128 || (m.instances.len() > 4096 && m.instances.len() > m.tree.nodes.len) {
         return_err m.tree.issue(token, Reason.specialization_limit, "generic specialization limit exceeded")
     }
+    var layout int64
+    if decl.op == Op.record && m.info(fn).share_layout {
+        // The semantic key above always includes every argument. Only the
+        // layout key omits phantom slots. Real parameters and extents stay.
+        m.instance_key.clear()
+        m.instance_key.append_le(fn)?
+        param = first
+        for arg in types {
+            p := m.tree.node(param)
+            if !p.attrs {
+                m.instance_key.append_le(arg.typ ? arg.typ : int64(0).wrap_sub(arg.extent))?
+            }
+            param = p.next
+        }
+        shape := m.phantom_layouts.intern(m.instance_key.text(), id)?
+        canonical := m.phantom_layouts.value(shape)?
+        if canonical != id {
+            t := m.typ(m.info(canonical).typ)
+            if t.form == Form.record && t.size && !t.pending_lifetime {
+                layout = canonical
+                // Reserve argument records only, never a second method body.
+                id = last.wrap_add(shift).wrap_add(1)
+                m.instances.set(key, id)?
+            }
+        }
+    }
     m.details.grow(id.wrap_add(1))?
     param = first
     for arg in types {
         m.details.set(param.wrap_add(shift), Info{typ: view ? view : arg.typ, size: arg.extent})?
         param = m.tree.node(param).next
+    }
+    if layout {
+        t := m.typ(m.info(layout).typ)
+        t.argument_shift = uint32.try_from(shift)?
+        index := m.define(t)?
+        m.details.set(id, Info{typ: index, origin: fn, specialization_depth: depth})?
+        m.shared_records = m.shared_records.wrap_add(1)
+        return id
     }
     if decl.op == Op.record {
         t := record_type(m, id, fn)?
@@ -157,10 +195,13 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
     return id
 }
 
-func explicit_types(@borrow_mut m Model, first int64, @borrow_mut types List<Evidence>) Result<void, Error> {
+func explicit_types(@borrow_mut m Model, first int64, @borrow_mut types List<Evidence>, parameters int64 = 0) Result<void, Error> {
+    param := parameters
     arg := first
     for arg {
         n := m.tree.node(arg)
+        formal := m.tree.node(param)
+        param = formal.next
         var extent int64
         if n.op == Op.dimension {
             extent = dimension(m, n.token)?
@@ -174,7 +215,7 @@ func explicit_types(@borrow_mut m Model, first int64, @borrow_mut types List<Evi
         }
         // Passing a type to a template does not imply storing it inline.
         // Only a field that actually needs its layout can form a cycle.
-        typ := resolve_type(m, arg, m.layout_depth && n.op == Op.type_name && !n.left)?
+        typ := resolve_type(m, arg, m.layout_depth && n.op == Op.type_name && !n.left, formal.attrs != 0)?
         info := m.local_info(arg)
         form := m.typ(typ).form
         implicit_owner := !n.attrs && (form == Form.resource || form == Form.object || form == Form.shared ||

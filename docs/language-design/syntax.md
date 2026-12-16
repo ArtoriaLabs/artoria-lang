@@ -175,8 +175,7 @@ of `@borrow(this) T` borrows text and copies plain values.
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 
-
-### Explicit phantom parameters (planned)
+### Explicit phantom parameters
 
 ```atl
 from std.attributes import phantom
@@ -192,8 +191,8 @@ body cannot reference that parameter, including in fields, method
 signatures or `if T is Texture`. Remove `@phantom` to use it normally.
 
 `Handle<Texture>` and `Handle<Mesh>` remain distinct through type checking.
-They share a layout and type-independent method code. No tag, instance
-storage or runtime type check is added. An attribute declaration may be
+The compiler can share their layout and methods that only access fields.
+No tag, storage or runtime type check is added. An attribute declaration may be
 passed as a phantom argument. It still cannot be stored or constructed.
 
 ## Nullable values

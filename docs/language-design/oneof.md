@@ -156,9 +156,8 @@ struct Packet {
 ```
 
 The group slot has no field number. Its annotated variants share the
-message's field numbers, so a second field
-numbered 8 in `Packet` conflicts with `Choice.Name`. `Child` starts a separate
-message and can reuse 1. The group slot is nullable. Variant payloads are
+message's field numbers. A second field numbered 8 in `Packet` conflicts
+with `Choice.Name`. `Child` starts a separate message and can reuse 1. The group slot is nullable. Variant payloads are
 non-nullable. `null` encodes no member. A selected zero or empty string still
 encodes a present member. Decoding a different member replaces the previous one.
 Repeated occurrences of the same message-valued member merge.
