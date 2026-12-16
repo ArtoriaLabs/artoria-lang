@@ -101,7 +101,7 @@ def build(compiler, root, output, version):
                 [compiler, "bootstrap", "-target", target, "-o", work / target, root], cwd=root, check=True
             )
             shutil.copyfile(root / "LICENSE", work / target / "LICENSE")
-            library = work / target / "stdlib" / "version.atl"
+            library = work / target / Path(SOURCE).relative_to("src")
             if library.read_bytes() != stamp:
                 raise RuntimeError(f"{target} contains a mismatched standard library version")
         verify_version(work / HOST, version)

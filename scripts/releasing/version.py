@@ -5,7 +5,7 @@
 
 import re
 
-SOURCE = "src/stdlib/version.atl"
+SOURCE = "src/stdlib/version/export.atl"
 TAG = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
 DECLARATION = re.compile(r'^const VERSION = "(' + TAG.pattern + r')"$', re.ASCII | re.MULTILINE)
 
