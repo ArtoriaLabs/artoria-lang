@@ -1,6 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Bounding chains of new specializations is inspired by rustc's recursion check.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_monomorphize/src/collector.rs#L655-L689
 
+from compiler.syntax.diagnostics import Reason
 from compiler.syntax.tree import Op
 from compiler.types.model import Model, Info, Mode, Form
 from compiler.types.records import prepare_records, record_type
@@ -57,21 +61,26 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
     m.active = active
 }
 
-// Type arguments describe a specialization. The syntax stays shared and each
-// instance gets its own information for the contiguous range of template nodes.
-func matches(m Model, instance, first int64, types List<Evidence>) bool {
-    param := first
-    for arg in types {
-        bound := m.param_info(instance, param)
-        if bound.typ != arg.typ || bound.size != arg.extent {
-            return false
+// Intern the declaration and ordered arguments. IDs and constant extents
+// are positive, so opposite signs keep their domains disjoint. The table
+// compares full keys on hash collisions and never changes discovery order.
+@private
+func instance_id(@borrow_mut m Model, fn, id, view int64, types List<Evidence>) Result<int64> {
+    m.instance_key.clear()
+    m.instance_key.append_le(fn)?
+    if view {
+        // Zero never occurs among ordinary type or extent arguments.
+        m.instance_key.append_le(int64(0))?
+    } else {
+        for arg in types {
+            m.instance_key.append_le(arg.typ ? arg.typ : int64(0).wrap_sub(arg.extent))?
         }
-        param = m.tree.node(param).next
     }
-    return true
+    key := m.instances.intern(m.instance_key.text(), id)?
+    return m.instances.value(key)
 }
 
-func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>) Result<int64, Error> {
+func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, view int64 = 0) Result<int64, Error> {
     decl := m.tree.node(fn)
     first := decl.op == Op.record ? decl.right : decl.left
     param := first
@@ -101,34 +110,33 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>) Res
     if m.tree.node(param).op == Op.type_param {
         return_err m.tree.error_at(token, "missing type arguments")
     }
-    if decl.op == Op.record {
-        for id in m.records {
-            if m.original(id) == fn && matches(m, id, first, types) {
-                return id
-            }
-        }
-    } else {
-        for id in m.instances {
-            if m.original(id) == fn && matches(m, id, first, types) {
-                return id
-            }
-        }
-    }
-    if m.instances.len.wrap_add(m.records.len) >= 4096 {
-        return_err m.tree.error_at(token, "generic specialization limit exceeded")
-    }
     shift := m.details.limit().wrap_sub(first)
     id := fn.wrap_add(shift)
+    existing := instance_id(m, fn, id, view, types)?
+    if existing != id {
+        return existing
+    }
+
+    // A wide set of independent calls is cheap. Limit chains that keep
+    // creating new types across work-list turns. Also bound fan-out from
+    // a small source that grows several distinct types per step.
+    var depth uint8 = 1
+    if m.active && m.shift {
+        depth = m.info(m.active.wrap_add(m.shift)).specialization_depth.wrap_add(1)
+    }
+    if depth > 128 || (m.instances.len() > 4096 && m.instances.len() > m.tree.nodes.len) {
+        return_err m.tree.issue(token, Reason.specialization_limit, "generic specialization limit exceeded")
+    }
     m.details.grow(id.wrap_add(1))?
     param = first
     for arg in types {
-        m.details.set(param.wrap_add(shift), Info{typ: arg.typ, size: arg.extent})?
+        m.details.set(param.wrap_add(shift), Info{typ: view ? view : arg.typ, size: arg.extent})?
         param = m.tree.node(param).next
     }
     if decl.op == Op.record {
         t := record_type(m, id, fn)?
         index := m.define(t)?
-        m.details.set(id, Info{typ: index, origin: fn})?
+        m.details.set(id, Info{typ: index, origin: fn, specialization_depth: depth})?
         m.records.append(id)?
         prepare_records(m)?
         return id
@@ -140,7 +148,12 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>) Res
     signature(m, fn, 0)?
     m.active = active
     m.shift = previous
-    m.instances.append(id)?
+    info := m.info(id)
+    info.specialization_depth = depth
+    if view {
+        info.projection = m.info(fn).projection
+    }
+    m.details.set(id, info)?
     return id
 }
 
