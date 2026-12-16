@@ -90,8 +90,8 @@ def install_native(output, destination, version):
         shutil.unpack_archive(output / archive_name(HOST), staged)
         verify_version(staged, version)
         shutil.copytree(staged, destination, dirs_exist_ok=True)
-        # Direct files shadow directory modules. Preserve unrelated files,
-        # including direct modules explicitly shipped alongside export.atl.
+        # An old net.atl would hide net/export.atl after an in-place upgrade.
+        # Remove the old file only if the new archive omits it.
         for entry in (staged / "stdlib").rglob("export.atl"):
             direct = entry.parent.with_suffix(".atl")
             if not direct.exists():
