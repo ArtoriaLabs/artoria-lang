@@ -1,0 +1,101 @@
+# Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+# SPDX-License-Identifier: MIT
+
+"""Cross-build a seed and run ATL tests on the Linux VM and under Darling."""
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import tarfile
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CONNECTION = ROOT / ".local-private/linux-vm/nl-vm.md"
+RUNNER = ROOT / "tests/toolchain/vm.py"
+
+
+def ssh_command(host):
+    options = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+               "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=5"]
+    if host:
+        return [*options, host]
+
+    # Read the existing connection as arguments. Never execute the Markdown.
+    lines = CONNECTION.read_text(encoding="utf-8").splitlines()
+    line = next(line for line in lines if line.startswith("ssh "))
+    words = iter(shlex.split(line)[1:])
+    for word in words:
+        if word in ("-i", "-p", "-o"):
+            value = next(words).replace("$env:USERPROFILE", str(Path.home()))
+            options.extend([word, value])
+        elif word.startswith("-") or host:
+            raise ValueError(f"Unexpected SSH argument in {CONNECTION}")
+        else:
+            host = word
+    if not host:
+        raise ValueError(f"Missing SSH host in {CONNECTION}")
+    return [*options, host]
+
+
+def package(stream, build, compiler, targets):
+    with tarfile.open(fileobj=stream, mode="w:gz", compresslevel=1) as tar:
+        tar.add(ROOT / "LICENSE", "LICENSE")
+        for folder in ("src", "tests", "examples"):
+            for source in (ROOT / folder).rglob("*"):
+                path = source.relative_to(ROOT)
+                if any(part.startswith(".") for part in path.parts):
+                    continue
+                if source.suffix in {".atl", ".mod", ".py", ".proto", ".txt"} and source.is_file():
+                    tar.add(source, str(path))
+        for target in targets:
+            sdk = build / target
+            print(f"Building {target} seed", flush=True)
+            subprocess.run([compiler, "bootstrap", "-target", target + "-amd64",
+                            "-o", sdk, ROOT], check=True, cwd=ROOT)
+            tar.add(sdk, target)
+    stream.seek(0)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("paths", nargs="*", help="test files or directories, default full suite")
+    parser.add_argument("--compiler", type=Path, default=ROOT / ".local-build/toolchain/atl")
+    parser.add_argument("--host", help="OpenSSH destination instead of the private VM configuration")
+    parser.add_argument("--target", choices=["linux", "macos", "both"], default="both")
+    parser.add_argument("--mode", choices=["release", "debug", "both"], default="both")
+    parser.add_argument("--force", action="store_true", help="rerun unchanged ATL tests")
+    parser.add_argument("--clean", action="store_true", help="remove only this runner's VM files and exit")
+    args = parser.parse_args()
+    paths = []
+    for name in args.paths:
+        path = Path(name).resolve()
+        if not path.exists() or not path.is_relative_to(ROOT / "tests"):
+            parser.error(f"Expected a path under tests, got {name}")
+        paths.append(path.relative_to(ROOT).as_posix())
+
+    targets = ["linux", "macos"] if args.target == "both" else [args.target]
+    modes = ["release", "debug"] if args.mode == "both" else [args.mode]
+    config = dict(targets=targets, modes=modes, paths=paths, force=args.force, clean=args.clean)
+    guest = shlex.join(["python3", "-B", "-u", "-c", RUNNER.read_text(encoding="utf-8"), json.dumps(config)])
+    # Execute tests as an ordinary account even on VMs reached via a root login.
+    command = 'if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi\n'
+    ssh = [*ssh_command(args.host), command + 'exec "$@" ' + guest]
+    scratch = ROOT / ".local-tmp"
+    scratch.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        with tempfile.TemporaryFile(dir=directory) as stream:
+            if not args.clean:
+                compiler = args.compiler.resolve()
+                if os.name == "nt" and not compiler.suffix:
+                    compiler = compiler.with_suffix(".exe")
+                package(stream, Path(directory), compiler, targets)
+            # A single SSH stream leaves no archive to clean up on the VM.
+            result = subprocess.run(ssh, stdin=stream)
+            raise SystemExit(result.returncode)
+
+
+if __name__ == "__main__":
+    main()
