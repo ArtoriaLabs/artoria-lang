@@ -75,7 +75,9 @@ def release(args):
                 print(checksums.decode("ascii"), end="")
                 print("Dry run complete. No Git changes or GitHub release requests.")
                 return
-        body = notes.compose(name, refs, version, head, tree)
+        body = ""
+        if not args.no_llm:
+            body = notes.compose(name, refs, version, head, tree, model=args.model, reasoning=args.reasoning)
         if repository.git("rev-parse", "HEAD") != head:
             raise RuntimeError("HEAD changed while preparing the release. Review it before retrying.")
         commit_id = repository.commit(version, tree, checksums, version_source)
@@ -83,7 +85,7 @@ def release(args):
 
     files = archives.assets(OUTPUT, checksums)
     repository.push(version, commit_id, refs)
-    github.publish(version, commit_id, files, body)
+    github.publish(version, commit_id, files, body, include_notes=not args.no_llm)
     archives.install_native(OUTPUT, BUILD / "toolchain", version)
     PENDING.unlink()
 
@@ -95,6 +97,9 @@ def main():
     bump.add_argument("--minor", dest="bump", action="store_const", const="minor")
     parser.set_defaults(bump="patch")
     parser.add_argument("--compiler", type=Path, help="path to a recent ATL compiler")
+    parser.add_argument("--no-llm", action="store_true", help="skip generated release notes, including on resume")
+    parser.add_argument("--model", default="gpt-6-luna", help="release notes model (default %(default)s)")
+    parser.add_argument("--reasoning", default="low", help="reasoning effort (default %(default)s)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--dry-run", action="store_true", help="read remote tags and verify the builds without publishing"

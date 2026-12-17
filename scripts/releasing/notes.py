@@ -27,14 +27,14 @@ say only what the supplied evidence supports. A maintenance release can be one l
 """
 
 
-def generate(prompt):
+def generate(prompt, model, reasoning):
     executable = shutil.which("codex")
     if not executable:
         raise RuntimeError("Codex CLI is missing from PATH.")
 
     command = [
         executable, "exec", "--ephemeral", "--skip-git-repo-check",
-        "--model", "gpt-6.3-astra", "-c", "model_reasoning_effort=low",
+        "--model", model, "-c", f"model_reasoning_effort={reasoning}",
         "-c", "history.persistence=none", "-c", "web_search=disabled",
         "-c", "project_doc_max_bytes=0", "--sandbox", "read-only",
     ]
@@ -70,7 +70,7 @@ def generate(prompt):
         return answer
 
 
-def compose(name, refs, version, head, tree):
+def compose(name, refs, version, head, tree, *, model, reasoning):
     previous = repository.latest_version(refs)
     revision = head
     link = ""
@@ -99,10 +99,10 @@ def compose(name, refs, version, head, tree):
     batch = ""
     for entry in entries:
         if batch and len(batch) + len(entry) > 120_000:
-            batches.append(generate(prompt + batch))
+            batches.append(generate(prompt + batch, model, reasoning))
             batch = ""
         batch += "\n---\n" + entry
     if batches:
-        batches.append(generate(prompt + batch))
+        batches.append(generate(prompt + batch, model, reasoning))
         batch = "\nCombine these partial summaries into one release body.\n" + "\n\n".join(batches)
-    return generate(prompt + batch) + link
+    return generate(prompt + batch, model, reasoning) + link
