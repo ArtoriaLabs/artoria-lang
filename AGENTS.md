@@ -7,6 +7,11 @@ Separate host services, target ABI, machine code and executable formats. Keep OS
 
 **important note**: This language will be used in future to create an OS, rewrite my normal backend projects and my game projects (and rewriting WGodot in this language), so the features in it shouldn't be too verbose/complex, nor too shallow.
 
+Note: WGodot carries substantial legacy architecture.
+Do not consider things like the GDScript VM (we won't need any other language such as gdscript, since ATL is going to be very fast), ObjectDB, ClassDB, Godot reflection or `get_instance_id()`.
+Avoid anti-patterns such as a dialog constructor registering itself with an external editor pool.
+Keep that choice with the caller
+
 
 ## Prefer parsing external text into precise types once
 Use enums for closed sets and methods for operations that belong to a type/kind.

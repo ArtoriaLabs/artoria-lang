@@ -85,7 +85,13 @@ slot. Store handles for cyclic links, and keep direct borrows short.
 - Construction obtains storage through the selected allocator; final destruction
   returns it through the matching deallocator after resource cleanup. Base
   construction/cleanup uses the existing allocation and never allocates/frees it
-  again. Parent calls remain explicit and optional, subject to resource checks.
+  again.
+- Planned polymorphic ownership allows transferring a derived owner into a
+  base owner, including `children.append(Sprite2D.new()?)?` for
+  `List<@owned Node>`. Preserve the concrete type and allocator. Destruction
+  through the base owner uses per-class metadata to start at the concrete
+  destructor, runs each parent cleanup once and releases the allocation once.
+  This also applies when insertion fails after consuming the owner.
 - Treat allocation/deallocation as a matching pair, including allocator instance
   and allocation layout. Moving, returning, or sharing an owner must preserve this
   association. Selecting another default must not change how existing objects free.
@@ -113,16 +119,41 @@ func run_scene() Result {
 - Apply `@allocator(pool)` to a direct class initializer. A factory can return
   that owner by declaring the same attribute and taking `@borrow_mut pool Arena`.
   The compiler tracks the allocator alongside the other dependencies.
-- Success must initialize all required fields and transfer their resource
-  obligations to the completed object. Failure publishes no object.
-- On constructor failure, explicitly registered cleanup releases acquired resources
-  before `.new()` frees the enclosing raw allocation through its matching allocator.
-  Use `@on_error defer` or explicit cleanup branches. Reject error exits that leave
-  acquired resources outstanding. Never automatically call the whole object's
-  `destroy()` on a partially initialized instance.
 - User-defined allocators and replacing the process default remain open.
 
-Destruction error policy:
+### Initialization and rollback
+
+- Success must initialize all required fields and transfer their resource
+  obligations to the completed object. Failure publishes no object.
+- `@required` on an instance field requires explicit initialization even
+  when the type has a default. For example, `@required var health int32`
+  accepts `this.health = 0`. On every path, initialize it before borrowing
+  the whole receiver or successfully completing its declaring layer.
+  An implicit default cannot satisfy `@required`. Check this statically.
+- On constructor failure, use `@on_error defer` or explicit cleanup branches
+  for resources acquired in the current body. Reject error exits that leave
+  resources outstanding. Never call the failed layer's `destroy()`. Under the
+  planned base constructor clause, the compiler automatically destroys completed
+  parent layers in reverse order after the failed layer's local cleanup.
+  Reject manual `@on_error defer base.destroy()`. Release the allocation once
+  after rollback.
+
+### Publishing the receiver
+
+Keep `this` private to the construction or destruction operation, including
+all base layers, deferred calls and failure cleanup. Even after the last
+field is initialized, a constructor cannot register the receiver in a pool,
+store it globally or install a callback that retains it. The same restriction
+applies during destruction. Check aliases and borrows derived from `this`
+through helpers. Reject calls when the compiler cannot rule out an escape.
+
+Temporary borrows are allowed while the receiver is available and the
+borrow stays local to the operation. The caller or a factory can register
+the completed object after `Type.new(...)?` succeeds. There is no
+`@on_success defer` hook. Persistent self-references remain unsupported.
+`unsafe` grants no exception to these rules.
+
+### Destruction error policy
 
 - `func destroy()` has no result and consumes the owner. A conforming allocator
   must accept deallocation of its valid live allocations without a recoverable

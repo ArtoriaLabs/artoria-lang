@@ -29,30 +29,9 @@ to the whole group.
 - Declare constructors as `func new(...)` with no return type. Call them
   with `Type.new(...)?` to propagate construction failure.
 - Cleanup methods are named `destroy`.
-- Inheritance uses `class Name: Parent, Interface1, Interface2`.
-- A derived class can borrow its parent and use inherited fields and methods.
-  Methods are direct unless called through an interface. Parent classes must
-  be non-generic. A derived class can be generic.
-- A class that omits `new` forwards its parent's constructor arguments and
-  dependencies. If `Parent.new(id int32)` requires an ID, `Child.new(12)?`
-  constructs a child and `Child.new()?` fails to compile. An omitted `destroy`
-  likewise uses the parent's cleanup. Both run on the same allocation.
-- A class adding owned fields must declare its own `new` and `destroy`.
-  In explicit methods, call `base.new(...)?` to initialize a required parent
-  and `base.destroy()` to release it. Use `@on_error defer base.destroy()`
-  if later work can fail. Even an implicit default base constructor takes `?`.
-
-```plaintext
-class MyClass: MyBaseClass, ISomething1, ISomething2 {
-    func new() {
-        base.new("abc")?
-    }
-
-    func destroy() {
-        base.destroy()
-    }
-}
-```
+- No function, method or constructor overloading. Use named static factories
+  for alternative construction paths. Use explicit methods for computed
+  reads and writes. Field syntax has no user-defined getters or setters.
 
 ```plaintext
 var something int32
@@ -85,8 +64,146 @@ class MyClass {
 }
 ```
 
-The scope of `@private`, interface declarations, detailed initialization rules,
-and the remaining expression/control-flow grammar are open.
+## Class inheritance (agreed design, pending implementation)
+
+`class Name: Parent, Interface1, Interface2` has one class parent. A derived
+class can borrow its parent and use accessible inherited fields and methods.
+A parent can take concrete or forwarded type arguments, e.g.
+`class HealthComponent: Component<int64>` or
+`class NetworkComponent<T>: Component<T>`. Share virtual method code across
+specializations when layout, calling convention and behavior permit it.
+Distinct concrete types retain distinct identities.
+
+- `@abstract` classes cannot be instantiated. An abstract instance method
+  has no body. Every concrete descendant must have an implementation through
+  an explicit `@override`, possibly inherited from an intermediate class.
+- `@sealed` applies only to a class and forbids deriving from it. A class
+  cannot be both abstract and sealed.
+- Ordinary class methods use direct calls. `@virtual` permits overriding.
+  `@protected` grants access without making a method virtual. A descendant
+  can access a protected instance member through `this`, `base` or a receiver
+  statically typed as that descendant or one of its subclasses. A `Player`
+  inheriting `Node` cannot access it through an arbitrary `Node` parameter.
+  Private methods cannot be virtual or overridden. No hiding or redeclaring
+  inherited names, even private ones.
+- Each override requires `@override`. Match the method name, parameter count,
+  order, names and types, return type (including the error type), visibility,
+  receiver mutability, ownership and borrow modes, lifetime dependencies and
+  explicit effects such as `@pure` and `@no_heap`. No covariant returns.
+  Default values are excluded. The statically selected declaration supplies
+  omitted arguments before dispatch. If a base method defaults to 30 and its
+  override to 60, a call through the base type passes 30 to the override.
+- Virtual dispatch selects one implementation. Only an explicit
+  `base.method(...)` calls the inherited implementation directly.
+  Reject `@inline` on virtual methods and overrides. The optimizer can still
+  replace a call with a direct call and inline it when the target is proven.
+
+### Construction and destruction
+
+Constructors and destructors are outside ordinary virtual dispatch. A derived
+class can omit either method independently when the compiler proves its own
+fields need no custom work for that phase. An implicit constructor forwards
+the parent parameters, defaults and dependencies. An implicit destructor
+continues parent cleanup. Classes adding owned resources require both methods.
+The automatic lifecycle rules for owning data structs remain separate.
+
+```atl
+class Parent {
+    var id uint8
+
+    func new(id uint8) {
+        this.id = id
+    }
+
+    @protected @virtual
+    func update() {}
+}
+
+class PlainChild: Parent {
+    var score int64
+}
+
+@sealed
+class Child: Parent {
+    var data List<uint8>
+
+    func new(id uint8): base.new(checked(id + 1)?)? {
+        this.data = List<uint8>.new()?
+    }
+
+    func destroy() {
+        defer base.destroy()
+        this.data.destroy()
+    }
+
+    @protected @override
+    func update() {
+        base.update()
+    }
+}
+```
+
+`PlainChild.new(12)?` forwards the required ID. Reject `PlainChild.new()?`.
+An explicit derived constructor must include the `: base.new(...)?` clause,
+even for an implicit parent constructor. Arguments can use constructor
+parameters, constants and accessible functions. They cannot access `this`
+or its members before the parent is initialized. Reject `this.new(...)` and
+`base.new(...)` in method bodies. Argument failure skips both bodies. Parent
+failure skips the child body.
+
+An explicit derived destructor must run `base.destroy()` exactly once after
+all child cleanup on every exit. Call it last or register it first with
+`defer` in the outer body. There is no destructor clause.
+
+During construction and destruction the current object's dynamic type is
+the active class layer. This governs `is`, `as`, interface calls, virtual
+calls and traversal in both directions. A parent constructor or destructor
+cannot downcast to a child. Reject dispatch unless the compiler can prove
+the target or traversal sequence valid for that layer and the available
+state. Track the receiver through helpers and aliases. Calls on independent,
+fully constructed objects are unaffected.
+
+### Traversal methods
+
+Declare a `@traversal` method at the root and use `@extend_traversal` with
+the same signature in participating descendants. Intermediate classes may
+skip it. Each participating body runs once per traversal.
+
+```atl
+class Node {
+    @traversal
+    func notification(what NotificationType) {
+        // Node work
+    }
+}
+
+class Sprite: Node {
+    @extend_traversal
+    func notification(what NotificationType) {
+        // Sprite work
+    }
+}
+
+func notify(@borrow_mut sprite Sprite, what NotificationType) {
+    sprite.notification(what)         // Node, then Sprite
+    sprite.notification.reverse(what) // Sprite, then Node
+}
+```
+
+Each body returns void, handles its own failures and finishes its deferred
+cleanup before the next body. A bare `return` exits only that participant.
+Reject consuming parameters and explicit `base.notification(...)` calls
+for that traversal. Other base methods remain accessible. Duplicate calls
+cannot be enabled by suppressing a diagnostic.
+
+Reject direct calls that forward the same unchanged arguments to the same
+traversal on `this`, including `.reverse(...)`. Allow calls on other objects
+and nested events such as `EnterTree` triggering `EnterWorld` on the same
+object. Developers are responsible for cycles between events. No transitive
+cycle analysis or runtime recursion guard.
+
+Use immutable per-class metadata and shared dispatch code without allocating
+or registering handlers per instance.
 
 ## Integer enums
 

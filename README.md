@@ -1,6 +1,6 @@
 # Artoria (ATL)
 
-Artoria is a native, cross-platform language with simple and non-bloated syntax and strict safety features such as [mandatory error handling](docs\language-design\errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
+Artoria is a native, cross-platform language with simple and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs\language-design\errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
 
 
 You can find a list of reference ecosystems/languages that we've been inspired from in [this list](scripts\external-references.psd1).

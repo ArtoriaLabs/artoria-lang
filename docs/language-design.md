@@ -25,6 +25,12 @@ Intended projects:
 | freqtrade | `D:\aliwoto\programming\py\crypto\freqtrade` | Rewrite a growing Python codebase in ATL in future; work on `master_strategy.py` stalled despite using NumPy/pandas. |
 | Other backends | Various | Use Artoria for everyday project development. |
 
+The WGodot rewrite targets the engine's workloads. Even recent Godot versions
+carry legacy systems. Exclude the GDScript VM, ObjectDB, ClassDB, Godot's
+reflection system and `get_instance_id()`. Avoid reproducing anti-patterns
+such as a file dialog registering itself with an editor pool during
+construction. The owning window or dock decides where to attach it.
+
 ## Topics
 
 - [Compiler, runtime and native builds](language-design/toolchain.md)

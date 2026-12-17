@@ -17,6 +17,9 @@
   before linking the runtime. Static descriptors are part of the constants.
 - Debug builds include DWARF functions and source lines. Release builds keep
   the type information needed for checked casts and strip debugger symbols.
+- For lifecycle checks, follow uses of the object through receivers and
+  parameters on demand. Cache the dispatch and escape effects of each input
+  and propagate changes through a worklist, including recursive call cycles.
 - `likely(condition)` and `unlikely(condition)` guide release code layout.
   Error propagation and failed bounds checks already use cold paths.
   `@cold` groups infrequent functions. `@inline` requests bounded expansion.

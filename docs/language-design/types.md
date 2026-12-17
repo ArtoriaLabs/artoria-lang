@@ -8,9 +8,9 @@
   Choosing stack storage does not by itself prohibit allocations inside its methods.
 - Memory must be explicitly cleaned up. Reference counting may be offered as an
   opt-in mechanism; it must not be imposed on every object.
-- Cleanup timing is explicit in source: immediate calls or an explicit `defer`.
-  No `@scoped` or unrequested destruction/unlocking/joining. The analyzer rejects
-  missing required cleanup rather than inventing it.
+- For completed owners, use immediate cleanup calls or explicit `defer`.
+  No `@scoped` or unrequested destruction/unlocking/joining. The analyzer
+  rejects missing required cleanup. Failed construction has its own rollback rules.
 - `.new()` and `.destroy()` authorize underlying allocation/deallocation without
   separate low-level calls. Support a replaceable default allocator and per-object
   overrides, including user-written allocators. See allocation rules below.
@@ -22,8 +22,10 @@
   such as `@immutable` apply at one level, not recursively to an object graph.
 - Generics use `<T>`, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
 - Declare methods inside the type they belong to.
-- Allow partial classes through an explicit attribute such as `@partial`, and
-  nested classes/structs. Scope and merging rules remain open.
+- Classes and structs can nest classes and structs. Classes can also contain
+  enums. Enums cannot contain classes or structs. Nesting is lexical and adds
+  no enclosing object reference. A private nested type is visible only within
+  its enclosing type. No partial declarations.
 
 ## Numeric literals and conversions
 
@@ -131,10 +133,37 @@ it does not expose reflection APIs.
 - `value is T` checks compatibility; `value as T` returns a borrowed `T?` view,
   null on mismatch. Preserve readonly/mutable borrowing and source lifetime;
   do not allocate, retain, copy an owning value, or transfer ownership.
+- A successful cast guard binds a non-null borrow for the branch. Preserve
+  the source borrow mode. A mutable guard requires mutable access to the
+  original storage. To take ownership, remove the element explicitly with
+  `node := scene.children.remove(0)?` and arrange cleanup on that owner.
 - Statically known upcasts require no runtime test. Dynamic checks use immutable
   records per participating type: an opaque identity, parent relationship, and
-  supported interface entries. Dispatch references reach these records. No object
-  registry, per-object registration, field enumeration, or type-name lookup.
+  supported interface entries. Dispatch references reach these records. Include
+  only the metadata needed by reachable operations. Keep class names and
+  symbols in debug information. Release dispatch and cast metadata contain
+  no class names. No object registry, per-object registration, field enumeration,
+  or type-name lookup.
 - Exact-type tests can compare identities; ancestor/interface tests may traverse
   the corresponding records. Do not promise constant-time arbitrary casts or zero
   metadata cost. Record layout and cross-module identity/ABI remain open.
+
+Planned class guards for `List<@owned Node>` propagate an indexing error
+with `[0]?` or skip a missing element with `get(0)`. A type mismatch skips
+the cast body in both cases.
+
+```atl
+if camera := (scene.children[0]?) as Camera2D {
+    println(camera.name)
+}
+
+if @borrow_mut camera := (scene.children[0]?) as Camera2D {
+    camera.set_zoom(2.0)
+}
+
+if @borrow_mut node := scene.children.get(0) {
+    if camera := node as Camera2D {
+        camera.set_zoom(2.0)
+    }
+}
+```
