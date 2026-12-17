@@ -134,8 +134,7 @@ A failed write frees the partial output and returns the first `CommonError`.
 No placeholder becomes application data.
 
 ```atl
-key := f"user:{id}"?
-defer key.destroy()
+scoped key := f"user:{id}"?
 cache.set(key, value)?
 ```
 

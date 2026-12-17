@@ -210,8 +210,8 @@ const packets = meta.records<protocol.packet, pb.protobuf_field>(protocol)
 
 A record entry exposes its marker and `entry.record`. Omit the second
 type argument for layout information alone. With a writable projection,
-`record := pb.decode_dynamic(entry.record, bytes)?` creates a
-`DynamicRecord`. Use `record.view()` and `defer record.destroy()`.
+`scoped record := pb.decode_dynamic(entry.record, bytes)?` creates a
+`DynamicRecord`. Use `record.view()` within the block.
 
 ## Code and data
 
