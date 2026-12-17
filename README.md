@@ -2,10 +2,33 @@
 
 Artoria is a native, cross-platform language with simple and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs\language-design\errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
 
+<details>
 
-You can find a list of reference ecosystems/languages that we've been inspired from in [this list](scripts\external-references.psd1).
+<summary><strong>AI Disclosure</strong></summary>
 
-The compiler, assembler, linker, runtime and [standard library](src/stdlib)
+
+The entire language, including its tooling and infrastructure, was written by [GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/) through OpenAI's [Codex](https://github.com/openai/codex) client.
+
+Development was conducted under continuous human supervision. All generated code and language design decisions were rigorously reviewed and tested by a human, who retained full control over the project's architecture, design philosophy, and direction.
+
+The language is designed and extensively tested with LLM-assisted software development in mind. This philosophy directly influences several of its core design principles:
+
+- **Fast compilation:** Minimize the latency of the feedback loop between code generation and verification. ([benchmarks](https://github.com/ArtoriaLabs/atl-benchmarks/tree/master/targeted/compiler))
+- **Strict compile-time enforcement:** Catch as many programming errors as practical through inexpensive, deterministic static analysis.
+- **Readability:** Favor explicit, consistent, and easily recognizable syntax over excessive syntactic conciseness.
+- **Searchability:** Make it easy to locate specific language constructs, declarations, and usages using ordinary text-search tools such as `grep` and `ripgrep`, without requiring a language server or specialized semantic tooling.
+
+Searchability is a first-class design consideration, rather than an incidental consequence of readability.
+
+LLM-based coding agents frequently navigate unfamiliar codebases through textual searches. Syntactically dense or highly overloaded language constructs can make such searches unnecessarily noisy, introducing irrelevant code into the model's context and increasing the computational cost of understanding and modifying a codebase.
+
+The language therefore favors syntax that is not only easy to read, but also easy to search for, isolate, and reason about in limited context.
+
+</details>
+
+You can also find a list of reference ecosystems/languages that we've been inspired from in [this list](scripts\external-references.psd1).
+
+The [compiler](src/compiler/), assembler, linker, [runtime](src/runtime/) and [standard library](src/stdlib)
 are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
 for your host can target Windows, Linux and macOS on AMD64. The macOS
 toolchain runs under Darling on Linux. Native Apple hardware is unverified.
