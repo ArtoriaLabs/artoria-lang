@@ -29,8 +29,21 @@ MAX_IDLE = 7 * 24 * 60 * 60
 def test(target, config):
     from native import run
 
-    compiler = WORK / target / "atl"
-    compiler.chmod(0o755)
+    print(f"Testing {target}")
+    paths = config["paths"]
+    seed = WORK / target
+    (seed / "atl").chmod(0o755)
+    # The SDK path participates in ATL's cache key. A focused run can
+    # reuse a full suite's results when it installs the seed at that path.
+    sdk = WORK / (target + "-native")
+    compiler = sdk / "atl"
+    if paths:
+        seed.rename(sdk)
+    else:
+        run([seed / "atl", "bootstrap", "-o", sdk, WORK], timeout=180)
+        if not filecmp.cmp(seed / "atl", compiler, shallow=False):
+            raise RuntimeError(f"{target} native compiler differs from cross-build")
+
     # Keep a compiler's artifacts and their dependency indexes together.
     # Touch the directory even on a fully cached run, independent of atime.
     with compiler.open("rb") as binary:
@@ -38,7 +51,6 @@ def test(target, config):
     cache = CACHE / f"{target}-{fingerprint}"
     cache.mkdir(parents=True, exist_ok=True)
     os.utime(cache)
-    print(f"Testing {target}")
 
     def atl(*args):
         run([compiler, *args], timeout=180)
@@ -47,13 +59,7 @@ def test(target, config):
         atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
             "--", folder, WORK / "src/stdlib")
 
-    paths = config["paths"]
     if not paths:
-        dest = WORK / (target + "-native")
-        atl("bootstrap", "-o", dest, WORK)
-        if not filecmp.cmp(compiler, dest / "atl", shallow=False):
-            raise RuntimeError(f"{target} native compiler differs from cross-build")
-        compiler = dest / "atl"
         atl("check", WORK / "src/compiler")
         atl("check", "-runtime", WORK / "src/runtime")
 
