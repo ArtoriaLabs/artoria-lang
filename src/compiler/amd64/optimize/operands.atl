@@ -27,10 +27,24 @@ func update_register(@borrow_mut code List<Inst>, dst, scratch Reg, width uint8)
         op = code[count - 1]?
     }
     pos := count - 2
-    if op.dst != scratch || (op.args != Args.pair && op.args != Args.single && op.args != Args.immediate) {
+    if op.dst != scratch {
         return false
     }
     read := code[pos]?
+    if op.args == Args.commutative {
+        // MOV RCX, sum / ADD RAX, RCX / MOV sum, RAX becomes ADD sum, RAX.
+        // The pair consumes RCX and this commit releases RAX.
+        op.args = Args.pair
+        if read.src == dst && op.width >= width && register_copy(read, op.src, width) {
+            op.dst = dst
+            op.src = scratch
+            code.set(pos, op)?
+            code.truncate(pos.wrap_add(1))?
+            return true
+        }
+    } else if op.args != Args.pair && op.args != Args.single && op.args != Args.immediate {
+        return false
+    }
     if op.op == Asm.imul && op.args == Args.immediate && op.width >= width && !vector(dst) {
         // IMUL dst, src, constant can read one register and commit to
         // another without a move on either side of the multiplication.
@@ -93,6 +107,27 @@ func register_copy(@borrow ins Inst, dst Reg, width uint8) bool {
     return ins.op == Asm.mov || ins.op == Asm.movsx || ins.op == Asm.movzx
 }
 
+// Fold a disposable source load after register allocation. The accumulator
+// may have been loaded between the source and the arithmetic instruction.
+func combine_registers(@borrow_mut code List<Inst>, at, start int64, ins Inst) Result<Inst> {
+    ins.args = Args.pair
+    if at == start {
+        return ins
+    }
+    index := at.wrap_sub(1)
+    last := code[index]?
+    if last.dst == ins.dst && defines_register(last) && last.src != ins.src &&
+        last.index != ins.src && index > start {
+        index = index.wrap_sub(1)
+    }
+    read := code[index]?
+    if register_copy(read, ins.src, ins.width) && (index == at.wrap_sub(1) || read.src != ins.dst) {
+        ins.src = read.src
+        code.set(index, Inst{})?
+    }
+    return ins
+}
+
 // compare_values consumes both scratch operands. Unlike a raw CMP, only
 // its flags can be live afterwards. Use allocated registers directly when
 // the loads do no work beyond copying or extending the compared bits.
@@ -140,4 +175,77 @@ func defines_register(@borrow ins Inst) bool {
 @inline
 func overwrites(@borrow ins Inst, reg Reg) bool {
     return ins.dst == reg && ins.src != reg && ins.index != reg && defines_register(ins)
+}
+
+// Short frameless leaves often copy their arguments before the allocator
+// sees the final operand order. In a straight-line suffix we can substitute
+// the original register up to the next definition. Do not cross a join,
+// a clobber, a partial write, or an instruction with implicit operands.
+@private
+func forward_copy(@borrow_mut code List<Inst>, at, end int64, src, dst Reg) Result {
+    last := at
+    var overwritten bool
+    for i in at.wrap_add(1)..end {
+        ins := code[i]?
+        if ins.op == Asm.omit {
+            continue
+        }
+        if ins.src == dst || ins.dst == dst && ins.args == Args.store {
+            last = i
+        }
+        if ins.dst == dst && ins.args != Args.store {
+            if !defines_register(ins) {
+                return
+            }
+            overwritten = true
+            break
+        }
+        if ins.dst == src && ins.args != Args.store {
+            return
+        }
+    }
+    if !overwritten && (dst == Reg.rax || dst == Reg.rdx) {
+        return
+    }
+    code.set(at, Inst{})?
+    for i in at.wrap_add(1)..last.wrap_add(1) {
+        @borrow_mut ins := code[i]?
+        if ins.src == dst {
+            ins.src = src
+        }
+        if ins.args == Args.store && ins.dst == dst {
+            ins.dst = src
+        }
+    }
+}
+
+func fold_leaf(@borrow_mut code List<Inst>, first, limit int64) Result {
+    // The only integer return registers are RAX and RDX. All other
+    // scratch registers die at RET. Labels just before RET are harmless.
+    end := limit.wrap_sub(1)
+    at := end
+    for at > first {
+        at = at.wrap_sub(1)
+        ins := code[at]?
+        if ins.op == Asm.omit || ins.op == Asm.label && at.wrap_add(1) == end {
+            if at.wrap_add(1) == end {
+                end = at
+            }
+            continue
+        }
+        if ins.scale || ins.target || ins.args == Args.memory_immediate {
+            return
+        }
+        switch ins.op {
+            case Asm.mov, Asm.movsx, Asm.movzx, Asm.lea, Asm.add, Asm.sub, Asm.bit_or, Asm.bit_and, Asm.bit_xor:
+                if ins.op == Asm.mov && ins.width == 8 && ins.args == Args.pair {
+                    switch ins.dst {
+                        case Reg.rax, Reg.rcx, Reg.rdx, Reg.r8, Reg.r9, Reg.r10, Reg.r11:
+                            forward_copy(code, at, end, ins.src, ins.dst)?
+                    }
+                }
+            default:
+                return
+        }
+    }
 }

@@ -66,7 +66,7 @@ This is not an absolute rule of "never allocate anything"; find the correct bala
 During development, run only the affected workloads using the topic README commands. Select a narrower case with `--only` where supported. Reserve full-suite runs for explicit requests or release-wide checks.
 
 - Use `--atl-only` when iterating on ATL performance or comparing two ATL builds.
-- For cross-language comparisons, use the default Python runner options. ATL always runs. Go and Rust reuse matching measurements independently. Keep the workload options and sample count consistent, and preserve `atl-benchmarks/.local-build/comparisons` across runs. In temporary VM checkouts, point `--cache-dir` at a persistent directory on that VM.
+- For cross-language comparisons, use the default Python runner options. ATL always runs. Go, Rust and C# reuse matching measurements independently. Keep the workload options and sample count consistent, and preserve `atl-benchmarks/.local-build/comparisons` across runs. In temporary VM checkouts, point `--cache-dir` at a persistent directory on that VM.
 - Use `--force` only when fresh external measurements are needed, such as investigating a checksum mismatch. Check the JSON `comparisons` section for cache hits and original measurement times before reporting results.
 
 Actually measure/benchmark things instead of assuming using a specific technique is good.

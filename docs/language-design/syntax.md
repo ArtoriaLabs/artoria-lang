@@ -85,6 +85,8 @@ Distinct concrete types retain distinct identities.
   an explicit `@override`, possibly inherited from an intermediate class.
 - `@sealed` applies only to a class and forbids deriving from it. A class
   cannot be both abstract and sealed.
+- A `@synchronized` class keeps its own locking policy. It cannot inherit
+  from another class, have subclasses or declare virtual or traversal methods.
 - Ordinary class methods use direct calls. `@virtual` permits overriding.
   `@protected` grants access without making a method virtual. A descendant
   can access a protected instance member through `this`, `base` or a receiver
@@ -179,7 +181,9 @@ fully constructed objects are unaffected.
 
 Declare a `@traversal` method at the root and use `@extend_traversal` with
 the same signature in participating descendants. Intermediate classes may
-skip it. Each participating body runs once per traversal.
+skip it. Evaluate the receiver and arguments once. Each participating body
+gets the original by-value arguments, including on a deferred call. Borrowed
+arguments refer to the same storage across participants.
 
 ```atl
 class Node {
@@ -204,9 +208,12 @@ func notify(@borrow_mut sprite Sprite, what NotificationType) {
 
 Each body returns void, handles its own failures and finishes its deferred
 cleanup before the next body. A bare `return` exits only that participant.
-Reject consuming parameters and explicit `base.notification(...)` calls
-for that traversal. Other base methods remain accessible. Duplicate calls
-cannot be enabled by suppressing a diagnostic.
+A traversal cannot consume an argument or copy a `@no_copy` value.
+Use an ordinary method to invoke the traversal through an interface. An
+interface slot selects one method and cannot name a traversal directly.
+Reject explicit `base.notification(...)` calls for that traversal. Other
+base methods remain accessible. Diagnostic suppression cannot enable
+duplicate calls.
 
 Reject direct calls that forward the same unchanged arguments to the same
 traversal on `this`, including `.reverse(...)`. Allow calls on other objects

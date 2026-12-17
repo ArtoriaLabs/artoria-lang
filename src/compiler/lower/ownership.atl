@@ -4,6 +4,7 @@
 from compiler.syntax.diagnostics import Reason
 from std.internal.status import Fault
 from compiler.amd64.code import Code
+from compiler.amd64.frame.allocation import Action
 from compiler.amd64.ir.instructions import Asm, Cond, Inst
 from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.collections import element
@@ -201,33 +202,66 @@ func destroy(m Model, @borrow_mut c Code, item Value) Result<void, Error> {
                 c.direct(m.field(item.typ, "destroy"))
             }
         case Form.object:
-            t := m.typ(item.typ)
-            if t.subclassed {
-                table := m.classes[int64(t.class_id).wrap_sub(1)]?
-                edge := (m.slots[table.first]?).edge
-                // A class with no resource cleanup has a null drop slot.
-                skip := c.label()
-                load(c, item, Reg.rcx)
-                c.read(Asm.mov, Reg.rax, Reg.rcx, 0, 8)
-                c.read(Asm.mov, Reg.rax, Reg.rax, 8, 8)
-                c.pair(Asm.test, Reg.rax, Reg.rax, 8)
-                c.branch(Cond.equal, skip)
-                c.emit(Inst{op: Asm.dispatch, src: Reg.rax})
-                c.calls.append(edge)?
-                c.mark(skip)
-            } else if t.needs_drop {
-                load(c, item, Reg.rcx)
-                c.direct(m.field(item.typ, "destroy"))
-            }
-            if !item.pooled {
-                load(c, item, Reg.rcx)
-                c.call("atl_free")
-            }
+            destroy_object(m, c, item)?
         default:
             return_err Error.literal("value cannot be destroyed")
     }
 }
 
+@private
+func destroy_object(m Model, @borrow_mut c Code, @borrow item Value) Result<void, Error> {
+    t := m.typ(item.typ)
+    dynamic := t.subclassed && m.info(m.original(t.decl)).descendant_drop
+    sized := !item.pooled && m.target.sized_object_free()
+    var size Value
+    load(c, item, Reg.rcx)
+    if dynamic || (sized && t.subclassed) {
+        c.read(Asm.mov, Reg.rax, Reg.rcx, 0, 8)
+    }
+    if sized && t.subclassed {
+        // Save the concrete size before any destructor changes the
+        // active identity to its own layer.
+        c.read(Asm.mov, Reg.rdx, Reg.rax, 4, 4)
+        if dynamic || t.needs_drop {
+            size = c.allocate(8)
+            c.transfer(Action.write, size, Reg.rdx)
+        }
+    }
+    if dynamic {
+        table := m.classes[int64(t.class_id).wrap_sub(1)]?
+        edge := (m.slots[table.first]?).edge
+        var skip int64
+        c.read(Asm.mov, Reg.rax, Reg.rax, 8, 8)
+        if !t.needs_drop {
+            skip = c.label()
+            c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+            c.branch(Cond.equal, skip)
+        }
+        c.emit(Inst{op: Asm.dispatch, src: Reg.rax})
+        c.calls.append(edge)?
+        if skip {
+            c.mark(skip)
+        }
+    } else if t.needs_drop {
+        c.direct(m.field(item.typ, "destroy"))
+    }
+    if item.pooled {
+        return
+    }
+    if dynamic || t.needs_drop {
+        load(c, item, Reg.rcx)
+    }
+    if sized {
+        if !t.subclassed {
+            c.immediate(Asm.mov, Reg.rdx, m.info(t.decl).size, 4)
+        } else if size.slot {
+            load(c, size, Reg.rdx)
+        }
+        c.call("atl_free_object")
+    } else {
+        c.call("atl_free")
+    }
+}
 
 func drop_tail(m Model, @borrow_mut c Code, x, keep Value) Result<void, Error> {
     count := x.part(8, 8)

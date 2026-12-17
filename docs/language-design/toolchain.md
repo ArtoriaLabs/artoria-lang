@@ -15,8 +15,10 @@
   again. Use `test -force` to ignore saved passes.
 - `build -timings` reports the emitted program code and constants in bytes
   before linking the runtime. Static descriptors are part of the constants.
-- Debug builds include DWARF functions and source lines. Release builds keep
-  the type information needed for checked casts and strip debugger symbols.
+- Debug builds include class-qualified DWARF method names and source lines.
+  A class hierarchy uses one table pointer per instance. The shared table
+  identifies its active layer and supplies live dispatch slots. Release
+  dispatch and casts use numeric identities without class or parameter names.
 - For lifecycle checks, follow uses of the object through receivers and
   parameters on demand. Cache the dispatch and escape effects of each input
   and propagate changes through a worklist, including recursive call cycles.
