@@ -1,0 +1,114 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Shared cleanup tails inspired by rustc's DropTree:
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_mir_build/src/builder/scope.rs#L218-L265
+
+from compiler.analysis.bindings import Value
+from compiler.analysis.flow import Flow
+
+// Captures are frame locations or constants. The program never allocates
+// a registration record. Even a loop reuses the same capture slots.
+struct Cleanup {
+	var fn, first, count, local int64
+	var cached int64
+	var on_error, guard, parent, direct, reverse bool
+}
+
+// One action followed by an already known suffix. A single defer may
+// have distinct successors on normal, failure and ownership-transfer paths.
+struct Exit {
+	var action, next, alternate, entry int64
+}
+
+struct CleanupPlan {
+	var saved List<Value>
+	var actions List<Cleanup>
+	var active List<int64>
+	var paths List<Exit>
+	@private var first_guard int64
+
+	func new() {
+		this.saved = List<Value>.new()?
+		@on_error defer this.saved.destroy()
+		this.actions = List<Cleanup>.new()?
+		@on_error defer this.actions.destroy()
+		this.active = List<int64>.new()?
+		@on_error defer this.active.destroy()
+		this.paths = List<Exit>.new()?
+	}
+
+	func destroy() {
+		this.paths.destroy()
+		this.active.destroy()
+		this.actions.destroy()
+		this.saved.destroy()
+	}
+
+	func reset() {
+		this.saved.clear()
+		this.actions.clear()
+		this.active.clear()
+		this.paths.clear()
+		this.first_guard = 0
+	}
+
+	func schedule(action Cleanup) Result {
+		this.active.append(this.actions.len)?
+		this.actions.append(action)?
+	}
+
+	func protect(@borrow_mut flow Flow, item Value, parent bool = false) Result {
+		if !this.first_guard {
+			this.first_guard = this.actions.len.wrap_add(1)
+		}
+		this.actions.append(Cleanup{
+			first: this.saved.len, local: item.local, guard: true, parent: parent,
+		})?
+		this.saved.append(item)?
+		flow.arm_guard(item.local.wrap_sub(1), this.actions.len)?
+	}
+
+	// The same action normally has just one successor. Use a short list
+	// per action rather than paying for a hash table on every function.
+	@private
+	func prepend(index, next int64) Result<int64> {
+		head := (this.actions[index]?).cached
+		path := head
+		for path {
+			edge := this.paths[path.wrap_sub(1)]?
+			if edge.next == next {
+				return path
+			}
+			path = edge.alternate
+		}
+		this.paths.append(Exit{action: index, next: next, alternate: head})?
+		(this.actions[index]?).cached = this.paths.len
+		return this.paths.len
+	}
+
+	// Build from the outermost action inwards. The local's registration
+	// ID distinguishes different arms and reuse of a local index. A guard
+	// survives a block only while the current path still owns its value.
+	func path(flow Flow, failed bool) Result<int64> {
+		var tail int64
+		if failed && this.first_guard {
+			for i in this.first_guard.wrap_sub(1)..this.actions.len {
+				action := this.actions[i]?
+				if action.guard && action.local <= flow.locals.len {
+					@borrow local := flow.locals[action.local.wrap_sub(1)]?
+					if local.guard_rank && int64(local.cleanup) == i.wrap_add(1) {
+						tail = this.prepend(i, tail)?
+					}
+				}
+			}
+		}
+		for i in int64(0)..this.active.len {
+			index := this.active[i]?
+			if failed || !(this.actions[index]?).on_error {
+				tail = this.prepend(index, tail)?
+			}
+		}
+		return tail
+	}
+}

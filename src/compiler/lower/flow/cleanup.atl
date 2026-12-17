@@ -6,9 +6,10 @@ from compiler.lower.call.virtuals import check_dispatch
 from compiler.lower.value.members import member
 from compiler.lower.value.places import receiver_place
 from compiler.syntax.diagnostics import Reason
-from compiler.amd64.code import Code, Cleanup
-from compiler.amd64.lower.machine import branch_zero
-from compiler.amd64.lower.values import snapshot, flag
+from compiler.amd64.code import Code
+from compiler.amd64.cleanup import Cleanup
+from compiler.amd64.lower.values import snapshot
+from compiler.analysis.dependencies import Constraint
 from compiler.analysis.bindings import Value
 from compiler.analysis.loans import lock, unlock, require_complete
 from compiler.lower.builtin.threads import discard_thread
@@ -29,7 +30,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 	if call.op != Op.call {
 		return_err m.tree.error_at(n.token, "expected deferred call")
 	}
-	action := Cleanup{first: c.saved.len, on_error: m.tree.has(n.attrs, "on_error")}
+	action := Cleanup{first: c.cleanup.saved.len, on_error: m.tree.has(n.attrs, "on_error")}
 	if action.on_error && c.ret.form != Form.result {
 		return_err m.tree.error_at(n.token, "@on_error requires a Result return type")
 	}
@@ -42,7 +43,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 			if c.flow.constructor {
 				return_err m.tree.issue(fn.token, Reason.lifecycle, "the constructor already rolls back a completed base on failure")
 			}
-			if c.flow.depth != 1 || c.cleanup {
+			if c.flow.depth != 1 || c.cleanup.active.len {
 				return_err m.tree.issue(fn.token, Reason.lifecycle, "defer base.destroy() first in the outer destructor block")
 			}
 		}
@@ -73,25 +74,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 		if joining != (item.form == Form.thread) {
 			return_err m.tree.error_at(n.token, "use join_discard() for a thread and destroy() for other owners")
 		}
-		if !joining {
-			check_order(m, c, item)?
-		}
-		action.item = item
-		action.drop = true
-		if item.local {
-			index := item.local.wrap_sub(1)
-			local := c.flow.locals[index]?
-			if local.locked {
-				return_err m.tree.error_at(n.token, "a previously deferred call still needs this owner")
-			}
-			if local.deferred || local.on_error {
-				return_err m.tree.error_at(n.token, "duplicate or repeated deferred cleanup")
-			}
-			local.cleanup = int32.try_from(c.cleanups.len.wrap_add(1))?
-			local.deferred = !action.on_error
-			local.on_error = action.on_error
-			c.flow.locals.set(index, local)?
-		}
+		return register_drop(m, c, item, n.token, action.on_error, action.parent)
 	} else {
 		if fn.op == Op.member {
 			action.fn = save_receiver(m, c, fn, item)?
@@ -108,7 +91,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 			return_err m.tree.error_at(n.token, "defer requires a named function returning nothing")
 		}
 		inputs := Arguments{param: m.first_param(action.fn), arg: call.right}
-		first := c.saved.len
+		first := c.cleanup.saved.len
 		for inputs.arg || inputs.param {
 			arg := inputs.next(m.tree, c.flow.step)?
 			if !arg.param {
@@ -132,13 +115,60 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 			}
 			saved.reference = m.typ(v.typ).aggregate() || (info.mode == Mode.read && v.form != Form.object)
 			saved.by_value = saved.reference && info.mode == Mode.plain
-			put_argument(c.saved, first.wrap_add(arg.slot), saved)?
+			put_argument(c.cleanup.saved, first.wrap_add(arg.slot), saved)?
 		}
 	}
-	action.count = c.saved.len.wrap_sub(action.first)
-	action.previous = c.cleanup
-	c.cleanups.append(action)?
-	c.cleanup = c.cleanups.len
+	action.count = c.cleanup.saved.len.wrap_sub(action.first)
+	c.cleanup.schedule(action)?
+}
+
+// Register only after the initializer has successfully installed an owner.
+func owner_cleanup(m Model, @borrow_mut c Code, item Value, token int64) Result<void, Error> {
+	if item.form == Form.result {
+		return_err m.tree.issue(token, Reason.unhandled, "handle the Result before registering an owner, for example with ?")
+	}
+	if item.mode != Mode.owner || !m.typ(item.typ).resource() || item.form.uses_release() {
+		return_err m.tree.issue(token, Reason.invalid_cleanup, "expected an owner with destroy(), use an explicit defer for other cleanup methods")
+	}
+	if m.tree.text(token) == "scoped" {
+		return register_drop(m, c, item, token, false, false)
+	}
+	if c.ret.form != Form.result {
+		return_err m.tree.issue(token, Reason.invalid_cleanup, "pending requires a function that can return an error")
+	}
+	// A function guard must not outlive the block cleanup of its backing
+	// storage. A later guard may depend on an earlier guard.
+	for i in int64(0)..item.depends.count() {
+		dep := c.flow.sets.entry(item.depends, i)
+		if dep.kind != Constraint.inherited && dep.root.id > 0 {
+			@borrow source := c.flow.locals[dep.root.id.wrap_sub(1)]?
+			if source.cleanup && !source.guard_rank {
+				return_err m.tree.issue(token, Reason.dep_order, "pending owner would outlive its source during failure cleanup", source.token)
+			}
+		}
+	}
+	c.cleanup.protect(c.flow, item)?
+}
+
+@private
+func register_drop(m Model, @borrow_mut c Code, item Value, token int64, on_error, parent bool) Result<void, Error> {
+	if item.form != Form.thread {
+		check_order(m, c, item)?
+	}
+	index := item.local.wrap_sub(1)
+	local := c.flow.locals[index]?
+	if local.locked {
+		return_err m.tree.issue(token, Reason.deferred_storage, "a previously deferred call still needs this owner", local.token)
+	}
+	if local.cleanup {
+		return_err m.tree.issue(token, Reason.invalid_cleanup, "owner already has a scheduled cleanup", local.token)
+	}
+	local.cleanup = int32.try_from(c.cleanup.actions.len.wrap_add(1))?
+	local.deferred = !on_error
+	local.on_error = on_error
+	c.flow.locals.set(index, local)?
+	c.cleanup.schedule(Cleanup{first: c.cleanup.saved.len, local: item.local, on_error: on_error, parent: parent})?
+	c.cleanup.saved.append(item)?
 }
 
 // Capture a stable receiver now, just like any other deferred argument.
@@ -163,25 +193,25 @@ func save_receiver(@borrow_mut m Model, @borrow_mut c Code, method Node, v Value
 		lock(c.flow, saved.source)?
 	}
 	saved.reference = m.typ(v.typ).aggregate()
-	c.saved.append(saved)?
+	c.cleanup.saved.append(saved)?
 	return id
 }
 
 @private
 func perform(@borrow_mut m Model, @borrow_mut c Code, action Cleanup) Result<void, Error> {
-	if action.parent {
-		return destroy_base(m, c, action.item)
-	}
-	if action.drop {
-		if action.item.form == Form.thread {
-			return discard_thread(m, c, action.item)?
+	if action.local {
+		item := c.cleanup.saved[action.first]?
+		if action.parent {
+			return destroy_base(m, c, item)
 		}
-		destroy(m, c, action.item)?
-		return
+		if item.form == Form.thread {
+			return discard_thread(m, c, item)?
+		}
+		return destroy(m, c, item)
 	}
 	start := c.args.len
 	for i in int64(0)..action.count {
-		v := c.saved[action.first.wrap_add(i)]?
+		v := c.cleanup.saved[action.first.wrap_add(i)]?
 		c.push(v)?
 	}
 	invoke_prepared(m, c, action.fn, start, Value{}, action.direct, action.reverse)?
@@ -190,14 +220,15 @@ func perform(@borrow_mut m Model, @borrow_mut c Code, action Cleanup) Result<voi
 // Fallthrough, break and continue are successful exits. End the loans
 // and cleanup reservations in exactly the scopes crossed by this edge.
 func finish_block(@borrow_mut m Model, @borrow_mut c Code, stop int64) Result<void, Error> {
-	index := c.cleanup
-	for index != stop {
-		action := c.cleanups[index.wrap_sub(1)]?
+	index := c.cleanup.active.len
+	for index > stop {
+		index = index.wrap_sub(1)
+		action := c.cleanup.actions[c.cleanup.active[index]?]?
 		if !action.on_error {
 			perform(m, c, action)?
 		}
-		if action.drop {
-			@borrow_mut local := c.flow.locals[action.item.local.wrap_sub(1)]?
+		if action.local {
+			@borrow_mut local := c.flow.locals[action.local.wrap_sub(1)]?
 			local.cleanup = 0
 			local.deferred = false
 			local.on_error = false
@@ -206,30 +237,24 @@ func finish_block(@borrow_mut m Model, @borrow_mut c Code, stop int64) Result<vo
 			}
 		}
 		for i in action.first..action.first.wrap_add(action.count) {
-			saved := c.saved[i]?
+			saved := c.cleanup.saved[i]?
 			unlock(c.flow, saved.source)?
 		}
-		index = action.previous
 	}
 }
 
-// A return or propagated failure can share the entire remaining suffix of
-// an earlier exit. Each reachable action is emitted once, in reverse order.
+// Each exit jumps directly to its cleanup suffix. Known success and
+// failure paths require no runtime tests, even for many error actions.
 func cleanup(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
-	index := c.cleanups.len
+	index := c.cleanup.paths.len
 	for index {
 		index = index.wrap_sub(1)
-		action := c.cleanups[index]?
-		if !action.entry {
-			continue
-		}
-		c.mark(action.entry)
-		next := c.exit_label(action.previous)?
-		if action.on_error {
-			branch_zero(c, flag(m, c.ret), next)
-		}
+		path := c.cleanup.paths[index]?
+		c.mark(path.entry)
+		next := c.exit_label(path.next)?
+		action := c.cleanup.actions[path.action]?
 		perform(m, c, action)?
-		if action.previous != index {
+		if path.next != index {
 			c.jump(next)
 		}
 	}
@@ -241,7 +266,7 @@ func cleanup(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
 func check_order(m Model, c Code, @borrow owner Value) Result<void, Error> {
 	for span in c.flow.aliases {
 		local := c.flow.locals[span.index]?
-		if !local.dead && (local.deferred || local.on_error) && local.value.depends.id &&
+		if !local.dead && local.cleanup && local.value.depends.id &&
 			c.flow.sets.overlaps(local.value.depends, owner.origin()) {
 			return_err m.tree.issue(c.flow.step, Reason.deferred_drop, f"defer this destruction before the cleanup of {m.tree.text(local.token)}"?, local.token)
 		}
