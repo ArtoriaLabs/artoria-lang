@@ -17,6 +17,9 @@ from pathlib import Path
 ROOT = Path("/var/tmp") / f"atl-test-vm-{os.getuid()}"
 WORK = ROOT / "run"
 CACHE = ROOT / "cache"
+# Darling creates a root-owned overlay workdir next to the prefix.
+# Keep that one empty workdir outside the disposable source tree.
+PREFIX = ROOT / "darling"
 LIMIT = 128 * 1024 * 1024
 
 
@@ -85,12 +88,19 @@ def run_suite(config):
 
         # Fresh prefix for each run. The user's default Darling session
         # must never be shared with these tests or shut down by this runner.
-        os.environ["DPREFIX"] = str(home / "darling")
+        os.environ["DPREFIX"] = str(PREFIX)
         os.environ["ATL_DARLING"] = "1"
         try:
             test(target, config)
         finally:
-            subprocess.run(["darling", "shutdown"], timeout=20, stdin=subprocess.DEVNULL)
+            close_darling()
+
+
+def close_darling():
+    if PREFIX.is_dir():
+        env = dict(os.environ, DPREFIX=str(PREFIX))
+        subprocess.run(["darling", "shutdown"], env=env, timeout=20, stdin=subprocess.DEVNULL)
+        shutil.rmtree(PREFIX)
 
 
 def main(config):
@@ -106,6 +116,7 @@ def main(config):
     # invocation may own it. Reclaim interrupted work on the next run.
     with marker.open() as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        close_darling()
         if WORK.exists():
             shutil.rmtree(WORK)
         if config["clean"]:

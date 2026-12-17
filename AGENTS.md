@@ -121,3 +121,10 @@ Tests are kept in `./tests` folder.
 Verify compiler/runtime changes with a native rebuild and meaningful end-to-end tests.
 
 ATL tests should be smart like Go's tests, whereas if the compiler can prove a test is truly unchanged, then it simply skips it (with an optional arg to rerun all tests).
+
+### Linux and macOS VM checks
+Use `python -B scripts/test-vm.py tests/ownership` for focused checks. Select a target with `--target linux` or `--target macos`, a build with `--compiler PATH`, or rerun unchanged tests with `--force`. With no paths the runner also self-hosts both compilers, checks the diagnostic pairs and runs the toolchain fixtures.
+
+The runner reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. A replacement Linux AMD64 VM needs Python 3.12+, Darling for macOS checks and protoc for protobuf interoperability. All runner code lives in this repository.
+
+Use the runner's unprivileged, isolated Darling prefix. The shared VM session has stalled in clock and concurrency tests that pass in isolation. Let the runner shut down only its own session. It removes the uploaded sources and builds, bounds test caches at 128 MiB and keeps benchmark data separate. `python -B scripts/test-vm.py --clean` reclaims its workspace and cache.
