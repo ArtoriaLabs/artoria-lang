@@ -67,7 +67,7 @@ class Releases:
         print(f"Uploading {name}")
         return self.request("POST", f"/{release['id']}/assets?{query}", data, content_type)
 
-    def publish(self, version, commit_id, files):
+    def publish(self, version, commit_id, files, body):
         release = self.find(version)
         if release is None:
             release = self.request(
@@ -77,6 +77,7 @@ class Releases:
                     "name": version,
                     "tag_name": version,
                     "target_commitish": commit_id,
+                    "body": body,
                     "draft": True,
                 },
             )
@@ -100,7 +101,10 @@ class Releases:
             ):
                 raise RuntimeError(f"Could not verify {name} on {version}. Review the asset on GitHub.")
         if release["draft"]:
-            release = self.request("PATCH", f"/{release['id']}", {"draft": False})
+            changes = {"draft": False}
+            if body and not release.get("body"):
+                changes["body"] = body
+            release = self.request("PATCH", f"/{release['id']}", changes)
         if release["draft"] or release["tag_name"] != version:
             raise RuntimeError(f"GitHub did not publish {version}.")
         print(release["html_url"])

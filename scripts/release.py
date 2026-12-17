@@ -11,7 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from releasing import archives, repository
+from releasing import archives, notes, repository
 from releasing.github import Releases
 from releasing.repository import ROOT
 from releasing.version import read, stamp
@@ -38,7 +38,8 @@ def release(args):
     name = repository.repository()
     refs = repository.remote_refs()
     if PENDING.is_file():
-        version, commit_id = PENDING.read_text(encoding="ascii").split()
+        state, _, body = PENDING.read_text(encoding="utf-8").partition("\n")
+        version, commit_id = state.split()
         if repository.git("rev-parse", "HEAD") != commit_id:
             raise RuntimeError(f"Return to release commit {commit_id} to finish {version}.")
         checksums = repository.git("show", f"HEAD:{repository.PINS}").encode("ascii") + b"\n"
@@ -64,6 +65,7 @@ def release(args):
                 shutil.copyfile(ROOT / "LICENSE", root / "LICENSE")
                 output = root / "packages"
             else:
+                head = repository.git("rev-parse", "HEAD")
                 tree = repository.snapshot(root)
                 output = OUTPUT
             version_source = stamp(root, version)
@@ -73,12 +75,15 @@ def release(args):
                 print(checksums.decode("ascii"), end="")
                 print("Dry run complete. No Git changes or GitHub release requests.")
                 return
+        body = notes.compose(name, refs, version, head, tree)
+        if repository.git("rev-parse", "HEAD") != head:
+            raise RuntimeError("HEAD changed while preparing the release. Review it before retrying.")
         commit_id = repository.commit(version, tree, checksums, version_source)
-        PENDING.write_text(f"{version} {commit_id}\n", encoding="ascii")
+        PENDING.write_text(f"{version} {commit_id}\n{body}", encoding="utf-8")
 
     files = archives.assets(OUTPUT, checksums)
     repository.push(version, commit_id, refs)
-    github.publish(version, commit_id, files)
+    github.publish(version, commit_id, files, body)
     archives.install_native(OUTPUT, BUILD / "toolchain", version)
     PENDING.unlink()
 

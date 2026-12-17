@@ -59,13 +59,17 @@ def remote_refs():
     return {ref: oid for oid, ref in (line.split() for line in lines.splitlines())}
 
 
-def next_version(refs, bump):
+def latest_version(refs):
     versions = []
     for ref in refs:
         match = TAG.fullmatch(ref.removeprefix("refs/tags/"))
         if match:
             versions.append(tuple(map(int, match.groups())))
-    major, minor, patch = max(versions, default=(0, 0, 0))
+    return max(versions, default=None)
+
+
+def next_version(refs, bump):
+    major, minor, patch = latest_version(refs) or (0, 0, 0)
     if bump == "major":
         return f"v{major + 1}.0.0"
     if bump == "minor":
