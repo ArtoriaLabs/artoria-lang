@@ -8,9 +8,8 @@
   Choosing stack storage does not by itself prohibit allocations inside its methods.
 - Memory must be explicitly cleaned up. Reference counting may be offered as an
   opt-in mechanism; it must not be imposed on every object.
-- For completed owners, use immediate cleanup calls or explicit `defer`.
-  No `@scoped` or unrequested destruction/unlocking/joining. The analyzer
-  rejects missing required cleanup. Failed construction has its own rollback rules.
+- Keep cleanup visible through `scoped`, `pending`, explicit calls or `defer`.
+  The analyzer rejects missing destruction, release or join obligations.
 - `.new()` and `.destroy()` authorize underlying allocation/deallocation without
   separate low-level calls. Support a replaceable default allocator and per-object
   overrides, including user-written allocators. See allocation rules below.

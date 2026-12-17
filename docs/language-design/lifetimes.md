@@ -72,7 +72,7 @@ slot. Store handles for cyclic links, and keep direct borrows short.
   release only completed fields in reverse order. Destruction releases all
   owned fields in reverse order, including fields omitted from every codec.
   Keep explicit methods for custom invariants. The caller still transfers or
-  destroys the owner, e.g. `player := Player.new()?` and `defer player.destroy()`.
+  destroys the owner, e.g. `scoped player := Player.new()?`.
 - `Type.new(...)` always produces `Result<T, CommonError>`, even for an
   infallible body. `T` is the constructed type with its ownership mode,
   e.g. `@owned Player` for a class. `base.new(...)` initializes the existing
@@ -108,11 +108,9 @@ cleanup, and `reset()` reclaims all bytes once no objects remain. `used` and
 
 ```atl
 func run_scene() Result {
-	pool := Arena.new(4096)?
-	defer pool.destroy()
+	scoped pool := Arena.new(4096)?
 	@allocator(pool)
-	player := Player.new()?
-	defer player.destroy()
+	scoped player := Player.new()?
 }
 ```
 
@@ -121,7 +119,7 @@ func run_scene() Result {
   The compiler tracks the allocator alongside the other dependencies.
 - User-defined allocators and replacing the process default remain open.
 
-### Initialization and rollback
+### Initialization and failure cleanup
 
 - Success must initialize all required fields and transfer their resource
   obligations to the completed object. Failure publishes no object.
@@ -130,13 +128,13 @@ func run_scene() Result {
   accepts `this.health = 0`. On every path, initialize it before borrowing
   the whole receiver or successfully completing its declaring layer.
   An implicit default cannot satisfy `@required`. Check this statically.
-- On constructor failure, use `@on_error defer` or explicit cleanup branches
+- On constructor failure, use `pending this.field = ...` or explicit cleanup
   for resources acquired in the current body. Reject error exits that leave
   resources outstanding. Never call the failed layer's `destroy()`. The compiler
   destroys completed parent layers in reverse order after the failed
   layer's local cleanup.
   Reject manual `@on_error defer base.destroy()`. Release the allocation once
-  after rollback.
+  after cleanup.
 
 ### Publishing the receiver
 

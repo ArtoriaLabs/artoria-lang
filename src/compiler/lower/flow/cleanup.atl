@@ -7,7 +7,10 @@ from compiler.lower.value.members import member
 from compiler.lower.value.places import receiver_place
 from compiler.syntax.diagnostics import Reason
 from compiler.amd64.code import Code
-from compiler.amd64.cleanup import Cleanup
+from compiler.amd64.cleanup import Cleanup, ExitStep
+from compiler.amd64.ir.instructions import Asm, Inst
+from compiler.amd64.ir.registers import Reg
+from compiler.amd64.lower.machine import constant, load
 from compiler.amd64.lower.values import snapshot
 from compiler.analysis.dependencies import Constraint
 from compiler.analysis.bindings import Value
@@ -105,7 +108,7 @@ func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Er
 			if info.mode == Mode.plain && (v.mode == Mode.owner || (v.mode != Mode.plain && !m.typ(v.typ).plain())) {
 				return_err m.tree.error_at(n.token, "cannot pass owned or borrowed storage by value")
 			}
-			saved := v.no_copy || info.mode == Mode.read ? v : snapshot(m, c, v)
+			saved := v.immediate || v.no_copy || info.mode == Mode.read ? v : snapshot(m, c, v)
 			if info.mode == Mode.read {
 				if v.form == Form.object || v.form == Form.contract {
 					pass_reference(m, c, v, action.fn, arg.slot.wrap_add(1), fn.token, action.direct)?
@@ -187,7 +190,7 @@ func save_receiver(@borrow_mut m Model, @borrow_mut c Code, method Node, v Value
 	}
 	require_complete(m, c.flow, v)?
 	borrow := v.no_copy || !m.typ(v.typ).plain()
-	saved := borrow ? v : snapshot(m, c, v)
+	saved := borrow || v.immediate ? v : snapshot(m, c, v)
 	if borrow {
 		saved.source = v.origin()
 		lock(c.flow, saved.source)?
@@ -243,17 +246,45 @@ func finish_block(@borrow_mut m Model, @borrow_mut c Code, stop int64) Result<vo
 	}
 }
 
-// Each exit jumps directly to its cleanup suffix. Known success and
-// failure paths require no runtime tests, even for many error actions.
+// Emit paths in reverse creation order so most actions can fall
+// through to their successor. Only divergent, long failure chains
+// need a selector, held in a single frame slot across the callbacks.
 func cleanup(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
+	var first int64
+	var selector Value
+	targets := int64(c.cleanup.targets)
+	if targets > 1 {
+		selector = c.allocate(4)
+		first = c.label()
+		for i in int64(1)..targets {
+			_ = c.label()
+		}
+	}
 	index := c.cleanup.paths.len
 	for index {
 		index = index.wrap_sub(1)
 		path := c.cleanup.paths[index]?
-		c.mark(path.entry)
+		if path.entry {
+			c.mark(path.entry)
+		}
+		switch path.step {
+			case ExitStep.perform:
+				if first && path.selector {
+					c.mark(first.wrap_add(int64(path.selector)).wrap_sub(1))
+				}
+				perform(m, c, c.cleanup.actions[path.action]?)?
+			case ExitStep.select:
+				if first {
+					constant(c, selector, int64(path.selector))
+				}
+			case ExitStep.resume:
+				if first {
+					load(c, selector, Reg.rax)
+					c.emit(Inst{op: Asm.jump_table, value: first, target: targets})
+					continue
+				}
+		}
 		next := c.exit_label(path.next)?
-		action := c.cleanup.actions[path.action]?
-		perform(m, c, action)?
 		if path.next != index {
 			c.jump(next)
 		}

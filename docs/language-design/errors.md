@@ -9,20 +9,38 @@
   storage without heap allocation for registration. Apply ordinary inlining
   rules at the cleanup site. To retain resources across iterations, own them
   in a collection in the enclosing scope.
-- Deferred destruction reserves a cleanup obligation while allowing ordinary valid
-  use before exit. Reject moving, replacing, or destroying the scheduled resource
-  in a way that would invalidate/double-run cleanup that can still execute. No
-  implicit cancellation. Deferred calls must return nothing.
-- `@on_error defer` shares the same registration order and runs only on an
-  error exit. Leaving the block normally disarms it.
-  A later failure outside that block cannot trigger it.
+- Deferred calls must return nothing. A deferred destruction reserves the owner
+  for the block. Keep using it, but do not move or destroy it a second time.
+- `scoped name := expr` registers `defer name.destroy()` after initialization.
+  `@on_error defer` follows the same reverse order, only on an error exit.
+  Leaving its block normally disarms it, even if the function fails later.
 
 ```atl
-func new() {
-	this.items = List<Template>.new()?
-	@on_error defer this.items.destroy()
+scoped temp := this.parent().temporary()?
+@on_error defer temp.discard()
+temp.write_text(data)?
+```
 
-	this.slots = List<Slot>.new()?
+- `pending` protects an owner until a function or constructor returns an
+  error. Run all applicable block actions first, then destroy the remaining
+  pending owners in reverse initialization order. Earlier effects stay visible.
+  A completed base layer is destroyed last.
+- `pending this.field = expr` initializes an owned field in its constructor.
+  The protection survives a successful block exit. Branches that rejoin must
+  agree on the live pending owners and their order. Success retains the fields.
+- A pending local still belongs to its declaring block. Transfer it or destroy
+  it before leaving normally, including on `break` and `continue`. Either action
+  ends its protection. A direct success return can transfer an owner borrowed
+  only by error callbacks. A call that could fail still needs those borrows.
+- Both keywords require one initialized owner with `destroy()`. A typed binding
+  uses `scoped var data bytes = bytes.new()?` or the same form with `pending`.
+  Use explicit calls for other cleanup methods such as `release()` and `join()`.
+
+```atl
+func collect(size int64) Result<bytes> {
+	pending data := bytes.new()?
+	data.resize(size)?
+	return data
 }
 ```
 

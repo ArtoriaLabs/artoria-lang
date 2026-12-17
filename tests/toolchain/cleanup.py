@@ -77,8 +77,9 @@ func visit(stop int32) Result {
     yield f"\texpected := uint64[{width + 1}]{{\n"
     for value in expected:
         yield f"\t\t{value},\n"
-    yield f"\t}}\n\tfor i in 0..{width + 1} {{\n"
-    yield f"""		events = 0
+    yield f"\t}}\n\tfor index, target in expected {{\n"
+    yield f"""		i := int32.wrap(index)
+		events = 0
 		if visit(i.wrap_add(1)) is Result.Err(error) {{
 			if i == {width} || !(error is CommonError.OutOfMemory) {{
 				return 1
@@ -86,7 +87,7 @@ func visit(stop int32) Result {
 		}} else if i != {width} {{
 			return 2
 		}}
-		if events != (expected[i] ?? 0) {{
+		if events != target {{
 			println("cleanup mismatch at", i, events)
 			return 3
 		}}
