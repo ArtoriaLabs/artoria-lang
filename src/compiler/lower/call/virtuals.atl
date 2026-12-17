@@ -9,7 +9,7 @@ from compiler.amd64.ir.registers import Reg
 from compiler.amd64.lower.machine import pass_arguments, receive, load, store
 from compiler.amd64.lower.values import snapshot
 from compiler.analysis.bindings import Value
-from compiler.lower.call.arguments import bound_call
+from compiler.lower.call.arguments import bound_call, invoke_prepared
 from compiler.lower.call.binding import Arguments
 from compiler.syntax.tree import Node, Op
 from compiler.types.model import Model
@@ -65,7 +65,7 @@ func check_dispatch(m Model, @borrow c Code, fn int64, x Value, callee Node,
     return direct
 }
 
-func dispatch_class(m Model, @borrow_mut c Code, fn, start int64, dst Value, direct, reverse bool) Result<bool, Error> {
+func dispatch_class(@borrow_mut m Model, @borrow_mut c Code, fn, start int64, dst Value, direct, reverse bool) Result<bool, Error> {
     info := m.info(fn)
     ret := m.typ(info.typ)
     hidden := ret.returns_buffer() && !ret.returns_address(info.mode)
@@ -75,15 +75,45 @@ func dispatch_class(m Model, @borrow_mut c Code, fn, start int64, dst Value, dir
     if direct && !m.node(fn).third {
         return_err m.tree.issue(c.flow.step, Reason.lifecycle, "cannot directly invoke an abstract method", m.node(fn).token)
     }
-    if direct || (!actual.subclassed && (!chain || !actual.parent) && m.node(fn).third) {
+    if direct {
         return false
     }
     edge := int64(info.slot)
-    offset := m.info(edge).offset
-    c.calls.append(edge)?
+    slot := m.info(edge)
+    offset := slot.offset
     if chain {
-        walk(m, c, start, offset, reverse)?
+        root := m.field(slot.receiver, m.tree.text(m.node(fn).token))
+        if !actual.subclassed && root == fn {
+            return false
+        }
+        // The root participates in every call. Give the optimizer one
+        // ordinary direct call, and reserve the span for extensions only.
+        // Two known participants need no table lookup or loop.
+        var leaf int64
+        if !actual.subclassed && m.field(m.typ(info.receiver).parent, m.tree.text(m.node(fn).token)) == root {
+            leaf = fn
+        }
+        if !leaf {
+            c.calls.append(edge)?
+        }
+        if !reverse {
+            first := replay(m, c, start)?
+            invoke_prepared(m, c, root, first, Value{}, true)?
+        }
+        if leaf {
+            next := reverse ? replay(m, c, start)? : start
+            invoke_prepared(m, c, leaf, next, Value{}, true)?
+        } else {
+            walk(m, c, start, offset, reverse)?
+        }
+        if reverse {
+            invoke_prepared(m, c, root, start, Value{}, true)?
+        }
     } else {
+        if !actual.subclassed && m.node(fn).third {
+            return false
+        }
+        c.calls.append(edge)?
         pass_arguments(c, start)?
         c.read(Asm.mov, Reg.r11, hidden ? Reg.rdx : Reg.rcx, 0, 8)
         c.emit(Inst{op: Asm.dispatch, args: Args.load, src: Reg.r11, value: offset})
@@ -92,16 +122,36 @@ func dispatch_class(m Model, @borrow_mut c Code, fn, start int64, dst Value, dir
     return true
 }
 
-// Evaluate all arguments once. Replay the calling convention for each
-// handler, giving it a fresh copy of any by-value aggregate it may change.
+// Every handler sees the original argument values. Only an aggregate
+// passed by value needs fresh storage in the repeated part of a traversal.
+@private
+func replay(m Model, @borrow_mut c Code, start int64) Result<int64> {
+    first := c.args.len
+    for i in start..first {
+        value := c.args[i]?
+        if value.by_value {
+            value.reference = false
+            value.by_value = false
+            value = snapshot(m, c, value)
+            value.reference = true
+            value.by_value = true
+        }
+        c.push(value)?
+    }
+    return first
+}
+
 @private
 func walk(m Model, @borrow_mut c Code, start, offset int64, reverse bool) Result {
+    done := c.label()
     cursor := c.allocate(8)
     remaining := c.allocate(8)
     receiver := c.args[start]?
     load(c, receiver, Reg.rax)
     c.read(Asm.mov, Reg.rax, Reg.rax, 0, 8)
     c.read(Asm.mov, Reg.rax, Reg.rax, offset, 8)
+    c.pair(Asm.test, Reg.rax, Reg.rax, 8)
+    c.branch(Cond.equal, done)
     c.read(Asm.mov, Reg.rdx, Reg.rax, 0, 8)
     if reverse {
         c.pair(Asm.add, Reg.rax, Reg.rdx, 8)
@@ -112,18 +162,8 @@ func walk(m Model, @borrow_mut c Code, start, offset int64, reverse bool) Result
     c.transfer(Action.write, remaining, Reg.rdx)
     next := c.label()
     c.begin_cycle(next)?
-    for i in start..c.args.len {
-        value := c.args[i]?
-        if value.by_value {
-            value.reference = false
-            value.by_value = false
-            local := snapshot(m, c, value)
-            local.reference = true
-            local.by_value = true
-            c.args.set(i, local)?
-        }
-    }
-    pass_arguments(c, start)?
+    first := replay(m, c, start)?
+    pass_arguments(c, first)?
     load(c, cursor, Reg.rax)
     c.emit(Inst{op: Asm.dispatch, args: Args.load, src: Reg.rax})
     load(c, cursor, Reg.rax)
@@ -135,4 +175,8 @@ func walk(m Model, @borrow_mut c Code, start, offset int64, reverse bool) Result
     c.pair(Asm.test, Reg.rax, Reg.rax, 8)
     c.branch(Cond.unequal, next)
     c.frame.end_cycle(c.body.len)?
+    c.mark(done)
+    if !reverse {
+        c.args.truncate(start)?
+    }
 }
