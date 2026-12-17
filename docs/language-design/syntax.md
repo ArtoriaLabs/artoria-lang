@@ -23,9 +23,13 @@ to the whole group.
   `func save(path Path, sync bool = false)`. Write `save(file)` or
   `save(file, sync: true)`. Positional arguments come first. Named arguments
   can follow in any order. Evaluation follows the call's written order.
-  Names and defaults come from the declared signature, including interfaces.
-  Interface implementations must match parameter names in order. Defaults may
-  differ. Parameter names are compile-time information and debug symbols only.
+  Overrides, traversal extensions and interface implementations must repeat
+  parameter names in order and explicitly repeat every default. Adding,
+  omitting or changing a default is an error. Compare typed values, so
+  `7` and `0x07` match, as do equivalent string escapes. Floating-point
+  defaults must have identical bits, including the sign of zero.
+  The caller supplies omitted arguments before dispatch. Defaults add no
+  runtime metadata. Parameter names exist only at compile time and in debug symbols.
 - A method chain may continue on the next line beginning with `.`.
 - Returning a value requires `return`; no implicit final-expression return.
   Functions without a return value can end without a `return` statement.
@@ -98,9 +102,6 @@ Distinct concrete types retain distinct identities.
   order, names and types, return type (including the error type), visibility,
   receiver mutability, ownership and borrow modes, lifetime dependencies and
   explicit effects such as `@pure` and `@no_heap`. No covariant returns.
-  Default values are excluded. The statically selected declaration supplies
-  omitted arguments before dispatch. If a base method defaults to 30 and its
-  override to 60, a call through the base type passes 30 to the override.
 - Virtual dispatch selects one implementation. Only an explicit
   `base.method(...)` calls the inherited implementation directly.
   Reject `@inline` on virtual methods and overrides. The optimizer can still
