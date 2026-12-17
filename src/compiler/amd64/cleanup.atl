@@ -27,13 +27,13 @@ struct Cleanup {
 		}
 	}
 
-	@readonly
-	func active_guard(flow Flow, id int64) Result<bool> {
+	@inline @readonly
+	func active_rank(flow Flow, id int64) Result<int32> {
 		if !this.guard || this.local > flow.locals.len {
-			return false
+			return 0
 		}
 		@borrow local := flow.locals[this.local.wrap_sub(1)]?
-		return local.guard_rank && int64(local.cleanup) == id
+		return int64(local.cleanup) == id ? local.guard_rank : int32(0)
 	}
 
 	@readonly
@@ -64,7 +64,9 @@ struct CleanupPlan {
 	var active List<int64>
 	var paths List<Exit>
 	var targets int32
-	@private var first_guard, dispatch int64
+	@private var first_guard, guard_entry, dispatch int64
+	@private var block_count, block_entry, block_tail int64
+	@private var cancelable bool
 
 	func new() {
 		pending this.saved = List<Value>.new()?
@@ -86,21 +88,41 @@ struct CleanupPlan {
 		this.active.clear()
 		this.paths.clear()
 		this.first_guard = 0
+		this.guard_entry = 0
 		this.targets = 0
 		this.dispatch = 0
+		this.block_count = 0
+		this.cancelable = false
 	}
 
 	func schedule(action Cleanup) Result {
+		if action.on_error && action.local {
+			this.cancelable = true
+		}
 		this.active.append(this.actions.len)?
 		this.actions.append(action)?
 	}
 
 	func protect(@borrow_mut flow Flow, @borrow item Value, parent bool = false) Result {
+		// The newest live guard already knows the length of its chain.
+		var rank int32 = 1
 		if !this.first_guard {
 			this.first_guard = this.actions.len.wrap_add(1)
+		} else {
+			id := this.actions.len
+			for id >= this.first_guard {
+				previous := (this.actions[id.wrap_sub(1)]?).active_rank(flow, id)?
+				if previous {
+					rank = previous.wrap_add(1)
+					break
+				}
+				id = id.wrap_sub(1)
+			}
 		}
 		this.actions.append(Cleanup.drop(item, parent, guard: true, on_error: false))?
-		flow.arm_guard(item.local.wrap_sub(1), this.actions.len)?
+		@borrow_mut local := flow.locals[item.local.wrap_sub(1)]?
+		local.cleanup = int32.try_from(this.actions.len)?
+		local.guard_rank = rank
 	}
 
 	// The same action normally has just one successor. Use a short list
@@ -110,7 +132,7 @@ struct CleanupPlan {
 		head := (this.actions[index]?).cached
 		path := head
 		for path {
-			edge := this.paths[path.wrap_sub(1)]?
+			@borrow edge := this.paths[path.wrap_sub(1)]?
 			if edge.next == next {
 				return path
 			}
@@ -153,11 +175,22 @@ struct CleanupPlan {
 	func path(flow Flow, failed bool) Result<int64> {
 		var tail int64
 		if failed && this.first_guard {
-			for i in this.first_guard.wrap_sub(1)..this.actions.len {
-				if (this.actions[i]?).active_guard(flow, i.wrap_add(1))? {
+			// Until the first transfer the guards form an append-only
+			// chain. A different arm can reuse the local but never its ID.
+			start := this.first_guard.wrap_sub(1)
+			if this.guard_entry && !flow.guards_changed {
+				last := (this.paths[this.guard_entry.wrap_sub(1)]?).action
+				if (this.actions[last]?).active_rank(flow, last.wrap_add(1))? {
+					tail = this.guard_entry
+					start = last.wrap_add(1)
+				}
+			}
+			for i in start..this.actions.len {
+				if (this.actions[i]?).active_rank(flow, i.wrap_add(1))? {
 					tail = this.prepend(i, tail)?
 				}
 			}
+			this.guard_entry = tail
 		}
 		var selector int32
 		if tail && this.active.len >= 4 {
@@ -166,7 +199,33 @@ struct CleanupPlan {
 				tail = this.dispatch
 			}
 		}
-		for i in int64(0)..this.active.len {
+		tail = this.block_path(flow, failed, tail)?
+		if selector {
+			@borrow last := this.paths[this.paths.len.wrap_sub(1)]?
+			if last.step != ExitStep.select || last.selector != selector || last.next != tail {
+				this.paths.append(Exit{step: ExitStep.select, selector: selector, next: tail})?
+			}
+			return this.paths.len
+		}
+		return tail
+	}
+
+	// Active actions are a stack of unique IDs. If the last cached ID
+	// is still in place, every earlier action belongs to this path too.
+	// An error-only drop can be canceled, so always check those paths.
+	@private
+	func block_path(flow Flow, failed bool, suffix int64) Result<int64> {
+		var tail int64 = suffix
+		var start int64
+		reuse := failed && !this.cancelable && this.active.len >= 4
+		if reuse && this.block_count && this.block_count <= this.active.len && this.block_tail == suffix {
+			last := this.active[this.block_count.wrap_sub(1)]?
+			if (this.paths[this.block_entry.wrap_sub(1)]?).action == last {
+				start = this.block_count
+				tail = this.block_entry
+			}
+		}
+		for i in start..this.active.len {
 			index := this.active[i]?
 			@borrow action := this.actions[index]?
 			if action.on_error {
@@ -178,12 +237,10 @@ struct CleanupPlan {
 			}
 			tail = this.prepend(index, tail)?
 		}
-		if selector {
-			last := this.paths[this.paths.len.wrap_sub(1)]?
-			if last.step != ExitStep.select || last.selector != selector || last.next != tail {
-				this.paths.append(Exit{step: ExitStep.select, selector: selector, next: tail})?
-			}
-			return this.paths.len
+		if reuse {
+			this.block_count = this.active.len
+			this.block_entry = tail
+			this.block_tail = suffix
 		}
 		return tail
 	}

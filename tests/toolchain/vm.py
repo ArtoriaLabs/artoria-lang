@@ -5,6 +5,7 @@
 
 import fcntl
 import filecmp
+import hashlib
 import json
 import os
 import shutil
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path("/var/tmp") / f"atl-test-vm-{os.getuid()}"
@@ -20,7 +22,8 @@ CACHE = ROOT / "cache"
 # Darling creates a root-owned overlay workdir next to the prefix.
 # Keep that one empty workdir outside the disposable source tree.
 PREFIX = ROOT / "darling"
-LIMIT = 128 * 1024 * 1024
+CACHE_BUDGET = 128 * 1024 * 1024
+MAX_IDLE = 7 * 24 * 60 * 60
 
 
 def test(target, config):
@@ -28,12 +31,21 @@ def test(target, config):
 
     compiler = WORK / target / "atl"
     compiler.chmod(0o755)
-    cache = CACHE / target
+    # Keep a compiler's artifacts and their dependency indexes together.
+    # Touch the directory even on a fully cached run, independent of atime.
+    with compiler.open("rb") as binary:
+        fingerprint = hashlib.file_digest(binary, "sha256").hexdigest()
+    cache = CACHE / f"{target}-{fingerprint}"
     cache.mkdir(parents=True, exist_ok=True)
+    os.utime(cache)
     print(f"Testing {target}")
 
     def atl(*args):
         run([compiler, *args], timeout=180)
+
+    def diagnostics(folder):
+        atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
+            "--", folder, WORK / "src/stdlib")
 
     paths = config["paths"]
     if not paths:
@@ -49,8 +61,7 @@ def test(target, config):
         source = WORK / name
         if source.is_relative_to(WORK / "tests/rejected"):
             folder = source if source.is_dir() else source.parent
-            atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
-                "--", folder, WORK / "src/stdlib")
+            diagnostics(folder)
             continue
         for mode in config["modes"]:
             print(target, mode, name)
@@ -64,8 +75,7 @@ def test(target, config):
         import network
         import specialization
 
-        atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
-            "--", WORK / "tests/rejected", WORK / "src/stdlib")
+        diagnostics(WORK / "tests/rejected")
         scratch = WORK / (target + "-checks")
         scratch.mkdir()
         for check in (arithmetic, cleanup, encoding, network, specialization):
@@ -103,6 +113,33 @@ def close_darling():
         shutil.rmtree(PREFIX)
 
 
+def prune_cache():
+    # Keep the most recently used build of each target warm. Reclaim
+    # inactive builds first, never flush every test for a single overage.
+    now = time.time()
+    groups = []
+    size = 0
+    for folder in CACHE.glob("*"):
+        if folder.is_dir():
+            used = sum(p.stat().st_blocks * 512 for p in folder.iterdir())
+            groups.append((folder.stat().st_mtime, folder, used))
+            size += used
+
+    groups.sort()
+    newest = {}
+    for _, folder, _ in groups:
+        target = folder.name.partition("-")[0]
+        newest[target] = folder
+    for last_use, folder, used in groups:
+        if folder in newest.values():
+            continue
+        if size <= CACHE_BUDGET and now - last_use <= MAX_IDLE:
+            break
+        shutil.rmtree(folder)
+        size -= used
+    print(f"Retained {size / 1048576:.1f} MiB of test cache")
+
+
 def main(config):
     marker = ROOT / ".atl-test-vm"
     try:
@@ -130,12 +167,7 @@ def main(config):
         finally:
             os.chdir(ROOT)
             shutil.rmtree(WORK)
-            size = sum(p.stat().st_size for p in CACHE.rglob("*") if p.is_file())
-            if size > LIMIT:
-                shutil.rmtree(CACHE)
-                print("Cleared test cache above 128 MiB")
-            else:
-                print(f"Retained {size / 1048576:.1f} MiB of test cache")
+            prune_cache()
 
 
 if __name__ == "__main__":

@@ -24,8 +24,12 @@ def ssh_command(host):
         return [*options, host]
 
     # Read the existing connection as arguments. Never execute the Markdown.
+    if not CONNECTION.is_file():
+        raise SystemExit(f"Supply --host SSH_ALIAS or add the VM connection in {CONNECTION}")
     lines = CONNECTION.read_text(encoding="utf-8").splitlines()
-    line = next(line for line in lines if line.startswith("ssh "))
+    line = next((line for line in lines if line.startswith("ssh ")), None)
+    if not line:
+        raise SystemExit(f"Expected an ssh command in {CONNECTION}")
     words = iter(shlex.split(line)[1:])
     for word in words:
         if word in ("-i", "-p", "-o"):
