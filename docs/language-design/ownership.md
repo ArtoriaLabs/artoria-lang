@@ -176,7 +176,10 @@ Shallow qualification is a requirement:
 - `@readonly` fields/variables cannot be reassigned after permitted initialization.
   A readonly reference binding alone does not make the referenced object immutable.
   Inline struct fields are part of that binding's value; referenced objects remain
-  governed by their own access qualifiers. Initialization rules remain open.
+  governed by their own access qualifiers. Only the declaring type's
+  constructor can explicitly initialize a readonly instance field, at most
+  once on each path. A declaration initializer counts. With `@required`,
+  every successful path must initialize it exactly once.
 - `@readonly` methods protect the receiver at its qualified level. This is not
   recursive graph immutability or purity; descendant/global effects follow their
   own contracts. Qualifiers cannot be discarded through aliasing or helper calls.

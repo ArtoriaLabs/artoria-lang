@@ -3,11 +3,11 @@
 
 from compiler.syntax.attributes import Site, validate, builtin
 from compiler.syntax.diagnostics import Reason
-from compiler.syntax.expressions import expression, frozen_literal
+from compiler.syntax.expressions import expression, frozen_literal, arguments
 from compiler.syntax.lexer import Kind
 from compiler.syntax.operators import Operator
 from compiler.syntax.statements import block
-from compiler.syntax.tree import Syntax, Node, Chain, Op
+from compiler.syntax.tree import Syntax, Node, Chain, Op, Nested
 
 func attributes(@borrow_mut s Syntax) Result<int64, Error> {
     return extra_attributes(s, 0)
@@ -111,7 +111,7 @@ func parse_type(@borrow_mut s Syntax) Result<int64, Error> {
     if s.at("[") {
         return_err s.error("array dimensions follow the element type, use T[] or T[N]")
     }
-    primary := Node{op: Op.type_name, token: s.type_reference()?}
+    primary := s.type_path(Op.type_name)?
     if s.at("<") {
         primary.left = type_arguments(s)?
     }
@@ -263,8 +263,25 @@ func function_body(@borrow_mut s Syntax, fn Node, signature bool) Result<int64, 
     if s.kind() == Kind.word || s.at("@") || s.at("[") {
         fn.right = parse_type(s)?
     }
-    if !signature {
-        fn.third = block(s)?
+    if !signature && !s.has(fn.attrs, "abstract") {
+        var prefix int64
+        if s.accept(":") {
+            if s.text(fn.token) != "new" || fn.right {
+                return_err s.error_at(fn.token, "a base initializer belongs on a derived constructor")
+            }
+            start := s.cursor
+            s.expect("base")?
+            s.expect(".")?
+            s.expect("new")?
+            s.expect("(")?
+            args_id := arguments(s)?
+            forward := s.cursor
+            if !s.accept("?") {
+                return_err s.issue(start, Reason.unhandled, "propagate base construction with : base.new(...)?")
+            }
+            prefix = s.add(Node{op: Op.base_init, token: start, left: args_id, right: forward})?
+        }
+        fn.third = block(s, prefix)?
     }
     return s.add(fn)
 }
@@ -278,10 +295,11 @@ func member_attributes(@borrow_mut s Syntax) Result<int64, Error> {
     return a
 }
 
-func record_decl(@borrow_mut s Syntax, attrs int64) Result<int64, Error> {
+func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int64) Result<int64, Error> {
     keyword := s.take()
     name := s.name()?
     record := Node{op: Op.record, token: name, attrs: attrs, third: keyword}
+    var nested int64
     if s.text(keyword) == "type" {
         if s.accept("=") {
             s.expect("func")?
@@ -297,8 +315,11 @@ func record_decl(@borrow_mut s Syntax, attrs int64) Result<int64, Error> {
             return_err s.error_at(keyword, "oneof types cannot inherit")
         }
         for {
-            token := s.type_reference()?
-            base_id := s.add(Node{op: Op.base_type, token: token})?
+            parent := s.type_path(Op.base_type)?
+            if s.at("<") {
+                parent.left = type_arguments(s)?
+            }
+            base_id := s.add(parent)?
             s.link(items, base_id)?
             if !s.accept(",") {
                 break
@@ -314,6 +335,14 @@ func record_decl(@borrow_mut s Syntax, attrs int64) Result<int64, Error> {
             signature := s.text(keyword) == "interface"
             fn := function_decl(s, a, signature)?
             s.link(items, fn)?
+        } else if (s.at("struct") || s.at("class")) && (s.text(keyword) == "class" || s.text(keyword) == "struct") ||
+            (s.at("enum") && s.text(keyword) == "class") {
+            s.enter()?
+            child := s.at("enum") ? enum_decl(s, a)? : record_decl(s, declarations, a)?
+            s.leave()
+            s.link(declarations, child)?
+            s.nested.append(Nested{decl: child, previous: nested})?
+            nested = s.nested.len
         } else if s.text(keyword) == "oneof" {
             variant := variant_decl(s, a)?
             s.link(items, variant)?
@@ -328,7 +357,14 @@ func record_decl(@borrow_mut s Syntax, attrs int64) Result<int64, Error> {
         s.end()?
     }
     record.left = items.head
-    return s.add(record)
+    id := s.add(record)?
+    for nested {
+        @borrow_mut child := s.nested[nested.wrap_sub(1)]?
+        child.owner = id
+        child.end = s.cursor
+        nested = child.previous
+    }
+    return id
 }
 
 @private
@@ -458,6 +494,7 @@ func import_decl(@borrow_mut s Syntax, qualified bool) Result<int64, Error> {
 }
 
 func parse_file(@borrow_mut s Syntax) Result<int64, Error> {
+    first_nested := s.nested.len
     start := s.cursor
     var decls Chain
     s.lines()
@@ -478,7 +515,7 @@ func parse_file(@borrow_mut s Syntax) Result<int64, Error> {
                 foreign := s.has(attrs, "extern")
                 id = function_decl(s, attrs, foreign)?
             case "class", "struct", "interface", "type", "oneof":
-                id = record_decl(s, attrs)?
+                id = record_decl(s, decls, attrs)?
             case "enum", "bitflags":
                 id = enum_decl(s, attrs)?
             case "const", "var":
@@ -495,6 +532,8 @@ func parse_file(@borrow_mut s Syntax) Result<int64, Error> {
     index := s.files.len - 1
     unit := s.files[index]?
     unit.root = root
+    unit.first_nested = first_nested
+    unit.end_nested = s.nested.len
     unit.modules = s.modules
     s.has_modules = s.has_modules || s.modules
     s.files.set(index, unit)?

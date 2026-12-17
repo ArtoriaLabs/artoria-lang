@@ -7,6 +7,10 @@ Reserve new keywords for major language features.
 Declarations are public by default. An attribute on a declaration group applies
 to the whole group.
 
+- Top-level `@private` declarations are file-local. On members, `@private`
+  restricts access to the declaring type, including other instances of it.
+  `@internal` allows access from the declaring file. `@protected @internal`
+  allows either descendant access or same-file access.
 - Semicolons are allowed but optional. Newline/continuation rules remain open.
 - `name := expression` declares a local with an inferred type; attributes can
   precede it. Infer ownership/dependency/type qualifiers as well as the value type.
@@ -20,6 +24,8 @@ to the whole group.
   `save(file, sync: true)`. Positional arguments come first. Named arguments
   can follow in any order. Evaluation follows the call's written order.
   Names and defaults come from the declared signature, including interfaces.
+  Interface implementations must match parameter names in order. Defaults may
+  differ. Parameter names are compile-time information and debug symbols only.
 - A method chain may continue on the next line beginning with `.`.
 - Returning a value requires `return`; no implicit final-expression return.
   Functions without a return value can end without a `return` statement.
@@ -106,6 +112,12 @@ fields need no custom work for that phase. An implicit constructor forwards
 the parent parameters, defaults and dependencies. An implicit destructor
 continues parent cleanup. Classes adding owned resources require both methods.
 The automatic lifecycle rules for owning data structs remain separate.
+
+Constructors can restrict access. A private constructor permits a factory
+inside its type and prevents derivation. A protected constructor allows
+base initialization by descendants. An internal constructor permits callers
+in the same file. Combined access works as for methods. Implicit forwarding
+must preserve these restrictions. Destructors are always public.
 
 ```atl
 class Parent {

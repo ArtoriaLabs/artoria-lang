@@ -1,5 +1,10 @@
 # Collections and text
 
+`byte` and `bytes` are built-in aliases of `uint8` and `List<uint8>`.
+`bytes.new(capacity)?` creates an owning growable buffer with ordinary list
+cleanup. Use `byte[]` for a slice or `byte[N]` for a fixed array. Aliases
+share type identity, layout, specializations and optimized byte operations.
+
 ## Arrays, slices, and lists
 
 - `T[N]` is a fixed-length array with inline element slots, following struct storage
