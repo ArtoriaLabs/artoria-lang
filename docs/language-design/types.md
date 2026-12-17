@@ -27,6 +27,23 @@
   no enclosing object reference. A private nested type is visible only within
   its enclosing type. No partial declarations.
 
+## Type aliases
+
+`type Name = ExistingType` gives a concrete type another name. Aliases preserve
+type identity, methods, ownership rules and generic specializations. Put
+ownership and borrowing qualifiers at the use site. Alias cycles are errors.
+
+```atl
+type byte = uint8
+type bytes = List<byte>
+type PacketId = uint32
+type Inbox = List<@owned Packet>
+```
+
+`byte` and `bytes` are built in. A buffer from `data := bytes.new(256)?` has
+the same capacity, cleanup obligation and API as `List<uint8>.new(256)?`.
+Use `byte[]` for a borrowed slice.
+
 ## Numeric literals and conversions
 
 - Without an expected type, integer literals infer `int32` and decimal
@@ -148,7 +165,7 @@ it does not expose reflection APIs.
   the corresponding records. Do not promise constant-time arbitrary casts or zero
   metadata cost. Record layout and cross-module identity/ABI remain open.
 
-Planned class guards for `List<@owned Node>` propagate an indexing error
+Class guards for `List<@owned Node>` propagate an indexing error
 with `[0]?` or skip a missing element with `get(0)`. A type mismatch skips
 the cast body in both cases.
 

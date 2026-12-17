@@ -86,7 +86,7 @@ slot. Store handles for cyclic links, and keep direct borrows short.
   returns it through the matching deallocator after resource cleanup. Base
   construction/cleanup uses the existing allocation and never allocates/frees it
   again.
-- Planned polymorphic ownership allows transferring a derived owner into a
+- Polymorphic ownership allows transferring a derived owner into a
   base owner, including `children.append(Sprite2D.new()?)?` for
   `List<@owned Node>`. Preserve the concrete type and allocator. Destruction
   through the base owner uses per-class metadata to start at the concrete
@@ -132,9 +132,9 @@ func run_scene() Result {
   An implicit default cannot satisfy `@required`. Check this statically.
 - On constructor failure, use `@on_error defer` or explicit cleanup branches
   for resources acquired in the current body. Reject error exits that leave
-  resources outstanding. Never call the failed layer's `destroy()`. Under the
-  planned base constructor clause, the compiler automatically destroys completed
-  parent layers in reverse order after the failed layer's local cleanup.
+  resources outstanding. Never call the failed layer's `destroy()`. The compiler
+  destroys completed parent layers in reverse order after the failed
+  layer's local cleanup.
   Reject manual `@on_error defer base.destroy()`. Release the allocation once
   after rollback.
 

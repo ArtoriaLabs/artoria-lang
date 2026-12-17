@@ -70,7 +70,7 @@ class MyClass {
 }
 ```
 
-## Class inheritance (agreed design, pending implementation)
+## Class inheritance
 
 `class Name: Parent, Interface1, Interface2` has one class parent. A derived
 class can borrow its parent and use accessible inherited fields and methods.
@@ -137,10 +137,10 @@ class PlainChild: Parent {
 
 @sealed
 class Child: Parent {
-    var data List<uint8>
+    var data bytes
 
     func new(id uint8): base.new(checked(id + 1)?)? {
-        this.data = List<uint8>.new()?
+        this.data = bytes.new()?
     }
 
     func destroy() {
