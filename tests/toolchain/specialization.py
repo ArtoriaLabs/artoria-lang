@@ -13,24 +13,24 @@ def program(count):
 // SPDX-License-Identifier: MIT
 
 func pair<Source, Destination>() int32 {
-    if Source is Destination {
-        return 1
-    }
-    return 0
+	if Source is Destination {
+		return 1
+	}
+	return 0
 }
 
 func matches<Source>() int32 {
-    var total int32
+	var total int32
 """
     for index in range(count):
-        yield f"    total = total.wrap_add(pair<Source, Item{index}>())\n"
-    yield "    return total\n}\n\n"
+        yield f"\ttotal = total.wrap_add(pair<Source, Item{index}>())\n"
+    yield "\treturn total\n}\n\n"
     for index in range(count):
-        yield f"struct Item{index} {{\n    var id int32\n}}\n"
-    yield "\nfunc main() int32 {\n    var total int32\n"
+        yield f"struct Item{index} {{\n\tvar id int32\n}}\n"
+    yield "\nfunc main() int32 {\n\tvar total int32\n"
     for index in range(count):
-        yield f"    total = total.wrap_add(matches<Item{index}>())\n"
-    yield f"    return total == {count} ? 0 : 1\n}}\n"
+        yield f"\ttotal = total.wrap_add(matches<Item{index}>())\n"
+    yield f"\treturn total == {count} ? 0 : 1\n}}\n"
 
 
 def verify(compiler, work):

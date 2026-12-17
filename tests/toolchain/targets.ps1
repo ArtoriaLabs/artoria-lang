@@ -6,7 +6,7 @@ $source = Join-Path $work 'target.atl'
 Set-Content $source @'
 // File notices may precede the platform constraint.
 /* A block comment
-   may span lines. */
+	may span lines. */
 
 #define TARGET_NAME old_name
 #undef TARGET_NAME
@@ -14,17 +14,17 @@ Set-Content $source @'
 #platform linux || luna
 #ifdef ARM64
 func TARGET_NAME() int32 {
-    return 0
+	return 0
 }
 #else
 #ifdef LINUX
 func TARGET_NAME() int32 {
-    return 0
+	return 0
 }
 #else
 func main() int32 {
-    wrong_architecture()
-    return 0
+	wrong_architecture()
+	return 0
 }
 #endif
 #endif
@@ -38,7 +38,7 @@ if ($LASTEXITCODE -ne 1 -or "$log" -notmatch 'wrong_architecture') {
     throw "Incorrect platform selection, got $log"
 }
 foreach ($prefix in @('func before() {}', '#platform linux', '#global_define FLAG', "#ifdef LINUX`n#endif")) {
-    Set-Content $source "$prefix`n#platform linux`nfunc main() int32 {`n    return 0`n}"
+    Set-Content $source "$prefix`n#platform linux`nfunc main() int32 {`n`treturn 0`n}"
     $log = & $tool check -target linux $source 2>&1
     if ($LASTEXITCODE -ne 1 -or "$log" -notmatch '#platform') {
         throw "Expected a misplaced or repeated platform constraint after $prefix, got $log"

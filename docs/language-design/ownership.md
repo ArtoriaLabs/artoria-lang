@@ -73,12 +73,12 @@ function from it gives that function no additional permissions.
 import std.raw
 
 func replace_word(@borrow_mut word uint32, value uint32) uint32 {
-    unsafe {
-        ptr := raw.address(word)
-        old := raw.load<uint32>(ptr)
-        raw.store(ptr, value)
-        return old
-    }
+	unsafe {
+		ptr := raw.address(word)
+		old := raw.load<uint32>(ptr)
+		raw.store(ptr, value)
+		return old
+	}
 }
 ```
 
@@ -97,19 +97,19 @@ already borrows a pointer to the object.
 ```atl
 @no_copy
 struct Page {
-    var bytes uint8[4096]
+	var bytes uint8[4096]
 }
 
 func inspect(@borrow page Page) int64 {
-    return page.bytes.len
+	return page.bytes.len
 }
 
 func enqueue(@borrow_mut pages List<Page>) Result {
-    var page Page
-    _ = inspect(page)
-    pages.append(move(page))?
-    @borrow first := pages[0]?
-    _ = inspect(first)
+	var page Page
+	_ = inspect(page)
+	pages.append(move(page))?
+	@borrow first := pages[0]?
+	_ = inspect(first)
 }
 ```
 

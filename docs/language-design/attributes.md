@@ -5,16 +5,16 @@ import std.encoding.json
 
 @json.json_serializable
 struct Player {
-    @json.json_field(name: "player_id", required: true)
-    var id uint64
+	@json.json_field(name: "player_id", required: true)
+	var id uint64
 
-    @json.json_field
-    @owned var username string
+	@json.json_field
+	@owned var username string
 
-    @json.json_field(omit_empty: true)
-    var level uint32
+	@json.json_field(omit_empty: true)
+	var level uint32
 
-    var session uint64
+	var session uint64
 }
 ```
 
@@ -40,35 +40,35 @@ import std.attributes as meta
 struct pair {}
 
 @meta.attribute(
-    usage: meta.AttributeUsage.field,
-    owner: pair,
-    kinds: meta.FieldKinds.uint32,
+	usage: meta.AttributeUsage.field,
+	owner: pair,
+	kinds: meta.FieldKinds.uint32,
 )
 struct word {
-    @meta.range(min: 0, max: 1) @meta.unique
-    var index int64
+	@meta.range(min: 0, max: 1) @meta.unique
+	var index int64
 }
 
 @pair
 struct Point {
-    @word(index: 1) var y uint32
-    @word(index: 0) var x uint32
-    var cache uint32
+	@word(index: 1) var y uint32
+	@word(index: 0) var x uint32
+	var cache uint32
 }
 
 @no_heap
 func pack(view meta.RecordView<word>) Result<uint64> {
-    var bits uint64
-    for field in view.fields() {
-        shift := field.attribute.index == 0 ? uint64(0) : uint64(32)
-        bits = bits | (field.value().as_uint64()? << shift)
-    }
-    return bits
+	var bits uint64
+	for field in view.fields() {
+		shift := field.attribute.index == 0 ? uint64(0) : uint64(32)
+		bits = bits | (field.value().as_uint64()? << shift)
+	}
+	return bits
 }
 
 @inline
 func encode<T>(@borrow value T) Result<uint64> {
-    return meta.read<word>(value, pack)
+	return meta.read<word>(value, pack)
 }
 ```
 
@@ -119,25 +119,25 @@ must be an attribute that accepts both fields and variants.
 
 ```atl
 @meta.attribute(
-    usage: meta.AttributeUsage.field | meta.AttributeUsage.variant,
-    owner: protobuf_message,
+	usage: meta.AttributeUsage.field | meta.AttributeUsage.variant,
+	owner: protobuf_message,
 )
 struct protobuf_field {
-    @meta.unique var number uint32
+	@meta.unique var number uint32
 }
 
 @meta.group_of(protobuf_field)
 struct protobuf_group {}
 
 oneof Destination {
-    @protobuf_field(number: 10) Player(uint64)
-    @protobuf_field(number: 11) Guild(uint64)
+	@protobuf_field(number: 10) Player(uint64)
+	@protobuf_field(number: 11) Guild(uint64)
 }
 
 @protobuf_message
 struct SendMessage {
-    @protobuf_group var destination Destination?
-    var cached_destination Destination?
+	@protobuf_group var destination Destination?
+	var cached_destination Destination?
 }
 ```
 
@@ -183,13 +183,13 @@ type Handler = func(@borrow_mut ctx Context) Result
 
 @meta.attribute(usage: meta.AttributeUsage.function, signature: Handler)
 struct route {
-    @meta.unique(group: "http") var path string
-    @meta.unique(group: "http") var method Method = Method.get
+	@meta.unique(group: "http") var path string
+	@meta.unique(group: "http") var method Method = Method.get
 }
 
 @route(path: "/users", method: Method.post)
 func create(@borrow_mut ctx Context) Result {
-    ctx.create_user()?
+	ctx.create_user()?
 }
 ```
 

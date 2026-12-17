@@ -19,10 +19,10 @@
 
 ```atl
 func new() {
-    this.items = List<Template>.new()?
-    @on_error defer this.items.destroy()
+	this.items = List<Template>.new()?
+	@on_error defer this.items.destroy()
 
-    this.slots = List<Slot>.new()?
+	this.slots = List<Slot>.new()?
 }
 ```
 
@@ -30,27 +30,27 @@ func new() {
 
 ```atl
 oneof Result<T = void, E = CommonError> {
-    Success(T)
-    Err(E)
+	Success(T)
+	Err(E)
 }
 
 oneof CommonError {
-    Overflow
-    DivisionByZero
-    Bounds
-    OutOfMemory
-    InvalidValue
-    Inexact
-    NotFound
-    IO
-    CapacityExceeded
-    InvalidArgument
-    AlreadyExists
-    PermissionDenied
-    Unsupported
-    TimedOut
-    Cancelled
-    AssertionFailed
+	Overflow
+	DivisionByZero
+	Bounds
+	OutOfMemory
+	InvalidValue
+	Inexact
+	NotFound
+	IO
+	CapacityExceeded
+	InvalidArgument
+	AlreadyExists
+	PermissionDenied
+	Unsupported
+	TimedOut
+	Cancelled
+	AssertionFailed
 }
 ```
 
@@ -69,37 +69,37 @@ oneof CommonError {
 
 ```atl
 oneof DatabaseError {
-    RecordNotFound
-    ConnectionUnavailable
+	RecordNotFound
+	ConnectionUnavailable
 }
 
 oneof LoginError {
-    UserNotFound
-    InvalidPassword
-    AccountLocked(until Timestamp)
-    ServiceUnavailable
-    Floodwait(try_in Duration)
-    InternalError(cause CommonError)
+	UserNotFound
+	InvalidPassword
+	AccountLocked(until Timestamp)
+	ServiceUnavailable
+	Floodwait(try_in Duration)
+	InternalError(cause CommonError)
 
-    @from_err
-    static func from_common(err CommonError) LoginError {
-        return LoginError.InternalError(err)
-    }
+	@from_err
+	static func from_common(err CommonError) LoginError {
+		return LoginError.InternalError(err)
+	}
 
-    @from_err
-    static func from_database(err DatabaseError) LoginError {
-        return switch err {
-            .RecordNotFound => .UserNotFound,
-            .ConnectionUnavailable => .ServiceUnavailable,
-        }
-    }
+	@from_err
+	static func from_database(err DatabaseError) LoginError {
+		return switch err {
+			.RecordNotFound => .UserNotFound,
+			.ConnectionUnavailable => .ServiceUnavailable,
+		}
+	}
 }
 
 func check_rate(delay Duration) Result<void, LoginError> {
-    if delay.ns > 0 {
-        return_err LoginError.Floodwait(delay)
-    }
-    return
+	if delay.ns > 0 {
+		return_err LoginError.Floodwait(delay)
+	}
+	return
 }
 ```
 
@@ -126,19 +126,19 @@ func check_rate(delay Duration) Result<void, LoginError> {
 
 ```atl
 func retry_delay(result Result<void, LoginError>) Result<Duration, LoginError> {
-    switch result {
-        case .Success:
-            return Duration{ns: 0}
-        case .Err(LoginError.Floodwait(delay)):
-            return delay
-        case .Err(err):
-            return_err err
-    }
+	switch result {
+		case .Success:
+			return Duration{ns: 0}
+		case .Err(LoginError.Floodwait(delay)):
+			return delay
+		case .Err(err):
+			return_err err
+	}
 }
 
 result := delete_account(user_id)
 if result is Result.Success {
-    println("Account deleted")
+	println("Account deleted")
 }
 // Rejected if the failure path leaves the result unhandled.
 ```

@@ -32,26 +32,26 @@ Set-Content "$project/suite.atl" @'
 from project.lib import read as answer
 
 func constant() int32 {
-    return 42
+	return 42
 }
 
 func unused() int32 {
-    return os.arg_count()
+	return os.arg_count()
 }
 
 @test
 func check_answer() Result {
 #ifdef ALTERNATIVE
-    assert(answer() != EXPECTED)?
+	assert(answer() != EXPECTED)?
 #else
-    assert(answer() == EXPECTED)?
+	assert(answer() == EXPECTED)?
 #endif
 }
 '@
 Set-Content "$project/lib.atl" @'
 from project.suite import constant
 func read() int32 {
-    return constant()
+	return constant()
 }
 '@
 # Compiling a test must neither execute it nor mark it as passed.
@@ -68,7 +68,7 @@ Assert-TestRun $true $true
 Set-Content "$project/lib.atl" @'
 from project.nested import value
 func read() int32 {
-    return value()
+	return value()
 }
 '@
 Set-Content "$project/nested.atl" 'func value() int32 { return 42 }'
@@ -84,11 +84,11 @@ Assert-TestRun $true $false
 Assert-TestRun $true $false
 Set-Content "$project/lib.atl" @'
 func audit() {
-    _ = os.monotonic_ns()
+	_ = os.monotonic_ns()
 }
 func read() int32 {
-    defer audit()
-    return 42
+	defer audit()
+	return 42
 }
 '@
 Assert-TestRun $true $false
@@ -102,21 +102,21 @@ require "./shared 计数"
 Set-Content "$project/lib.atl" @'
 from library.client import query
 func read() int32 {
-    return query()
+	return query()
 }
 '@
 Set-Content "$library/atl.mod" "module library`nrequire ../v1 as api"
 Set-Content "$library/client.atl" @'
 from api.data import value
 func query() int32 {
-    return value()
+	return value()
 }
 '@
 Set-Content "$project/v1/atl.mod" "module data`nrequire ../ as app"
 Set-Content "$project/v1/data.atl" @'
 from app.suite import constant
 func value() int32 {
-    return constant()
+	return constant()
 }
 '@
 Set-Content "$project/v2/atl.mod" 'module data'
@@ -137,19 +137,19 @@ from std.time import Duration
 var counter int32 = 41
 
 func increment() {
-    counter = counter.wrap_add(1)
+	counter = counter.wrap_add(1)
 }
 
 func current() int32 {
-    return counter
+	return counter
 }
 '@
 Set-Content "$project/lib.atl" @'
 import project.counts
 from project.counts.export import increment
 func read() int32 {
-    increment()
-    return counts.current()
+	increment()
+	return counts.current()
 }
 '@
 Assert-TestRun $true $false

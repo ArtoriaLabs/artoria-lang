@@ -5,24 +5,24 @@ exactly one active variant. It supports methods and generics. No inheritance.
 
 ```atl
 oneof DownloadState {
-    @default
-    Pending
-    Downloading(received, total uint64)
-    Finished(path string)
-    Failed(message string)
+	@default
+	Pending
+	Downloading(received, total uint64)
+	Finished(path string)
+	Failed(message string)
 
-    func has_failed() bool {
-        return this is DownloadState.Failed
-    }
+	func has_failed() bool {
+		return this is DownloadState.Failed
+	}
 
-    func label() string {
-        return switch this {
-            DownloadState.Pending => "pending",
-            DownloadState.Downloading => "downloading",
-            DownloadState.Finished => "finished",
-            DownloadState.Failed => "failed",
-        }
-    }
+	func label() string {
+		return switch this {
+			DownloadState.Pending => "pending",
+			DownloadState.Downloading => "downloading",
+			DownloadState.Finished => "finished",
+			DownloadState.Failed => "failed",
+		}
+	}
 }
 
 initial := DownloadState.Pending
@@ -42,16 +42,16 @@ done := DownloadState.Finished("game.pak")
 
 ```atl
 if state is DownloadState.Failed(message) {
-    println(message)
+	println(message)
 }
 
 switch state {
-    case DownloadState.Downloading(received, total):
-        update_progress(received, total)
-    case DownloadState.Finished(path):
-        open_download(path)?
-    default:
-        return
+	case DownloadState.Downloading(received, total):
+		update_progress(received, total)
+	case DownloadState.Finished(path):
+		open_download(path)?
+	default:
+		return
 }
 ```
 
@@ -80,10 +80,10 @@ switch state {
 
 ```atl
 func failed(state DownloadState) bool {
-    return switch state {
-        .Failed => true,
-        _ => false,
-    }
+	return switch state {
+		.Failed => true,
+		_ => false,
+	}
 }
 ```
 
@@ -102,24 +102,24 @@ func failed(state DownloadState) bool {
 
 ```atl
 oneof Input {
-    Empty
-    Text(@owned string)
+	Empty
+	Text(@owned string)
 }
 
 func show(@owned input Input) {
-    if input is Input.Text(text) {
-        println(text) // borrowed
-    }
-    input.destroy()
+	if input is Input.Text(text) {
+		println(text) // borrowed
+	}
+	input.destroy()
 }
 
 func take_text(@owned input Input) @owned string? {
-    switch move(input) {
-        case .Empty:
-            return null
-        case .Text(text):
-            return text
-    }
+	switch move(input) {
+		case .Empty:
+			return null
+		case .Text(text):
+			return text
+	}
 }
 ```
 
@@ -138,20 +138,20 @@ func take_text(@owned input Input) @owned string? {
 from std.encoding.protobuf import protobuf_message, protobuf_group, protobuf_field
 
 oneof Choice {
-    @protobuf_field(number: 8) Name(@owned string)
-    @protobuf_field(number: 9) Index(int32)
+	@protobuf_field(number: 8) Name(@owned string)
+	@protobuf_field(number: 9) Index(int32)
 }
 
 @protobuf_message
 struct Child {
-    @protobuf_field(number: 1) var id uint64
+	@protobuf_field(number: 1) var id uint64
 }
 
 @protobuf_message
 struct Packet {
-    @protobuf_field(number: 1) var id int32
-    @protobuf_field(number: 2) var child Child?
-    @protobuf_group var choice Choice?
+	@protobuf_field(number: 1) var id int32
+	@protobuf_field(number: 2) var child Child?
+	@protobuf_group var choice Choice?
 }
 ```
 

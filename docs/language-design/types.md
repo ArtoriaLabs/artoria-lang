@@ -171,16 +171,16 @@ the cast body in both cases.
 
 ```atl
 if camera := (scene.children[0]?) as Camera2D {
-    println(camera.name)
+	println(camera.name)
 }
 
 if @borrow_mut camera := (scene.children[0]?) as Camera2D {
-    camera.set_zoom(2.0)
+	camera.set_zoom(2.0)
 }
 
 if @borrow_mut node := scene.children.get(0) {
-    if camera := node as Camera2D {
-        camera.set_zoom(2.0)
-    }
+	if camera := node as Camera2D {
+		camera.set_zoom(2.0)
+	}
 }
 ```

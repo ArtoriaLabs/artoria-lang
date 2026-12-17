@@ -25,8 +25,8 @@ from root.something import MyClass
 Keep common ATL code concise and imports on one line when they fit. If the imports grow up:
 ```atl
 from root.something import (
-    MyClass1,
-    MyClass2
+	MyClass1,
+	MyClass2
 )
 ```
 
@@ -96,15 +96,15 @@ Since imports in ATL are based on folder paths, you can also add type-forwards. 
 ```atl
 // file: hello.atl
 from root.something.hell_impl import (
-    Hello1,
-    Hello2,
-    Hello3,
+	Hello1,
+	Hello2,
+	Hello3,
 )
 
 // or maybe some other impls
 from root.something_else.other_impl import (
-    Cool1,
-    Cool2,
+	Cool1,
+	Cool2,
 )
 
 // now the language users don't need to import from hundreds of different paths

@@ -18,11 +18,11 @@
 
 ```atl
 func update(link Weak<Scene>) {
-    access := link.write()
-    defer access.release()
-    if access.exists() {
-        access.value().advance()
-    }
+	access := link.write()
+	defer access.release()
+	if access.exists() {
+		access.value().advance()
+	}
 }
 ```
 
@@ -46,12 +46,12 @@ attached to handles and access tokens. No global registration is needed.
 
 ```atl
 class Strategy {
-    @readonly @borrow var catalog Catalog
+	@readonly @borrow var catalog Catalog
 
-    @depends(catalog)
-    func new(catalog Catalog) {
-        this.catalog = catalog
-    }
+	@depends(catalog)
+	func new(catalog Catalog) {
+		this.catalog = catalog
+	}
 }
 ```
 
@@ -108,11 +108,11 @@ cleanup, and `reset()` reclaims all bytes once no objects remain. `used` and
 
 ```atl
 func run_scene() Result {
-    pool := Arena.new(4096)?
-    defer pool.destroy()
-    @allocator(pool)
-    player := Player.new()?
-    defer player.destroy()
+	pool := Arena.new(4096)?
+	defer pool.destroy()
+	@allocator(pool)
+	player := Player.new()?
+	defer player.destroy()
 }
 ```
 

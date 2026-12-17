@@ -59,34 +59,34 @@ const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 #endif
 
 func check() Result {
-    CHECK(used())
-    assert(choices.len == 3 && choices.contains("two"))?
+	CHECK(used())
+	assert(choices.len == 3 && choices.contains("two"))?
 }
 
 DECL ENTRY() int32 {
-    if check() is Result.Err {
-        return 1
-    }
-    println(os.build_id())
-    return 0
+	if check() is Result.Err {
+		return 1
+	}
+	println(os.build_id())
+	return 0
 }
 '@
 Set-Content "$project/util.atl" @'
 @private
 const (
-    start int32 = 40
-    answer = start + 2
+	start int32 = 40
+	answer = start + 2
 )
 
 func used() int32 {
-    return answer
+	return answer
 }
 '@
 Set-Content "$project/hidden.atl" @'
 from probe.util import answer
 func main() int32 {
-    println(answer)
-    return 0
+	println(answer)
+	return 0
 }
 '@
 Assert-Diagnostic "$project/hidden.atl" 'E3207'
@@ -105,16 +105,16 @@ var empty uint8[1048576]
 
 @inline
 func never() {
-    println("dead inline marker")
+	println("dead inline marker")
 }
 
 func dead() {
-    println("dead function marker")
-    never()
+	println("dead function marker")
+	never()
 }
 
 func unreachable() {
-    no_such_function()
+	no_such_function()
 }
 '@
 & $tool obj $project "$work/pruned.o"

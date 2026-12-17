@@ -123,37 +123,37 @@ must preserve these restrictions. Destructors are always public.
 
 ```atl
 class Parent {
-    var id uint8
+	var id uint8
 
-    func new(id uint8) {
-        this.id = id
-    }
+	func new(id uint8) {
+		this.id = id
+	}
 
-    @protected @virtual
-    func update() {}
+	@protected @virtual
+	func update() {}
 }
 
 class PlainChild: Parent {
-    var score int64
+	var score int64
 }
 
 @sealed
 class Child: Parent {
-    var data bytes
+	var data bytes
 
-    func new(id uint8): base.new(checked(id + 1)?)? {
-        this.data = bytes.new()?
-    }
+	func new(id uint8): base.new(checked(id + 1)?)? {
+		this.data = bytes.new()?
+	}
 
-    func destroy() {
-        defer base.destroy()
-        this.data.destroy()
-    }
+	func destroy() {
+		defer base.destroy()
+		this.data.destroy()
+	}
 
-    @protected @override
-    func update() {
-        base.update()
-    }
+	@protected @override
+	func update() {
+		base.update()
+	}
 }
 ```
 
@@ -187,22 +187,22 @@ arguments refer to the same storage across participants.
 
 ```atl
 class Node {
-    @traversal
-    func notification(what NotificationType) {
-        // Node work
-    }
+	@traversal
+	func notification(what NotificationType) {
+		// Node work
+	}
 }
 
 class Sprite: Node {
-    @extend_traversal
-    func notification(what NotificationType) {
-        // Sprite work
-    }
+	@extend_traversal
+	func notification(what NotificationType) {
+		// Sprite work
+	}
 }
 
 func notify(@borrow_mut sprite Sprite, what NotificationType) {
-    sprite.notification(what)         // Node, then Sprite
-    sprite.notification.reverse(what) // Sprite, then Node
+	sprite.notification(what)         // Node, then Sprite
+	sprite.notification.reverse(what) // Sprite, then Node
 }
 ```
 
@@ -233,14 +233,14 @@ method receives that integer by value as its immutable receiver.
 
 ```atl
 enum State: uint8 {
-    @default
-    idle = 1
-    waiting = 5
-    ready
+	@default
+	idle = 1
+	waiting = 5
+	ready
 
-    func usable() bool {
-        return this == ready
-    }
+	func usable() bool {
+		return this == ready
+	}
 }
 
 var initial State            // State.idle
@@ -272,18 +272,18 @@ format or ABI. No import is required.
 
 ```atl
 bitflags RenderOptions: uint32 {
-    None = 0
-    Shadows = 0x00000001
-    Reflections
-    Lighting = Shadows | Reflections
-    HDR = 0x00000100
-    Bloom
-    DebugGeometry = 0x80000000
+	None = 0
+	Shadows = 0x00000001
+	Reflections
+	Lighting = Shadows | Reflections
+	HDR = 0x00000100
+	Bloom
+	DebugGeometry = 0x80000000
 }
 
 options := RenderOptions.new(0x80000103)?
 if options.has(RenderOptions.Lighting) {
-    options |= RenderOptions.Bloom
+	options |= RenderOptions.Bloom
 }
 ```
 
@@ -321,7 +321,7 @@ Prefer `identity(x)` when the arguments determine the types. Write
 from std.attributes import phantom
 
 struct Handle<@phantom T> {
-    var id uint64
+	var id uint64
 }
 ```
 

@@ -33,15 +33,15 @@ import std.testing
 
 @test
 func parse_count(@borrow_mut t testing.T) Result {
-    count := int32.parse("42")?
-    t.check(count == 42, "unexpected count")
+	count := int32.parse("42")?
+	t.check(count == 42, "unexpected count")
 }
 
 @bench
 func count_items(@borrow_mut b testing.B) {
-    for b.loop() {
-        b.checksum = b.checksum.wrap_add(1)
-    }
+	for b.loop() {
+		b.checksum = b.checksum.wrap_add(1)
+	}
 }
 ```
 
