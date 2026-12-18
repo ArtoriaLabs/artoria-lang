@@ -18,9 +18,19 @@ atl obj -target linux-riscv64 -o board.o tests/toolchain/fixtures/standalone
 atl link board.o - board
 ```
 
-Linux AMD64, ARM64 and RV64G targets can run `no_std` programs without an SDK.
-The compiler emits machine instructions, resolves relocations and writes ELF
-directly. A dash in the runtime position links an independent ATL object.
+ATL emits machine instructions, resolves relocations and writes the target
+image directly. A dash in the runtime position links an independent ATL object.
+
+| System | Architectures | Objects and images |
+| --- | --- | --- |
+| Linux | AMD64, ARM64, RV64G | ELF |
+| Windows | AMD64, ARM64 | COFF, PE with unwind tables |
+| macOS | AMD64, ARM64 | Mach-O with ad hoc signing on ARM64 |
+
+The ARM64 desktop tests compare direct and separate links, walk Windows
+unwind tables and verify every signed macOS page. QEMU executes the
+linked `no_std` fixture code with a Linux process entry and exit harness.
+These checks leave native desktop OS integration untested.
 
 ## External tools
 

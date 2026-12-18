@@ -24,10 +24,22 @@ The optional second argument names the imported symbol.
 
 - Windows accepts a DLL name without the extension. The example passes a
   pointer to an eight-byte output slot.
-- macOS accepts `libSystem` with up to six integer or pointer arguments.
+- macOS accepts `libSystem`. Its AMD64 adapter accepts up to six integer
+  or pointer arguments.
 - Linux `@extern(syscall)` takes a `uint64` call number followed by three
   or six machine words or borrows and returns the raw `int64` kernel result.
   Call numbers and memory layouts depend on the target.
+
+Declare every C variadic argument with its promoted type. For example,
+macOS ARM64 places `mode` on the stack for this binding.
+
+```atl
+@extern(libSystem)
+func open(path uint64, flags int32, @vararg mode int32) int32
+```
+
+The binding has a fixed argument count. For a different call shape,
+declare another ATL name with the same external symbol.
 
 `@extern(indirect)` takes a function address as its first argument. The
 remaining arguments use the target's native ABI. On AMD64 Unix the adapter

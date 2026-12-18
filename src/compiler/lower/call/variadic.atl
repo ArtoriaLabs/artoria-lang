@@ -1,0 +1,79 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value, shape
+from compiler.frontend.analysis.loans import reserve
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Mode, Model
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane
+from compiler.ir.values.blocks import copy
+from compiler.ir.values.casts import coerce
+from compiler.ir.values.machine import address, constant, store
+from compiler.lower.call.binding import Argument
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.places import borrow_place
+
+// Materialize the tail once, in source order, into one caller-frame
+// slot. The callee receives its usual slice and never owns its storage.
+// Named slice forwarding takes the normal borrow path without packing.
+func pack_values(@borrow_mut m Model, @borrow_mut c Code, arg Argument, typ int64) Result<Value, Error> {
+	elem := m.typ(typ).elem
+	width := m.typ(elem).size
+	var count int64
+	id := arg.expr
+	for id {
+		node := m.tree.node(id)
+		if node.op == Op.named_argument {
+			return_err m.tree.issue(node.token, Reason.vararg, "pass individual values or one named slice")
+		}
+		count = count.wrap_add(1)
+		id = node.next
+	}
+	size := count.try_mul(width)?
+	if size > 1048576 {
+		return_err m.tree.issue(m.tree.node(arg.expr).token, Reason.vararg, "variadic arguments exceed 1 MiB, pass a named slice")
+	}
+	out := c.temp(m, typ)
+	out.mode = Mode.read
+	out.readonly = true
+	items := c.allocate(size)
+	mark := c.flow.loans.len
+	id = arg.expr
+	var offset int64
+	for id {
+		node := m.tree.node(id)
+		var value Value
+		if elem == m.text {
+			value = borrow_place(m, c, id, elem)?
+			value = coerce(m, c, value, elem, node.token, true)?
+			if value.temporary || value.transient || (value.mode == Mode.owner && !value.local) {
+				return_err m.tree.issue(node.token, Reason.vararg, "bind temporary strings before borrowing them")
+			}
+			// Keep every source live through subsequent expressions and
+			// combine the loans for deferred calls.
+			reserve(m, c.flow, value, false, mark)?
+			out.source = c.flow.sets.combine(out.source, value.origin())?
+		} else {
+			value = eval(m, c, id, elem)?
+			value = coerce(m, c, value, elem, node.token)?
+			if value.mode == Mode.owner || value.no_copy || value.transient {
+				return_err m.tree.issue(node.token, Reason.vararg, "variadic entries must be copyable")
+			}
+		}
+		item := shape(m, items.part(offset, width), elem)
+		copy(c, item, value)
+		id = node.next
+		offset = offset.wrap_add(width)
+	}
+	c.flow.loans.truncate(mark)?
+	if size {
+		address(c, items, Lane.result)
+		store(c, out.part(0, 8))
+	} else {
+		constant(c, out.part(0, 8), count ? int64(1) : int64(0))
+	}
+	constant(c, out.part(8, 8), count)
+	return out
+}

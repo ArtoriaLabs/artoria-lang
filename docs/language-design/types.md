@@ -20,6 +20,14 @@
 - `@readonly` applies to fields, variables, and instance methods. Type qualifiers
   such as `@immutable` apply at one level, not recursively to an object graph.
 - Generics use `<T>`, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
+- A struct, class or oneof can give trailing type parameters defaults.
+  For `struct Pair<A = int32, B = A>`, `Pair` means `Pair<int32, int32>`
+  and `Pair<byte>` means `Pair<byte, byte>`. Both spellings use the same
+  specialization as their fully explicit forms.
+- A plain struct with no storage-bearing fields has size zero and alignment
+  one. Its value still has a distinct type. Lists of these values track
+  length and capacity without allocating element storage. Classes and
+  structs with explicit lifecycle methods retain addressable storage.
 - Declare methods inside the type they belong to.
 - Classes and structs can nest classes and structs. Classes can also contain
   enums. Enums cannot contain classes or structs. Nesting is lexical and adds

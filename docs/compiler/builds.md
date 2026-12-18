@@ -2,7 +2,7 @@
 
 - A previous ATL compiler seeds a self-hosted build. The runtime uses explicit
   ownership. Windows uses system DLLs and Linux uses direct system calls.
-  The macOS port calls libSystem through a System V adapter.
+  macOS calls libSystem through the platform ABI.
 - Each build starts from `main`, the entry file's `@test` functions, or the
   runtime exports. Calls, callbacks, cleanup and dynamic dispatch determine
   which bodies and storage are needed. The linker also prunes runtime fragments.
