@@ -2,18 +2,22 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.link.elf.format import (
-	Kind, Section, Sections, segment, image_base, symbol_size, relocation_size,
+	Kind, Section, Sections, segment, symbol_size, relocation_size,
 )
 from compiler.link.imports import Import, resolve
 from compiler.link.names import Names
-from compiler.link.object import Object
 from compiler.link.tables import pad
-from compiler.target.platform import Arch
+from compiler.target.platform import Arch, System, Target
+from compiler.link.layout import Layout
+from compiler.link.object import Object, Part, Fix
 from std.collections.string_table import StringTable
 
 @private
-func interpreter(arch Arch) Result<string, Error> {
-	switch arch {
+func interpreter(target Target) Result<string, Error> {
+	if target.system == System.android {
+		return "/system/bin/linker64"
+	}
+	switch target.arch {
 		case .amd64:
 			return "/lib64/ld-linux-x86-64.so.2"
 		case .arm64:
@@ -31,10 +35,10 @@ func tag(@borrow_mut out bytes, kind, value int64) Result {
 }
 
 @private
-func describe(@borrow_mut sections Sections, name string, kind Kind, start, end, alignment int64,
+func describe(@borrow_mut sections Sections, origin int64, name string, kind Kind, start, end, alignment int64,
 				stride int64 = 0, link int64 = 0, info int64 = 0, writable bool = false) Result {
 	sections.append(name, Section{
-		kind: kind, offset: start, address: image_base.wrap_add(start), size: end.wrap_sub(start),
+		kind: kind, offset: start, address: origin.wrap_add(start), size: end.wrap_sub(start),
 		flags: writable ? int64(3) : int64(2), alignment: alignment, stride: stride, link: link, info: info,
 	})?
 }
@@ -43,19 +47,26 @@ func describe(@borrow_mut sections Sections, name string, kind Kind, start, end,
 // never need a per-symbol trampoline or a writable instruction section.
 // https://gabi.xinuos.com/elf/08-dynamic.html
 func dynamic_imports(@borrow_mut out bytes, @borrow_mut sections Sections, @borrow_mut names Names,
-					program, runtime Object, arch Arch, page int64) Result<void, Error> {
+					program, runtime Object, @borrow_mut layout Layout,
+					target Target, page, origin int64) Result<Rebases, Error> {
+	pie := target.system == System.android
+	var table Rebases
+	if pie {
+		table.count = (pointer_count(program)?).wrap_add(pointer_count(runtime)?)
+		table.kind = target.arch == Arch.arm64 ? 1027 : 8
+	}
 	scoped needed := StringTable<int64>.new()?
 	scoped modules := List<@owned string>.new()?
 	scoped imports := List<Import>.new()?
 	resolve(program, runtime, needed, modules, imports)?
 
-	path := interpreter(arch)?
+	path := interpreter(target)?
 	interpreter_at := out.len
 	out.extend(path)?
 	out.append(0)?
-	describe(sections, ".interp", Kind.data, interpreter_at, out.len, 1)?
+	describe(sections, origin, ".interp", Kind.data, interpreter_at, out.len, 1)?
 	size := out.len.wrap_sub(interpreter_at)
-	segment(out, 1, 3, 4, interpreter_at, size, size, 1, image_base)?
+	segment(out, 1, 3, 4, interpreter_at, size, size, 1, origin)?
 
 	strings := out.len
 	strings_id := sections.next()
@@ -70,7 +81,7 @@ func dynamic_imports(@borrow_mut out bytes, @borrow_mut sections Sections, @borr
 		out.append(0)?
 	}
 	string_size := out.len.wrap_sub(strings)
-	describe(sections, ".dynstr", Kind.strings, strings, out.len, 1)?
+	describe(sections, origin, ".dynstr", Kind.strings, strings, out.len, 1)?
 	pad(out, 8)?
 	symbols := out.len
 	symbols_id := sections.next()
@@ -82,7 +93,7 @@ func dynamic_imports(@borrow_mut out bytes, @borrow_mut sections Sections, @borr
 		out.append_le(uint64(0))?
 		cursor = cursor.wrap_add((needed.key(item.symbol)?).len).wrap_add(1)
 	}
-	describe(sections, ".dynsym", Kind.imported, symbols, out.len, 8, symbol_size, strings_id, 1)?
+	describe(sections, origin, ".dynsym", Kind.imported, symbols, out.len, 8, symbol_size, strings_id, 1)?
 
 	// All symbols are undefined. The loader needs the symbol count but
 	// there are no definitions for other objects to look up.
@@ -91,19 +102,29 @@ func dynamic_imports(@borrow_mut out bytes, @borrow_mut sections Sections, @borr
 	out.append_le(uint32(1))?
 	out.append_le(uint32.try_from(count)?)?
 	out.resize(out.len.wrap_add(4).wrap_add(count.wrap_mul(4)))?
-	describe(sections, ".hash", Kind.hash, hash_at, out.len, 4, 4, symbols_id)?
+	describe(sections, origin, ".hash", Kind.hash, hash_at, out.len, 4, 4, symbols_id)?
 	pad(out, 8)?
 	rela := out.len
-	rela_size := imports.len.wrap_mul(relocation_size)
+	table.offset = rela.wrap_add(imports.len.wrap_mul(relocation_size))
+	rela_size := imports.len.wrap_add(table.count).wrap_mul(relocation_size)
 	out.resize(rela.wrap_add(rela_size))?
-	describe(sections, ".rela.dyn", Kind.rela, rela, out.len, 8, relocation_size, symbols_id)?
-	segment(out, 2, 1, 4, 0, out.len, out.len, page, image_base)?
+	describe(sections, origin, ".rela.dyn", Kind.rela, rela, out.len, 8, relocation_size, symbols_id)?
+	segment(out, 2, 1, 4, 0, out.len, out.len, page, origin)?
 
 	// Keep the loader's writes on separate pages, then request that the
 	// entire mapping become read-only before transferring control to ATL.
 	pad(out, page)?
+	relro := out.len
+	if pie {
+		// Pointer-bearing constants are writable only during relocation.
+		size = layout.combine(out, program, runtime, Part.constants, relro)?
+		if size {
+			describe(sections, origin, ".data.rel.ro", Kind.data, relro, out.len, 16, writable: true)?
+			pad(out, 8)?
+		}
+	}
 	got := out.len
-	relocation := switch arch {
+	relocation := switch target.arch {
 		.amd64 => int64(6),
 		.arm64 => int64(1025),
 		.riscv64 => int64(2),
@@ -113,32 +134,72 @@ func dynamic_imports(@borrow_mut out bytes, @borrow_mut sections Sections, @borr
 		name := needed.key(item.symbol)?
 		names.define(f"__imp_{name}"?, out.len)?
 		pos := rela.wrap_add(i.wrap_mul(relocation_size))
-		out.write_le(pos, image_base.wrap_add(out.len))?
+		out.write_le(pos, origin.wrap_add(out.len))?
 		out.write_le(pos.wrap_add(8), (i.wrap_add(1) << 32) | relocation)?
 		out.append_le(uint64(0))?
 	}
-	describe(sections, ".got", Kind.data, got, out.len, 8, 8, writable: true)?
+	describe(sections, origin, ".got", Kind.data, got, out.len, 8, 8, writable: true)?
 	dynamic := out.len
 	cursor = 1
 	for module in modules {
 		tag(out, 1, cursor)? // DT_NEEDED
 		cursor = cursor.wrap_add(module.len).wrap_add(1)
 	}
-	tag(out, 4, image_base.wrap_add(hash_at))?
-	tag(out, 5, image_base.wrap_add(strings))?
-	tag(out, 6, image_base.wrap_add(symbols))?
-	tag(out, 7, image_base.wrap_add(rela))?
+	tag(out, 4, origin.wrap_add(hash_at))?
+	tag(out, 5, origin.wrap_add(strings))?
+	tag(out, 6, origin.wrap_add(symbols))?
+	tag(out, 7, origin.wrap_add(rela))?
 	tag(out, 8, rela_size)?
 	tag(out, 9, relocation_size)?
 	tag(out, 10, string_size)?
 	tag(out, 11, symbol_size)?
+	if pie {
+		tag(out, 0x6ffffffb, 0x08000001)? // DF_1_PIE | DF_1_NOW
+	}
 	tag(out, 24, 0)? // DT_BIND_NOW
 	tag(out, 0, 0)?
 	size = out.len.wrap_sub(dynamic)
-	describe(sections, ".dynamic", Kind.dynamic, dynamic, out.len, 8, 16, strings_id, writable: true)?
+	describe(sections, origin, ".dynamic", Kind.dynamic, dynamic, out.len, 8, 16, strings_id, writable: true)?
 	pad(out, page)?
-	span := out.len.wrap_sub(got)
-	segment(out, 3, 1, 6, got, span, span, page, image_base)?
-	segment(out, 4, 2, 6, dynamic, size, size, 8, image_base)?
-	segment(out, 5, 0x6474e552, 4, got, span, span, 1, image_base)?
+	span := out.len.wrap_sub(relro)
+	segment(out, 3, 1, 6, relro, span, span, page, origin)?
+	segment(out, 4, 2, 6, dynamic, size, size, 8, origin)?
+	segment(out, 5, 0x6474e552, 4, relro, span, span, 1, origin)?
+	return table
+}
+
+@private
+func pointer_count(obj Object) Result<int64, Error> {
+	var count int64
+	for fix in obj.fixups {
+		if fix.kind == Fix.absolute && !fix.part.debug() {
+			if fix.part != Part.constants && fix.part != Part.variables {
+				return_err Error.literal("absolute pointers in executable code are invalid in a PIE")
+			}
+			count = count.wrap_add(1)
+		}
+	}
+	return count
+}
+
+// RELA places the link-time pointer in the addend. The loader adds
+// the load bias once per pointer and makes the RELRO mapping read-only.
+struct Rebases {
+	var offset, count, kind int64
+
+	@readonly
+	func write(@borrow_mut out bytes, addresses List<int64>) Result<void, Error> {
+		if addresses.len != this.count {
+			return_err Error.literal("ELF dynamic relocation count mismatch")
+		}
+		at := this.offset
+		for address in addresses {
+			pointer := out.read_le<uint64>(address)?
+			out.write_le(at, address)?
+			out.write_le(at.wrap_add(8), this.kind)?
+			out.write_le(at.wrap_add(16), pointer)?
+			out.write_le(address, uint64(0))?
+			at = at.wrap_add(relocation_size)
+		}
+	}
 }

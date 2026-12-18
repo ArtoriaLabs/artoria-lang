@@ -9,6 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import android
 import arm64_images
 import firmware
 import objects
@@ -98,6 +99,14 @@ def verify(compiler, work):
                     expect_status([*runner, binary], status)
         action = "linking and execution" if runner is not None else "linking only"
         print(f"Verified {target} standalone {action}")
+    for arch in android.ARCHIVES:
+        target = "android-" + arch
+        binary = linked_program(compiler, directory, target, SOURCE / "kernel", "release")
+        android.inspect(binary)
+        # Both targets use ELF and the same instruction set. They still
+        # need distinct loaders, startup code and library names.
+        foreign = directory / f"linux-{arch}-numbers.o"
+        expect_status([compiler, "link", binary.with_suffix(".o"), foreign, "-", binary], 1)
     desktop_images(compiler, directory)
     firmware.verify(compiler, directory, MACHINES, linked_program)
 
@@ -110,6 +119,8 @@ def rebuild(compiler, root, directory, target, runner):
         run([compiler, "obj", "-target", target, *flags, root / "src" / name,
              directory / (name + ".o"), standard])
     run([compiler, "link", directory / "compiler.o", directory / "runtime.o", guest])
+    if target.startswith("android-"):
+        android.inspect(guest)
     guest.chmod(0o755)
     for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
         run([*runner, guest, "obj", *flags, root / "src" / name,
@@ -123,11 +134,9 @@ def rebuild(compiler, root, directory, target, runner):
     print(f"Verified {target} compiler and runtime objects and executable")
 
 
-def hosted(compiler, root, cache, arch, config):
-    target = "linux-" + arch
-    runner = executor(MACHINES[arch])
+def hosted(compiler, root, cache, target, runner, config):
     if runner is None:
-        raise RuntimeError(f"Execution of {target} requires qemu-{MACHINES[arch]}")
+        raise RuntimeError(f"Missing QEMU runner for {target}")
     directory = root / target
     directory.mkdir()
     if not config["paths"]:

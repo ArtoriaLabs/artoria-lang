@@ -28,7 +28,9 @@ The optional second argument names the imported symbol.
 - Linux accepts a quoted shared library filename. ATL emits a glibc
   interpreter and load-time bindings only when the program imports a
   shared library. Provide the corresponding libraries on the target.
-- Linux `@extern(syscall)` takes a `uint64` call number followed by three
+- Android uses `/system/bin/linker64`. Use Bionic library names such
+  as `@extern("libc.so", "getpid")`.
+- On Linux and Android, `@extern(syscall)` takes a `uint64` call number followed by three
   or six machine words or borrows and returns the raw `int64` kernel result.
   Call numbers and memory layouts depend on the target.
 

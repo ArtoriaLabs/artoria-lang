@@ -19,6 +19,7 @@ from pathlib import Path
 ROOT = Path("/var/tmp") / f"atl-test-vm-{os.getuid()}"
 WORK = ROOT / "run"
 CACHE = ROOT / "cache"
+ANDROID = ROOT / "android"
 # Darling creates a root-owned overlay workdir next to the prefix.
 # Keep that one empty workdir outside the disposable source tree.
 PREFIX = ROOT / "darling"
@@ -62,8 +63,15 @@ def test(target, config):
     if config["cross"]:
         import cross
 
-        for arch in config["cross"]:
-            cross.hosted(compiler, WORK, cache, arch, config)
+        for guest in config["cross"]:
+            system, arch = guest.split("-")
+            if system == "android":
+                import android
+
+                runner = android.executor(ANDROID, arch, config["fetch_android"], WORK / guest)
+            else:
+                runner = cross.executor(cross.MACHINES[arch])
+            cross.hosted(compiler, WORK, cache, guest, runner, config)
         return
 
     if not paths:
@@ -176,8 +184,9 @@ def main(config):
         if WORK.exists():
             shutil.rmtree(WORK)
         if config["clean"]:
-            if CACHE.exists():
-                shutil.rmtree(CACHE)
+            for folder in (CACHE, ANDROID):
+                if folder.exists():
+                    shutil.rmtree(folder)
             print("VM test workspace and caches cleared")
             return
         WORK.mkdir()

@@ -24,6 +24,7 @@ image directly. A dash in the runtime position links an independent ATL object.
 | System | Architectures | Objects and images |
 | --- | --- | --- |
 | Linux | AMD64, ARM64, RV64G | ELF |
+| Android | AMD64, ARM64 | Position-independent ELF executables for Bionic |
 | Windows | AMD64, ARM64 | COFF, PE with unwind tables |
 | macOS | AMD64, ARM64 | Mach-O with ad hoc signing on ARM64 |
 | [Freestanding](firmware.md) | AMD64, ARM64, RV64G | Static ELF with an initial stack |
@@ -32,6 +33,10 @@ The ARM64 desktop tests compare direct and separate links, walk Windows
 unwind tables and verify every signed macOS page. QEMU executes the
 linked `no_std` fixture code with a Linux process entry and exit harness.
 These checks leave native desktop OS integration untested.
+
+Use `atl build -target android-arm64 -o tool main.atl` to build a command-line
+program. The executable uses 16 KiB segment alignment. Set `TMPDIR` to a
+writable directory if the process lacks access to `/data/local/tmp`.
 
 ## External tools
 

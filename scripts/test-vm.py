@@ -52,7 +52,7 @@ def package(stream, build, compiler, targets):
                 path = source.relative_to(ROOT)
                 if any(part.startswith(".") for part in path.parts):
                     continue
-                if source.suffix in {".atl", ".mod", ".py", ".proto", ".txt"} and source.is_file():
+                if source.suffix in {".atl", ".mod", ".py", ".proto", ".txt", ".s"} and source.is_file():
                     tar.add(source, str(path))
         for target in targets:
             sdk = build / target
@@ -68,8 +68,12 @@ def main():
     parser.add_argument("paths", nargs="*", help="test files or directories, default full suite")
     parser.add_argument("--compiler", type=Path, default=ROOT / ".local-build/toolchain/atl")
     parser.add_argument("--host", help="OpenSSH destination instead of the private VM configuration")
-    parser.add_argument("--target", choices=["linux", "macos", "both", "arm64", "riscv64", "cross"],
-                        default="both", help="both selects AMD64 hosts, cross selects both Linux QEMU targets")
+    parser.add_argument("--target", default="both",
+                        choices=["linux", "macos", "both", "arm64", "riscv64", "cross",
+                                 "android", "android-amd64", "android-arm64"],
+                        help="both selects the AMD64 hosts, cross the Linux guests, android both Android guests")
+    parser.add_argument("--fetch-android", action="store_true",
+                        help="download missing pinned Bionic runtimes to the VM for Android tests")
     parser.add_argument("--mode", choices=["release", "debug", "both"], default="both")
     parser.add_argument("--force", action="store_true", help="rerun unchanged ATL tests")
     parser.add_argument("--clean", action="store_true", help="remove only this runner's VM files and exit")
@@ -83,13 +87,16 @@ def main():
 
     cross = []
     if args.target in ("arm64", "riscv64", "cross"):
-        cross = ["arm64", "riscv64"] if args.target == "cross" else [args.target]
+        cross = ["linux-arm64", "linux-riscv64"] if args.target == "cross" else ["linux-" + args.target]
+        targets = ["linux"]
+    elif args.target.startswith("android"):
+        cross = ["android-amd64", "android-arm64"] if args.target == "android" else [args.target]
         targets = ["linux"]
     else:
         targets = ["linux", "macos"] if args.target == "both" else [args.target]
     modes = ["release", "debug"] if args.mode == "both" else [args.mode]
     config = dict(targets=targets, cross=cross, modes=modes, paths=paths,
-                  force=args.force, clean=args.clean)
+                  force=args.force, clean=args.clean, fetch_android=args.fetch_android)
     guest = shlex.join(["python3", "-B", "-u", "-c", RUNNER.read_text(encoding="utf-8"), json.dumps(config)])
     # Execute tests as an ordinary account even on VMs reached via a root login.
     command = 'if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi\n'
