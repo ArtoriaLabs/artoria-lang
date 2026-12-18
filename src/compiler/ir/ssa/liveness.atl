@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Backward liveness over the small fixed set of transfer lanes. Related
+// block summaries in Go's compiler
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/liveness/plive.go
+from compiler.ir.ssa.model import Graph, Kind, Role, condition_name
+
+@private
+struct Point {
+	var uses, writes, after uint32
+}
+
+@private
+struct Boundary {
+	var incoming, outgoing, writes uint32
+	var queued bool
+}
+
+@private @inline
+func bit(name int64) uint32 {
+	if name > 0 && name <= condition_name {
+		return uint32(1) << (uint32.wrap(name) & 31)
+	}
+	return 0
+}
+
+// Block arguments keep the same lane on every incoming edge. Walking
+// their uses back through predecessor blocks handles both phis and values
+// that simply dominate a long chain of blocks without any intervening phi.
+@no_copy
+struct Lanes {
+	@private var points List<Point>
+	@private var blocks List<Boundary>
+	@private var work List<int64>
+
+	func new() {
+		pending this.points = List<Point>.new()?
+		pending this.blocks = List<Boundary>.new()?
+		pending this.work = List<int64>.new()?
+	}
+
+	func destroy() {
+		this.work.destroy()
+		this.blocks.destroy()
+		this.points.destroy()
+	}
+
+	@readonly
+	func free_at_entry(id int64) Result<bool> {
+		return (this.blocks[id]?).incoming == 0
+	}
+
+	@readonly
+	func free_after(at int64) Result<bool> {
+		return (this.points[at]?).after == 0
+	}
+
+	@private
+	func uses(g Graph) Result {
+		this.points.clear()
+		this.points.resize(g.sites.len)?
+		for node in g.values {
+			if !node.live || node.kind == Kind.entry || node.kind == Kind.phi {
+				continue
+			}
+			@borrow_mut point := this.points[node.at]?
+			point.writes = point.writes | bit(node.name)
+			if node.folded || node.replacement != 0 || node.kind == Kind.projection {
+				continue
+			}
+			next := node.inputs
+			for next != 0 {
+				edge := g.edges[next]?
+				if edge.role != Role.memory && edge.role != Role.region {
+					point.uses = point.uses | bit((g.values[edge.value]?).name)
+				}
+				next = edge.next_input
+			}
+		}
+	}
+
+	func analyze(g Graph, positions bool) Result {
+		this.uses(g)?
+		this.blocks.clear()
+		this.blocks.resize(g.cfg.graph.blocks.len)?
+		this.work.clear()
+		for id in g.cfg.graph.order {
+			block := g.cfg.graph.blocks[id]?
+			@borrow_mut state := this.blocks[id]?
+			for point in this.points.slice(block.first, block.end)? {
+				state.incoming = state.incoming | (point.uses & ~state.writes)
+				state.writes = state.writes | point.writes
+			}
+			if state.incoming != 0 {
+				state.queued = true
+				this.work.append(id)?
+			}
+		}
+		for this.work.len != 0 {
+			id := this.work.pop()?
+			live := (this.blocks[id]?).incoming
+			(this.blocks[id]?).queued = false
+			for pred in g.cfg.predecessors(id)? {
+				@borrow_mut state := this.blocks[pred.block]?
+				state.outgoing = state.outgoing | live
+				added := live & ~(state.writes | state.incoming)
+				if added != 0 {
+					state.incoming = state.incoming | added
+					if !state.queued {
+						state.queued = true
+						this.work.append(pred.block)?
+					}
+				}
+			}
+		}
+		if positions {
+			for id in g.cfg.graph.order {
+				block := g.cfg.graph.blocks[id]?
+				live := (this.blocks[id]?).outgoing
+				at := block.end
+				for at > block.first {
+					at = at.wrap_sub(1)
+					@borrow_mut point := this.points[at]?
+					point.after = live
+					live = (live & ~point.writes) | point.uses
+				}
+			}
+		}
+	}
+}

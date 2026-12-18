@@ -3,25 +3,27 @@
 
 from compiler.ir.schedule import Schedule
 from compiler.ir.frame import Action
+from compiler.frontend.types.model import Mode
 from compiler.ir.ssa.model import Graph, Role, Kind
 from compiler.ir.lanes import Lane
-from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.steps import Operation, Args, Step, Cond
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
-from compiler.ir.optimize.vector.pack import Update, update, broadcast, emit
+from compiler.ir.optimize.vector.pack import Update, update, broadcast, combine
 
 struct Kernel {
 	var range Counted
 	var item Update
 	var array int64
+	var slice, tail bool
 }
 
-// Prove a stride of exactly four from the recurrence and address, and
-// require a complete, non-overlapping run of four elements. Every other
-// effect, including a checked failure or a second store, blocks packing.
+// Require an exclusive, contiguous update with a four-byte stride.
+// Every other effect, including a checked failure or a second store,
+// blocks packing. The length may be captured from a slice at runtime.
 func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
-	if !range.index.constant || range.index.trips < 4 || range.index.trips % 4 != 0 ||
-		range.index.width != 8 || range.end.wrap_sub(range.first) != 7 {
+	if range.index.width != 8 || range.index.start != 0 || range.end.wrap_sub(range.first) != 7 ||
+		(range.index.constant ? range.index.trips < 4 : range.index.limit_slot == 0) {
 		return null
 	}
 	first := range.first
@@ -42,14 +44,17 @@ func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
 		step := s.control.steps[first.wrap_add(2)]?
 		if step.op != Operation.address || step.scale != 4 || step.value != 0 || step.target != 0 ||
 			g.input(address, Role.address)? != array || g.input(address, Role.index)? != index ||
-			source.action != Action.read || source.slot == 0 || source.indirect || source.offset != 0 || source.width != 8 {
+			source.action != Action.read || source.slot == 0 || source.offset != 0 || source.width != 8 {
 			return null
 		}
 		home := g.storage.homes[source.slot]?
-		if home.writes != 1 || home.exposed {
+		if home.writes != 1 || home.exposed || (source.indirect && home.loan != Mode.write) {
 			return null
 		}
-		return Kernel{range: range, item: item, array: source.slot}
+		return Kernel{
+			range: range, item: item, array: source.slot, slice: source.indirect,
+			tail: !range.index.constant || range.index.trips % 4 != 0,
+		}
 	}
 	return null
 }
@@ -58,7 +63,7 @@ func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
 // Between them allow only the second counter's initializer. In particular
 // a call, a memory observation or a different alias prevents fusion.
 func adjacent(g Graph, s Schedule, @borrow a, b Kernel) Result<bool> {
-	if a.array != b.array || a.range.index.start != b.range.index.start || a.range.index.trips != b.range.index.trips ||
+	if a.tail || b.tail || a.array != b.array || a.slice != b.slice || a.range.index.trips != b.range.index.trips ||
 		b.range.loop.entry != a.range.loop.latch.wrap_add(1) || (g.cfg.predecessors(b.range.loop.entry)?).len != 1 {
 		return false
 	}
@@ -72,8 +77,19 @@ func adjacent(g Graph, s Schedule, @borrow a, b Kernel) Result<bool> {
 		g.input(init, Role.operand)? == zero && !(g.values[init]?).observable
 }
 
-func vectorize(@borrow_mut plan Layout, @borrow kernel Kernel, @borrow following Kernel?) Result {
+// Keep the base, vector index and upper bound in lanes across a leaf
+// loop. Set up a fresh header only when the original loop must remain
+// available as a scalar epilogue. Short slices never touch their data.
+func vectorize(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel Kernel, @borrow following Kernel?) Result {
 	first := kernel.range.loop.first
+	index := kernel.range.index
+	header := s.control.steps[first]?
+	if !index.constant {
+		plan.before(first, Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.arg1, width: 8})?
+		plan.before(first, Step{op: Operation.bit_and, args: Args.immediate, value: -4, dst: Lane.arg1, width: 8})?
+		plan.before(first, Step{op: Operation.compare, args: Args.immediate, dst: Lane.arg1, width: 8})?
+		plan.before(first, Step{op: Operation.branch, cc: Cond.less_equal, value: header.value})?
+	}
 	broadcast(plan, first, kernel.item, Lane.fp1)?
 	var extra Update?
 	if other := following {
@@ -83,9 +99,35 @@ func vectorize(@borrow_mut plan Layout, @borrow kernel Kernel, @borrow following
 		}
 		plan.erase(other.range.loop.first, other.range.loop.end)?
 	}
-	emit(plan, kernel.item.first, kernel.item, extra)?
-	plan.erase(kernel.item.first, kernel.item.end)?
-	step := kernel.range.step
-	plan.before(step, Step{op: Operation.add, args: Args.immediate, dst: Lane.result, width: 8, value: 4})?
-	plan.erase(step, step.wrap_add(1))?
+	plan.before(first, Step{
+		op: Operation.read, args: kernel.slice ? Args.indirect : Args.local,
+		target: kernel.array, dst: Lane.arg0, width: 8,
+	})?
+	plan.before(first, Step{op: Operation.copy, args: Args.immediate, dst: Lane.result, width: 8})?
+	if kernel.tail {
+		s.control.labels = s.control.labels.try_add(1)?
+		header.value = s.control.labels
+	} else {
+		plan.erase(first, kernel.range.loop.end)?
+	}
+	plan.before(first, header)?
+	memory := Step{
+		op: Operation.copy_vector, args: Args.load, width: 16,
+		dst: Lane.fp0, src: Lane.arg0, index: Lane.result, scale: 4,
+	}
+	plan.before(first, memory)?
+	combine(plan, first, kernel.item, extra)?
+	memory.args = Args.store
+	plan.before(first, memory)?
+	plan.before(first, Step{op: Operation.add, args: Args.immediate, dst: Lane.result, width: 8, value: 4})?
+	if index.constant {
+		limit := int64.wrap(index.trips) & -4
+		plan.before(first, Step{op: Operation.compare, args: Args.immediate, dst: Lane.result, width: 8, value: limit})?
+	} else {
+		plan.before(first, Step{op: Operation.compare, dst: Lane.result, src: Lane.arg1, width: 8})?
+	}
+	plan.before(first, Step{op: Operation.branch, cc: Cond.less, value: header.value})?
+	if kernel.tail {
+		plan.before(first, Step{op: Operation.write, args: Args.local, target: index.slot, dst: Lane.result, width: 8})?
+	}
 }

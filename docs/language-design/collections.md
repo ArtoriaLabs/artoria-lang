@@ -33,6 +33,13 @@ share type identity, layout, specializations and optimized byte operations.
   a miss and borrows the actual element on a hit. `@borrow_mut` permits
   updates in place. Both forms also work in `for` guards and with named
   nullable values, including `@no_copy` payloads.
+- A collection can lend its own storage through a method such as
+  `func edit(key int64) @borrow_mut(this) T?`. A guard like
+  `if @borrow_mut item := table.edit(key)` keeps the declared source
+  exclusively borrowed through the last use of `item`. A readonly
+  `@borrow(this) T?` allows shared access. The method name is arbitrary.
+  With nullable elements, a missing key skips the branch and a present
+  null element enters it. Bind an ordinary by-value return before borrowing it.
 - Reject destroying or relocating backing storage while a view can still be used.
   This includes moving an inline array and list operations such as `reserve` that
   can relocate storage. The restriction ends after the view's final use.
