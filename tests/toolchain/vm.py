@@ -8,6 +8,7 @@ import filecmp
 import hashlib
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
@@ -111,8 +112,18 @@ def test(target, config):
     print(f"{target} passed")
 
 
+class Upload:
+    """A lost SSH connection can leave the remote pipe open indefinitely."""
+
+    def read(self, size):
+        fd = sys.stdin.fileno()
+        if not select.select([fd], [], [], 75)[0]:
+            raise TimeoutError("VM upload stalled for 75 seconds")
+        return os.read(fd, size)
+
+
 def run_suite(config):
-    with tarfile.open(fileobj=sys.stdin.buffer, mode="r|gz") as tar:
+    with tarfile.open(fileobj=Upload(), mode="r|gz") as tar:
         tar.extractall(WORK, filter="data")
     os.chdir(WORK)
     sys.path.insert(0, str(WORK / "tests/toolchain"))
@@ -180,7 +191,10 @@ def main(config):
     # Keep the source path stable for ATL's dependency cache. Only one
     # invocation may own it. Reclaim interrupted work on the next run.
     with marker.open() as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("Another ATL test run owns the VM workspace") from None
         close_darling()
         if WORK.exists():
             shutil.rmtree(WORK)

@@ -4,28 +4,53 @@
 from compiler.frontend.types.model import Mode
 from compiler.ir.frame import Action, Frame, Slot, Transfer
 from compiler.ir.ssa.regions import Regions
+from compiler.ir.ssa.copies import Copies
 
 @private
 struct Field {
-	var offset, width, slot, next int64
+	var offset, width, next int64
 }
 
 struct Home {
-	var first, writes, region int64
+	var first, base_slot, writes, region int64
 	var count byte
 	var cleared bool
 	var exposed, whole, indirect bool
 	var loan Mode
 }
 
+@private
+func include(@borrow_mut fields List<Field>, @borrow_mut home Home, offset, width int64) Result {
+	id := home.first
+	for id != 0 {
+		@borrow field := fields[id.wrap_sub(1)]?
+		if field.offset == offset && field.width == width {
+			return
+		}
+		if offset < field.offset.wrap_add(field.width) && field.offset < offset.wrap_add(width) {
+			home.exposed = true
+			return
+		}
+		id = field.next
+	}
+	if home.count == 32 {
+		home.exposed = true
+		return
+	}
+	fields.append(Field{offset: offset, width: width, next: home.first})?
+	home.first = fields.len
+	home.count = home.count.wrap_add(1)
+}
+
 // Only split storage observed through disjoint, fixed subobjects. An
-// overlapping read, a bytewise copy or taking the address cancels the
+// overlapping access or exposing the address cancels the
 // entire split. Work is bounded even for generated records with thousands
 // of fields. No table is sized by a source-level array length.
 @no_copy
 struct Storage {
 	var homes List<Home>
 	var regions Regions
+	@private var copies Copies
 	@private var fields List<Field>
 	@private var expanded List<Transfer>
 	@private var expand bool
@@ -34,6 +59,7 @@ struct Storage {
 	func new() {
 		pending this.homes = List<Home>.new()?
 		pending this.regions = Regions.new()?
+		pending this.copies = Copies.new()?
 		pending this.fields = List<Field>.new()?
 		pending this.expanded = List<Transfer>.new()?
 	}
@@ -41,6 +67,7 @@ struct Storage {
 	func destroy() {
 		this.expanded.destroy()
 		this.fields.destroy()
+		this.copies.destroy()
 		this.regions.destroy()
 		this.homes.destroy()
 	}
@@ -79,29 +106,51 @@ struct Storage {
 			return
 		}
 		if home.whole || home.indirect || use.width <= 0 || use.width > 16 ||
+			(use.width & use.width.wrap_sub(1)) != 0 ||
 			use.offset < 0 || use.offset > size.wrap_sub(use.width) {
 			home.exposed = true
 			return
 		}
-		id := home.first
-		for id != 0 {
-			field := this.fields[id.wrap_sub(1)]?
-			if field.offset == use.offset && field.width == use.width {
-				return
+		include(this.fields, home, use.offset, use.width)?
+	}
+
+	// Accumulate fields at the representative. A partial access through
+	// another member can make a previously safe partition overlap.
+	@private
+	func synchronize() Result {
+		for index in int64(0)..this.copies.members.len {
+			slot := this.copies.members[index]?
+			root := this.copies.root(slot)?
+			if slot == root {
+				continue
 			}
-			if use.offset < field.offset.wrap_add(field.width) && field.offset < use.offset.wrap_add(use.width) {
+			home := this.homes[slot]?
+			@borrow_mut layout := this.homes[root]?
+			if home.exposed || home.whole || home.indirect {
+				layout.exposed = true
+			}
+			next := home.first
+			for next != 0 && !layout.exposed {
+				field := this.fields[next.wrap_sub(1)]?
+				include(this.fields, layout, field.offset, field.width)?
+				next = field.next
+			}
+		}
+		for index in int64(0)..this.copies.members.len {
+			slot := this.copies.members[index]?
+			root := this.copies.root(slot)?
+			layout := this.homes[root]?
+			@borrow_mut home := this.homes[slot]?
+			// Beyond eight fields the original copy needs fewer operations
+			// even for a 64-byte object. Keep the vector representation.
+			if layout.exposed || layout.whole || layout.indirect || layout.count > 8 {
 				home.exposed = true
-				return
+			} else if layout.first != 0 {
+				home.first = layout.first
+				home.count = layout.count
+				this.expand = true
 			}
-			id = field.next
 		}
-		if home.count == 32 {
-			home.exposed = true
-			return
-		}
-		this.fields.append(Field{offset: use.offset, width: use.width, next: home.first})?
-		home.first = this.fields.len
-		home.count = home.count.wrap_add(1)
 	}
 
 	@private
@@ -123,11 +172,11 @@ struct Storage {
 				}
 				continue
 			}
+			(this.homes[i]?).base_slot = slots.len.wrap_add(1)
 			id := home.first
 			for id != 0 {
-				@borrow_mut field := this.fields[id.wrap_sub(1)]?
+				@borrow field := this.fields[id.wrap_sub(1)]?
 				slots.append(Slot{width: field.width})?
-				field.slot = slots.len
 				id = field.next
 			}
 			this.expand = this.expand || home.cleared
@@ -137,26 +186,38 @@ struct Storage {
 		this.homes.resize(slots.len.wrap_add(1))?
 	}
 
-	// Expand only clears of a whole, non-escaping split slot. Bytes that
+	// Split whole clears and copies of non-escaping storage. Bytes that
 	// no instruction can observe, including padding, need no definition.
 	@private
 	func expand_range(moves List<Transfer>, slots List<Slot>, first, end int64) Result {
 		start := first
 		for i in first..end {
 			@borrow use := moves[i]?
-			if use.action != Action.clear || use.slot == 0 || use.indirect || use.offset != 0 {
+			if (use.action != Action.clear && use.action != Action.copy) || use.slot == 0 || use.indirect || use.offset != 0 {
 				continue
 			}
 			home := this.homes[use.slot]?
 			if home.exposed || home.first == 0 || use.width != (slots[use.slot.wrap_sub(1)]?).width {
 				continue
 			}
-			this.expanded.extend(moves.slice(start, i)?)?
+			begin := i
+			var source int64
+			if use.action == Action.copy {
+				begin = i.wrap_sub(1)
+				source = (moves[begin]?).slot
+			}
+			this.expanded.extend(moves.slice(start, begin)?)?
 			next := home.first
 			for next != 0 {
 				field := this.fields[next.wrap_sub(1)]?
+				if source != 0 {
+					this.expanded.append(Transfer{
+						at: use.at, action: Action.operand, slot: source,
+						offset: field.offset, width: field.width,
+					})?
+				}
 				this.expanded.append(Transfer{
-					at: use.at, action: Action.clear, slot: use.slot,
+					at: use.at, action: use.action, slot: use.slot,
 					offset: field.offset, width: field.width,
 				})?
 				next = field.next
@@ -169,7 +230,7 @@ struct Storage {
 	// Outlined failures refer to ranges of transfers. Rebase both ends
 	// while expanding, even if a cold block has no transfers of its own.
 	@private
-	func expand_clears(@borrow_mut frame Frame) Result {
+	func expand_blocks(@borrow_mut frame Frame) Result {
 		this.expanded.clear()
 		var start int64
 		for @borrow_mut block in frame.cold {
@@ -195,10 +256,11 @@ struct Storage {
 				continue
 			}
 			id := home.first
+			slot := home.base_slot
 			for id != 0 {
-				field := this.fields[id.wrap_sub(1)]?
+				@borrow field := this.fields[id.wrap_sub(1)]?
 				if field.offset == use.offset {
-					use.slot = field.slot
+					use.slot = slot
 					use.offset = 0
 					if use.action.writes() {
 						@borrow_mut target := this.homes[use.slot]?
@@ -206,6 +268,7 @@ struct Storage {
 					}
 					break
 				}
+				slot = slot.wrap_add(1)
 				id = field.next
 			}
 		}
@@ -239,7 +302,7 @@ struct Storage {
 
 	// Reassign the frame before projecting its operations into the schedule.
 	// The control graph and legalizer will see the same slots on first use.
-	func analyze(@borrow_mut frame Frame, split bool) Result {
+	func analyze(@borrow_mut frame Frame, split, groups bool) Result {
 		this.expand = false
 		this.fields.clear()
 		this.homes.clear()
@@ -248,8 +311,26 @@ struct Storage {
 		this.word_stores = 0
 		this.promoted = 0
 		this.split = 0
-		for @borrow use in frame.moves {
+		this.copies.reset()
+		for @borrow i, use in frame.moves {
+			if groups {
+				if use.action == Action.operand && use.width >= 16 && (frame.moves[i.wrap_add(1)]?).action == Action.copy {
+					continue
+				}
+				if use.action == Action.copy {
+					@borrow source := frame.moves[i.wrap_sub(1)]?
+					if this.copies.join(frame.slots, source, use)? {
+						@borrow_mut home := this.homes[use.slot]?
+						home.writes = home.writes.wrap_add(1)
+						continue
+					}
+					this.observe(frame.slots, source)?
+				}
+			}
 			this.observe(frame.slots, use)?
+		}
+		if this.copies.members.len != 0 {
+			this.synchronize()?
 		}
 		if !split {
 			for @borrow_mut home in this.homes {
@@ -259,7 +340,7 @@ struct Storage {
 		}
 		this.classify(frame.slots)?
 		if this.expand {
-			this.expand_clears(frame)?
+			this.expand_blocks(frame)?
 		}
 		if this.split != 0 {
 			this.replace(frame.moves)?

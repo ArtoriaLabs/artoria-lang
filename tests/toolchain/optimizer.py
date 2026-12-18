@@ -11,6 +11,97 @@ import sys
 from native import expect_status, run
 
 
+def word_types():
+    for width in (8, 16, 32, 64):
+        for signed in (False, True):
+            yield f"{'int' if signed else 'uint'}{width}", width, signed
+
+
+def arithmetic():
+    """Use the old destination twice, including after a partial update."""
+    for name, _, _ in word_types():
+        yield f"""
+func mix_{name}(a, b, c {name}, limit int64) {name} {{
+	for i in int64(0)..limit {{
+		old := a
+		a = a.wrap_mul(b).wrap_add(c)
+		b = b.wrap_add(old) ^ c
+		c = c.wrap_sub(a).wrap_add(old)
+		if (i & 1) == 0 {{
+			a = a.wrap_mul(a).wrap_sub(a)
+		}} else {{
+			b = (b >> 3).wrap_add(b)
+		}}
+		if c < a {{
+			b = b.wrap_add(c).wrap_sub(a)
+		}}
+	}}
+	return a ^ b ^ c
+}}
+"""
+
+
+def arithmetic_checks():
+    # Calculate the results with unbounded Python integers. A right shift
+    # and a comparison observe the signedness of the preceding narrow writes.
+    for name, width, signed in word_types():
+        sign = (1 << (width - 1)) if signed else 0
+        mask = (1 << width) - 1
+
+        def narrow(x):
+            return ((x + sign) & mask) - sign
+
+        for limit in (0, 1, 2, 6, 31, 257):
+            inputs = (narrow(-7 - limit), narrow(1 << (width - 1)), narrow(0xa3c74dd5))
+            a, b, c = inputs
+            for i in range(limit):
+                old = a
+                a = narrow(a * b + c)
+                b = narrow((b + old) ^ c)
+                c = narrow(c - a + old)
+                if i % 2 == 0:
+                    a = narrow(a * a - a)
+                else:
+                    b = narrow((b >> 3) + b)
+                if c < a:
+                    b = narrow(b + c - a)
+            arguments = ", ".join(str(x) for x in inputs)
+            yield f"\tassert(mix_{name}({arguments}, {limit}) == {a ^ b ^ c})?\n"
+
+
+def joins(count):
+    # Late predecessors and loop back edges can disprove an early constant.
+    yield """
+func select_path(seed int64, limit int64) int64 {
+	var initial int64
+	for {
+"""
+    for i in range(count):
+        yield f"""		if seed == {i} {{
+			initial = 40
+			break
+		}}
+"""
+    yield """		initial = 9
+		break
+	}
+	value := initial
+	for i in int64(0)..limit {
+		if value == 40 {
+			value = 7
+			continue
+		}
+		if (i & 1) == 0 {
+			value = value.wrap_mul(3)
+		} else {
+			value = value.wrap_sub(2)
+		}
+	}
+	return value
+}
+"""
+
+
 def fixture(count):
     yield """// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
@@ -59,10 +150,19 @@ func decode(seed int64) Result<int64> {
     yield """	return total.x.wrap_mul(7).wrap_sub(total.y)
 }
 
+"""
+    yield from arithmetic()
+    yield from joins(count)
+    yield """
 func exercise() Result {
 	pump()
 	assert(ticks == 7)?
+	assert(select_path(0, 0) == 40)?
+	assert(select_path(-1, 0) == 9)?
+	assert(select_path(99, 4) == 13)?
+	assert(select_path(-1, 4) == 73)?
 """
+    yield from arithmetic_checks()
     for seed in (1, 2, 3, 99):
         expected = sum((seed + i) * 31 * (5 if seed > 2 and i % 3 == 0 else 1)
                        * (7 if i % 2 == 0 else -1) for i in range(count))
@@ -83,10 +183,41 @@ func main() int32 {{
 """
 
 
+def check_dominators(section):
+    # An independent, deliberately simple fixed point over sets of blocks.
+    # Every strict dominator must be the parent or one of its ancestors.
+    parents = {}
+    sources = {}
+    for block, parent, outgoing in re.findall(r"\bb(\d+) idom b(\d+) ->(.*)", section):
+        parents[int(block)] = int(parent)
+        for target in re.findall(r"=b(\d+)", outgoing):
+            sources.setdefault(int(target), set()).add(int(block))
+    if parents.get(0) != 0 or set(sources) != parents.keys() - {0}:
+        raise AssertionError("the listed CFG must have one entry")
+    all_blocks = sum(1 << block for block in parents)
+    dom = dict.fromkeys(parents, all_blocks)
+    dom[0] = 1
+    changed = True
+    while changed:
+        changed = False
+        for block, incoming in sources.items():
+            common = all_blocks
+            for source in incoming:
+                common &= dom[source]
+            current = common | (1 << block)
+            if current != dom[block]:
+                dom[block] = current
+                changed = True
+    for block, parent in parents.items():
+        if block and dom[parent] != dom[block] ^ (1 << block):
+            raise AssertionError(f"b{parent} is not the immediate dominator of b{block}")
+
+
 def check_joins(listing):
     # Match phi arguments to CFG edges, including duplicate destinations.
     carried_memory = False
     for section in listing.split("func ")[1:]:
+        check_dominators(section)
         incoming = {}
         for line in section.splitlines():
             if " idom " in line:
@@ -106,7 +237,7 @@ def check_joins(listing):
 
 def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
-    source = Path(__file__).resolve().parents[1] / "language" / "optimizer_test.atl"
+    source = Path(__file__).resolve().parents[1] / "language" / "optimization" / "memory_test.atl"
 
     def inspect(level):
         run([compiler, "ssa", "-test", level, "-verify-ir", "-o", listing, source])
@@ -143,7 +274,7 @@ def check_memory(compiler, listing):
             raise AssertionError(f"{function} should read the incoming field just once")
     if len(indirect(optimized, "conditional_update")) != 2:
         raise AssertionError("a conditional whole-object write must invalidate the field")
-    for function in ("read_after_disjoint_store", "read_after_join"):
+    for function in ("read_after_disjoint_store", "read_after_join", "nested_fields"):
         if not indirect(original, function) or indirect(optimized, function):
             raise AssertionError(f"failed to forward the known store in {function}")
     for function in ("read_after_replacement", "read_across_loop"):

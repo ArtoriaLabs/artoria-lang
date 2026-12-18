@@ -1,15 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Cooper, Harvey and Kennedy's iterative dominator algorithm.
-// Related implementation in Go's compiler
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/dom.go#L66-L120
+// Lengauer and Tarjan, "A Fast Algorithm for Finding Dominators in a
+// Flowgraph" (1979), simple link and path compression. Related Go code
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/dom.go#L151-L222
 from compiler.ir.graph import Control
 
 struct Dominator {
 	var parent, child, sibling, head int64
 	var order, first, limit int64
-	var known bool
 }
 
 @private
@@ -17,31 +16,41 @@ struct Cursor {
 	var id, next int64
 }
 
-// Iterative walks keep compile-time stack usage independent of nesting.
-// Tree links use one-based indices. The CFG itself is zero-based.
+// The forest uses one-based DFS numbers. Entry is 1 and 0 means
+// unreachable (or the end of a list). Only block is a CFG index.
+@private
+struct Vertex {
+	var block, parent int64
+	var ancestor, label, semi int64
+	var bucket, next, candidate int64
+}
+
 @no_copy
 struct Dominance {
 	var tree List<Dominator>
-	var postorder, preorder List<int64>
+	var preorder List<int64>
+	@private var forest List<Vertex>
 	@private var work List<Cursor>
 
 	func new() {
 		pending this.tree = List<Dominator>.new()?
-		pending this.postorder = List<int64>.new()?
 		pending this.preorder = List<int64>.new()?
+		pending this.forest = List<Vertex>.new()?
 		pending this.work = List<Cursor>.new()?
 	}
 
 	func destroy() {
 		this.work.destroy()
+		this.forest.destroy()
 		this.preorder.destroy()
-		this.postorder.destroy()
 		this.tree.destroy()
 	}
 
 	@private
-	func visit(cfg Control, id int64) Result {
-		(this.tree[id]?).order = -1
+	func visit(cfg Control, id, parent int64) Result {
+		index := this.forest.len
+		(this.tree[id]?).order = index
+		this.forest.append_reserved(Vertex{block: id, parent: parent, label: index, semi: index})?
 		this.work.append_reserved(Cursor{id: id, next: (cfg.graph.blocks[id]?).edges})?
 	}
 
@@ -50,81 +59,107 @@ struct Dominance {
 		count := cfg.graph.blocks.len
 		this.tree.clear()
 		this.tree.resize(count)?
-		this.postorder.clear()
-		this.postorder.reserve(count)?
+		this.forest.clear()
+		this.forest.reserve(count.try_add(1)?)?
+		this.forest.append_reserved(Vertex{})?
 		this.work.reserve(count)?
-		this.visit(cfg, 0)?
+		this.visit(cfg, 0, 0)?
 		for this.work.len != 0 {
 			i := this.work.len.wrap_sub(1)
 			cursor := this.work[i]?
-			if cursor.next < (cfg.graph.blocks[cursor.id]?).limit {
-				(this.work[i]?).next = cursor.next.wrap_add(1)
-				dest := cfg.graph.edges[cursor.next]?
-				if (this.tree[dest]?).order == 0 {
-					this.visit(cfg, dest)?
-				}
-			} else {
+			if cursor.next == (cfg.graph.blocks[cursor.id]?).limit {
 				this.work.truncate(i)?
-				this.postorder.append_reserved(cursor.id)?
-				(this.tree[cursor.id]?).order = this.postorder.len
+				continue
+			}
+			(this.work[i]?).next = cursor.next.wrap_add(1)
+			dest := cfg.graph.edges[cursor.next]?
+			if (this.tree[dest]?).order == 0 {
+				this.visit(cfg, dest, (this.tree[cursor.id]?).order)?
 			}
 		}
 	}
 
-	@readonly
-	func common(a, b int64) Result<int64> {
-		for a != b {
-			left := this.tree[a]?
-			right := this.tree[b]?
-			if left.order < right.order {
-				a = left.parent
-			} else {
-				b = right.parent
+	// Return the vertex with the smallest semidominator on the path to
+	// the forest root, excluding the root. Compress it on the way back.
+	// A long chain of conditionals needs no recursive calls.
+	@private
+	func best(index int64) Result<int64> {
+		at := index
+		for {
+			parent := (this.forest[at]?).ancestor
+			if parent == 0 || (this.forest[parent]?).ancestor == 0 {
+				break
 			}
+			this.work.append_reserved(Cursor{id: at, next: parent})?
+			at = parent
 		}
-		return a
+		for this.work.len != 0 {
+			i := this.work.len.wrap_sub(1)
+			cursor := this.work[i]?
+			this.work.truncate(i)?
+			ancestor := this.forest[cursor.next]?
+			label := (this.forest[cursor.id]?).label
+			if (this.forest[ancestor.label]?).semi < (this.forest[label]?).semi {
+				(this.forest[cursor.id]?).label = ancestor.label
+			}
+			(this.forest[cursor.id]?).ancestor = ancestor.ancestor
+		}
+		return (this.forest[index]?).label
 	}
 
 	@private
 	func parents(cfg Control) Result {
-		(this.tree[0]?).known = true
-		changed := true
-		for changed {
-			changed = false
-			i := this.postorder.len.wrap_sub(1)
-			for i != 0 {
-				i = i.wrap_sub(1)
-				id := this.postorder[i]?
-				var found bool
-				var parent int64
-				for pred in cfg.predecessors(id)? {
-					if !(this.tree[pred.block]?).known {
-						continue
-					}
-					parent = found ? this.common(parent, pred.block)? : pred.block
-					found = true
+		i := this.forest.len
+		for i > 2 {
+			i = i.wrap_sub(1)
+			parent := (this.forest[i]?).parent
+			semi := parent
+			for pred in cfg.predecessors((this.forest[i]?).block)? {
+				source := (this.tree[pred.block]?).order
+				if source == 0 {
+					continue
 				}
-				@borrow_mut node := this.tree[id]?
-				if node.parent != parent || !node.known {
-					node.parent = parent
-					node.known = true
-					changed = true
+				if source > i {
+					label := this.best(source)?
+					source = (this.forest[label]?).semi
+				}
+				if source < semi {
+					semi = source
 				}
 			}
+
+			// Defer the decision until all paths below semi are linked.
+			(this.forest[i]?).semi = semi
+			(this.forest[i]?).next = (this.forest[semi]?).bucket
+			(this.forest[semi]?).bucket = i
+			(this.forest[i]?).ancestor = parent
+			next := (this.forest[parent]?).bucket
+			(this.forest[parent]?).bucket = 0
+			for next != 0 {
+				label := this.best(next)?
+				earlier := (this.forest[label]?).semi < parent
+				(this.forest[next]?).candidate = earlier ? label : parent
+				next = (this.forest[next]?).next
+			}
+		}
+		// A non-direct candidate shares its dominator with this vertex.
+		// DFS order guarantees that the candidate has already been fixed.
+		for index in int64(2)..this.forest.len {
+			node := this.forest[index]?
+			parent := (this.forest[node.candidate]?).block
+			if node.candidate != node.semi {
+				parent = (this.tree[parent]?).parent
+			}
+			(this.tree[node.block]?).parent = parent
+			(this.tree[node.block]?).sibling = (this.tree[parent]?).child
+			(this.tree[parent]?).child = node.block.wrap_add(1)
 		}
 	}
 
 	@private
 	func number() Result {
-		for id in this.postorder {
-			if id != 0 {
-				parent := (this.tree[id]?).parent
-				(this.tree[id]?).sibling = (this.tree[parent]?).child
-				(this.tree[parent]?).child = id.wrap_add(1)
-			}
-		}
 		this.preorder.clear()
-		this.preorder.reserve(this.postorder.len)?
+		this.preorder.reserve(this.forest.len)?
 		this.work.append_reserved(Cursor{next: (this.tree[0]?).child})?
 		this.preorder.append_reserved(0)?
 		for this.work.len != 0 {
@@ -172,8 +207,8 @@ struct Dominance {
 
 	@readonly @inline
 	func dominates(a, b int64) Result<bool> {
-		root := this.tree[a]?
+		@borrow root := this.tree[a]?
 		index := (this.tree[b]?).first
-		return root.first <= index && index < root.limit && (this.tree[b]?).known
+		return root.first <= index && index < root.limit && (this.tree[b]?).order != 0
 	}
 }

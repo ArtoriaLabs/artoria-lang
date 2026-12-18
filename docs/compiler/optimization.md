@@ -13,7 +13,7 @@ release ABI. The level is part of the build and test cache keys.
 | `-Os` | Scalar passes with a smaller inline budget and no loop padding. |
 
 ```text
-atl ssa -O2 -test -o example.ssa tests/language/optimizer_test.atl
+atl ssa -O2 -test -o example.ssa tests/language/optimization/memory_test.atl
 atl asm -O3 -bench -o example.s benchmarks.atl
 atl build -O3 -verify-ir -timings app.atl
 ```

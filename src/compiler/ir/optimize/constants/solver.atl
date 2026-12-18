@@ -2,44 +2,66 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.ir.schedule import Schedule
-from compiler.ir.ssa.model import Graph, Role, Kind
+from compiler.ir.ssa.model import Graph, Role, Kind, all_memory, unknown_memory
 from compiler.ir.steps import Operation
-from compiler.ir.optimize.constants.domain import State
-from compiler.ir.optimize.constants.evaluate import evaluate, Fact
+from compiler.ir.optimize.constants.domain import Constant, State, varying
+from compiler.ir.optimize.constants.evaluate import evaluate, initial, Fact
 from compiler.ir.optimize.constants.conditions import test
 
-struct BlockState {
+// Blocks own their ordinary definitions. Edges own only the phi arguments
+// that become available when that edge becomes executable.
+struct Reachability {
 	var first int64
 	var active bool
 }
 
-// Positive work items are values. A negative item enables a CFG edge.
+@private
+struct Arrival {
+	var input, next int64
+}
+
+// Positive work items are definitions, negative ones are incoming edges.
 // A value can change at most twice and an edge becomes executable once.
-// Only its users or the phis in its destination need to be reconsidered.
+// In particular, enabling a late edge does not rescan the predecessors
+// or instructions of an already active block.
 @no_copy
 struct Solver {
 	var facts List<Fact>
-	var blocks List<BlockState>
-	var edges List<bool>
+	var blocks, edges List<Reachability>
+	@private var arrivals List<Arrival>
 	@private var work List<int64>
 
 	func new() {
 		pending this.facts = List<Fact>.new()?
-		pending this.blocks = List<BlockState>.new()?
-		pending this.edges = List<bool>.new()?
+		pending this.blocks = List<Reachability>.new()?
+		pending this.edges = List<Reachability>.new()?
+		pending this.arrivals = List<Arrival>.new()?
 		pending this.work = List<int64>.new()?
 	}
 
 	func destroy() {
 		this.work.destroy()
+		this.arrivals.destroy()
 		this.edges.destroy()
 		this.blocks.destroy()
 		this.facts.destroy()
 	}
 
 	@private
-	func reset(g Graph) Result {
+	func incoming(g Graph, next int64) Result {
+		for next != 0 {
+			@borrow arg := g.edges[next]?
+			@borrow_mut edge := this.edges[arg.edge]?
+			this.arrivals.append(Arrival{input: next, next: edge.first})?
+			edge.first = this.arrivals.len
+			next = arg.next_input
+		}
+	}
+
+	@private
+	func reset(g Graph, s Schedule) Result {
 		this.work.clear()
+		this.arrivals.clear()
 		this.edges.clear()
 		this.edges.resize(g.cfg.graph.edges.len)?
 		this.blocks.clear()
@@ -49,9 +71,26 @@ struct Solver {
 		i := g.values.len
 		for i > 1 {
 			i = i.wrap_sub(1)
-			node := g.values[i]?
-			if node.uses == 0 && node.kind != Kind.control {
+			@borrow node := g.values[i]?
+			if node.kind == Kind.control {
+				if (s.control.steps[node.at]?).op != Operation.branch {
+					continue
+				}
+			} else if node.uses == 0 {
 				continue
+			} else if node.kind == Kind.phi {
+				if node.name == all_memory || node.name == unknown_memory || node.name >= g.memory_base {
+					(this.facts[i]?).value = varying()
+				} else {
+					this.incoming(g, node.inputs)?
+				}
+				continue
+			} else {
+				seed := initial(node)
+				if seed.state != State.unknown {
+					(this.facts[i]?).value = seed
+					continue
+				}
 			}
 			@borrow_mut block := this.blocks[node.block]?
 			(this.facts[i]?).next = block.first
@@ -61,46 +100,89 @@ struct Solver {
 
 	@private @inline
 	func enqueue(id int64) Result {
-		@borrow_mut f := this.facts[id]?
-		if !f.queued && f.value.state != State.varying {
-			f.queued = true
+		@borrow_mut fact := this.facts[id]?
+		if !fact.queued {
+			fact.queued = true
 			this.work.append(id)?
 		}
 	}
 
 	@private
 	func follow(edge int64) Result {
-		if !this.edges[edge]? {
-			this.edges.set(edge, true)?
+		@borrow_mut path := this.edges[edge]?
+		if !path.active {
+			path.active = true
 			this.work.append(int64(-1).wrap_sub(edge))?
 		}
 	}
 
 	@private
 	func visit(g Graph, s Schedule, block int64) Result {
-		state := this.blocks[block]?
+		if (this.blocks[block]?).active {
+			return
+		}
 		(this.blocks[block]?).active = true
-		id := state.first
+		id := (this.blocks[block]?).first
 		for id != 0 {
-			if !state.active || (g.values[id]?).kind == Kind.phi {
-				this.enqueue(id)?
-			}
+			this.enqueue(id)?
 			id = (this.facts[id]?).next
 		}
-		if !state.active {
-			b := g.cfg.graph.blocks[block]?
-			if b.first == b.end || (s.control.steps[b.end.wrap_sub(1)]?).op != Operation.branch {
-				for edge in b.edges..b.limit {
-					this.follow(edge)?
+		@borrow b := g.cfg.graph.blocks[block]?
+		if b.first == b.end || (s.control.steps[b.end.wrap_sub(1)]?).op != Operation.branch {
+			for edge in b.edges..b.limit {
+				this.follow(edge)?
+			}
+		}
+	}
+
+	// Meet is monotone and idempotent. Fold just the arriving input,
+	// then propagate the changed phi on the worklist to handle cycles.
+	@private
+	func contribute(id int64, incoming Constant) Result {
+		before := (this.facts[id]?).value
+		now := before.meet(incoming)
+		if now.state != before.state {
+			(this.facts[id]?).value = now
+			this.enqueue(id)?
+		}
+	}
+
+	@private
+	func enable(g Graph, s Schedule, edge int64) Result {
+		this.visit(g, s, g.cfg.graph.edges[edge]?)?
+		next := (this.edges[edge]?).first
+		for next != 0 {
+			link := this.arrivals[next.wrap_sub(1)]?
+			@borrow arg := g.edges[link.input]?
+			this.contribute(arg.user, (this.facts[arg.value]?).value)?
+			next = link.next
+		}
+	}
+
+	@private
+	func changed(g Graph, next int64, now Constant) Result {
+		for next != 0 {
+			@borrow use := g.edges[next]?
+			if use.role == Role.incoming {
+				if (this.edges[use.edge]?).active {
+					this.contribute(use.user, now)?
+				}
+			} else if use.role != Role.memory && use.role != Role.region &&
+					use.role != Role.address && use.role != Role.index &&
+					(this.facts[use.user]?).value.state != State.varying {
+				block := (g.values[use.user]?).block
+				if (this.blocks[block]?).active {
+					this.enqueue(use.user)?
 				}
 			}
+			next = use.next_use
 		}
 	}
 
 	@private
 	func process(g Graph, s Schedule, id int64) Result {
 		(this.facts[id]?).queued = false
-		node := g.values[id]?
+		@borrow node := g.values[id]?
 		if node.kind == Kind.control {
 			step := s.control.steps[node.at]?
 			if step.op != Operation.branch {
@@ -122,24 +204,18 @@ struct Solver {
 			return
 		}
 		before := (this.facts[id]?).value
-		now := before.meet(evaluate(g, s, this.facts, this.edges, id)?)
-		if now.state == before.state {
-			return
+		if node.kind == Kind.phi {
+			return this.changed(g, node.uses, before)
 		}
-		(this.facts[id]?).value = now
-		next := node.uses
-		for next != 0 {
-			usage := g.edges[next]?
-			block := (g.values[usage.user]?).block
-			if (this.blocks[block]?).active {
-				this.enqueue(usage.user)?
-			}
-			next = usage.next_use
+		now := before.meet(evaluate(g, s, this.facts, id)?)
+		if now.state != before.state {
+			(this.facts[id]?).value = now
+			this.changed(g, node.uses, now)?
 		}
 	}
 
 	func solve(g Graph, s Schedule) Result {
-		this.reset(g)?
+		this.reset(g, s)?
 		this.visit(g, s, 0)?
 		var cursor int64
 		for {
@@ -148,7 +224,7 @@ struct Solver {
 				cursor = cursor.wrap_add(1)
 				if item < 0 {
 					edge := int64(-1).wrap_sub(item)
-					this.visit(g, s, g.cfg.graph.edges[edge]?)?
+					this.enable(g, s, edge)?
 				} else {
 					this.process(g, s, item)?
 				}
@@ -160,7 +236,7 @@ struct Solver {
 					continue
 				}
 				b := g.cfg.graph.blocks[block]?
-				if b.limit.wrap_sub(b.edges) == 2 && !this.edges[b.edges]? && !this.edges[b.edges.wrap_add(1)]? {
+				if b.limit.wrap_sub(b.edges) == 2 && !(this.edges[b.edges]?).active && !(this.edges[b.edges.wrap_add(1)]?).active {
 					this.follow(b.edges)?
 					this.follow(b.edges.wrap_add(1))?
 				}
