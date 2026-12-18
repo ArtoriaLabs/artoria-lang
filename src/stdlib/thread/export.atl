@@ -1,0 +1,98 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.memory
+import std.raw
+import std.thread.context
+import std.thread.platform
+from std.errors import CommonError
+
+// Call as thread.start(worker, input). The adapter receives the checked
+// entry, its argument and the byte count of any by-value input to copy.
+@worker_start
+func start<R>(entry, input uint64, copy_size int64) Result<Job<R>> {
+	return Job<R>.new(entry, input, copy_size)
+}
+
+// Consume the job and transfer the worker's own Result to the caller.
+func join<R>(@owned job Job<R>) R {
+	defer job.destroy()
+	return job.finish()
+}
+
+@private
+struct Work {
+	var entry, argument uint64
+}
+
+@private @thread_safe
+func run(address uint64) uint32 {
+	unsafe {
+		task := raw.load<Work>(address)
+		context.run(task.entry, address.wrap_add(uint64.wrap(raw.size<Work>())), task.argument)
+	}
+	return 0
+}
+
+// Keep the allocation and native launch independent of input and result
+// types. The worker can run before spawn returns. Only the caller uses
+// the OS handle.
+@private @unsafe @thread_safe
+func launch(@borrow_mut job NativeJob, entry, input uint64, copy_size, result_size int64) Result {
+	unsafe {
+		argument := raw.size<Work>().wrap_add(result_size).wrap_add(7) & -8
+		job.storage = memory.allocate(argument.wrap_add(copy_size))?
+		task := Work{entry: entry, argument: input}
+		if copy_size {
+			task.argument = job.storage.wrap_add(uint64.wrap(argument))
+			raw.move_bytes(task.argument, input, copy_size)
+		}
+		raw.store(job.storage, task)
+		context.prepare()
+		job.handle = platform.spawn(raw.callback(run), job.storage)
+		if !job.handle {
+			memory.free(job.storage)
+			return_err CommonError.IO
+		}
+	}
+}
+
+@private
+struct NativeJob {
+	var handle, storage uint64
+}
+
+// A job pins borrowed input until join or destruction. A pending job waits
+// and discards the result if an error prevents an explicit join.
+@no_copy
+struct Job<R> {
+	@private var native NativeJob
+
+	@internal
+	func new(entry, input uint64, copy_size int64) {
+		unsafe {
+			launch(this.native, entry, input, copy_size, raw.size<R>())?
+		}
+	}
+
+	@internal
+	func finish() R {
+		unsafe {
+			platform.wait(this.native.handle)
+			this.native.handle = 0
+			defer memory.free(this.native.storage)
+			return raw.take<R>(this.native.storage.wrap_add(uint64.wrap(raw.size<Work>())))
+		}
+	}
+
+	func destroy() {
+		if this.native.handle {
+			result := this.finish()
+			if result is Result.Err {
+				result.ignore_error()
+			} else {
+				result.destroy()
+			}
+		}
+	}
+}

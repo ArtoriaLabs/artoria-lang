@@ -1,0 +1,135 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation
+from compiler.ir.lanes import Lane
+from compiler.backend.procedures import finish
+from compiler.ir.values.casts import coerce
+from compiler.ir.values.machine import word, receive, store
+from compiler.frontend.analysis.bindings import Value, shape
+from compiler.frontend.analysis.loans import reserve
+from compiler.frontend.analysis.dependencies import Constraint
+from compiler.lower.call.arguments import arity, destination, invoke_prepared
+from compiler.lower.call.targets import callback, function_address
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.lower.value.expressions import eval
+from compiler.frontend.types.model import Type, Form, Mode, Model
+
+// Resolve and check the callback during inference, before specializing
+// the adapter. Its result type includes the complete typed failure.
+func worker_target(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<int64, Error> {
+	if c.math.require_pure {
+		return_err m.tree.issue(token, Reason.impure_operand, "starting a worker is not pure")
+	}
+	arity(m, token, args, 2)?
+	argument := m.tree.node(args).next
+	fn := callback(m, c, args, argument)?
+	param := m.first_param(fn)
+	info := m.info(fn)
+	result := m.typ(info.typ)
+	if !param || m.tree.node(param).next || result.form != Form.result ||
+		info.dependency || info.allocator || !transferable(m, result) {
+		return_err m.tree.error_at(token, "expected a worker with one argument returning a self-contained Result")
+	}
+	spec := m.param_info(fn, param)
+	t := m.typ(spec.typ)
+	collection := (t.form == Form.list || t.form == Form.slice) && t.mode == Mode.plain
+	shared := (t.thread_safe || t.synchronized) && spec.mode == Mode.read
+	if spec.mode == Mode.owner || (spec.mode == Mode.plain && t.no_copy) || (!t.plain() && t.form != Form.text && !collection && !shared) {
+		return_err m.tree.error_at(token, "worker input must be plain data, a string, plain elements, a synchronized class or an explicitly thread-safe struct")
+	}
+	info.worker = true
+	m.details.set(fn, info)?
+	return fn
+}
+
+// Materialize the input once. Plain aggregates are copied before launch.
+// A borrowed input is pinned by the scheduler's ordinary returned owner.
+func launch(@borrow_mut m Model, @borrow_mut c Code, adapter, fn, token, args int64, forward bool) Result<Value, Error> {
+	argument := m.tree.node(args).next
+	info := m.info(fn)
+	result := m.typ(info.typ)
+	spec := m.param_info(fn, m.first_param(fn))
+	t := m.typ(spec.typ)
+	c.external = true
+	start := c.args.len
+	typ := m.info(adapter).typ
+	out := c.destination(m, typ, forward)
+	if m.typ(typ).returns_buffer() {
+		c.push(out.buffer())?
+	}
+	target := result.register_result ? m.adapter(info.typ, token, fn)? : fn
+	entry := function_address(m, c, target)?
+	c.push(entry)?
+
+	raw := eval(m, c, argument, spec.typ)?
+	data := coerce(m, c, raw, spec.typ, token, spec.mode == Mode.read || spec.mode == Mode.write)?
+	var size int64
+	if spec.mode == Mode.plain {
+		if t.aggregate() {
+			size = data.size
+			data = data.buffer()
+		} else if t.form == Form.real {
+			data.form = Form.unsigned_number
+		}
+	} else {
+		source := data.origin()
+		if data.transient || data.temporary || (data.mode == Mode.owner && !data.local) ||
+			(source.id <= 0 && !data.literal) {
+			return_err m.tree.error_at(token, "worker borrows require a stable local or literal")
+		}
+		mark := c.flow.loans.len
+		reserve(m, c.flow, data, spec.mode == Mode.write, mark)?
+		c.flow.loans.truncate(mark)?
+		out.depends = c.flow.sets.single(source, spec.mode == Mode.write ? Constraint.worker_write : Constraint.worker_read)?
+		if t.form != Form.object {
+			data = data.ref()
+		}
+	}
+	c.push(data)?
+	c.push(word(size))?
+	invoke_prepared(m, c, adapter, start, destination(m, c, out))?
+	return out
+}
+
+@private
+func transferable(m Model, result Type) bool {
+	var t Type = result
+	for t.mode == Mode.owner && m.typ(t.elem).form == Form.list {
+		t = m.typ(t.elem)
+	}
+	if t.mode == Mode.owner {
+		return t.elem == m.text
+	}
+	return t.mode == Mode.plain && (!t.elem || m.typ(t.elem).plain())
+}
+
+// A scheduler always supplies a destination pointer and one argument.
+// Only workers with register returns need this adapter. Their direct
+// callers continue to use the ordinary internal calling convention.
+func worker_entry(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<void, Error> {
+	info := m.info(id)
+	m.active = 0
+	m.shift = 0
+	c.reset(id, m.tree.file_of(info.offset))
+	info.calls = c.calls.len
+	pointer := c.allocate(8)
+	c.pair(Operation.copy, Lane.result, Lane.arg0, 8)
+	store(c, pointer)
+	c.pair(Operation.copy, Lane.arg0, Lane.arg1, 8)
+	fn := info.receiver
+	if m.typ(m.param_info(fn, m.first_param(fn)).typ).form == Form.real {
+		c.pair(Operation.bit_cast, Lane.fp0, Lane.arg1, 8)
+	}
+	c.direct(fn)
+	out := shape(m, pointer, info.typ)
+	out.indirect = true
+	out.split = uint8.wrap(m.typ(info.typ).count)
+	receive(c, out)
+	info.limit = c.calls.len
+	m.details.set(id, info)?
+	if !c.checking {
+		finish(c, id, f"atl_thread_{id}"?, false, true)?
+	}
+}
