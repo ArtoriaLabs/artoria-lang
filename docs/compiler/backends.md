@@ -1,0 +1,66 @@
+# Code generation
+
+The front end checks ownership, effects and error paths as it lowers
+functions. It produces operations and a second ordered list of storage
+accesses. This lets a native backend assign locations before combining the
+lists. Code shared across generic instantiations has one body.
+
+## External tools
+
+```text
+atl ir -target lab-spark -o controller.air tests/toolchain/fixtures/controller
+atl build -o spark.exe tests/toolchain/fixtures/backends/spark/backend.atl
+atl emit -target lab-spark -backend ./spark.exe -o controller.rom tests/toolchain/fixtures/controller
+```
+
+`ir` saves a program after reachability, before register allocation.
+`emit` passes the same program to an explicitly selected executable.
+Only run trusted tools. They run with the caller's permissions. Neither
+imports nor manifests run plugins.
+
+The executable receives four arguments in order, the input path, a temporary
+output path, the system and the architecture. Both paths are absolute.
+Write the artifact to the given path and exit zero to publish it. A failing
+process leaves the previous artifact intact. Custom names select source
+conditions and identify the target to the tool. The current data model
+uses 64-bit pointers and little-endian words.
+
+## Reading a program
+
+```atl
+import std.codegen
+
+scoped data := input.read_text()?
+scoped module := codegen.read(data)?
+for fn in module.program.functions {
+	for step in module.program.steps.slice(fn.first, fn.end)? {
+		lower(step)?
+	}
+}
+```
+
+The versioned binary layout is defined in `std.codegen.format`. An unknown
+version fails. Changes to enum ordering or instruction semantics require a
+new version. Treat input as compiler output. An emitter must reject operations,
+operand forms and external services it cannot implement.
+
+* Run `startup` if nonzero, then `main`. These and call operands are symbol
+  indices. Code symbols index the function table. Data symbols give section
+  offsets. Each pointer relocation adds a symbol address to a stored word.
+* A function owns a slice of slot widths. Local slot numbers begin at one.
+  Reads, writes and references address a slot, a pointer stored in a slot,
+  or a symbol, plus a byte offset. `read_signed` sign extends the loaded word.
+* Lanes are short-lived values. Calls use `arg0` through `arg3` or the matching
+  floating lanes, then indexed arguments. Return values use `result`, `fp0`,
+  or `result` and `arg1` for a payload and status. Address returns may have a
+  caller-provided first parameter.
+* Labels name branch destinations. Conditional branches, selects and
+  `set_if` consume the latest comparison, bit test or arithmetic condition.
+  Moves and slot transfers preserve the condition. Comparisons use the
+  operation's width in bytes. Signed and unsigned conditions are distinct.
+* A hosted program can reference external runtime functions. Use `no_std`
+  for independent targets. Large aggregate operations may need memory
+  copy and zero implementations in the backend.
+
+The [Spark simulator and TypeScript emitter](../../tests/toolchain/fixtures/backends)
+implement small integer subsets for the same controller program.

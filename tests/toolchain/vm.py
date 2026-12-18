@@ -76,6 +76,7 @@ def test(target, config):
 
     if not paths:
         import arithmetic
+        import backends
         import cleanup
         import encoding
         import network
@@ -85,7 +86,7 @@ def test(target, config):
         diagnostics(WORK / "tests/rejected")
         scratch = WORK / (target + "-checks")
         scratch.mkdir()
-        for check in (arithmetic, cleanup, encoding, network, specialization, standalone):
+        for check in (arithmetic, cleanup, encoding, network, specialization, standalone, backends):
             check.verify(compiler, scratch)
     print(f"{target} passed")
 

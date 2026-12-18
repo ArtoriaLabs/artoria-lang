@@ -1,0 +1,169 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from backends.spark.isa import Op, Predicate, frame_size, scratch
+from std.codegen import Args, Cond, Module, Operation, Step, read
+from std.errors import CommonError
+from std.fs.path import Path
+
+@private
+func condition(cc Cond) Result<Predicate> {
+	switch cc {
+		case .equal:
+			return Predicate.equal
+		case .unequal:
+			return Predicate.different
+		case .less:
+			return Predicate.less
+		case .greater_equal:
+			return Predicate.at_least
+		case .greater:
+			return Predicate.greater
+		case .less_equal:
+			return Predicate.at_most
+	}
+	return_err CommonError.Unsupported
+}
+
+struct Patch {
+	var offset, id int64
+	var call bool
+}
+
+struct Board {
+	var image bytes
+	var labels, functions List<int64>
+	var patches List<Patch>
+
+	func new(module Module) {
+		pending this.image = bytes.new()?
+		pending this.labels = List<int64>.new()?
+		pending this.functions = List<int64>.new()?
+		pending this.patches = List<Patch>.new()?
+		this.labels.resize(module.program.labels.wrap_add(1))?
+		this.functions.resize(module.symbols.len)?
+	}
+
+	func destroy() {
+		this.patches.destroy()
+		this.functions.destroy()
+		this.labels.destroy()
+		this.image.destroy()
+	}
+
+	func append(op Op, reg byte, value int64) Result {
+		this.image.append(byte(op))?
+		this.image.append(reg)?
+		this.image.append_le(uint16.try_from(value)?)?
+	}
+
+	func jump(op Op, reg byte, id int64) Result {
+		this.patches.append(Patch{offset: this.image.len.wrap_add(2), id: id, call: op == Op.call})?
+		this.append(op, reg, 0)?
+	}
+
+	func lower(step Step) Result {
+		dst := byte(step.dst)
+		src := int64(step.src)
+		if step.args == Args.immediate && step.op != Operation.copy {
+			this.append(Op.literal, scratch, step.value)?
+			src = int64(scratch)
+		}
+		switch step.op {
+			case .omit, .location:
+				return
+			case .label:
+				this.labels.set(step.value, this.image.len / 4)?
+			case .call:
+				this.jump(Op.call, 0, step.value)?
+			case .ret:
+				this.append(Op.ret, 0, 0)?
+			case .jump:
+				this.jump(Op.jump, 0, step.value)?
+			case .branch:
+				this.jump(Op.branch, byte(condition(step.cc)?), step.value)?
+			case .set_if:
+				this.append(Op.predicate, dst, int64(condition(step.cc)?))?
+			case .read, .read_signed, .write:
+				if step.args != Args.local || step.value || step.target >= frame_size {
+					return_err CommonError.Unsupported
+				}
+				if step.op == Operation.write {
+					this.append(Op.write, dst, step.target)?
+				} else if step.width == 8 {
+					this.append(Op.read, dst, step.target)?
+				} else if step.width == 4 && step.op == Operation.read_signed {
+					this.append(Op.read_signed32, dst, step.target)?
+				} else if step.width == 1 && step.op == Operation.read {
+					this.append(Op.read_byte, dst, step.target)?
+				} else {
+					return_err CommonError.Unsupported
+				}
+			case .copy:
+				if step.args == Args.immediate {
+					this.append(Op.literal, dst, step.value)?
+				} else if step.args == Args.pair {
+					this.append(Op.copy, dst, src)?
+				} else {
+					return_err CommonError.Unsupported
+				}
+			case .compare, .compare_values:
+				this.append(Op.compare, dst, src)?
+			case .test:
+				this.append(Op.test, dst, src)?
+			case .bit_and:
+				this.append(Op.bit_and, dst, src)?
+			case .add, .sub:
+				this.append(step.op == Operation.add ? Op.add : Op.sub, dst, src)?
+			case .inc, .dec:
+				this.append(Op.literal, scratch, 1)?
+				this.append(step.op == Operation.inc ? Op.add : Op.sub, dst, int64(scratch))?
+			default:
+				return_err CommonError.Unsupported
+		}
+	}
+
+	func compile(module Module) Result {
+		this.jump(Op.call, 0, module.program.main)?
+		this.append(Op.halt, 0, 0)?
+		for fn in module.program.functions {
+			this.functions.set(fn.symbol, this.image.len / 4)?
+			for step in module.program.steps.slice(fn.first, fn.end)? {
+				this.lower(step)?
+			}
+		}
+		for fix in this.patches {
+			target := fix.call ? this.functions[fix.id]? : this.labels[fix.id]?
+			if !target {
+				return_err CommonError.InvalidValue
+			}
+			this.image.write_le(fix.offset, uint16.try_from(target)?)?
+		}
+	}
+}
+
+func run() Result {
+	if os.arg_count() != 4 || os.arg(2)? != "lab" || os.arg(3)? != "spark" {
+		return_err CommonError.InvalidArgument
+	}
+	scoped input := Path.argument(0)?
+	scoped output := Path.argument(1)?
+	scoped data := input.read_text()?
+	scoped module := read(data)?
+	if module.program.startup || module.pointers.len {
+		return_err CommonError.Unsupported
+	}
+	scoped board := Board.new(module)?
+	board.compile(module)?
+	output.write_atomic(board.image.text())?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(err):
+			eprintln(err)
+			return 1
+	}
+}

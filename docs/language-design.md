@@ -33,7 +33,8 @@ construction. The owning window or dock decides where to attach it.
 
 ## Topics
 
-- [Compiler, runtime and native builds](language-design/toolchain.md)
+- [Compiler, runtime and native builds](compiler/builds.md)
+- [Intermediate representation and external backends](compiler/backends.md)
 - [Declarations, enums, bitflags, generics and nullable values](language-design/syntax.md)
 - [Imported attributes, static metadata and discovery](language-design/attributes.md)
 - [Tagged unions, pattern matching and switch expressions](language-design/oneof.md)
