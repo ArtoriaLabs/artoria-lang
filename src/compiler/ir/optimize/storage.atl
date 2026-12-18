@@ -1,0 +1,150 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.lanes import vector
+from std.codegen.flow import FlowGraph
+from std.codegen.program import Function, Program
+from std.codegen.steps import Args, Operation, Step
+
+@private
+struct Slot {
+	var width, assigned, reads int64
+	var exposed bool
+}
+
+// A full-width store immediately followed by the only load can stay
+// entirely in a lane. Recreate truncation and extension for subwords.
+@private
+func forward(write, read Step) Step {
+	if read.width == 8 {
+		if read.dst == write.dst {
+			return Step{}
+		}
+		return Step{op: Operation.copy, dst: read.dst, src: write.dst, width: 8}
+	}
+	op := read.op == Operation.read_signed ? Operation.sign_extend : Operation.zero_extend
+	return Step{op: op, dst: read.dst, src: write.dst, width: read.width}
+}
+
+@private @inline
+func adjacent(write, read Step) bool {
+	return read.args == Args.local && (read.op == Operation.read || read.op == Operation.read_signed) &&
+		write.target == read.target && write.value == read.value && write.width == read.width &&
+		!vector(write.dst) && !vector(read.dst)
+}
+
+@private
+struct Rewrite {
+	var graph FlowGraph
+	var slots List<Slot>
+	var cursor, widths int64
+
+	func new() {
+		pending this.graph = FlowGraph.new()?
+		pending this.slots = List<Slot>.new()?
+	}
+
+	func destroy() {
+		this.slots.destroy()
+		this.graph.destroy()
+	}
+
+	func analyze(program Program, fn Function) Result {
+		this.graph.build(program, fn)?
+		this.slots.clear()
+		this.slots.reserve(fn.limit.wrap_sub(fn.slots))?
+		for width in program.widths.slice(fn.slots, fn.limit)? {
+			this.slots.append_reserved(Slot{width: width})?
+		}
+		for block in this.graph.blocks {
+			if !block.reachable {
+				continue
+			}
+			for step in program.steps.slice(block.first, block.end)? {
+				if step.args == Args.indirect || (step.args == Args.local && step.op != Operation.write) {
+					@borrow_mut slot := this.slots[step.target.wrap_sub(1)]?
+					// An indirect store reads the pointer in the local.
+					slot.reads = slot.reads.wrap_add(1)
+					if step.op == Operation.reference && step.args == Args.local {
+						slot.exposed = true
+					}
+				}
+			}
+		}
+	}
+
+	// Compact both tables in place. Number surviving slots in order
+	// of first use, independent of the compiler's temporary slot IDs.
+	@inline
+	func emit(@borrow_mut program Program, start int64, value Step) Result {
+		if value.op == Operation.omit {
+			return
+		}
+		step := value
+		if step.args == Args.local || step.args == Args.indirect {
+			@borrow_mut slot := this.slots[step.target.wrap_sub(1)]?
+			if !slot.assigned {
+				program.widths.set(this.widths, slot.width)?
+				this.widths = this.widths.wrap_add(1)
+				slot.assigned = this.widths.wrap_sub(start)
+			}
+			step.target = slot.assigned
+		}
+		program.steps.set(this.cursor, step)?
+		this.cursor = this.cursor.wrap_add(1)
+	}
+
+	func function(@borrow_mut program Program, index int64) Result {
+		fn := program.functions[index]?
+		this.analyze(program, fn)?
+		fn.first = this.cursor
+		fn.slots = this.widths
+		for id in int64(0)..this.graph.blocks.len {
+			block := this.graph.blocks[id]?
+			if !block.reachable {
+				continue
+			}
+			i := block.first
+			for i < block.end {
+				step := program.steps[i]?
+				i = i.wrap_add(1)
+				if step.op == Operation.write && step.args == Args.local {
+					slot := this.slots[step.target.wrap_sub(1)]?
+					if !slot.reads {
+						continue
+					}
+					if i < block.end {
+						next := program.steps[i]?
+						if adjacent(step, next) {
+							if slot.reads != 1 || slot.exposed {
+								this.emit(program, fn.slots, step)?
+							}
+							step = forward(step, next)
+							i = i.wrap_add(1)
+						}
+					}
+				} else if (step.op == Operation.jump || step.op == Operation.branch) && i < fn.end {
+					next := program.steps[i]?
+					if next.op == Operation.label && next.value == step.value {
+						continue
+					}
+				}
+				this.emit(program, fn.slots, step)?
+			}
+		}
+		fn.end = this.cursor
+		fn.limit = this.widths
+		program.functions.set(index, fn)?
+	}
+}
+
+// Streaming targets already have a register allocator that consumes
+// transfers directly. Only buffered pipelines need this pass.
+func simplify(@borrow_mut program Program) Result {
+	scoped rewrite := Rewrite.new()?
+	for i in int64(0)..program.functions.len {
+		rewrite.function(program, i)?
+	}
+	program.steps.truncate(rewrite.cursor)?
+	program.widths.truncate(rewrite.widths)?
+}

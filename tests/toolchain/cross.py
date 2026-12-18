@@ -15,7 +15,7 @@ from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
 MACHINES = {"amd64": "x86_64", "arm64": "aarch64", "riscv64": "riscv64"}
-PROGRAMS = {"controller": 37, "standalone": 0, "numeric": 0, "kernel": 0}
+PROGRAMS = {"controller": 37, "standalone": 0, "numeric": 0, "motion": 0, "kernel": 0}
 
 
 def executor(machine):

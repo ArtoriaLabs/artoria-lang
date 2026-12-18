@@ -6,7 +6,7 @@ from compiler.link.elf.format import (
 	section_name, section_size, symbol_size,
 )
 from compiler.link.object import Fix, Object, Part, Relocation
-from compiler.link.elf.machine import relocation_type
+from compiler.link.elf.machine import low_address, relocation_type
 from compiler.target.platform import Arch
 from compiler.link.tables import Indices, RelocationTables, pad
 
@@ -62,9 +62,17 @@ func entries(@borrow_mut out, names bytes, obj Object, @borrow_mut ids Indices,
 	}
 }
 
+// In memory each AUIPC/ADDI pair has one target. The ELF representation
+// needs a second relocation referring to a local label at the AUIPC.
+// Emit these only when serializing, with no per-address strings.
+@private
+struct Labels {
+	var first, count int64
+}
+
 @private
 func symbols(@borrow_mut out bytes, @borrow_mut sections Sections, obj Object,
-			@borrow_mut ids Indices, name_bytes int64) Result {
+			@borrow_mut ids Indices, name_bytes int64, arch Arch) Result<Labels> {
 	ids.symtab = sections.next()
 	scoped names := bytes.new(name_bytes)?
 	names.append(0)?
@@ -72,6 +80,20 @@ func symbols(@borrow_mut out bytes, @borrow_mut sections Sections, obj Object,
 	start := out.len
 	out.resize(start.wrap_add(symbol_size))?
 	entries(out, names, obj, ids, start, false)?
+	labels := Labels{first: out.len.wrap_sub(start) / symbol_size}
+	if arch == Arch.riscv64 {
+		code := uint16.try_from(ids.section[int64(Part.code)]?)?
+		for fix in obj.fixups {
+			if fix.kind == Fix.rv_address {
+				out.append_le(uint32(0))?
+				out.append_le(uint16(0))?
+				out.append_le(code)?
+				out.append_le(fix.offset)?
+				out.append_le(int64(0))?
+				labels.count = labels.count.wrap_add(1)
+			}
+		}
+	}
 	first_global := out.len.wrap_sub(start) / symbol_size
 	entries(out, names, obj, ids, start, true)?
 	sections.append(".symtab", Section{
@@ -81,6 +103,7 @@ func symbols(@borrow_mut out bytes, @borrow_mut sections Sections, obj Object,
 	sections.append(".strtab", Section{kind: Kind.strings, offset: out.len, size: names.len, alignment: 1})?
 	out.extend(names)?
 	ids.remap_fragments(out, obj.fragments.len)?
+	return labels
 }
 
 // AMD64 ELF uses RELA. Move the implicit addend out of the instruction.
@@ -109,10 +132,14 @@ func relocation(@borrow_mut out bytes, ids Indices, @borrow fix Relocation, pos 
 
 @private
 func relocations(@borrow_mut out bytes, @borrow_mut sections Sections,
-				obj Object, ids Indices, arch Arch) Result<void, Error> {
+				obj Object, ids Indices, arch Arch, labels Labels) Result<void, Error> {
 	pad(out, 8)?
 	var tables RelocationTables
 	tables.count(obj)?
+	if labels.count {
+		code := int64(Part.code)
+		tables.counts.set(code, (tables.counts[code]?).wrap_add(labels.count))?
+	}
 	start := out.len
 	for part in parts {
 		count := tables.counts[int64(part)]?
@@ -128,9 +155,17 @@ func relocations(@borrow_mut out bytes, @borrow_mut sections Sections,
 		start = start.wrap_add(size)
 	}
 	out.resize(start)?
+	label := labels.first
 	for fix in obj.fixups {
 		pos := tables.next(fix.part, relocation_size)?
 		relocation(out, ids, fix, pos, arch)?
+		if fix.kind == Fix.rv_address {
+			low := tables.next(fix.part, relocation_size)?
+			out.write_le(low, fix.offset.wrap_add(4))?
+			out.write_le(low.wrap_add(8), low_address)?
+			out.write_le(low.wrap_add(12), uint32.try_from(label)?)?
+			label = label.wrap_add(1)
+		}
 	}
 }
 
@@ -152,8 +187,8 @@ func write_object(obj Object, arch Arch) Result<@owned string, Error> {
 	for part in parts {
 		payload(out, sections, obj, ids, part)?
 	}
-	symbols(out, sections, obj, ids, name_bytes)?
-	relocations(out, sections, obj, ids, arch)?
+	labels := symbols(out, sections, obj, ids, name_bytes, arch)?
+	relocations(out, sections, obj, ids, arch, labels)?
 	sections.append(".note.GNU-stack", Section{kind: Kind.data, offset: out.len, alignment: 1})?
 	sections.finish(out)?
 	return out.take_string()

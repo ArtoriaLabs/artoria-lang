@@ -2,41 +2,179 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.target.abi.layout import aligned
+from compiler.ir.lanes import vector
 from std.codegen.program import Function, Program
+from std.codegen.steps import Operation, Args
 
-// The first eight argument positions use registers. Keep all addresses
-// relative to a stable SP from the end of the prologue to the epilogue.
+// The backend names registers never used by instruction selection.
+// Argument registers are available only above both incoming and outgoing
+// argument ranges. The preserved bank is consecutive.
+struct Registers {
+	var scratch uint32[6]
+	var count, saved int64
+	var first uint32
+
+	func add(reg uint32) Result {
+		this.scratch.set(this.count, reg)?
+		this.count = this.count.wrap_add(1)
+	}
+
+	func arguments(fn Function, start uint32) Result {
+		for i in int64(4)..8 {
+			if i >= fn.inputs && i >= fn.outgoing {
+				this.add(start.wrap_add(uint32.wrap(i)))?
+			}
+		}
+	}
+}
+
+struct Home {
+	var offset int64
+	var reg uint32
+}
+
+@private
+struct Span {
+	var first, last, weight int64
+	var pinned, preserved bool
+}
+
+@private
+struct Candidate {
+	var weight, index int64
+}
+
+// Slots confined to a straight-line region use a short linear scan.
+// At calls and joins, a value keeps one location for the whole function.
+// This avoids edge copies and keeps back edges and outlined exits cheap.
 struct Frame {
-	var offsets List<int64>
-	var size int64
+	var homes List<Home>
+	var size, saved int64
+	@private var spans List<Span>
 
 	func new() {
-		this.offsets = List<int64>.new()?
+		pending this.homes = List<Home>.new()?
+		pending this.spans = List<Span>.new()?
 	}
 
 	func destroy() {
-		this.offsets.destroy()
+		this.spans.destroy()
+		this.homes.destroy()
 	}
 
-	func layout(p Program, fn Function) Result {
-		this.offsets.clear()
-		this.offsets.reserve(fn.limit.wrap_sub(fn.slots))?
+	@private
+	func intervals(p Program, fn Function) Result {
+		var boundary int64 = -1
+		for i in fn.first..fn.end {
+			step := p.steps[i]?
+			if step.args != Args.local && step.args != Args.indirect {
+				switch step.op {
+					case .call, .dispatch, .import_call, .jump, .jump_table, .branch, .ret, .label:
+						boundary = i
+				}
+				continue
+			}
+			index := step.target.wrap_sub(1)
+			@borrow_mut span := this.spans[index]?
+			if span.pinned {
+				continue
+			}
+			if !span.weight {
+				if step.op != Operation.write || step.args != Args.local {
+					span.pinned = true
+					continue
+				}
+				span.first = i
+			}
+			if step.args == Args.local {
+				if step.op == Operation.reference || step.value || vector(step.dst) ||
+					int64(step.width) != p.widths[fn.slots.wrap_add(index)]? {
+					span.pinned = true
+					continue
+				}
+				span.weight = span.weight.wrap_add(1)
+			} else {
+				// The pointer itself can live in a register even when
+				// the storage it addresses cannot. This saves a load.
+				span.weight = span.weight.wrap_add(3)
+			}
+			span.last = i
+			if span.first < boundary {
+				span.preserved = true
+			}
+		}
+	}
+
+	@private
+	func assign(@borrow bank Registers) Result {
+		var busy int64[6]
+		var best Candidate[8]
+		for index, span in this.spans {
+			if span.pinned || !span.weight {
+				continue
+			}
+			if !span.preserved {
+				for i in int64(0)..bank.count {
+					if busy[i]? <= span.first {
+						busy.set(i, span.last.wrap_add(1))?
+						this.homes.set(index, Home{reg: bank.scratch[i]?})?
+						break
+					}
+				}
+			} else if span.weight >= 6 {
+				// Bound work by the small physical register bank. Avoid
+				// paying a save and restore for a rarely used value.
+				item := Candidate{weight: span.weight, index: index}
+				for i in int64(0)..bank.saved {
+					old := best[i]?
+					if item.weight > old.weight {
+						best.set(i, item)?
+						if !old.weight {
+							break
+						}
+						item = old
+					}
+				}
+			}
+		}
+		this.saved = 0
+		for item in best {
+			if !item.weight {
+				break
+			}
+			reg := bank.first.wrap_add(uint32.wrap(this.saved))
+			this.homes.set(item.index, Home{reg: reg})?
+			this.saved = this.saved.wrap_add(1)
+		}
+	}
+
+	func layout(p Program, fn Function, bank Registers) Result {
+		count := fn.limit.wrap_sub(fn.slots)
+		this.homes.clear()
+		this.homes.resize(count)?
+		this.spans.clear()
+		this.spans.resize(count)?
+		this.intervals(p, fn)?
+		this.assign(bank)?
 		var next int64
 		if fn.outgoing > 8 {
 			next = fn.outgoing.wrap_sub(8).wrap_mul(8)
 		}
-		for width in p.widths.slice(fn.slots, fn.limit)? {
-			alignment := width & int64(0).wrap_sub(width)
-			next = aligned(next, alignment > 8 ? int64(8) : alignment)
-			this.offsets.append_reserved(next)?
-			next = checked(next + width)?
+		for i, width in p.widths.slice(fn.slots, fn.limit)? {
+			@borrow_mut home := this.homes[i]?
+			if !home.reg {
+				alignment := width & int64(0).wrap_sub(width)
+				next = aligned(next, alignment > 8 ? int64(8) : alignment)
+				home.offset = next
+				next = checked(next + width)?
+			}
 		}
 		this.size = aligned(next, 16)
 	}
 
-	@readonly
-	func address(slot int64) Result<int64> {
-		return this.offsets[slot.wrap_sub(1)]
+	@readonly @inline
+	func home(slot int64) Result<Home> {
+		return this.homes[slot.wrap_sub(1)]
 	}
 }
 

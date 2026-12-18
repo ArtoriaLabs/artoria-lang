@@ -41,6 +41,8 @@ atl emit -target lab-spark -backend ./spark.exe -o controller.rom tests/toolchai
 ```
 
 `ir` saves a program after reachability, before register allocation.
+`-release` drops unreachable blocks and forwards adjacent temporary
+stores into their reads. `-debug` preserves those intermediate steps.
 `emit` passes the same program to an explicitly selected executable.
 Only run trusted tools. They run with the caller's permissions. Neither
 imports nor manifests run plugins.
@@ -93,6 +95,20 @@ operand forms and external services it cannot implement.
 * A hosted program can reference external runtime functions. Use `no_std`
   for independent targets. Large aggregate operations may need memory
   copy and zero implementations in the backend.
+
+The reader checks symbol, function and slot ranges and builds each
+function's control-flow graph. A tool that edits a module can call
+`codegen.verify(module)?` again. Reuse a `codegen.FlowGraph` with
+`graph.build(module.program, fn)?` to walk reachable blocks in
+`graph.order`. Each block's `edges..limit` indexes `graph.edges`. A
+conditional has the taken destination first, then fall-through.
+
+For a custom target, `@extern("panel", "sample")` describes a host
+service. An `import_call` indexes `module.program.bindings` with
+`step.value`. Use `module.provider(binding)?`, `module.name(binding.symbol)?`
+and `module.program.parameters.slice(binding.first, binding.limit)?`.
+`binding.fixed` counts fixed parameters, `binding.output` gives the
+result. The extension chooses the host calling convention.
 
 The [Spark simulator and TypeScript emitter](../../tests/toolchain/fixtures/backends)
 implement small integer subsets for the same controller program.

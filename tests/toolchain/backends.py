@@ -51,15 +51,19 @@ def verify(compiler, work):
     expect_status([board, ir, rom, "lab", "spark"], 1)
 
     ts = build(plugin / "typescript.atl")
-    output = directory / "controller.ts"
-    run([compiler, "emit", "-target", "web-script", "-backend", ts, "-o", output, source])
+    outputs = []
+    for name, entry in (("controller", source), ("device", source / "host.atl")):
+        output = directory / (name + ".ts")
+        run([compiler, "emit", "-target", "web-script", "-backend", ts, "-o", output, entry])
+        outputs.append(output)
     node = shutil.which("node")
     if node and not os.environ.get("ATL_DARLING"):
         version = subprocess.check_output([node, "-p", "process.versions.node"], text=True, timeout=10)
         if int(version.split(".")[0]) >= 24:
-            actual = subprocess.check_output([node, output], text=True, timeout=10)
-            if int(actual) != expected:
-                raise RuntimeError(f"Unexpected TypeScript result {actual!r}")
+            for output in outputs:
+                actual = subprocess.check_output([node, output], text=True, timeout=10)
+                if int(actual) != expected:
+                    raise RuntimeError(f"Unexpected TypeScript result {actual!r} from {output}")
             print("Verified TypeScript execution")
     print("Verified external code generation and Spark execution")
 

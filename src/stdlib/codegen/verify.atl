@@ -1,0 +1,165 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.codegen.flow import FlowGraph
+from std.codegen.lanes import Lane
+from std.codegen.program import Function, Module, Section, Scalar
+from std.codegen.steps import Args, Operation, Step
+from std.errors import CommonError
+
+@private
+func callable(module Module, id int64, external bool) Result<bool> {
+	if id <= 0 || id >= module.symbols.len {
+		return false
+	}
+	symbol := module.symbols[id]?
+	return symbol.section == Section.code || (external && symbol.section == Section.external)
+}
+
+@private
+func access(module Module, fn Function, step Step) Result {
+	if step.dst == Lane.none || (step.width != 1 && step.width != 2 && step.width != 4 &&
+			step.width != 8 && step.width != 16) {
+		return_err CommonError.InvalidValue
+	}
+	if step.args == Args.symbol {
+		if step.target <= 0 || step.target >= module.symbols.len {
+			return_err CommonError.InvalidValue
+		}
+		return
+	}
+	if step.target <= 0 || step.target > fn.limit.wrap_sub(fn.slots) {
+		return_err CommonError.InvalidValue
+	}
+	width := module.program.widths[fn.slots.wrap_add(step.target).wrap_sub(1)]?
+	if step.args == Args.indirect {
+		if width < 8 {
+			return_err CommonError.InvalidValue
+		}
+		return
+	}
+	size := step.op == Operation.reference ? int64(0) : int64(step.width)
+	if step.args != Args.local || step.value < 0 || step.value > width.wrap_sub(size) {
+		return_err CommonError.InvalidValue
+	}
+}
+
+@private
+func operands(module Module, fn Function) Result {
+	for step in module.program.steps.slice(fn.first, fn.end)? {
+		switch step.op {
+			case .direct, .location:
+				// Unresolved compiler node and source token IDs are private.
+				return_err CommonError.InvalidValue
+			case .read, .read_signed, .write, .reference:
+				access(module, fn, step)?
+				continue
+			case .import_call:
+				if step.value < 0 || step.value >= module.program.bindings.len {
+					return_err CommonError.InvalidValue
+				}
+			case .call:
+				if !callable(module, step.value, true)? {
+					return_err CommonError.InvalidValue
+				}
+			case .parameter:
+				if step.value < 0 || step.value >= fn.inputs {
+					return_err CommonError.InvalidValue
+				}
+			case .argument:
+				if step.value < 0 || step.value >= fn.outgoing || step.target < 0 || !step.width ||
+						step.target > int64(8).wrap_sub(int64(step.width)) {
+					return_err CommonError.InvalidValue
+				}
+			case .volatile_load, .volatile_store:
+				if (step.width != 1 && step.width != 2 && step.width != 4 && step.width != 8) ||
+						step.dst == Lane.none || step.src == Lane.none {
+					return_err CommonError.InvalidValue
+				}
+			case .atomic_load, .atomic_store, .atomic_swap, .atomic_add, .atomic_compare_exchange:
+				if (step.width != 4 && step.width != 8) || step.dst == Lane.none || step.src == Lane.none ||
+						(step.op == Operation.atomic_compare_exchange && step.index == Lane.none) {
+					return_err CommonError.InvalidValue
+				}
+		}
+		switch step.args {
+			case .local, .symbol, .indirect:
+				return_err CommonError.InvalidValue
+			case .load, .store, .memory_immediate:
+				if step.args != Args.memory_immediate && (step.target < 0 || step.target >= module.symbols.len) {
+					return_err CommonError.InvalidValue
+				}
+				if step.scale != 0 && step.scale != 1 && step.scale != 2 && step.scale != 4 && step.scale != 8 {
+					return_err CommonError.InvalidValue
+				}
+		}
+	}
+}
+
+// Verify the links between tables and the structure of each function.
+// Backend-specific operation support remains the emitter's responsibility.
+func verify(module Module) Result {
+	@borrow program := module.program
+	if !module.symbols.len || (program.main && !callable(module, program.main, false)?) ||
+		(program.startup && !callable(module, program.startup, false)?) {
+		return_err CommonError.InvalidValue
+	}
+	for i, sym in module.symbols {
+		if !i {
+			continue
+		}
+		if sym.offset < 0 || sym.start < 0 || sym.start > sym.end || sym.end > module.names.len {
+			return_err CommonError.InvalidValue
+		}
+		switch sym.section {
+			case .code:
+				if sym.offset >= program.functions.len || (program.functions[sym.offset]?).symbol != i {
+					return_err CommonError.InvalidValue
+				}
+			case .constants, .variables, .zeroed:
+				size := sym.section == Section.zeroed ? module.zeroed :
+					(sym.section == Section.constants ? module.constants.len : module.variables.len)
+				if sym.offset > size {
+					return_err CommonError.InvalidValue
+				}
+			case .external:
+				if sym.offset {
+					return_err CommonError.InvalidValue
+				}
+		}
+	}
+	var next int64
+	for binding in program.bindings {
+		if binding.first != next || binding.limit < next || binding.limit > program.parameters.len ||
+			binding.fixed < 0 || binding.fixed > binding.limit.wrap_sub(next) ||
+			binding.start < 0 || binding.start >= binding.end || binding.end > module.names.len ||
+			binding.symbol <= 0 || binding.symbol >= module.symbols.len ||
+			(module.symbols[binding.symbol]?).section != Section.external {
+			return_err CommonError.InvalidValue
+		}
+		next = binding.limit
+	}
+	if next != program.parameters.len {
+		return_err CommonError.InvalidValue
+	}
+	for param in program.parameters {
+		if param == Scalar.none {
+			return_err CommonError.InvalidValue
+		}
+	}
+	scoped graph := FlowGraph.new()?
+	var first, slots int64
+	for index, fn in program.functions {
+		if fn.first != first || fn.slots != slots || fn.limit < slots || fn.limit > program.widths.len ||
+			!callable(module, fn.symbol, false)? || (module.symbols[fn.symbol]?).offset != index {
+			return_err CommonError.InvalidValue
+		}
+		graph.build(program, fn)?
+		operands(module, fn)?
+		first = fn.end
+		slots = fn.limit
+	}
+	if first != program.steps.len || slots != program.widths.len {
+		return_err CommonError.InvalidValue
+	}
+}
