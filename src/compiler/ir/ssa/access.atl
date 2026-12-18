@@ -1,0 +1,134 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.lanes import Lane
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Value, Kind, Role, local, unknown_memory, all_memory, condition_name
+from compiler.ir.ssa.rename import read, write
+
+// An arbitrary read depends on every store. A read through an unmodified
+// exclusive input only depends on that input and unclassified writes.
+// Unknown calls, raw stores, volatile accesses and atomics advance both
+// global chains. Only the pointer's own storage is promoted for a loan.
+@private
+func observe(@borrow_mut g Graph, id, slot int64) Result {
+	if slot != 0 {
+		loan := (g.storage.homes[slot]?).loan
+		if loan == Mode.write || loan == Mode.read {
+			read(g, id, unknown_memory, Role.memory)?
+			if loan == Mode.write {
+				read(g, id, g.memory_base.wrap_add(slot), Role.region)?
+			}
+			return
+		}
+	}
+	read(g, id, all_memory, Role.memory)?
+}
+
+func modify(@borrow_mut g Graph, id int64, slot int64 = 0) Result {
+	(g.values[id]?).observable = true
+	read(g, id, all_memory, Role.memory)?
+	write(g, all_memory, id)?
+	if slot != 0 && (g.storage.homes[slot]?).loan == Mode.write {
+		write(g, g.memory_base.wrap_add(slot), id)?
+	} else {
+		write(g, unknown_memory, id)?
+	}
+}
+
+@private
+func source(@borrow_mut g Graph, @borrow use Transfer, origin int64) Result<int64> {
+	node := Value{kind: Kind.load, block: g.block, at: g.at}
+	node.describe(use, origin)
+	if use.literal() {
+		node.kind = Kind.literal
+		node.bits = use.offset
+	} else if use.action == Action.address || use.action == Action.buffer || use.reference {
+		node.kind = Kind.address
+	}
+	id := g.define(node)?
+	if use.literal() {
+		return id
+	}
+	if use.slot != 0 && !(g.storage.homes[use.slot]?).exposed {
+		read(g, id, local(use.slot), use.indirect ? Role.address : Role.operand)?
+		if !use.indirect {
+			return id
+		}
+	}
+	if node.kind == Kind.load {
+		observe(g, id, use.indirect ? use.slot : int64(0))?
+	}
+	return id
+}
+
+@private
+func store(@borrow_mut g Graph, @borrow use Transfer, id int64) Result {
+	if use.slot != 0 && !(g.storage.homes[use.slot]?).exposed {
+		if !use.indirect {
+			name := local(use.slot)
+			(g.values[id]?).name = name
+			write(g, name, id)?
+			return
+		}
+		read(g, id, local(use.slot), Role.address)?
+	}
+	modify(g, id, use.indirect ? use.slot : int64(0))?
+}
+
+func projection(@borrow_mut g Graph, id, name int64) Result<int64> {
+	value := g.define(Value{kind: Kind.projection, at: g.at, block: g.block, name: name})?
+	g.link(value, id, Role.operand)?
+	write(g, name, value)?
+	return value
+}
+
+func condition(@borrow_mut g Graph, id int64) Result {
+	predicate := projection(g, id, condition_name)?
+	(g.sites[g.at]?).predicate = predicate
+}
+
+func transfer(@borrow_mut g Graph, s Schedule, origin int64) Result<int64> {
+	use := s.transfers[origin.wrap_sub(1)]?
+	if use.action == Action.write {
+		node := Value{kind: Kind.assign, at: g.at, block: g.block}
+		node.describe(use, origin)
+		id := g.define(node)?
+		read(g, id, int64(use.lane), Role.operand)?
+		store(g, use, id)?
+		return id
+	}
+	if !use.action.expression() {
+		id := source(g, use, origin)?
+		(g.values[id]?).name = int64(use.lane)
+		write(g, int64(use.lane), id)?
+		return id
+	}
+	left := source(g, s.transfers[origin.wrap_sub(3)]?, origin.wrap_sub(2))?
+	right := source(g, s.transfers[origin.wrap_sub(2)]?, origin.wrap_sub(1))?
+	node := Value{kind: Kind.binary, at: g.at, block: g.block}
+	node.describe(use, origin)
+	if use.action == Action.predicate {
+		node.kind = Kind.predicate
+		node.name = condition_name
+	} else if use.action == Action.guarded {
+		node.kind = Kind.guarded
+		node.name = int64(Lane.result)
+	}
+	id := g.define(node)?
+	g.link(id, left, Role.left)?
+	g.link(id, right, Role.right)?
+	if node.kind == Kind.binary {
+		store(g, use, id)?
+	} else {
+		write(g, node.name, id)?
+		if node.kind == Kind.guarded {
+			condition(g, id)?
+		} else {
+			(g.sites[g.at]?).predicate = id
+		}
+	}
+	return id
+}

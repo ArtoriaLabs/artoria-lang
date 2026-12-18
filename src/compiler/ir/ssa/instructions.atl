@@ -1,0 +1,191 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.steps import Step, Args, Operation
+from compiler.ir.lanes import Lane
+from compiler.ir.ssa.model import Graph, Value, Kind, Role, condition_name, all_memory
+from compiler.ir.ssa.access import condition, modify, projection
+from compiler.ir.ssa.rename import read, write
+
+@private
+func output(@borrow_mut g Graph, id int64, lane Lane) Result {
+	(g.values[id]?).name = int64(lane)
+	write(g, int64(lane), id)?
+}
+
+@private
+func call(@borrow_mut g Graph, id int64, step Step) Result {
+	(g.values[id]?).kind = Kind.call
+	if step.op == Operation.dispatch {
+		read(g, id, int64(step.src), Role.address)?
+	}
+	for name in int64(Lane.arg0)..int64(Lane.temp) {
+		read(g, id, name, Role.operand)?
+	}
+	end := step.op == Operation.import_call ? int64(Lane.fp7).wrap_add(1) : int64(Lane.fp4)
+	for name in int64(Lane.fp0)..end {
+		read(g, id, name, Role.operand)?
+	}
+	modify(g, id)?
+	output(g, id, Lane.result)?
+	_ = projection(g, id, int64(Lane.arg1))?
+	_ = projection(g, id, int64(Lane.fp0))?
+}
+
+@private
+func terminator(@borrow_mut g Graph, id int64, op Operation) Result {
+	(g.values[id]?).kind = Kind.control
+	(g.values[id]?).observable = true
+	switch op {
+		case .ret:
+			read(g, id, int64(g.output), Role.operand)?
+			if g.pair {
+				read(g, id, int64(Lane.arg1), Role.operand)?
+			}
+			read(g, id, all_memory, Role.memory)?
+		case .branch:
+			read(g, id, condition_name, Role.condition)?
+		case .jump_table:
+			read(g, id, int64(Lane.result), Role.index)?
+	}
+}
+
+@private
+func atomic(@borrow_mut g Graph, id int64, step Step) Result {
+	(g.values[id]?).kind = Kind.barrier
+	read(g, id, int64(step.src), Role.address)?
+	if step.op != Operation.atomic_load && step.op != Operation.volatile_load {
+		read(g, id, int64(step.dst), Role.left)?
+	}
+	if step.op == Operation.atomic_compare_exchange {
+		read(g, id, int64(step.index), Role.right)?
+	}
+	if step.op != Operation.atomic_store && step.op != Operation.volatile_store {
+		output(g, id, step.dst)?
+	}
+	modify(g, id)?
+}
+
+@private
+func memory(@borrow_mut g Graph, id int64, step Step) Result {
+	read(g, id, int64(step.src), Role.address)?
+	read(g, id, int64(step.index), Role.index)?
+	if step.args == Args.store {
+		(g.values[id]?).kind = Kind.store
+		read(g, id, int64(step.dst), Role.operand)?
+		modify(g, id)?
+		return
+	}
+	if step.op != Operation.address {
+		read(g, id, all_memory, Role.memory)?
+	}
+	if step.op == Operation.compare || step.op == Operation.compare_values || step.op == Operation.test {
+		if step.args != Args.memory_immediate {
+			read(g, id, int64(step.dst), Role.left)?
+		}
+		(g.values[id]?).name = condition_name
+		write(g, condition_name, id)?
+		return
+	}
+	if step.op != Operation.copy && step.op != Operation.address && step.op != Operation.copy_vector &&
+		step.op != Operation.zero_extend && step.op != Operation.sign_extend {
+		read(g, id, int64(step.dst), Role.left)?
+	}
+	output(g, id, step.dst)?
+}
+
+@private
+func wide(@borrow_mut g Graph, id int64, step Step) Result {
+	read(g, id, int64(Lane.result), Role.left)?
+	read(g, id, int64(step.dst), Role.right)?
+	if step.op == Operation.signed_divide || step.op == Operation.unsigned_divide || step.op == Operation.wide_remainder {
+		read(g, id, int64(Lane.arg1), Role.operand)?
+	} else {
+		condition(g, id)?
+	}
+	output(g, id, Lane.result)?
+	_ = projection(g, id, int64(Lane.arg1))?
+}
+
+@private
+func calculate(@borrow_mut g Graph, id int64, step Step) Result {
+	if step.args == Args.single && step.op == Operation.multiply {
+		return wide(g, id, step)
+	}
+	if step.op == Operation.bit_xor && step.args == Args.pair && step.dst == step.src {
+		(g.values[id]?).kind = Kind.literal
+	} else {
+		read(g, id, int64(step.dst), Role.left)?
+		if step.args != Args.immediate {
+			read(g, id, int64(step.src), Role.right)?
+		}
+	}
+	switch step.op {
+		case .compare, .compare_values, .test, .test_bit, .compare_float:
+			(g.values[id]?).name = condition_name
+			(g.sites[g.at]?).predicate = id
+			write(g, condition_name, id)?
+			return
+		case .add, .sub, .multiply, .neg, .inc, .dec, .bit_and, .bit_or, .bit_xor,
+				.shl, .shr, .sar, .toggle_bit:
+			condition(g, id)?
+		case .move_if:
+			read(g, id, condition_name, Role.condition)?
+	}
+	output(g, id, step.dst)?
+}
+
+// Primitives participating in a typed expression still carry their real
+// dependencies. For example a multiply can have data and overflow users,
+// and a branch can consume a predicate across intervening slot writes.
+func instruction(@borrow_mut g Graph, step Step) Result<int64> {
+	id := g.define(Value{kind: Kind.instruction, block: g.block, at: g.at, width: step.width})?
+	switch step.op {
+		case .call, .direct, .dispatch, .import_call:
+			call(g, id, step)?
+		case .location, .label, .jump, .branch, .ret, .jump_table:
+			terminator(g, id, step.op)?
+		case .atomic_load, .atomic_store, .atomic_swap, .atomic_compare_exchange, .atomic_add,
+				.volatile_load, .volatile_store:
+			atomic(g, id, step)?
+		case .pause:
+			(g.values[id]?).kind = Kind.barrier
+			modify(g, id)?
+		case .argument:
+			(g.values[id]?).observable = true
+			read(g, id, int64(step.dst), Role.operand)?
+		case .parameter:
+			output(g, id, step.dst)?
+		case .extend_dividend:
+			read(g, id, int64(Lane.result), Role.operand)?
+			output(g, id, Lane.arg1)?
+		case .signed_divide, .unsigned_divide, .wide_product, .wide_remainder:
+			wide(g, id, step)?
+		case .set_if:
+			read(g, id, condition_name, Role.condition)?
+			output(g, id, step.dst)?
+		case .omit:
+			return id
+		default:
+			if step.args == Args.load || step.args == Args.store || step.args == Args.memory_immediate {
+				memory(g, id, step)?
+			} else if step.op == Operation.copy && step.args == Args.immediate {
+				(g.values[id]?).kind = Kind.literal
+				(g.values[id]?).bits = step.value
+				output(g, id, step.dst)?
+			} else {
+				switch step.op {
+					case .copy, .sign_extend, .zero_extend, .copy_vector, .bit_cast, .high_bits, .shuffle,
+							.fsqrt, .convert_float, .int_to_float, .float_to_int, .scan_reverse, .scan_forward:
+						read(g, id, int64(step.src), Role.operand)?
+						output(g, id, step.dst)?
+						if step.op == Operation.scan_reverse || step.op == Operation.scan_forward {
+							condition(g, id)?
+						}
+					default:
+						calculate(g, id, step)?
+				}
+			}
+	}
+	return id
+}

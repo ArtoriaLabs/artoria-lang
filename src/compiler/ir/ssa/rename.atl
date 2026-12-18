@@ -1,0 +1,132 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Demand-driven phi placement. Related to Braun et al.'s sealed block
+// algorithm and the small-function builder in the Go compiler.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/phi.go
+from compiler.ir.ssa.model import Graph, Value, Role, Kind
+
+@private
+func incoming(@borrow_mut g Graph, block, name int64) Result<int64> {
+	if block == 0 {
+		return g.define(Value{kind: Kind.entry, name: name, at: -1})
+	}
+	// Install a definition before visiting predecessors. Back edges can
+	// then refer to the join itself. No recursive walk of the CFG is needed.
+	id := g.define(Value{kind: Kind.phi, block: block, name: name, at: -1})?
+	g.joins.append(id)?
+	return id
+}
+
+@inline
+func write(@borrow_mut g Graph, name, value int64) Result {
+	if name == 0 {
+		return
+	}
+	@borrow_mut version := g.versions[name]?
+	if version.block != g.block.wrap_add(1) {
+		g.touched.append(name)?
+		version.block = g.block.wrap_add(1)
+	}
+	version.value = value
+}
+
+func read(@borrow_mut g Graph, user, name int64, role Role) Result {
+	if name == 0 {
+		return
+	}
+	slot := g.versions[name]?
+	id := slot.value
+	if slot.block != g.block.wrap_add(1) {
+		id = incoming(g, g.block, name)?
+		write(g, name, id)?
+	}
+	g.link(user, id, role)?
+}
+
+// Only store a block's live definitions once. Allocating a full table
+// of locals for every block makes a chain of checked calls quadratic.
+func seal(@borrow_mut g Graph) Result {
+	block := g.cfg.graph.blocks[g.block]?
+	if block.edges != block.limit {
+		for name in g.touched {
+			g.exits.set(g.key(g.block, name), (g.versions[name]?).value)?
+		}
+	}
+	g.touched.clear()
+}
+
+@private
+func predecessor(@borrow_mut g Graph, block, name int64) Result<int64> {
+	key := g.key(block, name)
+	if at := g.exits.find(key)? {
+		return g.exits.values()[at]?
+	}
+	value := incoming(g, block, name)?
+	g.exits.set(key, value)?
+	return value
+}
+
+@private
+func trivial(g Graph, id int64) Result<int64> {
+	var same int64
+	i := (g.values[id]?).inputs
+	for i != 0 {
+		edge := g.edges[i]?
+		if edge.value != id {
+			if same != 0 && edge.value != same {
+				return 0
+			}
+			same = edge.value
+		}
+		i = edge.next_input
+	}
+	return same
+}
+
+// A phi with one distinct non-self input is that input, including at a
+// loop header. Revisit users when a predecessor simplifies.
+func simplify_joins(@borrow_mut g Graph) Result {
+	g.work.clear()
+	g.work.extend(g.joins.view())?
+	for g.work.len != 0 {
+		last := g.work.len.wrap_sub(1)
+		id := g.work[last]?
+		g.work.truncate(last)?
+		next := (g.values[id]?).uses
+		if next == 0 {
+			continue
+		}
+		same := trivial(g, id)?
+		if same == 0 {
+			continue
+		}
+		for next != 0 {
+			edge := g.edges[next]?
+			if edge.user != id && (g.values[edge.user]?).kind == Kind.phi {
+				g.work.append(edge.user)?
+			}
+			next = edge.next_use
+		}
+		g.replace(id, same)?
+	}
+}
+
+func connect(@borrow_mut g Graph) Result {
+	var i int64
+	for i < g.joins.len {
+		id := g.joins[i]?
+		node := g.values[id]?
+		start := g.cfg.offsets[node.block]?
+		end := g.cfg.offsets[node.block.wrap_add(1)]?
+		for j in start..end {
+			pred := g.cfg.incoming[j]?
+			if (g.cfg.graph.blocks[pred.block]?).reachable {
+				source := predecessor(g, pred.block, node.name)?
+				g.link(id, source, Role.incoming, pred.edge)?
+			}
+		}
+		i = i.wrap_add(1)
+	}
+	simplify_joins(g)?
+}

@@ -4,6 +4,8 @@
 from std.errors import CommonError
 from compiler.target.abi.layout import trace_size
 from compiler.ir.policy import Level
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph
 from compiler.ir.cleanup import CleanupPlan
 from compiler.ir.dispatch.numbers import IntegerCases
 from compiler.ir.dispatch.table import Table
@@ -15,7 +17,8 @@ from compiler.backend.unit import Unit
 from compiler.ir.inline.templates import Templates, CheckExit
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.flow import Flow
-from compiler.frontend.types.model import Form, Model
+from compiler.frontend.types.model import Form, Mode, Model
+from compiler.frontend.syntax.operators import Operator
 
 struct Matcher {
 	var literal, symbol int64
@@ -66,6 +69,10 @@ class Code {
 	var matchers List<Matcher>
 	var numbers IntegerCases
 	var frame Frame
+	var schedule Schedule
+	var ssa Graph
+	var inspect_ssa, verify_ir bool
+	var listing bytes
 	var constants Constants
 	var decoded bytes
 	var templates Templates
@@ -93,6 +100,9 @@ class Code {
 		pending this.constants = Constants.new()?
 		pending this.decoded = bytes.new()?
 		pending this.frame = Frame.new()?
+		pending this.schedule = Schedule.new()?
+		pending this.ssa = Graph.new()?
+		pending this.listing = bytes.new()?
 		pending this.unit = Unit.new()?
 		pending this.body = List<Step>.new(128)?
 		pending this.cold = List<ColdRange>.new()?
@@ -116,6 +126,9 @@ class Code {
 		this.cold.destroy()
 		this.body.destroy()
 		this.unit.destroy()
+		this.listing.destroy()
+		this.ssa.destroy()
+		this.schedule.destroy()
 		this.frame.destroy()
 		this.decoded.destroy()
 		this.constants.destroy()
@@ -180,14 +193,14 @@ class Code {
 		return this.serial
 	}
 
-	func allocate(size int64, typ int64 = 0) Value {
+	func allocate(size int64, typ int64 = 0, mode Mode = Mode.plain, parameter bool = false) Value {
 		if size == 0 {
 			return Value{}
 		}
 		this.next_slot = this.next_slot.wrap_add(1)
 		slot := this.next_slot
 		if !this.checking && !this.failed() {
-			added := this.frame.slots.append(Slot{width: size, typ: typ})
+			added := this.frame.slots.append(Slot{width: size, typ: typ, mode: mode, parameter: parameter})
 			if added is Result.Err(err) {
 				this.fail(err)
 			}
@@ -195,7 +208,16 @@ class Code {
 		return Value{slot: slot, size: size, form: Form.unsigned_number}
 	}
 
-	func transfer(action Action, @borrow v Value, reg Lane) {
+	func compute(action Action, @borrow left, right, result Value, op Operator) {
+		if this.checking {
+			return
+		}
+		this.transfer(Action.operand, left, Lane.none)
+		this.transfer(Action.operand, right, Lane.none)
+		this.transfer(action, result, Lane.none, op)
+	}
+
+	func transfer(action Action, @borrow v Value, reg Lane, op Operator = Operator.none) {
 		if this.checking || this.failed() {
 			return
 		}
@@ -205,14 +227,28 @@ class Code {
 			this.immediate(Operation.copy, reg, 1, 4)
 			return
 		}
-		if v.slot == 0 && v.global_id == 0 {
+		if v.slot == 0 && v.global_id == 0 && !(action == Action.operand && v.immediate) &&
+			action != Action.predicate && action != Action.guarded {
 			this.failure = EmissionError.InvalidOperand
 			return
 		}
 		use := Transfer{
-			at: this.body.len, action: action, lane: reg,
+			at: this.body.len, action: action, lane: reg, op: op,
+			typ: v.typ, form: v.form, mode: v.mode, reference: v.reference,
 			slot: v.slot, global_id: v.global_id, offset: v.offset, width: v.size,
 			signed: v.form == Form.signed_number || v.signed_enum, indirect: v.indirect,
+		}
+		if action == Action.operand && v.immediate {
+			use.offset = v.bits
+			use.slot = 0
+			use.global_id = 0
+		} else if (action == Action.operand || action == Action.binary) && v.bounds.known {
+			recorded := this.frame.facts.append(v.bounds)
+			if recorded is Result.Err(err) {
+				this.fail(err)
+				return
+			}
+			use.fact = this.frame.facts.len
 		}
 		if use.global_id != 0 && !this.collecting {
 			recorded := this.constants.reference(use)

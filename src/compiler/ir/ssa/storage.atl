@@ -1,0 +1,174 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Action, Slot, Transfer
+from compiler.ir.schedule import Schedule, access
+
+@private
+struct Field {
+	var offset, width, slot, next int64
+}
+
+struct Home {
+	var first, count, writes int64
+	var exposed, whole, indirect bool
+	var loan Mode
+}
+
+// Only split storage observed through disjoint, fixed subobjects. An
+// overlapping read, a bytewise copy or taking the address cancels the
+// entire split. Work is bounded even for generated records with thousands
+// of fields. No table is sized by a source-level array length.
+@no_copy
+struct Storage {
+	var homes List<Home>
+	@private var fields List<Field>
+	var promoted, split, loans int64
+
+	func new() {
+		pending this.homes = List<Home>.new()?
+		pending this.fields = List<Field>.new()?
+	}
+
+	func destroy() {
+		this.fields.destroy()
+		this.homes.destroy()
+	}
+
+	@private
+	func observe(slots List<Slot>, @borrow use Transfer) Result {
+		if use.slot == 0 {
+			return
+		}
+		@borrow_mut home := this.homes[use.slot]?
+		if use.indirect {
+			home.indirect = true
+			home.exposed = home.exposed || home.first != 0
+			return
+		}
+		if use.action == Action.write || use.action == Action.binary {
+			home.writes = home.writes.wrap_add(1)
+		}
+		if use.action == Action.address || use.action == Action.buffer || use.reference {
+			home.exposed = true
+		}
+		if home.exposed {
+			return
+		}
+		size := (slots[use.slot.wrap_sub(1)]?).width
+		if use.offset == 0 && use.width == size {
+			home.whole = true
+			home.exposed = home.first != 0
+			return
+		}
+		if home.whole || home.indirect || use.width <= 0 || use.width > 16 ||
+			use.offset < 0 || use.offset > size.wrap_sub(use.width) {
+			home.exposed = true
+			return
+		}
+		id := home.first
+		for id != 0 {
+			field := this.fields[id.wrap_sub(1)]?
+			if field.offset == use.offset && field.width == use.width {
+				return
+			}
+			if use.offset < field.offset.wrap_add(field.width) && field.offset < use.offset.wrap_add(use.width) {
+				home.exposed = true
+				return
+			}
+			id = field.next
+		}
+		if home.count == 32 {
+			home.exposed = true
+			return
+		}
+		this.fields.append(Field{offset: use.offset, width: use.width, next: home.first})?
+		home.first = this.fields.len
+		home.count = home.count.wrap_add(1)
+	}
+
+	@private
+	func classify(@borrow_mut slots List<Slot>) Result {
+		n := this.homes.len
+		for i in int64(1)..n {
+			home := this.homes[i]?
+			if home.exposed {
+				continue
+			}
+			slot := slots[i.wrap_sub(1)]?
+			if home.first == 0 {
+				if home.indirect && home.writes == 1 && slot.parameter && (slot.mode == Mode.write || slot.mode == Mode.read) {
+					(this.homes[i]?).loan = slot.mode
+					this.loans = this.loans.wrap_add(1)
+				}
+				if home.writes != 0 {
+					this.promoted = this.promoted.wrap_add(1)
+				}
+				continue
+			}
+			id := home.first
+			for id != 0 {
+				@borrow_mut field := this.fields[id.wrap_sub(1)]?
+				slots.append(Slot{width: field.width})?
+				field.slot = slots.len
+				id = field.next
+			}
+			this.promoted = this.promoted.wrap_add(home.count)
+			this.split = this.split.wrap_add(1)
+		}
+		this.homes.resize(slots.len.wrap_add(1))?
+	}
+
+	@private
+	func replace(@borrow_mut s Schedule) Result {
+		for @borrow_mut use in s.transfers {
+			if use.slot == 0 {
+				continue
+			}
+			home := this.homes[use.slot]?
+			if home.exposed || home.first == 0 {
+				continue
+			}
+			id := home.first
+			for id != 0 {
+				field := this.fields[id.wrap_sub(1)]?
+				if field.offset == use.offset {
+					use.slot = field.slot
+					use.offset = 0
+					if use.action == Action.binary || use.action == Action.write {
+						@borrow_mut target := this.homes[use.slot]?
+						target.writes = target.writes.wrap_add(1)
+					}
+					break
+				}
+				id = field.next
+			}
+		}
+		for i in int64(0)..s.origins.len {
+			id := s.origins[i]?
+			if id != 0 {
+				use := s.transfers[id.wrap_sub(1)]?
+				if !use.action.expression() {
+					s.control.steps.set(i, access(use))?
+				}
+			}
+		}
+	}
+
+	func analyze(@borrow_mut s Schedule, @borrow_mut slots List<Slot>) Result {
+		this.fields.clear()
+		this.homes.clear()
+		this.homes.resize(slots.len.wrap_add(1))?
+		this.loans = 0
+		this.promoted = 0
+		this.split = 0
+		for use in s.transfers {
+			this.observe(slots, use)?
+		}
+		this.classify(slots)?
+		if this.split != 0 {
+			this.replace(s)?
+		}
+	}
+}

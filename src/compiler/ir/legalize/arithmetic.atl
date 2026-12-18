@@ -1,0 +1,169 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.steps import fits_imm32, Step, Operation, Args
+from compiler.ir.lanes import Lane
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.values.machine import store_float, load, store, compare_words
+from compiler.ir.values.comparisons import load_floats
+from compiler.ir.values.arithmetic import divide
+from compiler.ir.values.reciprocal import divide_constant
+from compiler.ir.values.strength import power_of_two
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.ranges import Interval
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+
+@private
+func operand(c Code, @borrow use Transfer) Result<Value> {
+	out := Value{
+		slot: use.slot, global_id: use.global_id, offset: use.offset, size: use.width,
+		typ: use.typ, mode: use.mode, form: use.form, signed_enum: use.signed,
+		indirect: use.indirect, reference: use.reference,
+	}
+	if use.literal() {
+		out.immediate = true
+		out.bits = use.offset
+		out.offset = 0
+		n := uint64.wrap(use.offset)
+		out.bounds = Interval{lo: n, hi: n, known: true, nonzero: n != 0}
+	} else if use.fact != 0 {
+		out.bounds = c.frame.facts[use.fact.wrap_sub(1)]?
+	}
+	return out
+}
+
+// Choose accumulator lanes, immediate widths and division sequences only
+// after the target-independent optimizer has finished with typed values.
+func legalize(@borrow_mut c Code, @borrow left, right, result Transfer) Result<void, Error> {
+	x := operand(c, left)?
+	y := operand(c, right)?
+	op := result.op
+	if result.action == Action.predicate {
+		compare_words(c, x, y)
+		return
+	}
+	if result.action == Action.guarded {
+		return checked_value(c, x, y, op)
+	}
+	out := operand(c, result)?
+	if x.form == Form.real {
+		load_floats(c, x, y)
+		switch op {
+			case Operator.add:
+				c.pair(Operation.fadd, Lane.fp0, Lane.fp1, x.size)
+			case Operator.sub:
+				c.pair(Operation.fsub, Lane.fp0, Lane.fp1, x.size)
+			case Operator.mul:
+				c.pair(Operation.fmul, Lane.fp0, Lane.fp1, x.size)
+			case Operator.div:
+				c.pair(Operation.fdiv, Lane.fp0, Lane.fp1, x.size)
+			default:
+				return_err Error.literal("invalid floating-point operator")
+		}
+		store_float(c, out, Lane.fp0)
+		return
+	}
+	if c.optimizing && y.immediate && power_of_two(c, x, y, op) {
+		store(c, out)
+		return
+	}
+	if op == Operator.div || op == Operator.mod {
+		if c.optimizing && y.immediate && y.bits != 0 {
+			divide_constant(c, x, y, op == Operator.mod)
+		} else {
+			load(c, y, Lane.arg0)
+			load(c, x, Lane.result)
+			divide(c, x.form == Form.signed_number, op == Operator.mod)
+		}
+	} else {
+		operation := integer_op(op, x.form == Form.signed_number)?
+		// A 32-bit operation discards the high half of the result.
+		// Narrower inputs still need a full register for products and shifts.
+		width := x.size == 4 ? int64(4) : int64(8)
+		if y.immediate && fits_imm32(y.bits) {
+			load(c, x, Lane.result)
+			c.immediate(operation, Lane.result, y.bits, width)
+		} else if c.optimizing && commutes(operation) {
+			// Both operands have already been evaluated. Keep a recent
+			// result in result and let register allocation fold the other read.
+			if x.immediate && fits_imm32(x.bits) {
+				load(c, y, Lane.result)
+				c.immediate(operation, Lane.result, x.bits, width)
+			} else {
+				if y.slot != 0 && c.frame.returned_directly(y.slot, c.body.len)? {
+					load(c, y, Lane.result)
+					load(c, x, Lane.arg0)
+				} else {
+					load(c, y, Lane.arg0)
+					load(c, x, Lane.result)
+				}
+				c.emit(Step{op: operation, args: Args.commutative, dst: Lane.result, src: Lane.arg0, width: uint8.wrap(width)})
+			}
+		} else {
+			load(c, y, Lane.arg0)
+			load(c, x, Lane.result)
+			c.pair(operation, Lane.result, Lane.arg0, width)
+		}
+	}
+	store(c, out)
+}
+
+@private
+func checked_value(@borrow_mut c Code, @borrow x, y Value, op Operator) Result<void, Error> {
+	signed := x.form == Form.signed_number
+	if signed && op == Operator.mul && y.immediate && y.bits == 2 {
+		load(c, x, Lane.result)
+		c.pair(Operation.add, Lane.result, Lane.result, x.size)
+		return
+	}
+	load(c, y, Lane.arg0)
+	load(c, x, Lane.result)
+	switch op {
+		case Operator.add, Operator.sub:
+			operation := op == Operator.add ? Operation.add : Operation.sub
+			c.pair(operation, Lane.result, Lane.arg0, x.size)
+		case Operator.mul:
+			if signed && x.size != 1 {
+				c.pair(Operation.multiply, Lane.result, Lane.arg0, x.size)
+			} else {
+				operation := signed ? Operation.multiply : Operation.wide_product
+				c.unary(operation, Lane.arg0, x.size)
+			}
+		default:
+			return_err Error.literal("invalid checked arithmetic")
+	}
+}
+
+@private @inline
+func commutes(op Operation) bool {
+	switch op {
+		case Operation.add, Operation.multiply, Operation.bit_or, Operation.bit_and, Operation.bit_xor:
+			return true
+	}
+	return false
+}
+
+@private
+func integer_op(op Operator, signed bool) Result<Operation, Error> {
+	switch op {
+		case Operator.add, Operator.wrap_add:
+			return Operation.add
+		case Operator.sub, Operator.wrap_sub:
+			return Operation.sub
+		case Operator.mul, Operator.wrap_mul:
+			return Operation.multiply
+		case Operator.bit_and:
+			return Operation.bit_and
+		case Operator.bit_or:
+			return Operation.bit_or
+		case Operator.bit_xor:
+			return Operation.bit_xor
+		case Operator.shl:
+			return Operation.shl
+		case Operator.shr:
+			return signed ? Operation.sar : Operation.shr
+	}
+	return_err Error.box(f"unsupported arithmetic {op.symbol()}"?)?
+}

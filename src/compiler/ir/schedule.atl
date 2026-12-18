@@ -1,0 +1,112 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.steps import Args, Step, Operation, ColdRange
+from std.codegen.program import Program
+
+// Merge the sorted slot stream with the operations without assigning a
+// frame offset or a register. Address-taken values keep their storage.
+func access(@borrow use Transfer) Step {
+	op := use.signed ? Operation.read_signed : Operation.read
+	width := uint8.wrap(use.width)
+	if use.action == Action.write {
+		op = Operation.write
+	} else if use.action == Action.address || use.action == Action.buffer {
+		op = Operation.reference
+		width = 8
+	}
+	args := use.indirect ? Args.indirect : Args.local
+	target := use.slot
+	if use.global_id != 0 {
+		args = Args.symbol
+		target = use.global_id
+	}
+	return Step{op: op, args: args, dst: use.lane, width: width, value: use.offset, target: target}
+}
+
+// The control projection and origins share instruction indices. An
+// expression occupies one program point even when it has several outputs.
+// The typed operands stay intact until instruction selection.
+@no_copy
+struct Schedule {
+	var control Program
+	var origins List<int64>
+	var transfers List<Transfer>
+
+	func new() {
+		pending this.control = Program.new()?
+		pending this.origins = List<int64>.new()?
+		pending this.transfers = List<Transfer>.new()?
+	}
+
+	func destroy() {
+		this.transfers.destroy()
+		this.origins.destroy()
+		this.control.destroy()
+	}
+
+	@private
+	func primitives(body List<Step>, start, end int64) Result {
+		if start < end {
+			this.control.steps.extend(body.slice(start, end)?)?
+			this.origins.resize(this.control.steps.len)?
+		}
+	}
+
+	@private
+	func append_range(body List<Step>, start, limit, first, end int64) Result {
+		position := start
+		for i in first..end {
+			use := this.transfers[i]?
+			if use.action == Action.operand {
+				continue
+			}
+			if use.at > position {
+				this.primitives(body, position, use.at)?
+				position = use.at
+			}
+			var step Step
+			if !use.action.expression() {
+				step = access(use)
+			}
+			this.control.steps.append_reserved(step)?
+			this.origins.append_reserved(i.wrap_add(1))?
+		}
+		this.primitives(body, position, limit)?
+	}
+
+	func build(body List<Step>, @borrow_mut moves List<Transfer>, cold List<ColdRange>, labels int64) Result {
+		this.control.labels = labels
+		this.control.steps.clear()
+		this.origins.clear()
+		this.transfers.clear()
+		this.transfers.swap(moves)
+		count := (body.len.try_add(this.transfers.len)?).try_add(1)?
+		this.control.steps.reserve(count)?
+		this.origins.reserve(count)?
+		var position, first int64
+		// Outlined failure paths always have a terminator. The implicit
+		// return ends only the main path, before the first cold label.
+		for block in cold {
+			this.append_range(body, position, block.first, first, block.moves)?
+			position = block.limit
+			first = block.end
+		}
+		this.append_range(body, position, body.len, first, this.transfers.len)?
+		this.control.steps.append_reserved(Step{op: Operation.ret})?
+		this.origins.append_reserved(0)?
+		for block in cold {
+			this.append_range(body, block.first, block.limit, block.moves, block.end)?
+		}
+	}
+
+	@readonly @inline
+	func expression(at int64) Result<int64> {
+		id := this.origins[at]?
+		if id != 0 && (this.transfers[id.wrap_sub(1)]?).action.expression() {
+			return id
+		}
+		return 0
+	}
+}

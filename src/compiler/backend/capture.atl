@@ -3,44 +3,51 @@
 
 from compiler.backend.unit import Unit
 from compiler.ir.code import Code
-from compiler.ir.frame import Action, Transfer
+from compiler.ir.schedule import access
+from compiler.ir.ssa.build import construct
+from compiler.ir.ssa.verify import verify
+from compiler.ir.ssa.dump import dump
+from compiler.ir.legalize.arithmetic import legalize
 from compiler.ir.steps import Args, Step, Operation
 from compiler.link.object import Part
 from compiler.frontend.types.model import Form
 from std.codegen.program import Function, Output
 
-// Merge the sorted slot stream with the operations without assigning a
-// frame offset or a register. Address-taken values keep their storage.
+// Low-level operations from legalized expressions interleave with
+// previously scheduled calls, loads, stores and control transfers.
 @private
-func access(@borrow use Transfer) Step {
-	op := use.signed ? Operation.read_signed : Operation.read
-	width := uint8.wrap(use.width)
-	if use.action == Action.write {
-		op = Operation.write
-	} else if use.action == Action.address || use.action == Action.buffer {
-		op = Operation.reference
-		width = 8
-	}
-	args := use.indirect ? Args.indirect : Args.local
-	target := use.slot
-	if use.global_id != 0 {
-		args = Args.symbol
-		target = use.global_id
-	}
-	return Step{op: op, args: args, dst: use.lane, width: width, value: use.offset, target: target}
-}
-
-@private
-func emit_range(@borrow_mut c Code, start, limit, moves, end int64) Result {
-	position := start
-	for use in c.frame.moves.slice(moves, end)? {
-		if use.at > position {
-			c.unit.program.steps.extend(c.body.slice(position, use.at)?)?
-			position = use.at
+func emit(@borrow_mut c Code) Result<void, Error> {
+	c.body.clear()
+	steps := c.schedule.control.steps.len
+	c.unit.program.steps.reserve(c.unit.program.steps.len.try_add(steps)?)?
+	var start int64
+	for i in int64(0)..steps {
+		id := c.schedule.expression(i)?
+		if id == 0 {
+			continue
 		}
-		c.unit.program.steps.append(access(use))?
+		if i > start {
+			c.unit.program.steps.extend(c.schedule.control.steps.slice(start, i)?)?
+		}
+		left := c.schedule.transfers[id.wrap_sub(3)]?
+		right := c.schedule.transfers[id.wrap_sub(2)]?
+		result := c.schedule.transfers[id.wrap_sub(1)]?
+		legalize(c, left, right, result)?
+		c.status()?
+		var position int64
+		for use in c.frame.moves {
+			if use.at > position {
+				c.unit.program.steps.extend(c.body.slice(position, use.at)?)?
+				position = use.at
+			}
+			c.unit.program.steps.append(access(use))?
+		}
+		c.unit.program.steps.extend(c.body.slice(position, c.body.len)?)?
+		c.body.clear()
+		c.frame.moves.clear()
+		start = i.wrap_add(1)
 	}
-	c.unit.program.steps.extend(c.body.slice(position, limit)?)?
+	c.unit.program.steps.extend(c.schedule.control.steps.slice(start, steps)?)?
 }
 
 func capture(@borrow_mut c Code, symbol int64, cold bool) Result<void, Error> {
@@ -53,26 +60,25 @@ func capture(@borrow_mut c Code, symbol int64, cold bool) Result<void, Error> {
 	} else if c.ret.size != 0 {
 		output = Output.integer
 	}
+	c.schedule.build(c.body, c.frame.moves, c.cold, c.serial)?
+	if c.optimizing || c.verify_ir {
+		c.ssa.storage.analyze(c.schedule, c.frame.slots)?
+		if c.level.scalar() || c.verify_ir {
+			construct(c.ssa, c.schedule, output)?
+			if c.verify_ir {
+				verify(c.ssa)?
+			}
+			if c.inspect_ssa {
+				dump(c.listing, c.unit.name(symbol)?, c.ssa, c.schedule)?
+			}
+		}
+	}
 	first := c.unit.program.steps.len
 	slots := c.unit.program.widths.len
 	for slot in c.frame.slots {
 		c.unit.program.widths.append(slot.width)?
 	}
-	// Outlined failures are explicit branch targets. Falling through
-	// the hot path must bypass them, even when the transfers share an index.
-	var position, moves int64
-	for i in int64(0)..c.cold.len {
-		block := c.cold[i]?
-		emit_range(c, position, block.first, moves, block.moves)?
-		position = block.limit
-		moves = block.end
-	}
-	emit_range(c, position, c.body.len, moves, c.frame.moves.len)?
-	c.unit.program.steps.append(Step{op: Operation.ret})?
-	for i in int64(0)..c.cold.len {
-		block := c.cold[i]?
-		emit_range(c, block.first, block.limit, block.moves, block.end)?
-	}
+	emit(c)?
 	@borrow_mut sym := c.unit.obj.symbols[symbol]?
 	if sym.part != Part.absent {
 		return_err Error.literal("duplicate definition of exported function")
