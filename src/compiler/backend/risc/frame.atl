@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.target.abi.layout import aligned
-from compiler.ir.lanes import vector
+from compiler.backend.allocate.intervals import Intervals
 from std.codegen.program import Function, Program
-from std.codegen.steps import Operation, Args
 
 // The backend names registers never used by instruction selection.
 // Argument registers are available only above both incoming and outgoing
@@ -33,118 +32,66 @@ struct Home {
 	var reg uint32
 }
 
-@private
-struct Span {
-	var first, last, weight int64
-	var pinned, preserved bool
-}
-
-@private
-struct Candidate {
-	var weight, index int64
-}
-
-// Slots confined to a straight-line region use a short linear scan.
-// At calls and joins, a value keeps one location for the whole function.
-// This avoids edge copies and keeps back edges and outlined exits cheap.
+// The same live intervals drive every native backend. Short lifetimes
+// can reuse argument registers between calls. Save a preserved register
+// only for a hot interval, or reuse one that is already being saved.
+@no_copy
 struct Frame {
 	var homes List<Home>
 	var size, saved int64
-	@private var spans List<Span>
+	var live Intervals
 
 	func new() {
 		pending this.homes = List<Home>.new()?
-		pending this.spans = List<Span>.new()?
+		pending this.live = Intervals.new()?
 	}
 
 	func destroy() {
-		this.spans.destroy()
+		this.live.destroy()
 		this.homes.destroy()
 	}
 
 	@private
-	func intervals(p Program, fn Function) Result {
-		var boundary int64 = -1
-		for i in fn.first..fn.end {
-			step := p.steps[i]?
-			if step.args != Args.local && step.args != Args.indirect {
-				switch step.op {
-					case .call, .dispatch, .import_call, .jump, .jump_table, .branch, .ret, .label:
-						boundary = i
-				}
-				continue
-			}
-			index := step.target.wrap_sub(1)
-			@borrow_mut span := this.spans[index]?
-			if span.pinned {
-				continue
-			}
-			if span.weight == 0 {
-				if step.op != Operation.write || step.args != Args.local {
-					span.pinned = true
-					continue
-				}
-				span.first = i
-			}
-			if step.args == Args.local {
-				if step.op == Operation.reference || step.value != 0 || vector(step.dst) ||
-					int64(step.width) != p.widths[fn.slots.wrap_add(index)]? {
-					span.pinned = true
-					continue
-				}
-				span.weight = span.weight.wrap_add(1)
-			} else {
-				// The pointer itself can live in a register even when
-				// the storage it addresses cannot. This saves a load.
-				span.weight = span.weight.wrap_add(3)
-			}
-			span.last = i
-			if span.first < boundary {
-				span.preserved = true
-			}
-		}
-	}
-
-	@private
 	func assign(@borrow bank Registers) Result {
-		var busy int64[6]
-		var best Candidate[8]
-		for index, span in this.spans {
-			if span.pinned || span.weight == 0 {
-				continue
-			}
-			if !span.preserved {
-				for i in int64(0)..bank.count {
-					if busy[i]? <= span.first {
-						busy.set(i, span.last.wrap_add(1))?
-						this.homes.set(index, Home{reg: bank.scratch[i]?})?
-						break
-					}
+		var scratch int64[6]
+		var preserved int64[8]
+		this.saved = 0
+		for head in this.live.starts {
+			current := head
+			for current != 0 {
+				index := current.wrap_sub(1)
+				slot := this.live.slots[index]?
+				current = slot.next
+				if slot.pinned || slot.floating || slot.width > 8 || !slot.used {
+					continue
 				}
-			} else if span.weight >= 6 {
-				// Bound work by the small physical register bank. Avoid
-				// paying a save and restore for a rarely used value.
-				item := Candidate{weight: span.weight, index: index}
-				for i in int64(0)..bank.saved {
-					old := best[i]?
-					if item.weight > old.weight {
-						best.set(i, item)?
-						if old.weight == 0 {
+				var reg uint32
+				if !slot.across_call {
+					for i in int64(0)..bank.count {
+						if scratch[i]? <= slot.first {
+							scratch.set(i, slot.past)?
+							reg = bank.scratch[i]?
 							break
 						}
-						item = old
 					}
 				}
+				if reg == 0 {
+					for i in int64(0)..bank.saved {
+						if i == this.saved && slot.weight < 6 {
+							break
+						}
+						if preserved[i]? <= slot.first {
+							preserved.set(i, slot.past)?
+							reg = bank.first.wrap_add(uint32.wrap(i))
+							if i == this.saved {
+								this.saved = i.wrap_add(1)
+							}
+							break
+						}
+					}
+				}
+				(this.homes[index]?).reg = reg
 			}
-		}
-		this.saved = 0
-		for item in best {
-			if item.weight == 0 {
-				break
-			}
-			reg := bank.first.wrap_add(uint32.wrap(this.saved))
-			this.homes.set(item.index, Home{reg: reg})?
-			this.saved = this.saved.wrap_add(1)
 		}
 	}
 
@@ -152,9 +99,7 @@ struct Frame {
 		count := fn.limit.wrap_sub(fn.slots)
 		this.homes.clear()
 		this.homes.resize(count)?
-		this.spans.clear()
-		this.spans.resize(count)?
-		this.intervals(p, fn)?
+		this.live.build(p, fn)?
 		this.assign(bank)?
 		var next int64
 		if fn.outgoing > 8 {

@@ -148,8 +148,9 @@ def hosted(compiler, root, cache, target, runner, config):
         for index, name in enumerate(config["paths"] or ["tests"]):
             source = root / name
             output = directory / f"{mode}-{index}"
-            force = ["-force"] if config["force"] else []
-            run([compiler, "test", "-c", "-" + mode, *config["flags"], *force, "-target", target,
+            # The runner executes every binary below. ATL's -force only
+            # affects the native test runner and is invalid with -c.
+            run([compiler, "test", "-c", "-" + mode, *config["flags"], "-target", target,
                  "-cache", cache, "-o", output, source], timeout=180)
             binaries = [output] if source.is_file() else sorted(p for p in output.rglob("*") if p.is_file())
             if not binaries:

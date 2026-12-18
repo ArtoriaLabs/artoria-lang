@@ -1,23 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Demand-driven phi placement. Related to Braun et al.'s sealed block
-// algorithm and the small-function builder in the Go compiler.
+// Related algorithms in Go's SSA builder
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/phi.go
-from compiler.ir.ssa.model import Graph, Value, Role, Kind
+from compiler.ir.ssa.model import Graph, Edge, Value, Role, Kind, all_memory
+from compiler.ir.ssa.reaching import Definition
 
-@private
-func incoming(@borrow_mut g Graph, block, name int64) Result<int64> {
-	if block == 0 {
-		return g.define(Value{kind: Kind.entry, name: name, at: -1})
-	}
-	// Install a definition before visiting predecessors. Back edges can
-	// then refer to the join itself. No recursive walk of the CFG is needed.
-	id := g.define(Value{kind: Kind.phi, block: block, name: name, at: -1})?
-	g.joins.append(id)?
-	return id
-}
-
+// Direct definitions are local to a block. For other operands keep a
+// forward use list per name. Defer binding until all writes are known,
+// including the ones on back edges.
 @inline
 func write(@borrow_mut g Graph, name, value int64) Result {
 	if name == 0 {
@@ -25,46 +16,98 @@ func write(@borrow_mut g Graph, name, value int64) Result {
 	}
 	@borrow_mut version := g.versions[name]?
 	if version.block != g.block.wrap_add(1) {
-		g.touched.append(name)?
+		g.bindings.defs.append(Definition{block: g.block, previous: version.last})?
+		version.last = g.bindings.defs.len
 		version.block = g.block.wrap_add(1)
 	}
 	version.value = value
+	(g.bindings.defs[version.last.wrap_sub(1)]?).value = value
 }
 
 func read(@borrow_mut g Graph, user, name int64, role Role) Result {
 	if name == 0 {
 		return
 	}
-	slot := g.versions[name]?
-	id := slot.value
-	if slot.block != g.block.wrap_add(1) {
-		id = incoming(g, g.block, name)?
-		write(g, name, id)?
+	version := g.versions[name]?
+	if version.block == g.block.wrap_add(1) {
+		return g.link(user, version.value, role)
 	}
-	g.link(user, id, role)?
+	id := g.edges.len
+	g.edges.append(Edge{user: user, role: role, next_input: (g.values[user]?).inputs, next_use: version.reads})?
+	(g.values[user]?).inputs = id
+	(g.versions[name]?).reads = id
 }
 
-// Only store a block's live definitions once. Allocating a full table
-// of locals for every block makes a chain of checked calls quadratic.
-func seal(@borrow_mut g Graph) Result {
-	block := g.cfg.graph.blocks[g.block]?
-	if block.edges != block.limit {
-		for name in g.touched {
-			g.exits.set(g.key(g.block, name), (g.versions[name]?).value)?
+// The nearest join dominates the whole single-predecessor path. A write
+// anywhere along that path reaches its end. For a single-definition
+// home, dominance alone suffices even across other joins.
+@private
+func reaching(@borrow_mut g Graph, name, block int64, exit bool) Result<int64> {
+	head := (g.dom.tree[block]?).head
+	source := block
+	if !exit {
+		source = (g.dom.tree[block]?).parent
+	}
+	if exit || block != 0 {
+		def := g.bindings.lookup(g.dom, source)?
+		if def.value != 0 && (g.dom.dominates(head, def.block)? || g.bindings.unique) {
+			return def.value
 		}
 	}
-	g.touched.clear()
+	merge := g.bindings.merges[head]?
+	if merge.name == name {
+		return merge.value
+	}
+	kind := head == 0 ? Kind.entry : Kind.phi
+	id := g.define(Value{kind: kind, block: head, name: name, at: -1})?
+	(g.bindings.merges[head]?).name = name
+	(g.bindings.merges[head]?).value = id
+	if head != 0 {
+		g.joins.append(id)?
+	}
+	return id
 }
 
 @private
-func predecessor(@borrow_mut g Graph, block, name int64) Result<int64> {
-	key := g.key(block, name)
-	if at := g.exits.find(key)? {
-		return g.exits.values()[at]?
+func resolve(@borrow_mut g Graph, name int64) Result {
+	version := g.versions[name]?
+	g.bindings.index(g.dom, version.last, name > all_memory && name < g.memory_base)?
+	i := g.joins.len
+	next := version.reads
+	for next != 0 {
+		use := g.edges[next]?
+		block := (g.values[use.user]?).block
+		id := reaching(g, name, block, false)?
+		(g.edges[next]?).value = id
+		(g.edges[next]?).next_use = (g.values[id]?).uses
+		(g.values[id]?).uses = next
+		next = use.next_use
 	}
-	value := incoming(g, block, name)?
-	g.exits.set(key, value)?
-	return value
+	// Publish each join before following predecessors. A back edge can
+	// reference it immediately without a recursive graph walk.
+	for i < g.joins.len {
+		id := g.joins[i]?
+		block := (g.values[id]?).block
+		start := g.cfg.offsets[block]?
+		end := g.cfg.offsets[block.wrap_add(1)]?
+		for j in start..end {
+			pred := g.cfg.incoming[j]?
+			if (g.cfg.graph.blocks[pred.block]?).reachable {
+				source := reaching(g, name, pred.block, true)?
+				g.link(id, source, Role.incoming, pred.edge)?
+			}
+		}
+		i = i.wrap_add(1)
+	}
+}
+
+func connect(@borrow_mut g Graph) Result {
+	for name in int64(1)..g.versions.len {
+		if (g.versions[name]?).reads != 0 {
+			resolve(g, name)?
+		}
+	}
+	simplify_joins(g)?
 }
 
 @private
@@ -110,23 +153,4 @@ func simplify_joins(@borrow_mut g Graph) Result {
 		}
 		g.replace(id, same)?
 	}
-}
-
-func connect(@borrow_mut g Graph) Result {
-	var i int64
-	for i < g.joins.len {
-		id := g.joins[i]?
-		node := g.values[id]?
-		start := g.cfg.offsets[node.block]?
-		end := g.cfg.offsets[node.block.wrap_add(1)]?
-		for j in start..end {
-			pred := g.cfg.incoming[j]?
-			if (g.cfg.graph.blocks[pred.block]?).reachable {
-				source := predecessor(g, pred.block, node.name)?
-				g.link(id, source, Role.incoming, pred.edge)?
-			}
-		}
-		i = i.wrap_add(1)
-	}
-	simplify_joins(g)?
 }

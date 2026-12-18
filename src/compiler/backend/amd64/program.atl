@@ -3,6 +3,14 @@
 
 from compiler.target.abi.layout import aligned
 from compiler.backend.unit import Unit
+from compiler.backend.amd64.assembler import Assembler
+from compiler.backend.amd64.optimize.peephole import optimize
+from compiler.backend.amd64.platform.adapters import adapters
+from compiler.backend.amd64.assembly.program import assembly as listing
+from compiler.backend.amd64.encode.program import encode as machine_code
+from compiler.frontend.types.model import Model
+from compiler.timing import Timer
+import std.os.clock as clock
 from std.codegen.program import Function
 from compiler.ir.steps import Operation
 from compiler.link.object import Part
@@ -18,30 +26,30 @@ func push(@borrow_mut out List<Inst>, reg Reg) Result {
 }
 
 @private
-func prologue(@borrow_mut unit Unit, frame Frame, size, vector_base int64) Result<void, Error> {
-	push(unit.instructions, Reg.rbp)?
-	unit.instructions.append(Inst{op: Asm.mov, dst: Reg.rbp, src: Reg.rsp, width: 8})?
+func prologue(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, size, vector_base int64) Result<void, Error> {
+	push(out.instructions, Reg.rbp)?
+	out.instructions.append(Inst{op: Asm.mov, dst: Reg.rbp, src: Reg.rsp, width: 8})?
 	for i in int64(0)..frame.saved {
-		push(unit.instructions, saved_reg(i))?
+		push(out.instructions, saved_reg(i))?
 	}
 	if size >= 4096 {
 		probe := unit.named("atl_probe_stack")?
-		unit.instructions.append(Inst{op: Asm.mov, args: Args.immediate, dst: Reg.rax, value: size, width: 4})?
-		unit.instructions.append(Inst{op: Asm.call, value: probe})?
-		unit.instructions.append(Inst{op: Asm.sub, dst: Reg.rsp, src: Reg.rax, width: 8})?
+		out.instructions.append(Inst{op: Asm.mov, args: Args.immediate, dst: Reg.rax, value: size, width: 4})?
+		out.instructions.append(Inst{op: Asm.call, value: probe})?
+		out.instructions.append(Inst{op: Asm.sub, dst: Reg.rsp, src: Reg.rax, width: 8})?
 	} else {
-		unit.instructions.append(Inst{op: Asm.sub, args: Args.immediate, dst: Reg.rsp, value: size, width: 8})?
+		out.instructions.append(Inst{op: Asm.sub, args: Args.immediate, dst: Reg.rsp, value: size, width: 8})?
 	}
-	unit.instructions.append(Inst{op: Asm.alloc_stack, value: size})?
+	out.instructions.append(Inst{op: Asm.alloc_stack, value: size})?
 	for i in int64(0)..frame.vectors {
 		reg := saved_vector(i)
 		offset := vector_base.wrap_add(i.wrap_mul(16))
-		unit.instructions.append(Inst{
+		out.instructions.append(Inst{
 			op: Asm.movaps, args: Args.store, dst: reg, src: Reg.rsp, value: offset, width: 16,
 		})?
-		unit.instructions.append(Inst{op: Asm.save_vector, dst: reg, value: offset})?
+		out.instructions.append(Inst{op: Asm.save_vector, dst: reg, value: offset})?
 	}
-	unit.instructions.append(Inst{op: Asm.end_prologue})?
+	out.instructions.append(Inst{op: Asm.end_prologue})?
 }
 
 @private
@@ -64,8 +72,7 @@ func epilogue(@borrow_mut out List<Inst>, frame Frame, size, vector_base int64) 
 // Selection sees the same local reads, writes, branches and resolved
 // symbols as every other backend. No source expression is lowered here.
 @private
-func function(@borrow_mut unit Unit, frame Frame, fn Function, debug bool) Result<void, Error> {
-	first := unit.instructions.len
+func function(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, fn Function, index int64, debug bool) Result<void, Error> {
 	outgoing := fn.outgoing.wrap_mul(8)
 	pushed := frame.saved.wrap_mul(8)
 	size := aligned(frame.bytes.wrap_add(outgoing).wrap_add(pushed), 16).wrap_sub(pushed)
@@ -76,33 +83,63 @@ func function(@borrow_mut unit Unit, frame Frame, fn Function, debug bool) Resul
 	}
 	stack := debug || !frame.frameless
 	if stack {
-		prologue(unit, frame, size, vector_base)?
+		prologue(unit, out, frame, size, vector_base)?
 	}
 	for step in unit.program.steps.slice(fn.first, fn.end)? {
 		if step.op == Operation.ret {
 			if stack {
-				epilogue(unit.instructions, frame, size, vector_base)?
+				epilogue(out.instructions, frame, size, vector_base)?
 			} else {
-				unit.instructions.append(Inst{op: Asm.ret})?
+				out.instructions.append(Inst{op: Asm.ret})?
 			}
 		} else {
-			select(unit.instructions, frame, step)?
+			select(out.instructions, frame, step)?
 		}
 	}
-	@borrow_mut sym := unit.obj.symbols[fn.symbol]?
-	index := sym.value
-	sym.part = Part.absent
-	@borrow_mut proc := unit.procedures[index]?
-	proc.start = first
-	proc.end = unit.instructions.len
+	(unit.obj.symbols[fn.symbol]?).part = Part.absent
+	out.finish(fn.symbol, unit.sources[index]?, fn.cold)?
 }
 
-func select_program(@borrow_mut unit Unit, debug bool) Result<void, Error> {
+@private
+func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, m Model, debug, optimizing bool,
+					@borrow_mut watch Timer) Result<void, Error> {
 	scoped frame := Frame.new()?
-	unit.instructions.reserve(unit.program.steps.len)?
+	out.instructions.reserve(unit.program.steps.len)?
+	out.procedures.reserve(unit.program.functions.len)?
 	for index in int64(0)..unit.program.functions.len {
-		fn := unit.program.functions[index]?
+		var start int64
+		if watch.start != 0 {
+			start = clock.monotonic_ns()
+		}
+		fn := frame.live.rewrite.function(unit.program, index, optimizing)?
+		if watch.start != 0 {
+			after := clock.monotonic_ns()
+			watch.optimized = watch.optimized.wrap_add(after.wrap_sub(start))
+			start = after
+		}
 		assign(frame, unit.program, fn)?
-		function(unit, frame, fn, debug)?
+		if watch.start != 0 {
+			watch.allocated = watch.allocated.wrap_add(clock.monotonic_ns().wrap_sub(start))
+		}
+		function(unit, out, frame, fn, index, debug)?
 	}
+	adapters(unit, m, out)?
+	watch.selected = watch.lap().wrap_sub(watch.allocated).wrap_sub(watch.optimized)
+	if optimizing {
+		optimize(out)?
+		watch.peephole = watch.lap()
+	}
+}
+
+func assembly(m Model, @borrow_mut unit Unit, debug, optimizing bool,
+			@borrow_mut watch Timer) Result<@owned string, Error> {
+	scoped out := Assembler.new(unit.program.labels)?
+	select_program(out, unit, m, debug, optimizing, watch)?
+	return listing(m, unit, out, debug)
+}
+
+func encode(m Model, @borrow_mut unit Unit, debug, optimizing bool, @borrow_mut watch Timer) Result<void, Error> {
+	scoped out := Assembler.new(unit.program.labels)?
+	select_program(out, unit, m, debug, optimizing, watch)?
+	return machine_code(m, unit, out, debug)
 }
