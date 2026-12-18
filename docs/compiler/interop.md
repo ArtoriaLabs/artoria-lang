@@ -4,6 +4,13 @@ A binding declares the ABI that the author has checked against the
 provider. Calls require `unsafe`, including calls registered with `defer`.
 Use a normal ATL function to check errors and expose a safe interface.
 
+Mark an ATL function `@unsafe` when callers must guarantee something
+its signature cannot express, such as the writable extent of an address.
+Document that obligation. Calls and deferred calls need an `unsafe` block.
+The body still needs its own `unsafe` blocks for raw operations. Interfaces
+and overrides must agree on the attribute. Safe function values and thread
+entry points cannot transport that obligation.
+
 ```atl
 #ifdef WINDOWS
 @private @thread_safe @extern(kernel32, "QueryPerformanceCounter")

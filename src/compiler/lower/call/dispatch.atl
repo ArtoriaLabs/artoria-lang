@@ -13,9 +13,9 @@ from compiler.ir.values.collections import length
 from compiler.ir.values.conversions import convert, checked_integer
 from compiler.frontend.analysis.ranges import range_of
 from compiler.ir.values.floats import bitcast, unary_float
-from compiler.ir.values.machine import constant, invoke_runtime, word
+from compiler.ir.values.machine import constant, word
 from compiler.ir.values.values import preserve, present, begin_result, native_result
-from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.flow import local_id
 from compiler.frontend.analysis.loans import writable
 from compiler.lower.builtin.errors import make_error, error_method, error_value
@@ -30,7 +30,7 @@ from compiler.lower.builtin.threads import start_thread, join_thread
 from compiler.lower.call.arguments import arity, exact, direct_call, indirect_call, bound_call
 from compiler.lower.call.binding import Arguments
 from compiler.lower.call.constructors import new_arena, construct
-from compiler.lower.call.inference import function_id, check_foreign
+from compiler.lower.call.inference import function_id
 from compiler.lower.collections.bytes import byte_order
 from compiler.lower.collections.indexing import read_at, Read
 from compiler.lower.collections.operations import new_list, collection
@@ -70,13 +70,12 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 		}
 	}
 	fn := function_id(m, c, target, args)?
-	check_foreign(m, c.file, fn, token, in_unsafe)?
 	typ := m.builtin(m.tree.text(token))
 	if m.node(fn).op == Op.alias {
 		typ = m.info(fn).typ
 	} else if fn {
 		if m.node(fn).op != Op.record || m.typ(m.info(fn).typ).form != Form.text {
-			return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: target})?
+			return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: target, site: token, in_unsafe: in_unsafe})?
 		}
 		typ = m.info(fn).typ
 	}
@@ -192,7 +191,23 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 			if callee.op == Op.generic {
 				return_err m.tree.error_at(target.token, "unexpected type argument")
 			}
-			return vector_call(m, c, n.intrinsic, target.token, args)
+			if n.intrinsic.vector() {
+				return vector_call(m, c, n.intrinsic, target.token, args)
+			}
+			if n.intrinsic == Intrinsic.build_id {
+				arity(m, target.token, args, 0)?
+				slot := n.left.wrap_add(m.shift)
+				if !c.checking {
+					c.unit.build_id(slot)?
+				}
+				return shape(m, Value{global_id: slot, literal: true, readonly: true}, m.text)
+			}
+			arity(m, target.token, args, 1)?
+			arg := eval(m, c, args, m.f64)?
+			if arg.form != Form.real {
+				return_err m.tree.error_at(target.token, "expected a floating-point operand")
+			}
+			return unary_float(m, c, arg, n.intrinsic == Intrinsic.square_root)
 		}
 		if c.math.require_pure && n.intrinsic != Intrinsic.read_at && n.intrinsic != Intrinsic.size {
 			return_err m.tree.issue(target.token, Reason.impure_operand, "raw operations are not pure")
@@ -224,7 +239,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 			return byte_order(m, c, x, target.token, callee.right, args, context.result)
 		}
 		fn := function_id(m, c, n.left, args)?
-		return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: n.left})?
+		return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: n.left, site: target.token, in_unsafe: n.in_unsafe})?
 	}
 	if callee.op != Op.member {
 		return_err m.tree.error_at(callee.token, "expected a method")
@@ -257,7 +272,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 	}
 	if operand.op == Op.generic {
 		typ := resolve_type(m, callee.left)?
-		return static_call(m, c, typ, callee.token, args, forward)
+		return static_call(m, c, typ, callee.token, args, forward, n.in_unsafe)
 	}
 	if operand.op == Op.name && !local_id(m, c.flow, m.tree.text(operand.token)) {
 		if m.tree.text(operand.token) == "Result" {
@@ -275,27 +290,6 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 				return_err m.tree.issue(callee.token, Reason.impure_operand, "calls inside checked require @pure")
 			}
 			return system_call(m, c, n.left, args)
-		}
-		if m.tree.text(operand.token) == "math" {
-			arity(m, callee.token, args, 1)?
-			arg := eval(m, c, args, m.f64)?
-			symbol := m.tree.text(callee.token)
-			if (symbol == "abs" || symbol == "sqrt") && arg.form == Form.real {
-				return unary_float(m, c, arg, symbol)
-			}
-			if arg.typ != m.f64 {
-				return_err m.tree.error_at(callee.token, "expected a float64")
-			}
-			switch symbol {
-				case "sin", "cos", "tan", "floor", "ceil", "round", "log", "exp":
-					out := c.temp(m, m.f64)
-					start := c.args.len
-					c.push(arg)?
-					invoke_runtime(c, f"atl_{symbol}"?, start, out)?
-					return out
-				default:
-					return_err m.tree.error_at(callee.token, "unknown math function")
-			}
 		}
 		typ := named_type(m, operand.token)
 		if m.typ(typ).form == Form.list && m.tree.text(callee.token) == "new" {
@@ -339,7 +333,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 			return try_convert(m, c, arg, typ, context.result)
 		}
 		if typ {
-			return static_call(m, c, typ, callee.token, args, forward)
+			return static_call(m, c, typ, callee.token, args, forward, n.in_unsafe)
 		}
 	}
 	receiver := receiver_place(m, c, callee.left)?
@@ -371,7 +365,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 	return method(m, c, x, callee, args, context)
 }
 
-func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64, forward bool) Result<Value, Error> {
+func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64, forward, in_unsafe bool) Result<Value, Error> {
 	if typ == m.error_type {
 		return make_error(m, c, token, args)
 	}
@@ -394,7 +388,7 @@ func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64
 	if m.node(fn).op != Op.function || !m.tree.has(m.node(fn).attrs, "static") {
 		return_err m.tree.error_at(token, "unknown static method")
 	}
-	return direct_call(m, c, fn, Value{}, args, forward, token)
+	return direct_call(m, c, fn, Value{}, args, forward, token, in_unsafe)
 }
 
 func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args int64, @borrow_mut context CallContext) Result<Value, Error> {
@@ -410,7 +404,7 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 	if x.form == Form.text && x.typ != m.text {
 		fn := m.field(x.typ, m.tree.text(callee.token))
 		if fn && !m.tree.has(m.node(fn).attrs, "static") {
-			return direct_call(m, c, fn, x, args, forward, callee.token)
+			return direct_call(m, c, fn, x, args, forward, callee.token, callee.in_unsafe)
 		}
 	}
 	if c.math.require_pure && !x.form.record_like() && !x.form.numeric() &&
@@ -503,7 +497,7 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 				if m.info(fn).slot {
 					return class_call(m, c, fn, x, callee, args, forward, false)
 				}
-				return direct_call(m, c, fn, x, args, forward, callee.token)
+				return direct_call(m, c, fn, x, args, forward, callee.token, callee.in_unsafe)
 			}
 	}
 	return_err m.tree.error_at(callee.token, f"unknown method {m.tree.text(callee.token)}"?)
