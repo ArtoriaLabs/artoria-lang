@@ -111,19 +111,19 @@ def verify(compiler, work):
     firmware.verify(compiler, directory, linked_program)
 
 
-def rebuild(compiler, root, directory, target, runner):
+def rebuild(compiler, root, directory, target, runner, options):
     """Have the guest itself generate and link the same two objects."""
     guest = directory / "atl"
     standard = root / "src/stdlib"
     for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
-        run([compiler, "obj", "-target", target, *flags, root / "src" / name,
+        run([compiler, "obj", "-target", target, *options, *flags, root / "src" / name,
              directory / (name + ".o"), standard])
     run([compiler, "link", directory / "compiler.o", directory / "runtime.o", guest])
     if target.startswith("android-"):
         android.inspect(guest)
     guest.chmod(0o755)
     for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
-        run([*runner, guest, "obj", *flags, root / "src" / name,
+        run([*runner, guest, "obj", *options, *flags, root / "src" / name,
              directory / (name + ".native"), standard], timeout=180)
         if not filecmp.cmp(directory / (name + ".o"), directory / (name + ".native"), shallow=False):
             raise RuntimeError(f"{target} rebuilt a different {name} object")
@@ -142,14 +142,14 @@ def hosted(compiler, root, cache, target, runner, config):
     if not config["paths"]:
         objects.verify(compiler, directory, target, runner)
         native_libraries(compiler, directory, target, runner)
-        rebuild(compiler, root, directory, target, runner)
+        rebuild(compiler, root, directory, target, runner, config["flags"])
     for mode in config["modes"]:
         count = 0
         for index, name in enumerate(config["paths"] or ["tests"]):
             source = root / name
             output = directory / f"{mode}-{index}"
             force = ["-force"] if config["force"] else []
-            run([compiler, "test", "-c", "-" + mode, *force, "-target", target,
+            run([compiler, "test", "-c", "-" + mode, *config["flags"], *force, "-target", target,
                  "-cache", cache, "-o", output, source], timeout=180)
             binaries = [output] if source.is_file() else sorted(p for p in output.rglob("*") if p.is_file())
             if not binaries:

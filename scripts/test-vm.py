@@ -76,6 +76,9 @@ def main():
     parser.add_argument("--fetch-android", action="store_true",
                         help="download missing pinned Bionic runtimes to the VM for Android tests")
     parser.add_argument("--mode", choices=["release", "debug", "both"], default="both")
+    parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3", "Os"],
+                        help="override the default optimization level in each mode")
+    parser.add_argument("--verify-ir", action="store_true", help="check SSA definitions and uses")
     parser.add_argument("--force", action="store_true", help="rerun unchanged ATL tests")
     parser.add_argument("--clean", action="store_true", help="remove only this runner's VM files and exit")
     args = parser.parse_args()
@@ -97,7 +100,10 @@ def main():
     else:
         targets = ["linux", "macos"] if args.target == "both" else [args.target]
     modes = ["release", "debug"] if args.mode == "both" else [args.mode]
-    config = dict(targets=targets, cross=cross, modes=modes, paths=paths,
+    flags = ["-" + args.opt] if args.opt else []
+    if args.verify_ir:
+        flags.append("-verify-ir")
+    config = dict(targets=targets, cross=cross, modes=modes, paths=paths, flags=flags,
                   force=args.force, clean=args.clean, fetch_android=args.fetch_android)
     guest = shlex.join(["python3", "-B", "-u", "-c", RUNNER.read_text(encoding="utf-8"), json.dumps(config)])
     # Execute tests as an ordinary account even on VMs reached via a root login.

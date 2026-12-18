@@ -1,0 +1,91 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.schedule import Schedule
+from compiler.ir.frame import Action
+from compiler.ir.ssa.model import Graph, Role, Kind
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.pack import Update, update, broadcast, emit
+
+struct Kernel {
+	var range Counted
+	var item Update
+	var array int64
+}
+
+// Prove a stride of exactly four from the recurrence and address, and
+// require a complete, non-overlapping run of four elements. Every other
+// effect, including a checked failure or a second store, blocks packing.
+func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
+	if !range.index.constant || range.index.trips < 4 || range.index.trips % 4 != 0 ||
+		range.index.width != 8 || range.end.wrap_sub(range.first) != 7 {
+		return null
+	}
+	first := range.first
+	at := first.wrap_add(4)
+	if item := update(g, s, at, range.loop.entry)? {
+		index := (g.sites[first]?).value
+		array := (g.sites[first.wrap_add(1)]?).value
+		address := (g.sites[first.wrap_add(2)]?).value
+		pointer := (g.sites[first.wrap_add(3)]?).value
+		base_value := g.values[array]?
+		if (g.values[index]?).kind != Kind.load || g.input(index, Role.operand)? != range.index.value ||
+			base_value.kind != Kind.load || base_value.folded || base_value.origin == 0 ||
+			(g.values[address]?).kind != Kind.instruction || (g.values[pointer]?).kind != Kind.assign ||
+			item.source != pointer || item.offset != 0 || g.input(pointer, Role.operand)? != address {
+			return null
+		}
+		source := s.transfers[base_value.origin.wrap_sub(1)]?
+		step := s.control.steps[first.wrap_add(2)]?
+		if step.op != Operation.address || step.scale != 4 || step.value != 0 || step.target != 0 ||
+			g.input(address, Role.address)? != array || g.input(address, Role.index)? != index ||
+			source.action != Action.read || source.slot == 0 || source.indirect || source.offset != 0 || source.width != 8 {
+			return null
+		}
+		home := g.storage.homes[source.slot]?
+		if home.writes != 1 || home.exposed {
+			return null
+		}
+		return Kernel{range: range, item: item, array: source.slot}
+	}
+	return null
+}
+
+// The two loops must traverse the same elements in the same order.
+// Between them allow only the second counter's initializer. In particular
+// a call, a memory observation or a different alias prevents fusion.
+func adjacent(g Graph, s Schedule, @borrow a, b Kernel) Result<bool> {
+	if a.array != b.array || a.range.index.start != b.range.index.start || a.range.index.trips != b.range.index.trips ||
+		b.range.loop.entry != a.range.loop.latch.wrap_add(1) || (g.cfg.predecessors(b.range.loop.entry)?).len != 1 {
+		return false
+	}
+	first := a.range.loop.end
+	if b.range.loop.first != first.wrap_add(3) || (s.control.steps[first]?).op != Operation.label {
+		return false
+	}
+	zero := (g.sites[first.wrap_add(1)]?).value
+	init := (g.sites[first.wrap_add(2)]?).value
+	return (g.values[zero]?).kind == Kind.literal && b.range.index.initial == init &&
+		g.input(init, Role.operand)? == zero && !(g.values[init]?).observable
+}
+
+func vectorize(@borrow_mut plan Layout, @borrow kernel Kernel, @borrow following Kernel?) Result {
+	first := kernel.range.loop.first
+	broadcast(plan, first, kernel.item, Lane.fp1)?
+	var extra Update?
+	if other := following {
+		extra = other.item
+		if !kernel.item.same_scalar(other.item) {
+			broadcast(plan, first, other.item, Lane.fp2)?
+		}
+		plan.erase(other.range.loop.first, other.range.loop.end)?
+	}
+	emit(plan, kernel.item.first, kernel.item, extra)?
+	plan.erase(kernel.item.first, kernel.item.end)?
+	step := kernel.range.step
+	plan.before(step, Step{op: Operation.add, args: Args.immediate, dst: Lane.result, width: 8, value: 4})?
+	plan.erase(step, step.wrap_add(1))?
+}

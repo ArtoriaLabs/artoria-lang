@@ -87,7 +87,7 @@ def test(target, config):
         for mode in config["modes"]:
             print(target, mode, name)
             force = ["-force"] if config["force"] else []
-            atl("test", "-" + mode, *force, "-cache", cache, source)
+            atl("test", "-" + mode, *config["flags"], *force, "-cache", cache, source)
 
     if not paths:
         import arithmetic
