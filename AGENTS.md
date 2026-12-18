@@ -14,7 +14,7 @@ Keep that choice with the caller
 
 
 ## Prefer parsing external text into precise types once
-Use enums for closed sets and methods for operations that belong to a type/kind.
+Use enums for closed sets and methods for operations that belong to a type/kind. So e.g. don't pass user-input text around lots of methods if they belong to a specific set, instead you can use strong features such as `enum` or `oneof`.
 
 ## Prefer clean formatting/code
 ATL uses python-like imports:
@@ -58,6 +58,14 @@ if you would like to have more, you can add them to `scripts\sync-external-refer
 As you are implementing things, e.g. let's say you implement the feature "X", and now you want to write some tests/benchmarks for it. You should also go and take a look at tests in other mature projects. Mature projects are full of experiences and their tests usually contains lots of unexpected things and edge-cases. When you port them (as in, literally rewrite it in proper ATL), you can automatically adding a way to make sure bugs can't happen in ATL.
 So tests inspirations are very important. Sure you can write tests from yourself as well, but porting tests is very important too.
 
+## Standard Library
+
+The standard library should be one of the most demanding consumers of the language. When it encounters a limitation, investigate whether ordinary developers would encounter the same limitation. For example:
+  - when implementing BLAKE3 requires SIMD instructions, the feature we should consider adding to ATL is general-purpose SIMD support.
+  - When implementing sockets requires communicating with the operating system, we should consider general-purpose native interoperability.
+  - When implementing `Shared<T>` requires atomic operations, we should consider general-purpose atomic operations.
+
+Every time we solve one of these problems properly, we also make ATL more powerful for everyone else. we should draw the boundary carefully: Knowing how to generate an atomic compare-and-exchange instruction is a reasonable compiler responsibility. Knowing how to establish a TCP connection is an entirely different matter.
 
 ## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
 This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.
