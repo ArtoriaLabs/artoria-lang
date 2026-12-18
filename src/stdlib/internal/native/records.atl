@@ -18,7 +18,7 @@ struct Field {
 		}
 	}
 
-	@readonly @inline
+	@readonly @inline @thread_safe
 	func args() uint64 {
 		unsafe {
 			return offset(raw.address(this), field_size)
@@ -31,7 +31,7 @@ struct Field {
 struct Schema {
 	var ptr uint64
 
-	@readonly @inline
+	@readonly @inline @thread_safe
 	func header() @borrow(this) Header {
 		unsafe {
 			return raw.borrow<Header>(this, this.ptr)
@@ -48,7 +48,7 @@ struct Schema {
 		return int64(this.header().count)
 	}
 
-	@readonly @inline
+	@readonly @inline @thread_safe
 	func field(index int64) @borrow(this) Field {
 		row := offset(this.ptr, header_size.wrap_add(index.wrap_mul(int64(this.header().stride))))
 		unsafe {
@@ -71,12 +71,14 @@ struct Schema {
 	@readonly
 	func apply_defaults(ptr uint64) {
 		@borrow h := this.header()
-		if h.defaults {
-			atl_move(ptr, offset(this.ptr, int64(h.defaults)), int64(h.size))
+		unsafe {
+			if h.defaults {
+				atl_move(ptr, offset(this.ptr, int64(h.defaults)), int64(h.size))
+			}
 		}
 	}
 
-	@readonly
+	@readonly @thread_safe
 	func validate_code(@borrow field Field, value uint64) Result {
 		table := offset(field.args(), int64(field.shape.child).wrap_sub(field_size))
 		unsafe {
@@ -104,7 +106,7 @@ struct Schema {
 		return this.validate_code(field, value)
 	}
 
-	@readonly @inline
+	@readonly @inline @thread_safe
 	func selection(@borrow field Field) Selection {
 		unsafe {
 			return raw.load<Selection>(this.ptr.wrap_add(uint64(field.shape.group)))
@@ -119,7 +121,7 @@ struct Schema {
 		return this.active_variant(ptr, field)
 	}
 
-	@private @readonly
+	@private @readonly @thread_safe
 	func active_variant(ptr uint64, @borrow field Field) bool {
 		group := this.selection(field)
 		unsafe {
@@ -128,7 +130,7 @@ struct Schema {
 		}
 	}
 
-	@private @readonly
+	@private @readonly @thread_safe
 	func selected_index(ptr uint64, @borrow group Selection) int64 {
 		unsafe {
 			if group.presence && !raw.load<uint8>(ptr.wrap_add(uint64(group.presence))) {
@@ -145,20 +147,20 @@ struct Schema {
 
 	// A different member replaces the old payload. An identical member
 	// keeps the old storage, allowing a nested message to be merged.
-	@readonly
+	@readonly @thread_safe
 	func select_member(ptr uint64, @borrow field Field) bool {
 		group := this.selection(field)
 		tag := ptr.wrap_add(uint64(group.offset))
 		previous := this.selected_index(ptr, group)
-		if previous >= 0 {
-			if uint32.wrap(bits(tag, group.width)) == group.tag {
-				return false
-			}
-			@borrow old := this.field(previous)
-			this.drop_item(ptr, old)
-			atl_zero(ptr, int64(group.offset))
-		}
 		unsafe {
+			if previous >= 0 {
+				if uint32.wrap(bits(tag, group.width)) == group.tag {
+					return false
+				}
+				@borrow old := this.field(previous)
+				this.drop_item(ptr, old)
+				atl_zero(ptr, int64(group.offset))
+			}
 			if group.presence {
 				raw.store(ptr.wrap_add(uint64(group.presence)), uint8(1))
 			}
@@ -170,11 +172,11 @@ struct Schema {
 				default:
 					raw.store(tag, group.tag)
 			}
+			return true
 		}
-		return true
 	}
 
-	@readonly
+	@readonly @thread_safe
 	func drop_item(ptr uint64, @borrow field Field) {
 		unsafe {
 			switch field.shape.kind {
@@ -188,7 +190,7 @@ struct Schema {
 		}
 	}
 
-	@readonly
+	@readonly @thread_safe
 	func drop_field(ptr uint64, @borrow field Field) {
 		if !this.active(ptr, field) {
 			return
@@ -212,7 +214,9 @@ struct Schema {
 	func clear_field(ptr uint64, @borrow field Field) {
 		this.drop_field(ptr, field)
 		width := field.storage_width()
-		atl_zero(ptr, field.shape.options.has(Option.nullable) ? width.wrap_add(1) : width)
+		unsafe {
+			atl_zero(ptr, field.shape.options.has(Option.nullable) ? width.wrap_add(1) : width)
+		}
 	}
 
 	// A replacement only owns the selected fields. Hidden state and the
@@ -239,50 +243,56 @@ struct Schema {
 			this.drop_item(dst, current)
 		}
 		width := group.presence ? int64(group.presence).wrap_add(1) : int64(group.offset).wrap_add(int64(group.width))
-		atl_move(dst, src, width)
+		unsafe {
+			atl_move(dst, src, width)
+		}
 	}
 
 	@readonly
 	func commit(dst, src uint64) {
-		for i in int64(0)..this.count() {
-			@borrow field := this.field(i)
-			target := location(dst, field)
-			source := location(src, field)
-			if field.shape.group {
-				group := this.selection(field)
-				if i == int64(group.first) {
-					this.commit_group(target, source, group)
+		unsafe {
+			for i in int64(0)..this.count() {
+				@borrow field := this.field(i)
+				target := location(dst, field)
+				source := location(src, field)
+				if field.shape.group {
+					group := this.selection(field)
+					if i == int64(group.first) {
+						this.commit_group(target, source, group)
+					}
+					continue
 				}
-				continue
+				// Preserve unselected state in existing subrecords. Lists and
+				// changed alternatives are replacements with new identities.
+				if field.shape.kind == Kind.record && !field.shape.options.has(Option.repeated) &&
+					present(target, field) && present(source, field) {
+					this.child(field).commit(target, source)
+					continue
+				}
+				if field.shape.dynamic() || field.shape.kind == Kind.record {
+					this.drop_field(target, field)
+				}
+				width := field.storage_width()
+				if field.shape.options.has(Option.nullable) {
+					width = width.wrap_add(1)
+				}
+				atl_move(target, source, width)
 			}
-			// Preserve unselected state in existing subrecords. Lists and
-			// changed alternatives are replacements with new identities.
-			if field.shape.kind == Kind.record && !field.shape.options.has(Option.repeated) &&
-				present(target, field) && present(source, field) {
-				this.child(field).commit(target, source)
-				continue
-			}
-			if field.shape.dynamic() || field.shape.kind == Kind.record {
-				this.drop_field(target, field)
-			}
-			width := field.storage_width()
-			if field.shape.options.has(Option.nullable) {
-				width = width.wrap_add(1)
-			}
-			atl_move(target, source, width)
 		}
 	}
 
 	@readonly
 	func drop(ptr uint64) {
 		cleanup := this.header().cleanup
-		if cleanup {
-			atl_data_drop(ptr, offset(this.ptr, int64(cleanup)))
+		unsafe {
+			if cleanup {
+				atl_data_drop(ptr, offset(this.ptr, int64(cleanup)))
+			}
 		}
 	}
 }
 
-@inline
+@inline @thread_safe
 func text_at(ptr uint64) string {
 	unsafe {
 		text := raw.load<Text>(ptr)
@@ -300,14 +310,14 @@ func element(@borrow list Buffer, @borrow field Field, index int64) uint64 {
 	return offset(list.data, index.wrap_mul(int64(field.shape.width)))
 }
 
-@inline
+@inline @thread_safe
 func present(ptr uint64, @borrow field Field) bool {
 	unsafe {
 		return !field.shape.options.has(Option.nullable) || raw.load<uint8>(offset(ptr, field.storage_width())) != 0
 	}
 }
 
-@inline
+@inline @thread_safe
 func mark(ptr uint64, @borrow field Field) {
 	unsafe {
 		if field.shape.options.has(Option.nullable) {
