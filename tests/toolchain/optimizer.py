@@ -103,12 +103,54 @@ def check_joins(listing):
         raise AssertionError("missing memory join across the loop")
 
 
+def check_memory(compiler, listing):
+    """Compare the same graph before and after eliminating redundant accesses."""
+    source = Path(__file__).resolve().parents[1] / "language" / "optimizer_test.atl"
+
+    def inspect(level):
+        run([compiler, "ssa", "-test", level, "-verify-ir", "-o", listing, source])
+        graphs = {}
+        for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
+            name, *lines = section.splitlines()
+            rows = []
+            for line in lines:
+                if " = " in line:
+                    identifier, value = line.split(" = ", 1)
+                    rows.append((identifier.split()[1], value.split()))
+            graphs[re.sub(r"^atl_\d+_", "", name)] = rows
+        return graphs
+
+    original = inspect("-O0")
+    optimized = inspect("-O3")
+
+    def live(graphs, function, kind):
+        return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
+
+    for kind in ("bounds", "element"):
+        before = live(original, "pair_at", kind)
+        after = live(optimized, "pair_at", kind)
+        if len(before) != 2 * len(after) or len(after) != 2:
+            raise AssertionError(f"expected one {kind} per distinct slice")
+    if len(live(optimized, "invalidated", "bounds")) != 2:
+        raise AssertionError("a resized collection or changed index needs another check")
+    writes = [row for _, row in optimized["overwrite"]
+              if row[0] == "assign" and any(x.startswith("*s") for x in row)]
+    if not any("dead" in row for row in writes):
+        raise AssertionError("no overwritten store was eliminated")
+    calls = {value for value, row in optimized["overwrite"] if row[0] == "direct"}
+    inputs = {x.split("=")[1] for row in live(optimized, "overwrite", "load")
+              for x in row if x.startswith("memory=")}
+    if len(calls & inputs) != 1:
+        raise AssertionError("only the mutating call should supply a new memory version")
+
+
 def verify(compiler, work):
     directory = work / "optimizer"
     directory.mkdir(exist_ok=True)
     source = directory / "program.atl"
     source.write_text("".join(fixture(131)), encoding="utf-8", newline="\n")
     listing = directory / "program.ssa"
+    check_memory(compiler, listing)
     original = directory / "original.o"
     verified = directory / "verified.o"
     binary = directory / ("app.exe" if sys.platform == "win32" else "app")

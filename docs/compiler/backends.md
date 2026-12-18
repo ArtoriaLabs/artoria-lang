@@ -1,9 +1,9 @@
 # Code generation
 
-The front end checks ownership, effects and error paths as it lowers
-functions. It produces operations and a second ordered list of storage
-accesses. This lets a native backend assign locations before combining the
-lists. Code shared across generic instantiations has one body.
+Native targets and external emitters share the same [optimization pipeline](optimization.md).
+Each function keeps typed operations and logical storage through optimization.
+The compiler then selects portable instructions, leaving physical registers,
+frame offsets and machine encodings to the backend.
 
 Inside `src/compiler`, `frontend` owns syntax, types and analysis. `lower`
 translates checked source to `ir`. `target` describes platforms and ABIs.
@@ -46,9 +46,9 @@ atl build -o spark.exe tests/toolchain/fixtures/backends/spark/backend.atl
 atl emit -target lab-spark -backend ./spark.exe -o controller.rom tests/toolchain/fixtures/controller
 ```
 
-`ir` saves a program after reachability, before register allocation.
-`-release` drops unreachable blocks and forwards adjacent temporary
-stores into their reads. `-debug` preserves those intermediate steps.
+`ir` saves the low-level program before register allocation. At `-O1`
+and above it drops unreachable blocks and forwards adjacent temporary
+stores into their reads. `-O0` preserves those intermediate steps.
 `emit` passes the same program to an explicitly selected executable.
 Only run trusted tools. They run with the caller's permissions. Neither
 imports nor manifests run plugins.
