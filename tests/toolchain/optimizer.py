@@ -38,6 +38,13 @@ func mix_{name}(a, b, c {name}, limit int64) {name} {{
 	}}
 	return a ^ b ^ c
 }}
+
+func divide_{name}(a, b, quotient, remainder {name}) Result {{
+	assert(checked(a / b)? == quotient)?
+	assert(checked(a % b)? == remainder)?
+	assert(checked(a / 7)? == a.try_div(7)?)?
+	assert(checked(a % 8)? == a.try_mod(8)?)?
+}}
 """
 
 
@@ -67,6 +74,18 @@ def arithmetic_checks():
                     b = narrow(b + c - a)
             arguments = ", ".join(str(x) for x in inputs)
             yield f"\tassert(mix_{name}({arguments}, {limit}) == {a ^ b ^ c})?\n"
+
+        # ATL truncates towards zero. Python's // rounds towards -infinity.
+        for a, b in ((-1, 7), (mask >> 1, -3), (1 << (width - 1), -8),
+                     (0x9b7cb043f95134d7, 0x8ac2fb05), (17, -1)):
+            a, b = narrow(a), narrow(b)
+            quotient = abs(a) // abs(b)
+            if (a < 0) != (b < 0):
+                quotient = -quotient
+            yield f"\tdivide_{name}({a}, {b}, {quotient}, {a - quotient * b})?\n"
+            if not signed:
+                m = mask - 10
+                yield f"\tassert({name}({a}).try_mul_mod({b}, {m})? == {(a * b) % m})?\n"
 
 
 def joins(count):
@@ -237,9 +256,10 @@ def check_joins(listing):
 
 def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
-    source = Path(__file__).resolve().parents[1] / "language" / "optimization" / "memory_test.atl"
+    directory = Path(__file__).resolve().parents[1] / "language" / "optimization"
 
-    def inspect(level):
+    def inspect(level, filename="memory_test.atl"):
+        source = directory / filename
         run([compiler, "ssa", "-test", level, "-verify-ir", "-o", listing, source])
         graphs = {}
         for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
@@ -296,6 +316,14 @@ def check_memory(compiler, listing):
               for x in row if x.startswith("memory=")}
     if len(calls & inputs) != 1:
         raise AssertionError("only the mutating call should supply a new memory version")
+
+    def aggregate_accesses(level):
+        graphs = inspect(level, "records_test.atl")
+        return [row for kind in ("load", "assign") for row in live(graphs, "move_x", kind)
+                if "u192" in row or any(x.startswith("memory=") for x in row)]
+
+    if not aggregate_accesses("-O0") or aggregate_accesses("-O3"):
+        raise AssertionError("direct copies of three independent fields should promote together")
 
 
 def check_profile(compiler, directory, binary, source, listing):
@@ -392,11 +420,15 @@ def verify(compiler, work):
     original = directory / "original.o"
     verified = directory / "verified.o"
     binary = directory / ("app.exe" if sys.platform == "win32" else "app")
+    visitors = Path(__file__).resolve().parents[1] / "attributes" / "sharing_test.atl"
     for mode in ("-release", "-debug"):
         run([compiler, "ssa", mode, "-O0", "-o", listing, source])
         check_joins(listing.read_text(encoding="utf-8"))
         for level in ("-O0", "-O1", "-O2", "-O3", "-Os"):
             args = [compiler, "obj", mode, level]
+            # The inline budget changes whether the visitor body has already
+            # been lowered when the next generic wrapper binds its callback.
+            run([*args, "-test", "-verify-ir", "-o", verified, visitors])
             run([*args, "-o", original, source])
             run([*args, "-verify-ir", "-o", verified, source])
             if not filecmp.cmp(original, verified, shallow=False):

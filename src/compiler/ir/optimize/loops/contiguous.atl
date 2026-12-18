@@ -6,10 +6,10 @@ from compiler.ir.frame import Action
 from compiler.frontend.types.model import Mode
 from compiler.ir.ssa.model import Graph, Role, Kind
 from compiler.ir.lanes import Lane
-from compiler.ir.steps import Operation, Args, Step, Cond
+from compiler.ir.steps import Operation, Args, Step, Cond, immediate, pair
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
-from compiler.ir.optimize.vector.pack import Update, update, broadcast, combine
+from compiler.ir.optimize.vector.pack import Update, update, broadcast, combine, scalar, word
 
 struct Kernel {
 	var range Counted
@@ -23,7 +23,7 @@ struct Kernel {
 // blocks packing. The length may be captured from a slice at runtime.
 func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
 	if range.index.width != 8 || range.index.start != 0 || range.end.wrap_sub(range.first) != 4 ||
-		(range.index.constant ? range.index.trips < 4 : range.index.limit_slot == 0) {
+		(range.index.constant ? (range.index.trips < 4 || range.index.trips > 0x1fffffffffffffff) : range.index.limit_slot == 0) {
 		return null
 	}
 	first := range.first
@@ -84,25 +84,44 @@ func adjacent(g Graph, s Schedule, @borrow a, b Kernel) Result<bool> {
 		g.input(init, Role.operand)? == zero && !(g.values[init]?).observable
 }
 
-// Keep the base, vector index and upper bound in lanes across a leaf
-// loop. Set up a fresh header only when the original loop must remain
-// available as a scalar epilogue. Short slices never touch their data.
-func vectorize(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel Kernel, @borrow following Kernel?) Result {
+// Both forms advance a single pointer. On scalar targets, perform four
+// ordinary word updates per trip. This shares the fusion, trip count and
+// tail proofs with SIMD without having to emulate any vector operation.
+func strip(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel Kernel, @borrow following Kernel?, packed bool) Result {
 	first := kernel.range.loop.first
 	index := kernel.range.index
 	header := s.control.steps[first]?
-	if !index.constant {
+	if index.constant {
+		limit := int64.wrap(index.trips) & -4
+		plan.before(first, immediate(Operation.copy, Lane.arg1, limit, 8))?
+	} else {
 		plan.before(first, Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.arg1, width: 8})?
-		plan.before(first, Step{op: Operation.bit_and, args: Args.immediate, value: -4, dst: Lane.arg1, width: 8})?
-		plan.before(first, Step{op: Operation.compare, args: Args.immediate, dst: Lane.arg1, width: 8})?
+		plan.before(first, immediate(Operation.bit_and, Lane.arg1, -4, 8))?
+		plan.before(first, immediate(Operation.compare, Lane.arg1, 0, 8))?
 		plan.before(first, Step{op: Operation.branch, cc: Cond.less_equal, value: header.value})?
 	}
-	broadcast(plan, first, kernel.item, Lane.fp1)?
+	if kernel.tail {
+		// The scalar epilogue starts at the first unprocessed element.
+		plan.before(first, Step{op: Operation.write, args: Args.local, target: index.slot, dst: Lane.arg1, width: 8})?
+		s.control.labels = s.control.labels.try_add(1)?
+		header.value = s.control.labels
+	} else {
+		plan.erase(first, kernel.range.loop.end)?
+	}
+	if packed {
+		broadcast(plan, first, kernel.item, Lane.fp1)?
+	} else {
+		scalar(plan, first, kernel.item, Lane.arg2)?
+	}
 	var extra Update?
 	if other := following {
 		extra = other.item
 		if !kernel.item.same_scalar(other.item) {
-			broadcast(plan, first, other.item, Lane.fp2)?
+			if packed {
+				broadcast(plan, first, other.item, Lane.fp2)?
+			} else {
+				scalar(plan, first, other.item, Lane.arg3)?
+			}
 		}
 		plan.erase(other.range.loop.first, other.range.loop.end)?
 	}
@@ -110,31 +129,21 @@ func vectorize(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel K
 		op: Operation.read, args: kernel.slice ? Args.indirect : Args.local,
 		target: kernel.array, dst: Lane.arg0, width: 8,
 	})?
-	plan.before(first, Step{op: Operation.copy, args: Args.immediate, dst: Lane.result, width: 8})?
-	if kernel.tail {
-		s.control.labels = s.control.labels.try_add(1)?
-		header.value = s.control.labels
-	} else {
-		plan.erase(first, kernel.range.loop.end)?
-	}
+	plan.before(first, immediate(Operation.shl, Lane.arg1, 2, 8))?
+	plan.before(first, pair(Operation.add, Lane.arg1, Lane.arg0, 8))?
 	plan.before(first, header)?
-	memory := Step{
-		op: Operation.copy_vector, args: Args.load, width: 16,
-		dst: Lane.fp0, src: Lane.arg0, index: Lane.result, scale: 4,
-	}
-	plan.before(first, memory)?
-	combine(plan, first, kernel.item, extra)?
-	memory.args = Args.store
-	plan.before(first, memory)?
-	plan.before(first, Step{op: Operation.add, args: Args.immediate, dst: Lane.result, width: 8, value: 4})?
-	if index.constant {
-		limit := int64.wrap(index.trips) & -4
-		plan.before(first, Step{op: Operation.compare, args: Args.immediate, dst: Lane.result, width: 8, value: limit})?
+	if packed {
+		memory := Step{op: Operation.copy_vector, args: Args.load, width: 16, dst: Lane.fp0, src: Lane.arg0}
+		plan.before(first, memory)?
+		combine(plan, first, kernel.item, extra)?
+		memory.args = Args.store
+		plan.before(first, memory)?
 	} else {
-		plan.before(first, Step{op: Operation.compare, dst: Lane.result, src: Lane.arg1, width: 8})?
+		for i in int64(0)..4 {
+			word(plan, first, i.wrap_mul(4), kernel.item, extra)?
+		}
 	}
-	plan.before(first, Step{op: Operation.branch, cc: Cond.less, value: header.value})?
-	if kernel.tail {
-		plan.before(first, Step{op: Operation.write, args: Args.local, target: index.slot, dst: Lane.result, width: 8})?
-	}
+	plan.before(first, immediate(Operation.add, Lane.arg0, 16, 8))?
+	plan.before(first, pair(Operation.compare, Lane.arg0, Lane.arg1, 8))?
+	plan.before(first, Step{op: Operation.branch, cc: Cond.unequal, value: header.value})?
 }

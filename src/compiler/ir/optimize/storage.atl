@@ -1,6 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.ir.policy import Level
 from compiler.ir.lanes import vector
 from compiler.ir.graph import Control
 from std.codegen.program import Function, Program
@@ -8,7 +9,7 @@ from std.codegen.steps import Args, Operation, Step
 
 @private
 struct Slot {
-	var width, assigned, reads int64
+	var width, assigned, reads, saved int64
 	var exposed bool
 }
 
@@ -40,20 +41,24 @@ func adjacent(@borrow write, read Step) bool {
 struct Rewrite {
 	var control Control
 	@private var slots List<Slot>
+	@private var overwritten List<int64>
 	@private var cursor, widths int64
 
 	func new() {
 		pending this.control = Control.new()?
 		pending this.slots = List<Slot>.new()?
+		pending this.overwritten = List<int64>.new()?
 	}
 
 	func destroy() {
+		this.overwritten.destroy()
 		this.slots.destroy()
 		this.control.destroy()
 	}
 
 	@private
-	func analyze(program Program, fn Function) Result {
+	func analyze(@borrow_mut program Program, fn Function, track_overwrites bool) Result {
+		this.overwritten.clear()
 		this.slots.clear()
 		this.slots.reserve(fn.limit.wrap_sub(fn.slots))?
 		for width in program.widths.slice(fn.slots, fn.limit)? {
@@ -63,16 +68,49 @@ struct Rewrite {
 			if !block.reachable {
 				continue
 			}
-			for @borrow step in program.steps.slice(block.first, block.end)? {
-				if step.args == Args.indirect || (step.args == Args.local && step.op != Operation.write) {
-					@borrow_mut slot := this.slots[step.target.wrap_sub(1)]?
-					// An indirect store reads the pointer in the local.
-					slot.reads = slot.reads.wrap_add(1)
-					if step.op == Operation.reference && step.args == Args.local {
-						slot.exposed = true
+			for i in block.first..block.end {
+				@borrow step := program.steps[i]?
+				if step.args != Args.local && step.args != Args.indirect {
+					continue
+				}
+				@borrow_mut slot := this.slots[step.target.wrap_sub(1)]?
+				if step.args == Args.local && step.op == Operation.write {
+					// saved is one past a store not observed since, except
+					// for a read we can forward from its original lane.
+					if !track_overwrites {
+						continue
 					}
+					if slot.saved > block.first && step.value == 0 && int64(step.width) == slot.width {
+						this.overwritten.append(slot.saved.wrap_sub(1))?
+					}
+					slot.saved = i.wrap_add(1)
+					continue
+				}
+				// An indirect store reads the pointer in the local.
+				slot.reads = slot.reads.wrap_add(1)
+				if step.op == Operation.reference && step.args == Args.local {
+					slot.exposed = true
+				}
+				if slot.saved != 0 && (slot.saved != i || i == block.first || !adjacent(program.steps[i.wrap_sub(1)]?, step)) {
+					slot.saved = 0
 				}
 			}
+		}
+		// A later block may still take the slot's address, including
+		// through a loop back edge. Wait until all escapes are known.
+		for i in this.overwritten {
+			write := program.steps[i]?
+			@borrow_mut slot := this.slots[write.target.wrap_sub(1)]?
+			if slot.exposed {
+				continue
+			}
+			after := i.wrap_add(1)
+			read := program.steps[after]?
+			if adjacent(write, read) {
+				program.steps.set(after, forward(write, read))?
+				slot.reads = slot.reads.wrap_sub(1)
+			}
+			program.steps.set(i, Step{})?
 		}
 	}
 
@@ -97,13 +135,13 @@ struct Rewrite {
 		this.cursor = this.cursor.wrap_add(1)
 	}
 
-	func function(@borrow_mut program Program, index int64, optimize bool) Result<Function> {
+	func function(@borrow_mut program Program, index int64, level Level) Result<Function> {
 		fn := program.functions[index]?
 		this.control.graph.build(program, fn)?
-		if !optimize {
+		if level == Level.off {
 			return fn
 		}
-		this.analyze(program, fn)?
+		this.analyze(program, fn, level == Level.speed)?
 		fn.first = this.cursor
 		fn.slots = this.widths
 		for id in int64(0)..this.control.graph.blocks.len {
@@ -153,9 +191,9 @@ struct Rewrite {
 	}
 }
 
-func simplify(@borrow_mut program Program) Result {
+func simplify(@borrow_mut program Program, level Level) Result {
 	scoped rewrite := Rewrite.new()?
 	for i in int64(0)..program.functions.len {
-		_ = rewrite.function(program, i, true)?
+		_ = rewrite.function(program, i, level)?
 	}
 }
