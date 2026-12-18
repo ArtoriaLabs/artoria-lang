@@ -1,0 +1,125 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.arm64.encoding import (
+	register, unary, binary, constant, offset, symbol_address, operand, pointer, work, sp,
+)
+from compiler.backend.risc.text import Text
+from compiler.ir.lanes import vector
+from std.codegen.steps import Step, Operation, Args
+
+@private
+func operation(width byte, store, signed, floating bool) Result<uint32, Error> {
+	if floating {
+		switch width {
+			case 4:
+				return store ? uint32(0xbd000000) : uint32(0xbd400000)
+			case 8:
+				return store ? uint32(0xfd000000) : uint32(0xfd400000)
+			case 16:
+				return store ? uint32(0x3d800000) : uint32(0x3dc00000)
+		}
+	} else {
+		mode := store ? uint32(0x39000000) : uint32(0x39400000)
+		if signed && !store && width != 8 {
+			mode = 0x39800000
+		}
+		switch width {
+			case 1:
+				return mode
+			case 2:
+				return mode | 0x40000000
+			case 4:
+				return mode | 0x80000000
+			case 8:
+				return mode | 0xc0000000
+		}
+	}
+	return_err Error.box(f"invalid ARM64 access width {width}"?)?
+}
+
+// The most frequent layout uses an unsigned displacement scaled by the
+// access size. Negative and unaligned offsets fit LDUR/STUR when small.
+func memory(@borrow_mut t Text, data, src uint32, delta int64, width byte,
+		store, signed, floating bool) Result<void, Error> {
+	op := operation(width, store, signed, floating)?
+	size := int64(width)
+	if delta >= 0 && delta < size.wrap_mul(4096) && !(delta & size.wrap_sub(1)) {
+		t.emit(unary(op | (uint32.wrap(checked(delta / size)?) << 10), data, src))
+	} else if delta >= -256 && delta <= 255 {
+		t.emit(unary((op & 0xfeffffff) | ((uint32.wrap(delta) & 511) << 12), data, src))
+	} else {
+		offset(t, pointer, src, delta)
+		t.emit(unary(op, data, pointer))
+	}
+}
+
+func slot(@borrow_mut t Text, step Step) Result<void, Error> {
+	src := sp
+	delta := step.value
+	if step.args == Args.symbol {
+		symbol_address(t, pointer, step.target)?
+		src = pointer
+	} else {
+		at := t.frame.address(step.target)?
+		if step.args == Args.indirect {
+			memory(t, pointer, sp, at, 8, false, false, false)?
+			src = pointer
+		} else {
+			delta = delta.wrap_add(at)
+		}
+	}
+	dst := register(step.dst)
+	if step.op == Operation.reference {
+		offset(t, dst, src, delta)
+		return
+	}
+	memory(t, dst, src, delta, step.width, step.op == Operation.write,
+		step.op == Operation.read_signed, vector(step.dst))?
+}
+
+@private
+func scale(width byte) Result<uint32, Error> {
+	switch width {
+		case 1:
+			return 0
+		case 2:
+			return 1
+		case 4:
+			return 2
+		case 8:
+			return 3
+	}
+	return_err Error.literal("invalid scaled address")
+}
+
+func indirect(@borrow_mut t Text, step Step) Result<void, Error> {
+	src := register(step.src)
+	if step.target && step.args != Args.memory_immediate {
+		symbol_address(t, pointer, step.target)?
+		src = pointer
+	}
+	if step.scale {
+		shift := scale(step.scale)?
+		t.emit(binary(0x8b000000 | (shift << 10), pointer, src, register(step.index)))
+		src = pointer
+	}
+	dst := register(step.dst)
+	if step.op == Operation.address {
+		offset(t, dst, src, step.value)
+	} else if step.op == Operation.compare || step.op == Operation.compare_values {
+		memory(t, work, src, step.value, step.width, false, false, false)?
+		if step.args == Args.memory_immediate {
+			constant(t, operand, step.target)
+			t.emit(binary(0xeb000000, 31, work, operand))
+		} else {
+			t.emit(binary(0xeb000000, 31, dst, work))
+		}
+	} else if step.op == Operation.dispatch {
+		memory(t, work, src, step.value, 8, false, false, false)?
+		t.emit(0xd63f0000 | (work << 5))
+	} else {
+		memory(t, dst, src, step.value, step.width, step.args == Args.store,
+			step.op == Operation.sign_extend, vector(step.dst))?
+	}
+}
