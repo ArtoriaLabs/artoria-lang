@@ -1,0 +1,183 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.directives import Symbols, Directives, selected, valid_name, word_end, uncomment
+from compiler.frontend.syntax.lexer import Kind, Token, Scanner, byte_at, identifier
+from compiler.frontend.syntax.preprocess.definitions import Origin
+from compiler.frontend.syntax.preprocess.expansion import Expansion
+from compiler.frontend.syntax.preprocess.macros import Macros
+from std.text.utf8 import validate
+
+@private
+func macro_name(body string, define bool) Result<@borrow(body) string> {
+	if !define {
+		return uncomment(body)
+	}
+	var end int64
+	for identifier(byte_at(body, end)) {
+		end = end.wrap_add(1)
+	}
+	return body.prefix(end)
+}
+
+@private
+func continuation(@borrow_mut scanner Scanner, source string) {
+	for scanner.pos < source.len {
+		last := scanner.pos.wrap_sub(1)
+		if byte_at(source, last) == '\r' {
+			last = last.wrap_sub(1)
+		}
+		if byte_at(source, last) != '\\' {
+			break
+		}
+		scanner.line_break()
+		scanner.skip_line(source)
+	}
+}
+
+// Only file-local declarations are safe ahead of a file selector. An
+// excluded file must never change definitions observed by another file.
+@private
+struct FileHeader {
+	var closed, platform bool
+
+	func selector(command string, scanner Scanner) Result<bool, Error> {
+		switch command {
+			case "#define", "#undef":
+				return false
+			case "#platform":
+				if this.closed || scanner.previous != Kind.eof {
+					return_err Error.box(f"line {scanner.line}: #platform belongs in the file header"?)?
+				}
+				if this.platform {
+					return_err Error.box(f"line {scanner.line}: duplicate #platform constraint"?)?
+				}
+				this.platform = true
+				return true
+			default:
+				this.closed = true
+				return false
+		}
+	}
+}
+
+// Keep the definition tables and argument buffers across files. Every
+// entry starts a new preprocessor, even in the directory test runner.
+struct Preprocessor {
+	@private var macros Macros
+	@private var expansion Expansion
+
+	func new() {
+		pending this.macros = Macros.new()?
+		pending this.expansion = Expansion.new()?
+	}
+
+	func destroy() {
+		this.expansion.destroy()
+		this.macros.destroy()
+	}
+
+	func seed(symbols Symbols, @borrow_mut arena bytes) Result<void, Error> {
+		this.macros.seed(symbols, arena)?
+	}
+
+	@private
+	func directive(@borrow_mut scanner Scanner, @borrow_mut state Directives, symbols Symbols,
+					source string, line_start int64, command, body string, entry_header bool) Result<void, Error> {
+		number := scanner.line
+		var global, define bool
+		switch command {
+			case "#define":
+				define = true
+			case "#global_define":
+				global = true
+				define = true
+			case "#global_undef":
+				global = true
+			case "#undef":
+				global = false
+			default:
+				name := uncomment(body)?
+				present := false
+				if !state.disabled && name.len {
+					present = name == "ATL_BUILTIN_DOCUMENTATION" ? state.documentation : this.macros.defined(symbols, name)?
+				}
+				return state.apply(command, name, number, present)
+		}
+		start := Scanner{line: number, line_start: scanner.line_start, pos: line_start}
+		if define {
+			continuation(scanner, source)
+		}
+		if state.disabled {
+			return
+		}
+		if global && !entry_header {
+			return_err Error.box(f"{start.begin(Kind.punctuation)}: {command} must precede code in the entry file"?)?
+		}
+		rest := body.trim_space()
+		start.pos = line_start.wrap_add(command.len).wrap_add(body.len.wrap_sub(rest.len))
+		name := macro_name(rest, define)?
+		if !valid_name(name) || symbols.builtin(name) != null {
+			return_err Error.box(f"{start.begin(Kind.word)}: invalid or reserved macro name '{name}'"?)?
+		}
+		if !define {
+			if global {
+				return this.macros.globals.undefine(name)?
+			}
+			return this.macros.locals.undefine(name)?
+		}
+		if global {
+			return this.macros.globals.define(name, source.prefix(scanner.pos), start, Origin.entry)
+		}
+		return this.macros.locals.define(name, source.prefix(scanner.pos), start, Origin.file)
+	}
+
+	func tokenize(source string, @borrow_mut tokens List<Token>, offset int64, symbols Symbols, documentation bool) Result<bool, Error> {
+		validate(source.drop(offset)).return_err("source contains invalid UTF-8")
+		scanner := Scanner.file(source, offset)
+		this.macros.locals.clear()
+		this.expansion.begin_file()
+		state := Directives{documentation: documentation}
+		var header FileHeader
+		for scanner.pos < source.len {
+			if !state.disabled {
+				if this.macros.objects() || this.macros.functions() {
+					this.macros.unexpanded.clear()
+					scanner.region(source, this.macros.unexpanded)?
+					this.expansion.flush(this.macros, source, tokens)?
+				} else {
+					scanner.region(source, tokens)?
+				}
+				if scanner.pos == source.len {
+					break
+				}
+			} else {
+				scanner.indent(source, disabled: true)?
+			}
+			start := scanner.pos
+			scanner.skip_line(source)
+			if byte_at(source, start) == '#' {
+				line := (source.slice(start, scanner.pos)?).trim_space()
+				stop := word_end(line)
+				command := line.prefix(stop)
+				body := line.drop(stop)
+				if header.selector(command, scanner)? {
+					if !selected(symbols, body)? {
+						scanner.emit(tokens, scanner.begin(Kind.eof))?
+						return false
+					}
+				} else {
+					this.directive(scanner, state, symbols, source, start, command, body, !tokens.len)?
+				}
+			}
+			if scanner.pos < source.len {
+				scanner.line_break()
+			}
+		}
+		if state.depth {
+			return_err Error.literal("unclosed #ifdef")
+		}
+		scanner.emit(tokens, scanner.begin(Kind.eof))?
+		return true
+	}
+}

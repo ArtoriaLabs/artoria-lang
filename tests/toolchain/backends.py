@@ -9,19 +9,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from native import run
+from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
-
-
-def expect_status(command, expected):
-    try:
-        result = run(command)
-        code = result.returncode
-    except subprocess.CalledProcessError as exc:
-        code = exc.returncode
-    if code != expected:
-        raise RuntimeError(f"{command} exited with {code}, expected {expected}")
 
 
 def verify(compiler, work):

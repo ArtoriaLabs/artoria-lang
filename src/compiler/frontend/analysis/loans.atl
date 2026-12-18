@@ -1,0 +1,270 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.analysis.bindings import Local, Loan, Storage, Value
+from compiler.frontend.analysis.flow import Flow
+from compiler.frontend.analysis.dependencies import Constraint
+from compiler.frontend.analysis.provenance import retained_error
+from compiler.frontend.analysis.ranges import Interval
+from compiler.frontend.types.model import Model, Mode, Form
+
+func access_place(m Model, flow Flow, @borrow v Value, write bool) Result<void, Error> {
+	return check_access(m, flow, v, write, false)
+}
+
+// An exclusive reborrow can pass through several live enclosing loops.
+// Only ancestors of this particular binding grant access. A sibling loan
+// remains a conflict even when it covers the same underlying storage.
+@private
+func via_parent(flow Flow, via, candidate int64) bool {
+	at := via
+	for at > candidate {
+		parent := flow.locals.get(at.wrap_sub(1)) ?? Local{}
+		if parent.value.via >= at {
+			return false
+		}
+		at = parent.value.via
+	}
+	return at == candidate
+}
+
+func check_access(m Model, flow Flow, @borrow v Value, write, allocating bool) Result<void, Error> {
+	root := v.origin()
+	if !root.id {
+		return
+	}
+	if write {
+		for loan in flow.loans {
+			if flow.sets.overlaps(root, loan.source) {
+				return_err m.tree.issue(flow.step, Reason.prior_operand, "storage is in use by a previous operand")
+			}
+		}
+	}
+	count := flow.aliases.len
+	for count {
+		count = count.wrap_sub(1)
+		span := flow.aliases[count]?
+		if span.through < flow.step {
+			break
+		}
+		alias := flow.locals[span.index]?
+		if alias.dead {
+			continue
+		}
+		if alias.value.depends.id {
+			for i in int64(0)..alias.value.depends.count() {
+				dep := flow.sets.entry(alias.value.depends, i)
+				if dep.kind == Constraint.inherited || !flow.sets.overlaps(dep.root, root) {
+					continue
+				}
+				if dep.kind == Constraint.worker_write || (dep.kind == Constraint.worker_read && write) {
+					return_err m.tree.issue(flow.step, Reason.active_worker, f"cannot access storage until {m.tree.text(alias.token)} has joined"?, alias.token)
+				}
+				if write && !(allocating && dep.kind == Constraint.allocation) {
+					name := source_name(m, flow, dep.root)
+					return_err retained_error(m, flow, alias, dep, name)?
+				}
+			}
+		}
+		if alias.value.local == v.local || !flow.sets.overlaps(alias.value.source, root) ||
+			via_parent(flow, v.via, alias.value.local) {
+			continue
+		}
+		if alias.last < flow.step && !alias.locked && !alias.iteration {
+			continue
+		}
+		if write || alias.value.mode == Mode.write ||
+			(alias.value.form == Form.result && m.typ(alias.value.typ).mode == Mode.write && alias.tag != -1) {
+			return_err m.tree.issue(flow.step, Reason.live_view, f"storage is borrowed by {m.tree.text(alias.token)}"?, alias.token)
+		}
+	}
+}
+
+func writable(m Model, @borrow_mut flow Flow, @borrow v Value) Result<void, Error> {
+	if v.readonly || v.immutable || v.mode == Mode.read || !v.origin().id {
+		return_err m.tree.issue(flow.step, Reason.needs_write, "mutable access needs writable storage")
+	}
+	root := v.origin()
+	if root.id > 0 && (flow.locals[root.id.wrap_sub(1)]?).locked {
+		return_err m.tree.issue(flow.step, Reason.deferred_storage, "storage is still used by defer")
+	}
+	if flow.watching {
+		flow.writes.append(root)?
+	}
+	return access_place(m, flow, v, true)?
+}
+
+func require_base(m Model, flow Flow) Result<void, Error> {
+	if flow.base_local {
+		parent := flow.locals[flow.base_local.wrap_sub(1)]?
+		if parent.dead {
+			return_err m.tree.issue(flow.step, Reason.missing_base, "base is uninitialized or destroyed", parent.token)
+		}
+	}
+}
+
+func require_complete(m Model, flow Flow, @borrow v Value) Result<void, Error> {
+	if v.receiver || ((v.form == Form.object || v.form == Form.contract) && v.source.id == -1 && !v.source.field) {
+		if m.typ(v.typ).synchronized {
+			return_err m.tree.issue(flow.step, Reason.sync_reentry, "synchronized methods cannot re-enter or lend this")
+		}
+		require_base(m, flow)?
+		for local in flow.locals {
+			if local.field && local.dead && local.value.local != flow.base_local {
+				return_err m.tree.issue(flow.step, Reason.uninitialized_field, "cannot borrow this with an unavailable field", local.token)
+			}
+		}
+	}
+}
+
+func reserve(m Model, @borrow_mut flow Flow, @borrow v Value, write bool, start int64) Result<void, Error> {
+	require_complete(m, flow, v)?
+	if write {
+		writable(m, flow, v)?
+		invalidate(flow, v)?
+	}
+	reserve_storage(m, flow, v.origin(), write, start)?
+}
+
+// An owner can move out of a local while later arguments are still being
+// evaluated. Keep its retained sources live until the call takes ownership.
+func reserve_storage(m Model, @borrow_mut flow Flow, root Storage, write bool, start int64) Result<void, Error> {
+	if root.id {
+		for i in start..flow.loans.len {
+			earlier := flow.loans[i]?
+			if earlier.exclusive && flow.sets.overlaps(earlier.source, root) {
+				return_err m.tree.issue(flow.step, Reason.alias, "conflicting argument borrows")
+			}
+		}
+		flow.loans.append(Loan{source: root, exclusive: write})?
+	}
+}
+
+func lock(@borrow_mut flow Flow, roots Storage) Result {
+	adjust_locks(flow, roots, 1)?
+}
+
+func unlock(@borrow_mut flow Flow, roots Storage) Result {
+	adjust_locks(flow, roots, -1)?
+}
+
+@private
+func adjust_locks(@borrow_mut flow Flow, roots Storage, delta int32) Result {
+	for index in int64(0)..roots.count() {
+		dep := flow.sets.entry(roots, index)
+		if dep.kind == Constraint.inherited {
+			continue
+		}
+		if dep.root.id == -1 {
+			// During construction and destruction the fields have
+			// independent lifetimes. A deferred borrow of this needs
+			// every captured field to remain alive until the call.
+			for owner in flow.owners {
+				@borrow_mut local := flow.locals[owner]?
+				if local.field && (!dep.root.field || local.field == dep.root.field) {
+					local.locked = local.locked.wrap_add(delta)
+				}
+			}
+		} else if dep.root.id > 0 {
+			i := dep.root.id.wrap_sub(1)
+			@borrow_mut local := flow.locals[i]?
+			local.locked = local.locked.wrap_add(delta)
+			if delta > 0 && local.value.source.id {
+				flow.extend_loan(i)
+			}
+		}
+	}
+}
+
+func source_name(m Model, flow Flow, source Storage) @borrow(m) string {
+	if source.id == -1 {
+		return "this"
+	}
+	if source.id > 0 {
+		local := flow.locals.get(source.id.wrap_sub(1)) ?? Local{}
+		return m.tree.text(local.token)
+	}
+	return "global storage"
+}
+
+// Every possible origin must be covered. An inherited requirement refers
+// to external storage carried in by an owner, never to the parameter slot.
+func dependency(m Model, flow Flow, source Storage) bool {
+	info := m.info(flow.fn)
+	for index in int64(0)..source.count() {
+		dep := flow.sets.entry(source, index)
+		if dep.kind == Constraint.inherited {
+			continue
+		}
+		if dep.root.id > 0 {
+			local := flow.locals.get(dep.root.id.wrap_sub(1)) ?? Local{}
+			if !local.parameter {
+				return false
+			}
+		} else if dep.root.id != -1 {
+			return false
+		}
+		bindings := dep.kind == Constraint.allocation ? info.allocator : info.dependency
+		if !bindings || !m.tree.find(bindings, source_name(m, flow, dep.root)) {
+			return false
+		}
+	}
+	return source.id != 0
+}
+
+func check_return(m Model, @borrow_mut flow Flow, @borrow v, dst Value) Result<void, Error> {
+	if v.pooled != m.info(flow.fn).pooled {
+		return_err m.tree.issue(flow.step, Reason.dep_pool, "arena allocation must match the returned owner's @allocator contract")
+	}
+	if v.depends.id && m.typ(dst.typ).carries && !dependency(m, flow, v.depends) {
+		return_err m.tree.issue(flow.step, Reason.dep_escape, "return would erase a retained dependency")
+	}
+	if v.form == Form.result {
+		if v.transient || (m.typ(v.typ).mode == Mode.write && !v.source.id) ||
+			(v.source.id && !dependency(m, flow, v.source)) {
+			return_err m.tree.issue(flow.step, Reason.result_source, "result would outlive its source")
+		}
+		return
+	}
+	if dst.mode == Mode.owner {
+		if v.immutable && !dst.immutable {
+			return_err m.tree.error_at(flow.step, "cannot discard @immutable on return")
+		}
+		return
+	}
+	if dst.mode == Mode.write {
+		if v.transient || v.temporary || !dependency(m, flow, v.origin()) {
+			return_err m.tree.issue(flow.step, Reason.returned_mutable, "mutable borrow must point into its declared source")
+		}
+		return writable(m, flow, v)
+	}
+	if dst.mode == Mode.read || dst.form == Form.text {
+		if v.literal && m.typ(v.typ).borrowed_optional() {
+			return
+		}
+		if v.mode == Mode.plain && v.form == Form.text && !v.source.id {
+			return
+		}
+		if v.transient || v.temporary || !dependency(m, flow, v.origin()) {
+			return_err m.tree.issue(flow.step, Reason.returned_view, "returned borrow must refer to its declared source")
+		}
+	} else if v.mode == Mode.owner {
+		return_err m.tree.error_at(flow.step, "return would copy an owner")
+	}
+}
+
+func invalidate(@borrow_mut flow Flow, @borrow v Value) Result {
+	root := v.origin()
+	if root.id > 0 {
+		flow.mutations = flow.mutations.wrap_add(1)
+		index := root.id.wrap_sub(1)
+		local := flow.locals[index]?
+		local.value.bounds = Interval{}
+		// Mutating the target leaves the access token itself unchanged.
+		if !local.value.form.access_token() || v.form.access_token() {
+			local.tag = 0
+		}
+		flow.locals.set(index, local)?
+	}
+}

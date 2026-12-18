@@ -1,0 +1,115 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.target.abi.layout import aligned
+from compiler.frontend.syntax.attributes import Site, validate
+from compiler.frontend.syntax.tree import Op, Node
+from compiler.frontend.types.model import Form, Info, Mode, Model, Type, access
+from compiler.frontend.types.resolve import resolve_type
+
+// Each payload begins at offset zero. The tag follows the largest payload,
+// before tail padding, and zero is available for null when the width permits.
+func layout_union(@borrow_mut m Model, id int64, meta Info, t Type) Result<void, Error> {
+	decl := m.node(id)
+	var count int64
+	item := decl.left
+	for item {
+		if m.tree.node(item).op == Op.variant {
+			count = count.wrap_add(1)
+		}
+		item = m.tree.node(item).next
+	}
+	if !count {
+		return_err m.tree.error_at(decl.token, "oneof requires at least one variant")
+	}
+	t.field_count = count
+	t.elem = count <= 256 ? m.u8 : count <= 65536 ? m.u16 : m.u32
+	tag := m.typ(t.elem)
+	t.align = tag.align
+	var next int64 = 1
+	if count == 256 || count == 65536 {
+		next = 0
+	}
+	item = decl.left
+	for item {
+		variant := m.tree.node(item)
+		if variant.op == Op.variant {
+			index := item.wrap_add(m.shift)
+			if m.tree.has(variant.attrs, "default") {
+				if t.default_member || variant.left {
+					return_err m.tree.error_at(variant.token, "@default requires a single payload-free variant")
+				}
+				t.default_member = index
+			}
+			data := variant_layout(m, variant, t)?
+			data.typ = meta.typ
+			data.origin = item
+			data.offset = next
+			next = next.wrap_add(1)
+			m.details.set(index, data)?
+			if data.size > t.count {
+				t.count = data.size
+			}
+		} else if m.tree.text(variant.token) == "new" || m.tree.text(variant.token) == "destroy" {
+			return_err m.tree.error_at(variant.token, "oneof construction and destruction are determined by the active variant")
+		}
+		item = variant.next
+	}
+	t.needs_value = !t.default_member
+	t.custom_default = t.needs_value || m.info(t.default_member).offset != 0
+	t.count = aligned(t.count, tag.align)
+	t.size = aligned(t.count.wrap_add(tag.size), t.align)
+	t.register_result = !t.count
+	if t.size > 1048576 {
+		return_err m.tree.error_at(decl.token, "oneof is larger than 1 MiB")
+	}
+	meta.size = t.size
+	m.types.set(meta.typ, t)?
+	m.details.set(id, meta)?
+}
+
+@private
+func variant_layout(@borrow_mut m Model, variant Node, @borrow_mut owner Type) Result<Info, Error> {
+	var data Info
+	current := variant.left
+	for current {
+		param := m.tree.node(current)
+		validate(m.tree, param.attrs, Site.parameter)?
+		if param.right || m.tree.find(variant.left, m.tree.text(param.token)) != current {
+			return_err m.tree.error_at(param.token, "expected a unique payload name without a default")
+		}
+		typ := resolve_type(m, param.left)?
+		spec := m.local_info(param.left)
+		field := m.typ(typ)
+		spec.mode = access(m.tree, param.attrs, spec.mode)
+		if spec.mode == Mode.owner {
+			if !field.resource() {
+				return_err m.tree.error_at(param.token, "expected an owning payload")
+			}
+			owner.carries = owner.carries || field.carries
+			data.mode = Mode.owner
+			owner.needs_drop = true
+			m.inherit_lifetime(owner, m.info(owner.decl).typ, spec.typ)?
+		} else if spec.mode == Mode.read {
+			owner.borrows = true
+			owner.carries = true
+		} else if spec.mode != Mode.plain || (!field.plain() && field.form != Form.text) {
+			return_err m.tree.error_at(param.token, "unsupported payload mode")
+		}
+		if field.no_copy && field.form != Form.object {
+			if spec.mode == Mode.read {
+				return_err m.tree.error_at(param.token, "a borrowed oneof field stores a view, use an owned @no_copy payload instead")
+			}
+			owner.no_copy = true
+		}
+		spec.offset = aligned(data.size, field.align)
+		data.size = spec.offset.try_add(field.size)?
+		if field.align > owner.align {
+			owner.align = field.align
+		}
+		spec.origin = current
+		m.details.set(current.wrap_add(m.shift), spec)?
+		current = param.next
+	}
+	return data
+}

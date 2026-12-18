@@ -1,0 +1,116 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.risc.text import Text
+from compiler.ir.lanes import vector
+from compiler.backend.riscv64.encoding import (
+	register, reg, imm, store, constant, offset, symbol_address, pointer,
+	work, sp, ra, left, right,
+)
+from std.codegen.steps import Step, Operation, Args
+
+@private
+func size_code(width byte) Result<uint32, Error> {
+	switch width {
+		case 1:
+			return 0
+		case 2:
+			return 1
+		case 4:
+			return 2
+		case 8:
+			return 3
+	}
+	return_err Error.box(f"invalid RISC-V access width {width}"?)?
+}
+
+func memory(@borrow_mut t Text, data, src uint32, delta int64, width byte,
+		write, signed, floating bool) Result<void, Error> {
+	at := src
+	displacement := delta
+	if delta < -2048 || delta > 2047 || (width == 16 && delta > 2039) {
+		offset(t, pointer, src, delta)
+		at = pointer
+		displacement = 0
+	}
+	if floating && width == 16 {
+		// Use a second caller-saved FP lane for the high word. RV64G
+		// baseline machines need no vector extension for block moves.
+		upper := data.wrap_sub(10)
+		if write {
+			t.emit(store(0x3027, data, at, displacement))
+			t.emit(store(0x3027, upper, at, displacement.wrap_add(8)))
+		} else {
+			t.emit(imm(0x3007, data, at, displacement))
+			t.emit(imm(0x3007, upper, at, displacement.wrap_add(8)))
+		}
+		return
+	}
+	code := size_code(width)? << 12
+	if write {
+		op := floating ? uint32(0x27) : uint32(0x23)
+		t.emit(store(op | code, data, at, displacement))
+	} else {
+		op := floating ? uint32(0x07) : uint32(0x03)
+		if !signed && !floating && width < 8 {
+			op = op | 0x4000
+		}
+		t.emit(imm(op | code, data, at, displacement))
+	}
+}
+
+func slot(@borrow_mut t Text, step Step) Result<void, Error> {
+	src := sp
+	delta := step.value
+	if step.args == Args.symbol {
+		symbol_address(t, pointer, step.target)?
+		src = pointer
+	} else {
+		at := t.frame.address(step.target)?
+		if step.args == Args.indirect {
+			memory(t, pointer, sp, at, 8, false, false, false)?
+			src = pointer
+		} else {
+			delta = delta.wrap_add(at)
+		}
+	}
+	dst := register(step.dst)
+	if step.op == Operation.reference {
+		offset(t, dst, src, delta)
+		return
+	}
+	memory(t, dst, src, delta, step.width, step.op == Operation.write,
+		step.op == Operation.read_signed, vector(step.dst))?
+}
+
+func indirect(@borrow_mut t Text, step Step) Result<void, Error> {
+	src := register(step.src)
+	if step.target && step.args != Args.memory_immediate {
+		symbol_address(t, pointer, step.target)?
+		src = pointer
+	}
+	if step.scale {
+		shift := size_code(step.scale)?
+		t.emit(imm(0x1013, work, register(step.index), int64(shift)))
+		t.emit(reg(0x33, pointer, src, work))
+		src = pointer
+	}
+	dst := register(step.dst)
+	if step.op == Operation.address {
+		offset(t, dst, src, step.value)
+	} else if step.op == Operation.compare || step.op == Operation.compare_values {
+		if step.args == Args.memory_immediate {
+			memory(t, left, src, step.value, step.width, false, true, false)?
+			constant(t, right, step.target)
+		} else {
+			memory(t, right, src, step.value, step.width, false, true, false)?
+			t.emit(imm(0x13, left, dst, 0))
+		}
+	} else if step.op == Operation.dispatch {
+		memory(t, work, src, step.value, 8, false, false, false)?
+		t.emit(imm(0x67, ra, work, 0))
+	} else {
+		memory(t, dst, src, step.value, step.width, step.args == Args.store,
+			step.op == Operation.sign_extend, vector(step.dst))?
+	}
+}

@@ -1,0 +1,177 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.analysis.flow import Flow, local_id
+from compiler.frontend.analysis.bindings import Storage
+from compiler.frontend.analysis.ranges import range_of
+from compiler.frontend.analysis.retention import check_lifetimes
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Model, Form, Mode
+
+// A tag is a fact about the payload. Handling is a separate obligation:
+// the false path of a success test is a known but unhandled failure.
+func result_path(m Model, @borrow_mut flow Flow, index int64, failed, explicit bool) Result {
+	if !index {
+		return
+	}
+	local := flow.locals[index.wrap_sub(1)]?
+	result := m.typ(local.value.typ)
+	if result.form != Form.result {
+		return
+	}
+	if failed {
+		if !m.typ(result.failure).carries {
+			local.value.depends = Storage{}
+			local.value.trail = 0
+			local.value.source = Storage{}
+		}
+		local.tag = -1
+		if explicit && !m.typ(result.failure).resource() {
+			local.handled = true
+		}
+	} else {
+		local.tag = 1
+		local.handled = result.mode != Mode.owner
+	}
+	flow.locals.set(index.wrap_sub(1), local)?
+}
+
+func refine(m Model, @borrow_mut flow Flow, id int64, yes bool) Result {
+	n := m.tree.node(id)
+	op := m.tree.token(n.token).operator
+	if n.op == Op.prefix && op == Operator.negate {
+		return refine(m, flow, n.left, !yes)
+	}
+	if n.op == Op.binary && ((yes && op == Operator.logical_and) || (!yes && op == Operator.logical_or)) {
+		if !m.local_info(id).stale {
+			refine(m, flow, n.left, yes)?
+		}
+		return refine(m, flow, n.right, yes)
+	}
+	if n.op == Op.binary && m.tree.node(n.left).op == Op.name && m.local_info(id).typ {
+		index := local_id(m, flow, m.tree.text(m.tree.node(n.left).token))
+		if index {
+			local := flow.locals[index.wrap_sub(1)]?
+			v := local.value
+			if v.mode == Mode.plain && !v.source.id && v.form.numeric() {
+				bounds := range_of(v.bounds, m.typ(v.typ))
+				info := m.local_info(id)
+				lo := uint64.wrap(info.offset)
+				hi := uint64.wrap(info.limit)
+				signed := v.form == Form.signed_number
+				if yes {
+					local.value.bounds = bounds.constrain(lo, hi, signed, op)
+				} else {
+					local.value.bounds = bounds.constrain(lo, hi, signed, op.inverse())
+				}
+				flow.locals.set(index.wrap_sub(1), local)?
+			}
+		}
+		return
+	}
+	if n.op == Op.name || (n.op == Op.binary && (op == Operator.equal || op == Operator.unequal) && m.tree.text(m.tree.node(n.right).token) == "null") {
+		token := n.token
+		if n.op == Op.binary {
+			if m.tree.node(n.left).op != Op.name || m.tree.node(n.right).op != Op.name {
+				return
+			}
+			token = m.tree.node(n.left).token
+		}
+		index := local_id(m, flow, m.tree.text(token))
+		if index {
+			local := flow.locals[index.wrap_sub(1)]?
+			v := local.value
+			if n.op == Op.name && v.mode == Mode.plain && !v.source.id && v.form.numeric() {
+				bounds := range_of(v.bounds, m.typ(v.typ))
+				local.value.bounds = bounds.narrow(0, v.form == Form.signed_number, yes ? Operator.unequal : Operator.equal)
+				flow.locals.set(index.wrap_sub(1), local)?
+			}
+			if (n.op != Op.name || yes) && local.value.form == Form.optional && (m.typ(local.value.typ).borrowed_optional() || (local.value.mode != Mode.write && !local.value.source.id)) {
+				local.tag = n.op == Op.name || (yes == (op == Operator.unequal)) ? 1 : -1
+				flow.locals.set(index.wrap_sub(1), local)?
+			}
+		}
+		return
+	}
+	if n.op == Op.call {
+		method := m.tree.node(n.left)
+		if method.op == Op.member && m.tree.text(method.token) == "exists" {
+			receiver := m.tree.node(method.left)
+			if receiver.op == Op.name {
+				index := local_id(m, flow, m.tree.text(receiver.token))
+				if index {
+					@borrow_mut local := flow.locals[index.wrap_sub(1)]?
+					if local.value.form.access_token() {
+						local.tag = yes ? 1 : -1
+					}
+				}
+			}
+		}
+		return
+	}
+	if n.op == Op.binary && op == Operator.type_test && m.tree.node(n.left).op == Op.name {
+		index := local_id(m, flow, m.tree.text(m.tree.node(n.left).token))
+		target := m.tree.node(n.right)
+		member := target.op == Op.call ? m.tree.node(target.left) : target
+		if member.op == Op.member && index {
+			nested := m.tree.node(target.right).op
+			if yes || (nested != Op.member && nested != Op.call) {
+				failure := m.tree.text(member.token) == "Err"
+				result_path(m, flow, index, failure == yes, yes)?
+			}
+		}
+	}
+}
+
+func check_scope(m Model, flow Flow, start int64, failed bool) Result<void, Error> {
+	if start && flow.aliases.len {
+		check_lifetimes(m, flow, start)?
+	}
+	for i in flow.owners {
+		if i < start {
+			continue
+		}
+		@borrow local := flow.locals[i]?
+		if flow.base_local && local.value.local == flow.base_local {
+			if flow.constructor {
+				if !failed && (local.dead || local.deferred) {
+					return_err m.tree.issue(local.token, Reason.uninitialized_base, "expected : base.new(...)? before the constructor body")
+				}
+			} else if !local.dead && !local.deferred {
+				return_err m.tree.issue(local.token, Reason.missing_drop, "derived destructor must finish with base.destroy() or defer it first", flow.step)
+			}
+			continue
+		}
+		if local.field && flow.constructor && !failed {
+			if local.dead || local.deferred {
+				return_err m.tree.issue(local.token, Reason.uninitialized_field, "constructor must initialize and retain the field", flow.step)
+			}
+			continue
+		}
+		if local.dead || local.deferred || (failed && (local.on_error || local.guard_rank)) || local.value.mode != Mode.owner {
+			continue
+		}
+		if local.guard_rank {
+			return_err m.tree.issue(local.token, Reason.missing_drop, "pending only cleans up on failure, transfer or destroy this owner on success", flow.step)
+		}
+		if local.value.form == Form.result {
+			if local.handled {
+				continue
+			}
+			return_err m.tree.issue(local.token, Reason.unhandled, "unhandled Result on this path", flow.step)
+		}
+		if local.value.form == Form.thread {
+			return_err m.tree.issue(local.token, Reason.missing_join, "thread needs .join() on this path", flow.step)
+		}
+		return_err m.tree.issue(local.token, Reason.missing_drop, "owner needs destruction or transfer on this path", flow.step)
+	}
+}
+
+func check_exit(m Model, flow Flow, failed bool) Result<void, Error> {
+	if flow.unbound {
+		return_err m.tree.issue(m.tree.node(m.original(flow.fn)).token, Reason.temporary_owner, "unhandled temporary owner on exit", flow.step)
+	}
+	return check_scope(m, flow, 0, failed)
+}

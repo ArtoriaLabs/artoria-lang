@@ -48,6 +48,7 @@ try {
         python -B "$PSScriptRoot/specialization.py" $tool $work
         python -B "$PSScriptRoot/standalone.py" $tool $work
         python -B "$PSScriptRoot/backends.py" $tool $work
+        python -B "$PSScriptRoot/cross.py" $tool $work
     }
     & "$PSScriptRoot/output.ps1"
     & "$PSScriptRoot/targets.ps1"

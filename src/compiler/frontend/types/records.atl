@@ -1,0 +1,347 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.defaults import default_value
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.types.virtuals import bind_class
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.target.abi.layout import aligned
+from compiler.frontend.syntax.attributes import Site, validate
+from compiler.frontend.syntax.metadata import standard
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.inheritance import check_inheritance
+from compiler.frontend.types.interfaces import implement
+from compiler.frontend.types.model import Type, Mode, Model, Info, Form, access
+from compiler.frontend.types.operators import check_iteration
+from compiler.frontend.types.resolve import resolve_type, concrete, resolve_alias
+from compiler.frontend.types.signatures import signature
+from compiler.frontend.types.unions import layout_union
+
+func record_type(m Model, id, origin int64) Result<Type, Error> {
+	decl := m.tree.node(origin)
+	t := Type{decl: id, form: Form.record}
+	t.no_copy = m.tree.has(decl.attrs, "no_copy")
+	if id != origin && m.tree.attribute_scope &&
+		(origin == standard(m.tree, "RecordView") || origin == standard(m.tree, "MutableRecordView")) {
+		t.opaque = true
+		t.borrows = true
+	}
+	if m.tree.text(decl.third) == "oneof" {
+		t.form = Form.union
+		return t
+	}
+	if m.tree.text(decl.third) == "class" {
+		t.form = Form.object
+		// A class pointer has a known width before its fields are laid
+		// out. Lists and results may already specialize for it at that
+		// point, including through a recursive ownership graph.
+		member := decl.left
+		for member {
+			field := m.tree.node(member)
+			if field.op == Op.field && (m.tree.has(field.attrs, "borrow") || m.tree.has(field.attrs, "owned") ||
+				m.tree.has(m.tree.node(field.left).attrs, "borrow") || m.tree.has(m.tree.node(field.left).attrs, "owned")) {
+				t.carries = true
+				break
+			}
+			if m.tree.has(field.attrs, "depends") || field.op == Op.base_type {
+				t.carries = true
+				break
+			}
+			member = field.next
+		}
+		sync := m.tree.attr(decl.attrs, "synchronized")
+		t.synchronized = sync != 0
+		t.shared_reads = m.tree.node(sync).left != 0
+		t.parent = m.info(origin).receiver
+		t.subclassed = m.info(origin).base_template
+		t.size = 8
+		t.align = 8
+	} else {
+		constructor := m.tree.find(decl.left, "new")
+		destructor := m.tree.find(decl.left, "destroy")
+		if (constructor && !destructor) || (!constructor && destructor) {
+			return_err m.tree.error_at(decl.token, "owning structs require both new and destroy")
+		}
+		if destructor {
+			t.form = Form.resource
+			t.custom_lifetime = true
+		} else {
+			t.automatic = true
+		}
+	}
+	return t
+}
+
+func field_type(@borrow_mut m Model, decl Node, owner int64, n Node) Result<Info, Error> {
+	if !n.left {
+		return_err m.tree.error_at(n.token, "an instance field needs a declared type")
+	}
+	typ := resolve_type(m, n.left)?
+	spec := m.local_info(n.left)
+	field := m.typ(typ)
+	if m.typ(owner).automatic {
+		spec.mode = access(m.tree, n.attrs, spec.mode)
+		if spec.mode == Mode.owner && field.form == Form.optional && m.typ(field.elem).resource() {
+			spec.typ = m.compound(Form.optional, field.elem, 0, Mode.owner)?
+			field = m.typ(spec.typ)
+		}
+		if spec.mode == Mode.owner && field.resource() {
+			if field.form != Form.text && field.form != Form.list && field.form != Form.optional &&
+				field.form != Form.union && field.form != Form.resource && field.form != Form.object {
+				return_err m.tree.issue(n.token, Reason.missing_destructor, "field requires an explicit constructor and destructor")
+			}
+			if field.form == Form.object || (field.form == Form.resource && !field.automatic) {
+				ctor := m.tree.node(m.field(spec.typ, "new"))
+				if ctor.left && !m.tree.node(ctor.left).right || field.carries {
+					return_err m.tree.issue(n.token, Reason.missing_destructor, "field needs explicit constructor arguments or dependencies")
+				}
+			}
+			if field.form == Form.union && field.needs_value {
+				return_err m.tree.issue(n.token, Reason.missing_destructor, "an owning union field needs @default or an explicit constructor")
+			}
+			return spec
+		}
+		if spec.mode != Mode.plain || (!field.plain() && field.form != Form.text) {
+			return_err m.tree.issue(n.token, Reason.missing_destructor, "a borrowed field needs an explicit constructor with @depends")
+		}
+		return spec
+	}
+	owns := m.typ(owner).resource()
+	spec.mode = access(m.tree, n.attrs, spec.mode)
+	if spec.mode == Mode.owner {
+		if !owns || !field.resource() {
+			return_err m.tree.issue(n.token, Reason.missing_destructor, "owning fields need a class or a struct with new and destroy")
+		}
+		if !m.tree.find(decl.left, "new") || !m.tree.find(decl.left, "destroy") {
+			return_err m.tree.issue(n.token, Reason.missing_destructor, "a class must declare new and destroy for its own resource fields")
+		}
+	} else if spec.mode == Mode.read {
+		if m.typ(owner).synchronized {
+			return_err m.tree.error_at(n.token, "a synchronized class cannot retain a loan")
+		}
+		if !owns || !m.tree.has(n.attrs, "readonly") || (field.form != Form.object && field.form != Form.text) {
+			return_err m.tree.error_at(n.token, "borrowed fields require a readonly string or class field in an owner")
+		}
+		ctor := m.tree.node(m.tree.find(decl.left, "new"))
+		if !m.tree.has(ctor.attrs, "depends") {
+			return_err m.tree.issue(n.token, Reason.borrowed_field, "borrowed field requires a constructor with @depends")
+		}
+	} else if spec.mode != Mode.plain || (!field.plain() && field.form != Form.text) {
+		return_err m.tree.error_at(n.token, "field must be a value, an owner or static string")
+	}
+	return spec
+}
+
+func layout(@borrow_mut m Model, id int64) Result<void, Error> {
+	meta := m.info(id)
+	decl := m.node(id)
+	if meta.size < 0 {
+		return_err m.tree.issue(decl.token, Reason.recursive_layout, "recursive inline record")
+	}
+	if meta.size {
+		return
+	}
+	if m.layout_depth >= 256 {
+		return_err m.tree.error_at(decl.token, "record nesting limit exceeded")
+	}
+	m.layout_depth = m.layout_depth.wrap_add(1)
+	active := m.active
+	previous := m.shift
+	m.active = m.original(id)
+	m.shift = id.wrap_sub(m.active)
+	meta.size = -1
+	m.details.set(id, meta)?
+	member := decl.left
+	var size int64
+	var alignment int64 = 1
+	t := m.typ(meta.typ)
+	if t.form == Form.union {
+		layout_union(m, id, meta, t)?
+		m.active = active
+		m.shift = previous
+		m.layout_depth = m.layout_depth.wrap_sub(1)
+		m.finish_lifetimes()?
+		return
+	}
+	if t.automatic {
+		// Recursive lists can refer to their owning record during layout.
+		// Restore value semantics below if no field actually owns storage.
+		provisional := t
+		provisional.form = Form.resource
+		m.types.set(meta.typ, provisional)?
+	}
+	ancestor := m.tree.node(member)
+	if t.form == Form.object && !t.parent && ancestor.op == Op.base_type && !ancestor.left {
+		target := resolve_type_name(m.tree, ancestor.token)
+		if m.tree.node(target).op == Op.alias {
+			parent := resolve_alias(m, target)?
+			if m.typ(parent).form == Form.object {
+				t.parent = parent
+				m.types.set(meta.typ, t)?
+			}
+		}
+	}
+	if t.form == Form.object && ancestor.op == Op.base_type && ancestor.left {
+		t.parent = concrete(m, ancestor.token, ancestor.left)?
+		if m.typ(t.parent).form != Form.object {
+			return_err m.tree.error_at(ancestor.token, "expected a generic class parent")
+		}
+		m.types.set(meta.typ, t)?
+	}
+	if t.parent {
+		layout(m, m.typ(t.parent).decl)?
+		check_inheritance(m, id, t.parent)?
+		parent := m.typ(t.parent)
+		t.no_copy = t.no_copy || parent.no_copy
+		t.custom_default = parent.custom_default
+		t.carries = t.carries || parent.carries
+		size = m.info(parent.decl).size
+		alignment = 8
+	} else if t.subclassed || t.synchronized {
+		size = 8
+		alignment = 8
+	}
+	for member {
+		n := m.tree.node(member)
+		if n.op == Op.field {
+			if m.tree.text(n.token) == "new" || m.tree.text(n.token) == "destroy" {
+				return_err m.tree.error_at(n.token, "reserved lifecycle method name")
+			}
+			validate(m.tree, n.attrs, Site.field)?
+			if m.tree.has(n.attrs, "required") {
+				if m.tree.has(n.attrs, "static") {
+					return_err m.tree.issue(n.token, Reason.attribute_site, "@required needs an instance field")
+				}
+				if !n.right {
+					t.needs_init = true
+					if t.automatic {
+						t.needs_value = true
+						t.custom_default = true
+					}
+				}
+			}
+			if m.tree.has(n.attrs, "static") {
+				member = n.next
+				continue
+			}
+			info := field_type(m, decl, meta.typ, n)?
+			field := m.typ(info.typ)
+			if field.form != Form.object && field.no_copy {
+				t.no_copy = true
+			}
+			if n.right {
+				if info.mode != Mode.plain || (!field.numeric() && field.form != Form.real &&
+					field.form != Form.boolean && field.form != Form.enumeration &&
+					!(field.form == Form.text && t.form == Form.object)) {
+					return_err m.tree.issue(n.token, Reason.wrong_type, "use a constructor for non-scalar field initializers")
+				}
+				value := default_value(m, n.right, info.typ)?
+				m.details.set(n.right.wrap_add(m.shift), value)?
+				t.custom_default = true
+			} else if info.mode == Mode.plain || t.automatic {
+				t.custom_default = t.custom_default || field.custom_default
+				t.needs_value = t.needs_value || field.needs_value
+				t.needs_init = t.needs_init || field.needs_value
+			}
+			size = aligned(size, field.align)
+			info.offset = size
+			info.receiver = meta.typ
+			if info.mode == Mode.owner {
+				t.carries = t.carries || field.carries
+				t.needs_drop = true
+				if t.automatic {
+					m.inherit_lifetime(t, meta.typ, info.typ)?
+					t.construct_fields = t.construct_fields || field.construct_fields || field.form == Form.object ||
+						(field.form == Form.resource && !field.automatic)
+				}
+				t.needs_init = true
+			} else if info.mode == Mode.read {
+				t.carries = true
+				t.needs_init = true
+			}
+			info.origin = member
+			m.details.set(member.wrap_add(m.shift), info)?
+			size = size.try_add(field.size)?
+			if field.align > alignment {
+				alignment = field.align
+			}
+		}
+		member = n.next
+	}
+	if !size {
+		size = 1
+	}
+	meta.size = aligned(size, alignment)
+	if meta.size > 1048576 {
+		return_err m.tree.error_at(decl.token, "record is larger than 1 MiB")
+	}
+	m.details.set(id, meta)?
+	if t.form == Form.record || t.form == Form.resource {
+		t.size = meta.size
+		t.align = alignment
+	}
+	if t.form == Form.object {
+		// A forwarded constructor initializes only the parent prefix. Check
+		// the child's own fields before inheriting lifecycle obligations.
+		ctor := m.tree.find(decl.left, "new")
+		if t.needs_init && !ctor {
+			return_err m.tree.issue(decl.token, Reason.uninitialized_field, "class needs a constructor to initialize its own fields")
+		}
+		parent := m.typ(t.parent)
+		t.needs_drop = parent.needs_drop || m.tree.find(decl.left, "destroy") != 0
+		t.needs_init = parent.needs_init || ctor != 0 || t.needs_drop
+	}
+	if t.automatic {
+		if t.needs_drop {
+			t.form = Form.resource
+		} else {
+			t.automatic = false
+		}
+	}
+	m.types.set(meta.typ, t)?
+	m.active = active
+	m.shift = previous
+	m.layout_depth = m.layout_depth.wrap_sub(1)
+	if t.automatic && t.custom_lifetime && !t.pending_lifetime {
+		m.functions.append(id)?
+	}
+	m.finish_lifetimes()?
+}
+
+// A method signature may use its own receiver as a return type. Resolve
+// signatures from a work list once the layout they depend on is complete.
+func prepare_records(@borrow_mut m Model, bindings bool = true) Result<void, Error> {
+	if m.preparing || m.layout_depth {
+		return
+	}
+	m.preparing = true
+	active := m.active
+	previous := m.shift
+	start := m.prepared
+	for m.prepared < m.records.len {
+		id := m.records[m.prepared]?
+		m.prepared = m.prepared.wrap_add(1)
+		layout(m, id)?
+		m.active = m.original(id)
+		m.shift = id.wrap_sub(m.active)
+		member := m.tree.node(m.active).left
+		for member {
+			child := m.tree.node(member)
+			if child.op == Op.function {
+				signature(m, member, m.info(id).typ)?
+			}
+			member = child.next
+		}
+		check_iteration(m, m.info(id).typ)?
+	}
+	if bindings {
+		for i in start..m.prepared {
+			id := m.records[i]?
+			bind_class(m, m.info(id).typ)?
+			implement(m, id)?
+		}
+	}
+	m.active = active
+	m.shift = previous
+	m.preparing = false
+}

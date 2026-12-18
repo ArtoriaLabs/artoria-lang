@@ -1,0 +1,380 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.declarations import type_suffixes, type_arguments
+from compiler.frontend.syntax.generics import generic_end
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.operators import Operator, is_assignment
+from compiler.frontend.syntax.tree import Syntax, Op, Node, Chain, Hint
+
+func propagation(s Syntax) bool {
+	index := s.cursor.wrap_add(1)
+	token := s.token(index)
+	if token.kind == Kind.newline || token.kind == Kind.eof || token.kind == Kind.format_end {
+		return true
+	}
+	if token.kind != Kind.punctuation {
+		return false
+	}
+	next := s.span(token.start, token.end)
+	switch next {
+		case ")", "]", "}", "{", ",", ";", ":", "?":
+			return true
+		case "+", "-":
+			question := s.token(s.cursor)
+			return question.joined || s.token(s.cursor.wrap_sub(1)).end == question.start
+	}
+	return token.operator.precedence() > 0 || is_assignment(next)
+}
+
+func composite(@borrow_mut s Syntax, t int64) Result<int64, Error> {
+	start := s.cursor
+	s.expect("{")?
+	s.lines()
+	var items Chain
+	for !s.at("}") {
+		var name int64
+		if s.kind() == Kind.word && s.text(s.cursor.wrap_add(1)) == ":" {
+			name = s.take()
+			s.expect(":")?
+		}
+		value := expression(s, false)?
+		item := s.add(Node{op: Op.element, token: name, left: value})?
+		s.link(items, item)?
+		if !s.accept(",") {
+			break
+		}
+		s.lines()
+	}
+	s.lines()
+	s.expect("}")?
+	return s.add(Node{op: Op.composite, token: start, left: t, right: items.head})
+}
+
+// A bare map literal is only parsed at a binding, where a block and
+// a record initializer are both unambiguous.
+func frozen_literal(@borrow_mut s Syntax) Result<int64, Error> {
+	start := s.take()
+	s.lines()
+	var items Chain
+	var count int64
+	for !s.at("}") {
+		token := s.cursor
+		key := expression(s, false)?
+		s.expect(":")?
+		value := expression(s, false)?
+		item := s.add(Node{op: Op.element, token: token, left: key, right: value})?
+		s.link(items, item)?
+		count = count.wrap_add(1)
+		if !s.accept(",") {
+			break
+		}
+		s.lines()
+	}
+	s.lines()
+	s.expect("}")?
+	return s.add(Node{op: Op.frozen, token: start, right: items.head, third: count})
+}
+
+func arguments(@borrow_mut s Syntax) Result<int64, Error> {
+	var args Chain
+	var named int64
+	s.lines()
+	for !s.at(")") {
+		var label int64
+		if s.kind() == Kind.word && s.text(s.cursor.wrap_add(1)) == ":" {
+			label = s.take()
+			s.expect(":")?
+			if named && s.find(named, s.text(label)) {
+				return_err s.error_at(label, f"duplicate argument {s.text(label)}"?)
+			}
+		} else if named {
+			return_err s.error("positional arguments must precede named arguments")
+		}
+		arg := expression(s, false)?
+		if label {
+			arg = s.add(Node{op: Op.named_argument, token: label, left: arg})?
+			if !named {
+				named = arg
+			}
+		}
+		s.link(args, arg)?
+		if !s.accept(",") {
+			break
+		}
+		s.lines()
+	}
+	s.lines()
+	s.expect(")")?
+	return args.head
+}
+
+func format_string(@borrow_mut s Syntax) Result<int64, Error> {
+	start := s.take()
+	var parts Chain
+	for s.kind() != Kind.format_end {
+		var part int64
+		if s.kind() == Kind.fragment {
+			text := s.take()
+			part = s.add(Node{op: Op.literal, token: text})?
+		} else {
+			s.expect("{")?
+			part = expression(s, false)?
+			s.expect("}")?
+		}
+		s.link(parts, part)?
+	}
+	s.cursor = s.cursor.wrap_add(1)
+	return s.add(Node{op: Op.format, token: start, left: parts.head})
+}
+
+// Mark payload bindings so early name resolution can tell them apart
+// from uses of a file import. The bound names live through this arm only.
+func pattern_scope(@borrow_mut s Syntax, id, end int64) Result {
+	n := s.node(id)
+	if n.op != Op.call || s.node(n.left).op != Op.member {
+		return
+	}
+	arg := n.right
+	for arg {
+		part := s.node(arg)
+		if part.op == Op.name {
+			(s.nodes[arg]?).third = end
+		} else if part.op == Op.call {
+			pattern_scope(s, arg, end)?
+		}
+		arg = part.next
+	}
+}
+
+@private
+func match_value(@borrow_mut s Syntax) Result<int64, Error> {
+	start := s.take()
+	subject := expression(s, true)?
+	s.lines()
+	s.expect("{")?
+	s.lines()
+	var arms Chain
+	for !s.at("}") {
+		token := s.cursor
+		var pattern int64
+		if !s.accept("_") {
+			pattern = expression(s, false)?
+		}
+		s.expect("=>")?
+		value := expression(s, false)?
+		arm := s.add(Node{op: Op.arm, token: token, left: pattern, right: value})?
+		pattern_scope(s, pattern, arm)?
+		s.link(arms, arm)?
+		if !s.accept(",") {
+			break
+		}
+		s.lines()
+	}
+	s.lines()
+	s.expect("}")?
+	return s.add(Node{op: Op.match_value, token: start, left: subject, right: arms.head})
+}
+
+func primary(@borrow_mut s Syntax, kind Kind) Result<int64, Error> {
+	if kind == Kind.word && s.at("switch") {
+		return match_value(s)?
+	}
+	if kind == Kind.punctuation && s.at(".") {
+		dot := s.take()
+		name := s.name()?
+		return s.add(Node{op: Op.member, token: name, third: dot})
+	}
+	if kind == Kind.punctuation && s.accept("(") {
+		inner := expression(s, false)?
+		s.lines()
+		s.expect(")")?
+		return inner
+	}
+	if kind == Kind.format_start {
+		return format_string(s)?
+	}
+	op := Op.literal
+	switch kind {
+		case Kind.word:
+			op = Op.name
+		case Kind.integer, Kind.floating, Kind.string_lit, Kind.raw, Kind.character:
+		default:
+			return_err s.error(f"expected expression, got '{s.spelling()}'"?)
+	}
+	start := s.take()
+	if op == Op.name && s.modules {
+		_ = s.reference(start)?
+	}
+	return s.add(Node{op: op, token: start})
+}
+
+// Only a brace after the entire type distinguishes a literal from an
+// index operation. Conditions reserve the brace for the following block.
+@private
+func array_literal(s Syntax, left int64) bool {
+	op := s.node(left).op
+	if op != Op.name && op != Op.generic && op != Op.member {
+		return false
+	}
+	i := s.cursor
+	var array bool
+	for {
+		if s.text(i) == "?" {
+			i = i.wrap_add(1)
+		}
+		kind := s.token(i.wrap_add(1)).kind
+		if s.text(i) != "[" || (kind != Kind.integer && kind != Kind.word) || s.text(i.wrap_add(2)) != "]" {
+			return array && s.text(i) == "{"
+		}
+		array = true
+		i = i.wrap_add(3)
+	}
+}
+
+func unary(@borrow_mut s Syntax, condition bool) Result<int64, Error> {
+	head := s.token(s.cursor)
+	switch head.operator {
+		case Operator.sub, Operator.add, Operator.negate, Operator.invert:
+			start := s.take()
+			s.enter()?
+			child := unary(s, condition)?
+			s.leave()
+			return s.add(Node{op: Op.prefix, token: start, left: child})
+	}
+	left := primary(s, head.kind)?
+	for {
+		tail := s.token(s.cursor)
+		if tail.kind == Kind.newline {
+			next := s.token(s.cursor.wrap_add(1)).operator
+			if next != Operator.member && next != Operator.conditional_member {
+				break
+			}
+			s.lines()
+			tail = s.token(s.cursor)
+		}
+		start := s.cursor
+		op := tail.operator
+		if op == Operator.call {
+			_ = s.take()
+			args := arguments(s)?
+			callee := s.node(left)
+			if callee.op == Op.name {
+				if s.text(callee.token) == "checked" || s.text(callee.token) == "unchecked" {
+					if !args || s.node(args).next {
+						return_err s.error_at(start, "expected one arithmetic expression")
+					}
+					left = s.add(Node{op: Op.math_region, token: callee.token, left: args})?
+					continue
+				}
+				annotation := s.text(callee.token)
+				if annotation == "likely" || annotation == "unlikely" {
+					// Preserve the predicate itself for range and lifetime
+					// refinement. Hints never create an evaluation step.
+					test := s.node(args)
+					if !args || test.next || test.hint != Hint.neutral {
+						return_err s.error_at(start, "expected one branch condition")
+					}
+					test.hint = annotation == "likely" ? Hint.hot : Hint.cold
+					s.nodes.set(args, test)?
+					left = args
+					continue
+				}
+			}
+			left = s.add(Node{op: Op.call, token: start, left: left, right: args})?
+		} else if op == Operator.member || op == Operator.conditional_member {
+			_ = s.take()
+			name := s.name()?
+			left = s.add(Node{op: Op.member, token: name, left: left, third: start})?
+		} else if !condition && (op == Operator.index || op == Operator.question) && array_literal(s, left) {
+			operand := s.node(left)
+			if operand.op == Op.name {
+				operand.op = Op.type_name
+			}
+			t := type_suffixes(s, operand, 0)?
+			left = composite(s, t)?
+		} else if op == Operator.none && (s.at("++") || s.at("--")) {
+			_ = s.take()
+			left = s.add(Node{op: Op.update, token: start, left: left})?
+		} else if op == Operator.question && propagation(s) {
+			_ = s.take()
+			left = s.add(Node{op: Op.propagate, token: start, left: left})?
+		} else if op == Operator.index {
+			_ = s.take()
+			index := expression(s, false)?
+			s.expect("]")?
+			left = s.add(Node{op: Op.index, token: start, left: left, right: index})?
+		} else if op == Operator.less && generic_end(s.bytes.text(), s.tokens.view(), s.cursor, false)? {
+			args := type_arguments(s)?
+			left = s.add(Node{op: Op.generic, token: start, left: left, right: args})?
+		} else if !condition && op == Operator.composite {
+			kind := s.node(left).op
+			if kind != Op.name && kind != Op.generic && kind != Op.member {
+				break
+			}
+			left = composite(s, left)?
+		} else {
+			break
+		}
+	}
+	return left
+}
+
+func binary(@borrow_mut s Syntax, condition bool, minimum int32) Result<int64, Error> {
+	left := unary(s, condition)?
+	for {
+		operator := s.token(s.cursor).operator
+		if operator == Operator.none {
+			break
+		}
+		level := operator.precedence()
+		if level < minimum {
+			break
+		}
+		op := s.take()
+		s.lines()
+		var right int64
+		if operator == Operator.type_test || operator == Operator.cast {
+			// A question mark after the type belongs to the conditional.
+			target := operator == Operator.cast ? s.type_path(Op.type_name)? : Node{op: Op.type_name, token: s.type_reference()?}
+			if s.at("<") {
+				target.left = type_arguments(s)?
+			}
+			right = s.add(target)?
+			for operator == Operator.type_test && s.at(".") {
+				dot := s.take()
+				name := s.name()?
+				if s.at("<") {
+					args := type_arguments(s)?
+					s.has_paths = true
+					right = s.add(Node{op: Op.type_name, token: name, third: right, left: args})?
+					break
+				}
+				right = s.add(Node{op: Op.member, token: name, left: right, third: dot})?
+				if s.accept("(") {
+					args := arguments(s)?
+					right = s.add(Node{op: Op.call, token: name, left: right, right: args})?
+				}
+			}
+		} else {
+			right = binary(s, condition, level.wrap_add(1))?
+		}
+		left = s.add(Node{op: Op.binary, token: op, left: left, right: right})?
+	}
+	return left
+}
+
+func expression(@borrow_mut s Syntax, condition bool) Result<int64, Error> {
+	s.enter()?
+	s.lines()
+	left := binary(s, condition, 1)?
+	if s.at("?") {
+		op := s.take()
+		yes := expression(s, condition)?
+		s.expect(":")?
+		no := expression(s, condition)?
+		left = s.add(Node{op: Op.choice, token: op, left: left, right: yes, third: no})?
+	}
+	s.leave()
+	return left
+}

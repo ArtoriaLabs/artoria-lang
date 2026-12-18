@@ -1,0 +1,106 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.analysis.bindings import Storage, Value
+from compiler.frontend.analysis.dependencies import Constraint
+from compiler.frontend.analysis.flow import Flow
+from compiler.frontend.analysis.loans import dependency, source_name
+from compiler.frontend.types.model import Form, Mode, Model
+
+// A store through a parameter or receiver escapes this frame. Its caller
+// must be able to replay the same transfer from the public signature.
+@private
+func check_effect(m Model, flow Flow, target, sources Storage) Result<void, Error> {
+	effect := m.tree.node(int64(m.info(flow.fn).stores))
+	for i in int64(0)..sources.count() {
+		dep := flow.sets.entry(sources, i)
+		if dep.kind == Constraint.inherited && dep.root.id == target.id {
+			continue
+		}
+		if dep.root.id <= 0 || !(flow.locals[dep.root.id.wrap_sub(1)]?).parameter {
+			return_err m.tree.issue(flow.step, Reason.dep_local, "retained storage would outlive a local source")
+		}
+		origin := (flow.locals[dep.root.id.wrap_sub(1)]?).value
+		if dep.kind != Constraint.inherited && origin.mode == Mode.owner {
+			return_err m.tree.error_at(flow.step, "a parameter owned by this call cannot be retained by reference")
+		}
+		destination := source_name(m, flow, target)
+		source := source_name(m, flow, dep.root)
+		if !effect.next || m.tree.text(effect.token) != destination || !m.tree.find(effect.next, source) {
+			return_err m.tree.issue(flow.step, Reason.dep_missing, f"this store requires @retains({destination}, {source})"?)
+		}
+	}
+}
+
+func retain(m Model, @borrow_mut flow Flow, @borrow destination, input Value) Result<void, Error> {
+	sources := input.depends
+	if !sources.id {
+		return
+	}
+	target := destination.origin()
+	if target.id == -1 {
+		return check_effect(m, flow, target, sources)
+	}
+	if target.id <= 0 {
+		return_err m.tree.error_at(flow.step, "retaining storage requires one named mutable owner")
+	}
+	index := target.id.wrap_sub(1)
+	local := flow.locals[index]?
+	if local.parameter && local.value.mode == Mode.write {
+		return check_effect(m, flow, target, sources)
+	}
+	if local.field {
+		if !flow.constructor || !dependency(m, flow, sources) {
+			return_err m.tree.error_at(flow.step, "retained field requires a constructor dependency")
+		}
+		return
+	}
+	for i in int64(0)..sources.count() {
+		dep := flow.sets.entry(sources, i)
+		if dep.kind == Constraint.inherited || dep.root.id <= 0 {
+			continue
+		}
+		if dep.root.id == target.id {
+			return_err m.tree.error_at(flow.step, "owner cannot retain a borrow of itself")
+		}
+		origin := flow.locals[dep.root.id.wrap_sub(1)]?
+		if origin.runs_before(local) {
+			return_err m.tree.issue(flow.step, Reason.dep_order, f"defer cleanup of {m.tree.text(origin.token)} before {m.tree.text(local.token)}"?, local.token)
+		}
+	}
+	if !local.value.depends.id {
+		flow.track_owner(index)?
+	}
+	flow.sets.include(local.value, input)?
+	flow.locals.set(index, local)?
+}
+
+// Only an entire emptied list loses its requirements. A field, a slice
+// or a single removal may have siblings with the same dependencies.
+func emptied(@borrow_mut flow Flow, @borrow list Value) Result {
+	if list.local && list.mode == Mode.owner && list.form == Form.list && list.depends.id {
+		@borrow_mut local := flow.locals[list.local.wrap_sub(1)]?
+		local.value.depends = Storage{}
+		local.value.trail = 0
+	}
+}
+
+func check_lifetimes(m Model, flow Flow, mark int64) Result<void, Error> {
+	for span in flow.aliases {
+		if span.index >= mark {
+			break
+		}
+		container := flow.locals[span.index]?
+		if container.dead || !container.value.depends.id {
+			continue
+		}
+		for i in int64(0)..container.value.depends.count() {
+			dep := flow.sets.entry(container.value.depends, i)
+			if dep.kind != Constraint.inherited && dep.root.id > mark {
+				name := source_name(m, flow, dep.root)
+				return_err m.tree.issue(container.token, Reason.dep_scope, f"{m.tree.text(container.token)} would outlive retained source {name}"?)
+			}
+		}
+	}
+}

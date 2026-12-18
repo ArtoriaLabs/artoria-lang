@@ -1,0 +1,212 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.arm64.conditions import Condition
+from compiler.backend.arm64.encoding import (
+	binary, unary, copy, constant, operand, work, extra, result, zr,
+)
+from compiler.backend.risc.text import Text
+from std.codegen.steps import Operation, Args, Step
+
+@inline
+func extend(@borrow_mut t Text, dst, src uint32, width byte, signed bool) {
+	bits := uint32(width).wrap_mul(8)
+	op := signed ? uint32(0x93400000) : uint32(0xd3400000)
+	t.emit(unary(op | (bits.wrap_sub(1) << 10), dst, src))
+}
+
+@private
+func arithmetic(@borrow_mut t Text, op Operation, dst, src uint32, width byte) {
+	compare := op == Operation.compare || op == Operation.compare_values
+	subtract := compare || op == Operation.sub || op == Operation.dec
+	add := subtract ? uint32(0xeb000000) : uint32(0xab000000)
+	out := compare ? zr : dst
+	if width == 8 {
+		t.emit(binary(add, out, dst, src))
+		return
+	}
+	// Align the sign bit with bit 31 so ADDS/SUBS supply the exact
+	// carry and overflow for a checked byte or halfword operation.
+	add = add & 0x7fffffff
+	if width == 4 {
+		t.emit(binary(add, out, dst, src))
+		return
+	}
+	count := uint32(32).wrap_sub(uint32(width).wrap_mul(8))
+	t.emit(binary(0x2a000000 | (count << 10), work, zr, dst))
+	t.emit(binary(add | (count << 10), out, work, src))
+	if !compare {
+		t.emit(unary(0x53007c00 | (count << 16), dst, dst))
+	}
+}
+
+@private
+func product(@borrow_mut t Text, step Step, dst, src uint32, check bool) {
+	wide := step.args == Args.single
+	signed := step.op == Operation.multiply
+	left := wide ? result : dst
+	right := wide ? dst : src
+	if step.width == 8 {
+		if wide || check {
+			op := signed ? uint32(0x9b407c00) : uint32(0x9bc07c00)
+			t.emit(binary(op, work, left, right))
+		}
+		t.emit(binary(0x9b007c00, left, left, right))
+		if wide {
+			copy(t, 1, work)
+		}
+		if check {
+			if signed {
+				t.emit(binary(0xeb80fc00, zr, work, left))
+			} else {
+				t.emit(binary(0xeb000000, zr, work, zr))
+			}
+		}
+		return
+	}
+	if !check && !wide {
+		t.emit(binary(0x1b007c00, dst, dst, src))
+		return
+	}
+	extend(t, work, left, step.width, signed)
+	extend(t, extra, right, step.width, signed)
+	t.emit(binary(0x9b007c00, work, work, extra))
+	extend(t, left, work, step.width, signed)
+	t.emit(binary(0xeb000000, zr, work, left))
+}
+
+// The incoming high word is already smaller than the divisor. Each
+// iteration shifts in one low bit then reduces a 65-bit remainder.
+@private
+func wide_remainder(@borrow_mut t Text, divisor uint32) Result {
+	loop := t.label()?
+	reduce := t.label()?
+	next := t.label()?
+	constant(t, work, 64)
+	t.mark(loop)?
+	t.emit(binary(0xab000000, result, result, result))
+	t.emit(binary(0xba000000, 1, 1, 1))
+	t.branch(reduce, true)?
+	t.emit(0x54000002)
+	t.emit(binary(0xeb000000, zr, 1, divisor))
+	t.branch(next, true)?
+	t.emit(0x54000003)
+	t.mark(reduce)?
+	t.emit(binary(0xcb000000, 1, 1, divisor))
+	t.mark(next)?
+	t.emit(unary(0xf1000400, work, work))
+	t.branch(loop, true)?
+	t.emit(0x54000001)
+}
+
+@private
+func rotate(@borrow_mut t Text, step Step, dst, count uint32) {
+	input := count
+	if step.op == Operation.rol {
+		t.emit(binary(0xcb000000, extra, zr, count))
+		input = extra
+	}
+	if step.width < 4 {
+		extend(t, dst, dst, step.width, false)
+		if step.width == 1 {
+			t.emit(binary(0x2a002000, dst, dst, dst))
+		}
+		t.emit(binary(0x2a004000, dst, dst, dst))
+	}
+	op := step.width == 8 ? uint32(0x9ac02c00) : uint32(0x1ac02c00)
+	t.emit(binary(op, dst, dst, input))
+}
+
+func integer(@borrow_mut t Text, step Step, dst, rhs uint32, check bool,
+		@borrow_mut mode Condition) Result<void, Error> {
+	src := rhs
+	if step.args == Args.immediate {
+		if step.op == Operation.copy {
+			constant(t, dst, step.width == 4 ? int64(uint32.wrap(step.value)) : step.value)
+			return
+		}
+		constant(t, operand, step.value)
+		src = operand
+	}
+	word := step.width == 8 ? uint32(0x80000000) : uint32(0)
+	switch step.op {
+		case .copy:
+			if step.width == 8 {
+				copy(t, dst, src)
+			} else {
+				extend(t, dst, src, step.width, false)
+			}
+		case .sign_extend, .zero_extend:
+			extend(t, dst, src, step.width, step.op == Operation.sign_extend)
+		case .compare, .compare_values, .add, .sub, .inc, .dec:
+			if step.op == Operation.inc || step.op == Operation.dec {
+				constant(t, operand, 1)
+				src = operand
+			}
+			arithmetic(t, step.op, dst, src, step.width)
+			mode = step.op == Operation.add ? Condition.sum : Condition.ordinary
+		case .test:
+			if step.width < 4 {
+				t.emit(binary(0x0a000000, work, dst, src))
+				extend(t, work, work, step.width, false)
+				t.emit(binary(0x6a000000, zr, work, work))
+			} else {
+				t.emit(binary(0x6a000000 | word, zr, dst, src))
+			}
+			mode = Condition.ordinary
+		case .test_bit, .toggle_bit:
+			constant(t, work, 1)
+			t.emit(binary(0x1ac02000 | word, work, work, src))
+			t.emit(binary(0x6a000000 | word, zr, dst, work))
+			if step.op == Operation.toggle_bit {
+				t.emit(binary(0x4a000000 | word, dst, dst, work))
+			}
+			mode = Condition.bit
+		case .multiply, .wide_product:
+			product(t, step, dst, src, check)
+			mode = Condition.product
+		case .extend_dividend:
+			t.emit(unary(0x937ffc00, 1, result))
+		case .signed_divide, .unsigned_divide:
+			op := step.op == Operation.signed_divide ? uint32(0x9ac00c00) : uint32(0x9ac00800)
+			t.emit(binary(op, work, result, dst))
+			t.emit(binary(0x9b008000 | (result << 10), 1, work, dst))
+			copy(t, result, work)
+		case .wide_remainder:
+			wide_remainder(t, dst)?
+		case .bit_and:
+			t.emit(binary(0x0a000000 | word, dst, dst, src))
+		case .bit_or:
+			t.emit(binary(0x2a000000 | word, dst, dst, src))
+		case .bit_xor:
+			t.emit(binary(0x4a000000 | word, dst, dst, src))
+		case .invert:
+			t.emit(binary(0x2a200000 | word, dst, zr, dst))
+		case .neg:
+			t.emit(binary(0x4b000000 | word, dst, zr, dst))
+		case .shl:
+			t.emit(binary(0x1ac02000 | word, dst, dst, src))
+		case .shr:
+			t.emit(binary(0x1ac02400 | word, dst, dst, src))
+		case .sar:
+			t.emit(binary(0x1ac02800 | word, dst, dst, src))
+		case .rol, .ror:
+			rotate(t, step, dst, src)
+		case .swap_bytes:
+			op := step.width == 8 ? uint32(0xdac00c00) : uint32(0x5ac00800)
+			t.emit(unary(op, dst, dst))
+		case .scan_forward, .scan_reverse:
+			t.emit(binary(0x6a000000 | word, zr, src, src))
+			if step.op == Operation.scan_forward {
+				t.emit(unary(0x5ac00000 | word, dst, src))
+				t.emit(unary(0x5ac01000 | word, dst, dst))
+			} else {
+				t.emit(unary(0x5ac01000 | word, dst, src))
+				constant(t, operand, int64(step.width).wrap_mul(8).wrap_sub(1))
+				t.emit(binary(0xcb000000, dst, operand, dst))
+			}
+			mode = Condition.ordinary
+		default:
+			return_err Error.box(f"unsupported ARM64 integer operation {byte(step.op)}"?)?
+	}
+}

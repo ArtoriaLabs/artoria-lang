@@ -33,3 +33,13 @@ def run(command, *, timeout=60):
         finally:
             log.seek(0)
             shutil.copyfileobj(log, sys.stdout.buffer)
+
+
+def expect_status(command, expected):
+    try:
+        result = run(command)
+        code = result.returncode
+    except subprocess.CalledProcessError as exc:
+        code = exc.returncode
+    if code != expected:
+        raise RuntimeError(f"{command} exited with {code}, expected {expected}")

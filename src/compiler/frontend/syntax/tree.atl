@@ -1,0 +1,537 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.diagnostics import Reason, Span, report
+from compiler.frontend.syntax.directives import Symbols
+from compiler.frontend.syntax.intrinsics import Raw
+from compiler.frontend.syntax.lexer import Kind, Token
+from compiler.frontend.syntax.preprocess.files import Preprocessor
+from compiler.frontend.syntax.scope import import_member
+
+// A zero index means no node. Siblings are linked by index so growing the
+// arena cannot invalidate links. Token indices point into the source buffer.
+enum Op: uint8 {
+	@default absent, file, import_decl, import_name, module_name, attribute, annotation, prototype, alias, type_param, dimension,
+	base_type, base_init, type_name, array_type, slice_type, nullable_type,
+	function, raw_function, record, enumeration, enum_member, variant, parameter, field,
+	variable, block, assign, conditional, loop, dispatch, arm,
+	deferred, returned, failed, jump, statement,
+	name, literal, format, composite, frozen, element, prefix, binary,
+	member, call, named_argument, index, generic, choice, match_value, propagate, math_region, update
+}
+
+enum Hint: uint8 {
+	@default neutral, hot, cold
+}
+
+struct Node {
+	var hint Hint
+	var op Op
+	var intrinsic Raw
+	var stable, in_unsafe, used bool
+	var height uint16
+	var token, left, right, third int64
+	var attrs, next int64
+}
+
+struct Chain {
+	var head, tail int64
+}
+
+// Nested types share the ordinary declaration pipeline. Their names are
+// defined in the enclosing record's scope, never in the file's scope.
+struct Nested {
+	var decl, owner, end, previous int64
+}
+
+struct Unit {
+	var path_start, path_end int64
+	var first, root, modules, owner int64
+	var excluded, native, folder_import bool
+	var first_nested, end_nested int64
+}
+
+// File and record scopes are immutable after binding. Use the existing
+// source spans as keys so an alias doesn't allocate an extra string.
+struct Symbol {
+	var scope, token, id int64
+}
+
+@no_copy
+class Syntax {
+	var bytes bytes
+	var tokens List<Token>
+	var qualified bytes
+	var modules int64
+	var has_modules, in_unsafe, has_paths bool
+	var nodes List<Node>
+	var files List<Unit>
+	var symbols List<Symbol>
+	var nested List<Nested>
+	var preprocessor Preprocessor
+	// Zero selects the source entry. A benchmark adds one in-memory driver
+	// after all file-backed units, with its own scope and entry point.
+	var driver, common_decl int64
+	var attribute_scope, attribute_marker, group_marker, applications int64
+	var replace_operation, options_operation int64
+	// Declaration identity survives import aliases and explicit re-exports.
+	var declarations, import_count int64
+	var cursor int64
+	var depth int32
+
+	func new() {
+		pending this.bytes = bytes.new()?
+		pending this.tokens = List<Token>.new()?
+		pending this.qualified = bytes.new()?
+		pending this.nodes = List<Node>.new()?
+		pending this.files = List<Unit>.new()?
+		pending this.symbols = List<Symbol>.new()?
+		pending this.nested = List<Nested>.new()?
+		pending this.preprocessor = Preprocessor.new()?
+		this.nodes.append(Node{})?
+	}
+
+	func destroy() {
+		this.preprocessor.destroy()
+		this.nested.destroy()
+		this.symbols.destroy()
+		this.files.destroy()
+		this.nodes.destroy()
+		this.qualified.destroy()
+		this.tokens.destroy()
+		this.bytes.destroy()
+	}
+
+	func feed(start, stop int64, symbols Symbols, documentation bool = false) Result<void, Error> {
+		// A typical file has roughly one token per four bytes and one
+		// node per two tokens. Cap the first hint for comments, disabled
+		// regions and long strings. Normal growth handles denser inputs.
+		hint := this.bytes.len.wrap_sub(stop) >> 2
+		if hint > 32768 {
+			hint = 32768
+		}
+		if hint > this.tokens.capacity.wrap_sub(this.tokens.len) {
+			this.tokens.reserve(buffer_size(this.tokens.len.wrap_add(hint)))?
+		}
+		this.cursor = this.tokens.len
+		enabled := this.preprocessor.tokenize(this.bytes.text(), this.tokens, stop, symbols, documentation)?
+		nodes := this.tokens.len.wrap_sub(this.cursor) >> 1
+		if nodes > this.nodes.capacity.wrap_sub(this.nodes.len) {
+			this.nodes.reserve(buffer_size(this.nodes.len.wrap_add(nodes)))?
+		}
+		this.files.append(Unit{path_start: start, path_end: stop, first: this.cursor, excluded: !enabled})?
+	}
+
+	func enter() Result<void, Error> {
+		if this.depth >= 256 {
+			return_err this.error("syntax nesting limit exceeded")
+		}
+		this.depth = this.depth.wrap_add(1)
+	}
+
+	func leave() {
+		this.depth = this.depth.wrap_sub(1)
+	}
+
+	@readonly
+	func node(id int64) Node {
+		return this.nodes.get(id) ?? Node{}
+	}
+
+	@readonly
+	func unit(index int64) Unit {
+		return this.files.get(index) ?? Unit{}
+	}
+
+	@readonly
+	func path(index int64) @borrow(this) string {
+		file := this.unit(index)
+		return this.span(file.path_start, file.path_end)
+	}
+
+	@readonly
+	func source(index int64) @borrow(this) string {
+		next := index.wrap_add(1)
+		end := this.bytes.len
+		if next < this.files.len {
+			end = this.unit(next).path_start
+		}
+		return this.span(this.unit(index).path_end, end)
+	}
+
+	@readonly
+	func file_of(token int64) int64 {
+		var lo int64
+		hi := this.files.len
+		for hi.wrap_sub(lo) > 1 {
+			middle := lo.wrap_add(hi) >> 1
+			if this.unit(middle).first > token {
+				hi = middle
+			} else {
+				lo = middle
+			}
+		}
+		return lo
+	}
+
+	@readonly
+	func attr(attrs int64, name string) int64 {
+		current := attrs
+		for current {
+			item := this.node(current)
+			if item.op == Op.attribute && this.text(item.token) == name {
+				return current
+			}
+			current = item.next
+		}
+		return 0
+	}
+
+	@readonly
+	func external_symbol(token, provider int64) @borrow(this) string {
+		alias := this.node(provider).next
+		if alias {
+			label := this.text(this.node(alias).token)
+			return label.drop(1).prefix(label.len.wrap_sub(2))
+		}
+		return this.text(token)
+	}
+
+	@readonly
+	func has(attrs int64, name string) bool {
+		return this.attr(attrs, name) != 0
+	}
+
+	@readonly
+	func restricted(attrs int64) bool {
+		return attrs && (this.has(attrs, "private") || this.has(attrs, "internal") || this.has(attrs, "protected"))
+	}
+
+	@readonly
+	func find(first int64, name string) int64 {
+		current := first
+		for current {
+			item := this.node(current)
+			if item.op != Op.import_decl && item.op != Op.base_type && this.text(item.token) == name {
+				return current
+			}
+			current = item.next
+		}
+		return 0
+	}
+
+	@readonly
+	func token(index int64) Token {
+		return this.tokens.get(index) ?? Token{}
+	}
+
+	@readonly
+	func prediction(id int64) Hint {
+		n := this.node(id)
+		if n.hint != Hint.neutral {
+			return n.hint
+		}
+		if n.op == Op.prefix && this.text(n.token) == "!" {
+			switch this.prediction(n.left) {
+				case Hint.hot:
+					return Hint.cold
+				case Hint.cold:
+					return Hint.hot
+			}
+		}
+		return Hint.neutral
+	}
+
+	@readonly @inline
+	func kind() Kind {
+		if @borrow t := this.tokens.get(this.cursor) {
+			return t.kind
+		}
+		return Kind.eof
+	}
+
+	@readonly
+	func span(start, stop int64) @borrow(this) string {
+		view := this.bytes.text().slice(start, stop)
+		if view is Result.Err {
+			view.ignore_error()
+			return ""
+		}
+		return view.value
+	}
+
+	@readonly
+	func text(index int64) @borrow(this) string {
+		if @borrow t := this.tokens.get(index) {
+			if t.qualified {
+				return this.qualified.text().drop(t.start).prefix(t.end.wrap_sub(t.start))
+			}
+			return this.span(t.start, t.end)
+		}
+		return ""
+	}
+
+	// Unescaped text is already in the source arena. A fragment lies
+	// inside a formatted literal and has no delimiters of its own.
+	@readonly @inline
+	func literal_span(@borrow token Token) @borrow(this) string {
+		if token.kind == Kind.fragment {
+			return this.span(token.start, token.end)
+		}
+		return this.span(token.start.wrap_add(1), token.end.wrap_sub(1))
+	}
+
+	@readonly
+	func spelling() @borrow(this) string {
+		return this.text(this.cursor)
+	}
+
+	@readonly
+	func at(s string) bool {
+		if @borrow t := this.tokens.get(this.cursor) {
+			if t.end.wrap_sub(t.start) != s.len {
+				return false
+			}
+			if s.len == 1 {
+				return (this.bytes.get(t.start) ?? 0) == (s.get(0) ?? 0)
+			}
+			return this.span(t.start, t.end) == s
+		}
+		return false
+	}
+
+	@private @readonly
+	func location(index int64) Span {
+		t := this.token(index)
+		return Span{
+			file: this.file_of(index), line: t.line, column: t.column, length: t.end.wrap_sub(t.start),
+		}
+	}
+
+	@cold @readonly
+	func issue(index int64, reason Reason, description string, related int64 = 0) Error {
+		primary := this.location(index)
+		path := this.path(primary.file)
+		code := uint16(reason)
+		token := this.token(index)
+		if !related || related == index {
+			return report(reason, primary, Span{}, f"{path}:{token}: E{code}: {description}")
+		}
+		note := this.location(related)
+		other := this.path(note.file)
+		source := this.token(related)
+		return report(reason, primary, note, f"{path}:{token}: E{code}: {description}\n{other}:{source}: note: {reason.note()}")
+	}
+
+	@readonly
+	func error_at(index int64, description string) Error {
+		t := this.token(index)
+		path := this.path(this.file_of(index))
+		return diagnostic(f"{path}:{t}: {description}")
+	}
+
+	@readonly
+	func error(description string) Error {
+		return this.error_at(this.cursor, description)
+	}
+
+	func take() int64 {
+		i := this.cursor
+		this.cursor = i.wrap_add(1)
+		return i
+	}
+
+	func accept(s string) bool {
+		if !this.at(s) {
+			return false
+		}
+		this.cursor = this.cursor.wrap_add(1)
+		return true
+	}
+
+	func expect(s string) Result<void, Error> {
+		if !this.accept(s) {
+			return_err this.error(f"expected '{s}', got '{this.spelling()}'"?)
+		}
+	}
+
+	func name() Result<int64, Error> {
+		if this.kind() != Kind.word {
+			return_err this.error("expected a name")
+		}
+		return this.take()
+	}
+
+	func type_reference() Result<int64, Error> {
+		first := this.name()?
+		return this.modules ? this.reference(first)? : first
+	}
+
+	// Preserve each part of a nested type path until imports are bound.
+	func type_path(op Op) Result<Node, Error> {
+		name := Node{op: op, token: this.type_reference()?}
+		for this.accept(".") {
+			this.has_paths = true
+			name.op = Op.type_name
+			parent := this.add(name)?
+			name = Node{op: op, token: this.name()?, third: parent}
+		}
+		return name
+	}
+
+	// Record a qualified use as a normal import under its full spelling.
+	// Each referenced declaration enters the symbol table only once.
+	func reference(token int64) Result<int64, Error> {
+		if !this.modules || !this.at(".") {
+			return token
+		}
+		module := this.find(this.modules, this.text(token))
+		if !module {
+			return token
+		}
+		decl := this.node(module).left
+		_ = this.take()
+		member := this.name()?
+		first := import_member(this, decl, member, token)?
+		key := this.token(token)
+		if first != token {
+			original := this.token(first)
+			key.start = original.start
+			key.end = original.end
+			key.qualified = original.qualified
+		} else {
+			tail := this.token(member)
+			if key.end.wrap_add(1) == tail.start && (this.bytes.get(key.end) ?? 0) == '.' {
+				key.end = tail.end
+			} else {
+				// Macro expansions and whitespace may separate the tokens.
+				key.qualified = true
+				key.start = this.qualified.len
+				scoped name := f"{this.text(token)}.{this.text(member)}"?
+				this.qualified.extend(name)?
+				key.end = this.qualified.len
+			}
+		}
+		this.tokens.set(token, key)?
+		return token
+	}
+
+	func lines() {
+		for this.kind() == Kind.newline {
+			this.cursor = this.cursor.wrap_add(1)
+		}
+	}
+
+	func end() Result<void, Error> {
+		if !this.accept(";") && this.kind() != Kind.newline && this.kind() != Kind.eof &&
+			!this.at("}") && !this.at(")") {
+			return_err this.error("expected newline or ';'")
+		}
+		this.lines()
+	}
+
+	@readonly
+	func chain_height(first int64) uint16 {
+		var height uint16
+		id := first
+		for id {
+			item := this.node(id)
+			if item.height > height {
+				height = item.height
+			}
+			id = item.next
+		}
+		return height
+	}
+
+	func add(node Node) Result<int64, Error> {
+		id := this.nodes.len
+		var item Node = node
+		// Iterative parsing can produce arbitrarily deep chains. Bound their
+		// height before recursive visitors and summarize side effects here.
+		switch node.op {
+			case Op.import_name, Op.module_name, Op.prototype, Op.alias, Op.function, Op.field, Op.record, Op.enumeration, Op.enum_member, Op.variant, Op.variable:
+				this.declarations = this.declarations.wrap_add(1)
+			case Op.literal, Op.name:
+				item.stable = true
+				item.height = 1
+			case Op.member, Op.prefix:
+				left := this.node(node.left)
+				item.stable = left.stable
+				item.height = left.height.wrap_add(1)
+			case Op.binary, Op.index, Op.choice:
+				left := this.node(node.left)
+				right := this.node(node.right)
+				item.height = higher(left.height, right.height)
+				if node.op == Op.choice {
+					other := this.node(node.third)
+					item.height = higher(item.height, other.height)
+					item.stable = left.stable && right.stable && other.stable
+				} else {
+					item.stable = left.stable && right.stable
+				}
+				item.height = item.height.wrap_add(1)
+			case Op.propagate:
+				left := this.node(node.left)
+				item.stable = left.op == Op.index && left.stable
+				item.height = left.height.wrap_add(1)
+			case Op.array_type, Op.slice_type, Op.nullable_type, Op.math_region, Op.update:
+				item.height = this.node(node.left).height.wrap_add(1)
+			case Op.generic, Op.element, Op.named_argument:
+				item.height = this.node(node.left).height
+			case Op.call:
+				item.in_unsafe = this.in_unsafe
+				item.height = higher(this.node(node.left).height, this.chain_height(node.right)).wrap_add(1)
+			case Op.match_value, Op.arm:
+				item.height = higher(this.node(node.left).height, this.chain_height(node.right)).wrap_add(1)
+			case Op.format:
+				item.height = this.chain_height(node.left).wrap_add(1)
+			case Op.composite, Op.frozen:
+				item.height = this.chain_height(node.right).wrap_add(1)
+		}
+		if item.height > 256 {
+			return_err this.error_at(node.token, "expression nesting limit exceeded")
+		}
+		this.nodes.append(item)?
+		return id
+	}
+
+	func link(@borrow_mut chain Chain, id int64) Result {
+		if chain.tail {
+			(this.nodes[chain.tail]?).next = id
+		} else {
+			chain.head = id
+		}
+		chain.tail = id
+	}
+}
+
+@private
+func buffer_size(needed int64) int64 {
+	var size int64 = 64
+	for size < needed {
+		size = size.wrap_mul(2)
+	}
+	return size
+}
+
+@private @inline
+func higher(a, b uint16) uint16 {
+	return a > b ? a : b
+}
+
+// An unavailable diagnostic must not hide an allocation failure.
+@cold
+func diagnostic(formatted Result<@owned string>) Error {
+	switch move(formatted) {
+		case .Err(reason):
+			return Error.Common(reason)
+		case .Success(text):
+			switch Error.box(move(text)) {
+				case .Err(reason):
+					return Error.Common(reason)
+				case .Success(err):
+					return err
+			}
+	}
+}

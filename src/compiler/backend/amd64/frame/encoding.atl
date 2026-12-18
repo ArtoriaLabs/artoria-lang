@@ -1,0 +1,133 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.frame import Action, Slot, Transfer, Frame
+from compiler.backend.amd64.ir.instructions import Asm, Inst, Args
+from compiler.backend.amd64.ir.registers import Reg, vector
+from compiler.backend.amd64.optimize.operands import update_register
+from compiler.backend.amd64.frame.allocation import place
+from compiler.backend.amd64.select import physical, select_step
+from compiler.ir.steps import Step
+
+@private
+func vector_copy(@borrow_mut out List<Inst>, @borrow use Transfer, slot Reg) Result {
+	src := slot
+	dst := physical(use.lane)
+	if use.action == Action.write {
+		src = physical(use.lane)
+		dst = slot
+	}
+	if vector(src) && vector(dst) {
+		return out.append(Inst{op: Asm.movaps, dst: dst, src: src, width: 16})
+	}
+	out.append(Inst{op: Asm.mov_bits, dst: dst, src: src, width: uint8.wrap(use.width)})?
+	if use.signed && use.width == 4 && !vector(dst) {
+		out.append(Inst{op: Asm.movsx, dst: dst, src: dst, width: 4})?
+	}
+}
+
+@private
+func load_op(@borrow use Transfer) Asm {
+	if use.action == Action.address || use.action == Action.buffer {
+		return Asm.lea
+	}
+	if use.action == Action.write || use.width == 8 {
+		return Asm.mov
+	}
+	if use.signed {
+		return Asm.movsx
+	}
+	return use.width == 4 ? Asm.mov : Asm.movzx
+}
+
+@private
+func transfer(@borrow_mut out List<Inst>, @borrow slot Slot, @borrow use Transfer) Result {
+	width := uint8.wrap(use.width)
+	reg := Reg.new(slot.color)?
+	operand := physical(use.lane)
+	if !use.indirect && !use.global_id && !slot.pinned {
+		if !slot.used {
+			return
+		}
+		if reg != Reg.memory {
+			if reg == operand && (use.action == Action.write || use.width == 8 || vector(reg)) {
+				return
+			}
+			if use.final && update_register(out, reg, operand, width)? {
+				return
+			}
+			if vector(reg) || vector(operand) {
+				return vector_copy(out, use, reg)
+			}
+			if use.action == Action.write {
+				return out.append(Inst{op: Asm.mov, dst: reg, src: operand, width: 8})
+			}
+			return out.append(Inst{op: load_op(use), dst: operand, src: reg, width: width})
+		}
+	}
+	ins := Inst{
+		op: load_op(use), args: Args.load, dst: operand, src: Reg.rbp, width: width,
+		value: use.offset, target: use.global_id,
+	}
+	if use.action == Action.write {
+		ins.args = Args.store
+	} else if use.action == Action.address || use.action == Action.buffer {
+		ins.width = 8
+	}
+	if vector(operand) {
+		ins.op = Asm.mov_float
+	}
+	if use.indirect {
+		ins.src = reg
+		if ins.src == Reg.memory {
+			out.append(Inst{
+				op: Asm.mov, args: Args.load, dst: Reg.r11, src: Reg.rbp,
+				value: int64(0).wrap_sub(slot.offset), width: 8,
+			})?
+			ins.src = Reg.r11
+		}
+	} else if !use.global_id {
+		ins.value = use.offset.wrap_sub(slot.offset)
+	}
+	return out.append(ins)
+}
+
+@private
+func select_range(@borrow_mut out List<Inst>, body List<Step>, first, limit int64) Result {
+	for step in body.slice(first, limit)? {
+		out.append(select_step(step)?)?
+	}
+}
+
+// Assign registers before moving cold blocks. Keeping the two streams
+// indexed together avoids a second scan of every generated instruction.
+@private
+func render_range(@borrow_mut out List<Inst>, body List<Step>, frame Frame, first, limit, moves, end int64) Result {
+	var position int64 = first
+	for use in frame.moves.slice(moves, end)? {
+		if use.at > position {
+			select_range(out, body, position, use.at)?
+			position = use.at
+		}
+		transfer(out, place(frame, use.slot), use)?
+	}
+	select_range(out, body, position, limit)?
+}
+
+func render(@borrow_mut c Code) Result {
+	var first, moves int64
+	for block in c.cold {
+		render_range(c.unit.instructions, c.body, c.frame, first, block.first, moves, block.moves)?
+		first = block.limit
+		moves = block.end
+	}
+	render_range(c.unit.instructions, c.body, c.frame, first, c.body.len, moves, c.frame.moves.len)?
+}
+
+func render_cold(@borrow_mut c Code) Result {
+	for block in c.cold {
+		render_range(c.unit.instructions, c.body, c.frame, block.first, block.limit, block.moves, block.end)?
+	}
+	c.body.clear()
+}

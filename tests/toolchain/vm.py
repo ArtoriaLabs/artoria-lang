@@ -78,6 +78,7 @@ def test(target, config):
         import arithmetic
         import backends
         import cleanup
+        import cross
         import encoding
         import network
         import specialization
@@ -88,6 +89,8 @@ def test(target, config):
         scratch.mkdir()
         for check in (arithmetic, cleanup, encoding, network, specialization, standalone, backends):
             check.verify(compiler, scratch)
+        if target == "linux":
+            cross.verify(compiler, scratch)
     print(f"{target} passed")
 
 

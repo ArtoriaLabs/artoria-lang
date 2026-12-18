@@ -5,6 +5,23 @@ functions. It produces operations and a second ordered list of storage
 accesses. This lets a native backend assign locations before combining the
 lists. Code shared across generic instantiations has one body.
 
+Inside `src/compiler`, `frontend` owns syntax, types and analysis. `lower`
+translates checked source to `ir`. `target` describes platforms and ABIs.
+Machine encoders live in `backend/<arch>` and share object layout and
+executable writers in `link`. `driver` owns commands, projects and builds.
+
+## Native standalone programs
+
+```text
+atl build -target linux-arm64 -o controller tests/toolchain/fixtures/controller
+atl obj -target linux-riscv64 -o board.o tests/toolchain/fixtures/standalone
+atl link board.o - board
+```
+
+Linux AMD64, ARM64 and RV64G targets can run `no_std` programs without an SDK.
+The compiler emits machine instructions, resolves relocations and writes ELF
+directly. A dash in the runtime position links an independent ATL object.
+
 ## External tools
 
 ```text

@@ -1,0 +1,760 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.records import layout
+from compiler.target.abi.faults import codes
+from compiler.frontend.types.attributes.data import Metadata
+from compiler.target.abi.layout import trace_size, writer_size, aligned, list_size, view_size
+from compiler.frontend.syntax.scope import lookup
+from compiler.frontend.syntax.tree import Syntax, Op, Node
+from compiler.target.platform import Target
+from std.collections.maps.sparse import SparseTable
+from std.collections.string_table import StringTable
+
+enum Form: uint8 {
+	@default empty, unit, boolean, signed_number, unsigned_number, real, text, decimal,
+	record, resource, object, contract, enumeration, union, result, optional, array, slice, list, frozen, error, writer, arena, thread, socket,
+	shared, tracked, weak, read_access, write_access, attribute, callable, catalog, entry
+
+	@static
+	func handle(name string) Form {
+		return switch name {
+			"Shared" => Form.shared,
+			"Tracked" => Form.tracked,
+			"Weak" => Form.weak,
+			"ReadAccess" => Form.read_access,
+			"WriteAccess" => Form.write_access,
+			_ => Form.empty,
+		}
+	}
+
+	func access_token() bool {
+		return this == read_access || this == write_access
+	}
+
+	func uses_release() bool {
+		return this == shared || this == weak || this.access_token()
+	}
+
+	func numeric() bool {
+		return this == signed_number || this == unsigned_number
+	}
+
+	func contiguous() bool {
+		return this == array || this == slice || this == list || this == text
+	}
+
+	func record_like() bool {
+		return this == record || this == resource || this == object
+	}
+}
+
+enum Mode: uint8 {
+	@default plain, owner, read, write
+}
+
+struct EnumRange {
+	var lo, hi uint64
+}
+
+struct Type {
+	var size, align int64
+	var decl, elem, count, parent, division int64
+	var failure int64
+	var form Form
+	var mode Mode
+	// A shared layout keeps its own type arguments for inference and errors.
+	var argument_shift, class_id uint32
+	var first_field, field_count int64
+	var automatic, custom_lifetime, construct_fields, pending_lifetime, opaque bool
+	var default_member int64
+	var mask uint64
+	var register_result, no_copy bool
+	var niche, flags, custom_default, needs_value, borrows, carries bool
+	var immutable, subclassed, needs_init, needs_drop, observable, synchronized, shared_reads bool
+
+	@readonly
+	func numeric() bool {
+		return this.form.numeric()
+	}
+
+	@readonly
+	func borrowed_optional() bool {
+		return this.form == Form.optional && (this.mode == Mode.read || this.mode == Mode.owner)
+	}
+
+	@readonly
+	func optional_ref() bool {
+		return this.borrowed_optional() && !this.count && !this.niche
+	}
+
+	@readonly
+	func can_view() bool {
+		switch this.form {
+			case Form.record, Form.resource, Form.object, Form.contract:
+				return true
+		}
+		return false
+	}
+
+	@readonly
+	func plain() bool {
+		switch this.form {
+			case Form.optional:
+				return this.mode == Mode.plain
+			case Form.union:
+				return !this.needs_drop && !this.borrows
+			case Form.record:
+				return !this.borrows
+			case Form.unit, Form.callable, Form.catalog, Form.entry, Form.boolean, Form.signed_number, Form.unsigned_number, Form.real,
+				Form.decimal, Form.enumeration, Form.array, Form.frozen:
+				return true
+		}
+		return false
+	}
+
+	// A returned mutable place is one address. Slices are already
+	// descriptors and keep their normal aggregate calling convention.
+	@readonly @inline
+	func returns_address(mode Mode) bool {
+		return (mode == Mode.write && this.form != Form.slice && !this.opaque) ||
+			(mode == Mode.read && this.no_copy && this.form != Form.object)
+	}
+
+	@readonly
+	func aggregate() bool {
+		switch this.form {
+			case Form.empty, Form.attribute, Form.callable, Form.catalog, Form.entry, Form.boolean, Form.signed_number, Form.unsigned_number,
+				Form.real, Form.object, Form.enumeration:
+				return false
+		}
+		return true
+	}
+
+	// The internal ABI can return a tag, or a small payload and tag,
+	// without changing the layout used by addressable values.
+	@readonly @inline
+	func returns_buffer() bool {
+		return this.size && this.aggregate() && !this.register_result
+	}
+
+	@readonly
+	func resource() bool {
+		switch this.form {
+			case Form.union:
+				return this.needs_drop
+			case Form.optional:
+				return this.mode == Mode.owner
+			case Form.resource, Form.object, Form.list, Form.text, Form.arena, Form.socket, Form.error,
+				Form.shared, Form.tracked, Form.weak, Form.read_access, Form.write_access:
+				return true
+		}
+		return false
+	}
+
+	// Runtime lifetime tables handle storage alone. Use the ordinary
+	// destructor path when an owner has code or special release semantics.
+	@readonly
+	func requires_call() bool {
+		switch this.form {
+			case Form.text, Form.list, Form.resource, Form.optional, Form.union:
+				return this.custom_lifetime
+		}
+		return true
+	}
+
+	@readonly
+	func ownership() Mode {
+		if this.form == Form.result || this.form == Form.thread || (this.resource() && this.form != Form.text) {
+			return Mode.owner
+		}
+		if this.borrows || this.form == Form.slice || this.form == Form.contract || this.form == Form.writer || this.borrowed_optional() {
+			return Mode.read
+		}
+		return Mode.plain
+	}
+}
+
+struct Info {
+	var typ, offset, receiver, size int64
+	var origin, dependency, allocator int64
+	var calls, limit, expansion, effect int64
+	var annotations int64
+	var projection, stores, specialization_root uint32
+	var slot, lifecycle, shared_body uint32
+	var projection_checked, share_layout, base_template, descendant_drop, grandchildren, dispatch_edge, live_bound bool
+	var specialization_depth uint8
+	var mode Mode
+	var retained, immutable, immediate, pooled bool
+	var inline_candidate, heap, checked, verified_pure, verified_worker, worker, stale, external, live, readonly, locked bool
+}
+
+func access(tree Syntax, attrs int64, fallback Mode) Mode {
+	current := attrs
+	for current {
+		attr := tree.node(current)
+		if attr.op == Op.annotation {
+			current = attr.next
+			continue
+		}
+		switch tree.text(attr.token) {
+			case "owned":
+				return Mode.owner
+			case "borrow":
+				return Mode.read
+			case "borrow_mut":
+				return Mode.write
+		}
+		current = attr.next
+	}
+	return fallback
+}
+
+// Only a handful of qualifications share any given element type.
+// Keep the links out of Type, which is copied often by lowering.
+@private
+struct Compounds {
+	var head, next int64
+}
+
+@private
+struct LifetimeEdge {
+	var parent, child int64
+}
+
+// Each new root accounts for analysis storage reserved by the instances it
+// discovers. Existing specializations contribute no further work.
+struct Specialization {
+	var id int64
+	var token, slots uint32
+}
+
+// Class dispatch data is sparse. Plain records and unrelated types
+// have no slots and require no extra storage in the output program.
+struct ClassTable {
+	var typ, symbol, first, count int64
+}
+
+struct MethodSlot {
+	// A traversal stores its one possible extension directly or names
+	// a shared span. Ordinary dispatch leaves chain empty.
+	var edge, target, chain int64
+}
+
+// A flow of a borrowed class or interface from a formal input to a
+// callee's input. Receiver = -1. Parameter indices start at one.
+struct ReceiverFlow {
+	var target, token, next, visited uint32
+	var input, output int32
+	var direct bool
+}
+
+@no_copy
+class Model {
+	@readonly @borrow var tree Syntax
+	var types List<Type>
+	var has_signatures bool
+	@private var compounds List<Compounds>
+	var details SparseTable<Info>
+	var metadata Metadata
+	var ranges List<EnumRange>
+	var functions, records List<int64>
+	var instances StringTable<Specialization>
+	var phantom_layouts StringTable<int64>
+	var shared_records int64
+	var instance_key bytes
+	@private var unresolved List<LifetimeEdge>
+	@private var resolving_elements bool
+	var contracts, tables, adapters List<int64>
+	var classes List<ClassTable>
+	var slots List<MethodSlot>
+	var receiver_flows List<ReceiverFlow>
+	var prepared, layout_depth int64
+	var preparing bool
+	var active, shift int64
+	var target Target
+	var external, runtime, no_std, heap_stats, tracing bool
+	var unit, common, boolean, i8, i16, i32, i64 int64
+	var u8, u16, u32, u64, byte_list int64
+	var f32, f64, text, decimal, error_type, writer, arena, socket int64
+
+	@depends(tree)
+	func new(tree Syntax) {
+		this.tree = tree
+		pending this.types = List<Type>.new()?
+		pending this.compounds = List<Compounds>.new()?
+		pending this.ranges = List<EnumRange>.new()?
+		pending this.metadata = Metadata.new()?
+		pending this.details = SparseTable<Info>.new(tree.nodes.len, tree.declarations)?
+		pending this.instances = StringTable<Specialization>.new()?
+		pending this.phantom_layouts = StringTable<int64>.new()?
+		pending this.instance_key = bytes.new()?
+		pending this.functions = List<int64>.new()?
+		pending this.unresolved = List<LifetimeEdge>.new()?
+		pending this.records = List<int64>.new()?
+		pending this.contracts = List<int64>.new()?
+		pending this.adapters = List<int64>.new()?
+		pending this.classes = List<ClassTable>.new()?
+		pending this.slots = List<MethodSlot>.new()?
+		pending this.receiver_flows = List<ReceiverFlow>.new()?
+		pending this.tables = List<int64>.new()?
+		_ = this.define(Type{align: 1})?
+		this.boolean = this.primitive(Form.boolean, 1)?
+		this.i8 = this.primitive(Form.signed_number, 1)?
+		this.i16 = this.primitive(Form.signed_number, 2)?
+		this.i32 = this.primitive(Form.signed_number, 4)?
+		this.i64 = this.primitive(Form.signed_number, 8)?
+		this.u8 = this.primitive(Form.unsigned_number, 1)?
+		this.u16 = this.primitive(Form.unsigned_number, 2)?
+		this.u32 = this.primitive(Form.unsigned_number, 4)?
+		this.u64 = this.primitive(Form.unsigned_number, 8)?
+		this.f32 = this.primitive(Form.real, 4)?
+		this.f64 = this.primitive(Form.real, 8)?
+		this.text = this.primitive(Form.text, view_size)?
+		this.decimal = this.primitive(Form.decimal, 16)?
+		this.error_type = this.primitive(Form.error, 8)?
+		this.unit = this.define(Type{form: Form.unit, align: 1})?
+		this.common = this.define(Type{
+			form: Form.union, size: 1, align: 1, elem: this.u8, field_count: codes.len, needs_value: true,
+		})?
+		this.writer = this.primitive(Form.writer, writer_size)?
+		this.arena = this.primitive(Form.arena, list_size)?
+		this.socket = this.primitive(Form.socket, 16)?
+	}
+
+	func destroy() {
+		this.tables.destroy()
+		this.receiver_flows.destroy()
+		this.slots.destroy()
+		this.classes.destroy()
+		this.adapters.destroy()
+		this.contracts.destroy()
+		this.records.destroy()
+		this.unresolved.destroy()
+		this.functions.destroy()
+		this.instance_key.destroy()
+		this.phantom_layouts.destroy()
+		this.instances.destroy()
+		this.details.destroy()
+		this.metadata.destroy()
+		this.ranges.destroy()
+		this.compounds.destroy()
+		this.types.destroy()
+	}
+
+	func inherit_lifetime(@borrow_mut parent Type, typ, child int64) Result {
+		inner := this.typ(child)
+		parent.custom_lifetime = parent.custom_lifetime || inner.requires_call()
+		if inner.pending_lifetime {
+			parent.pending_lifetime = true
+			this.unresolved.append(LifetimeEdge{parent: typ, child: child})?
+		}
+	}
+
+	// Lists have a fixed layout independent of their elements. Finish all
+	// inline fields before following list edges, so a tree can be declared
+	// in any order. Only unresolved ownership edges need a second visit.
+	func finish_lifetimes() Result<void, Error> {
+		if this.layout_depth || this.resolving_elements || !this.unresolved.len {
+			return
+		}
+		this.resolving_elements = true
+		var next int64
+		for next < this.unresolved.len {
+			edge := this.unresolved[next]?
+			parent := this.typ(edge.parent)
+			if parent.form == Form.list {
+				child := this.typ(edge.child)
+				if !child.size {
+					layout(this, child.decl)?
+					child = this.typ(edge.child)
+				}
+				if !child.plain() && !child.resource() {
+					return_err this.tree.error_at(this.node(child.decl).token, "a list cannot retain borrowed elements")
+				}
+				parent.mode = child.ownership()
+				this.types.set(edge.parent, parent)?
+			}
+			next = next.wrap_add(1)
+		}
+		this.resolving_elements = false
+		var changed bool = true
+		for changed {
+			changed = false
+			for edge in this.unresolved {
+				child := this.typ(edge.child)
+				parent := this.typ(edge.parent)
+				if (child.custom_lifetime && !parent.custom_lifetime) || (child.carries && !parent.carries) {
+					parent.custom_lifetime = parent.custom_lifetime || child.custom_lifetime
+					parent.carries = parent.carries || child.carries
+					this.types.set(edge.parent, parent)?
+					changed = true
+				}
+			}
+		}
+		for edge in this.unresolved {
+			parent := this.typ(edge.parent)
+			if parent.pending_lifetime {
+				parent.pending_lifetime = false
+				this.types.set(edge.parent, parent)?
+				if parent.automatic && parent.custom_lifetime {
+					this.functions.append(parent.decl)?
+				}
+			}
+		}
+		this.unresolved.clear()
+	}
+
+	func define(t Type) Result<int64> {
+		id := this.types.len
+		this.types.append(t)?
+		this.compounds.append(Compounds{})?
+		return id
+	}
+
+	func primitive(form Form, size int64) Result<int64> {
+		var alignment int64 = size
+		if size > 8 {
+			alignment = 8
+		}
+		return this.define(Type{form: form, size: size, align: alignment})
+	}
+
+	@readonly
+	func builtin(name string) int64 {
+		switch name {
+			case "void":
+				return this.unit
+			case "bool":
+				return this.boolean
+			case "int8":
+				return this.i8
+			case "int16":
+				return this.i16
+			case "int32":
+				return this.i32
+			case "int64":
+				return this.i64
+			case "uint8", "byte":
+				return this.u8
+			case "bytes":
+				return this.byte_list
+			case "uint16":
+				return this.u16
+			case "uint32":
+				return this.u32
+			case "uint64":
+				return this.u64
+			case "float32":
+				return this.f32
+			case "float64":
+				return this.f64
+			case "string":
+				return this.text
+			case "Decimal":
+				return this.decimal
+			case "Error":
+				return this.error_type
+			case "Socket":
+				return this.socket
+			case "Arena":
+				return this.arena
+			case "ReprWriter":
+				return this.writer
+		}
+		return 0
+	}
+
+	// Synthetic functions have no syntax node. A diagnostic adapter
+	// belongs to a payload type, a thread entry belongs to its worker.
+	func adapter(typ, token int64, worker int64 = 0) Result<int64> {
+		for id in this.adapters {
+			entry := this.info(id)
+			if entry.typ == typ && entry.receiver == worker {
+				return id
+			}
+		}
+		id := this.details.limit()
+		this.details.grow(id.wrap_add(1))?
+		this.details.set(id, Info{typ: typ, offset: token, receiver: worker})?
+		this.adapters.append(id)?
+		this.functions.append(id)?
+		return id
+	}
+
+	@readonly
+	func info(id int64) Info {
+		return this.details.get_or_default(id)
+	}
+
+	@readonly
+	func original(id int64) int64 {
+		if id < this.tree.nodes.len {
+			return id
+		}
+		return this.info(id).origin
+	}
+
+	@readonly
+	func node(id int64) Node {
+		return this.tree.node(this.original(id))
+	}
+
+	@readonly
+	func local_info(id int64) Info {
+		if !id {
+			return Info{}
+		}
+		return this.info(id.wrap_add(this.shift))
+	}
+
+	@readonly
+	func first_param(fn int64) int64 {
+		id := this.tree.node(this.original(fn)).left
+		for this.tree.node(id).op == Op.type_param {
+			id = this.tree.node(id).next
+		}
+		return id
+	}
+
+	@readonly
+	func param_info(fn, id int64) Info {
+		return this.info(id.wrap_add(fn.wrap_sub(this.original(fn))))
+	}
+
+	@readonly
+	func record_argument(@borrow t Type, param int64) Info {
+		if t.argument_shift {
+			return this.info(param.wrap_add(int64(t.argument_shift)))
+		}
+		return this.param_info(t.decl, param)
+	}
+
+	// Only a value with an observable identity can reach a dynamic cast.
+	// Base constructors and destructors temporarily expose each ancestor.
+	func observe(typ int64) Result {
+		var id int64 = typ
+		for id {
+			t := this.typ(id)
+			if t.observable {
+				break
+			}
+			t.observable = true
+			this.types.set(id, t)?
+			id = t.parent
+		}
+	}
+
+	@readonly
+	func typ(id int64) Type {
+		return this.types.get(id) ?? Type{}
+	}
+
+	@readonly
+	func has_grandchildren(t int64) bool {
+		return this.info(this.original(this.typ(t).decl)).grandchildren
+	}
+
+	@readonly
+	func field(t int64, name string) int64 {
+		current := t
+		for current {
+			info := this.typ(current)
+			instance := info.decl
+			decl := this.original(instance)
+			member := lookup(this.tree, decl, name)
+			if member {
+				return member.wrap_add(instance.wrap_sub(decl))
+			}
+			current = info.parent
+		}
+		return 0
+	}
+
+	// Member access depends only on the declaring type and the static
+	// receiver. The dynamic class never grants additional privileges.
+	@readonly
+	func accessible(id, caller, file, target int64, direct bool = false) bool {
+		n := this.node(id)
+		if !this.tree.restricted(n.attrs) {
+			return true
+		}
+		if this.tree.has(n.attrs, "internal") && this.tree.file_of(n.token) == file {
+			return true
+		}
+		owner := this.info(id).receiver
+		if !owner {
+			owner = target
+		}
+		if !caller || !owner {
+			return false
+		}
+		if this.original(this.typ(caller).decl) == this.original(this.typ(owner).decl) {
+			return true
+		}
+		return this.tree.has(n.attrs, "protected") && this.derives(caller, owner) &&
+			(direct || !target || this.derives(target, caller))
+	}
+
+	@readonly
+	func derives(t, target int64) bool {
+		current := t
+		for current {
+			if current == target {
+				return true
+			}
+			current = this.typ(current).parent
+		}
+		return false
+	}
+
+	func compound(form Form, elem, count int64, mode Mode) Result<int64, Error> {
+		return this.qualified(form, elem, count, mode, false)
+	}
+
+	func qualified(form Form, elem, count int64, mode Mode, immutable bool) Result<int64, Error> {
+		var failure int64
+		if form == Form.result {
+			failure = count ? count : this.common
+			if elem == this.unit {
+				elem = 0
+			}
+			count = 0
+		}
+		inner := this.typ(elem)
+		bucket := this.compounds[elem]?
+		index := bucket.head
+		for index {
+			item := this.typ(index)
+			if item.form == form && (item.mode == mode || (form == Form.list && item.pending_lifetime && inner.ownership() == mode)) &&
+				item.immutable == immutable && item.failure == failure &&
+				((form != Form.array && form != Form.frozen) || item.count == count) {
+				return index
+			}
+			index = (this.compounds[index]?).next
+		}
+		t := Type{form: form, elem: elem, count: count, mode: mode, align: 8, immutable: immutable}
+		if form == Form.list && !inner.size && inner.decl {
+			t.pending_lifetime = true
+			this.unresolved.append(LifetimeEdge{parent: this.types.len, child: elem})?
+		} else if mode == Mode.owner && (form == Form.list || form == Form.optional) {
+			this.inherit_lifetime(t, this.types.len, elem)?
+		}
+		if form == Form.list || form == Form.array || form == Form.slice {
+			resource := inner.resource()
+			if !(inner.plain() && mode == Mode.plain) && !(resource && ((form == Form.list && mode == Mode.owner) || (form == Form.slice && mode == Mode.read))) {
+				return_err Error.literal("expected plain elements, owning List elements or borrowed slice elements")
+			}
+		}
+		switch form {
+			case Form.result:
+				t.failure = failure
+				error := this.typ(failure)
+				t.carries = (mode == Mode.owner && inner.carries) || error.carries
+				by_address := inner.returns_address(mode)
+				t.align = by_address ? int64(8) : inner.align
+				t.count = by_address ? int64(8) : inner.size
+				if error.align > t.align {
+					t.align = error.align
+				}
+				// A one-byte variant tag reserves zero for success unless
+				// all 256 values are taken. A success fitting before the
+				// tag can share the payload storage of the error itself.
+				if error.form == Form.union && error.field_count < 256 && (!error.count || t.count <= error.count) {
+					t.niche = true
+					if error.count {
+						t.count = error.count
+					}
+					t.size = aligned(t.count.try_add(1)?, t.align)
+				} else if !elem && failure == this.error_type {
+					// The zero word is unavailable to a valid owning Error.
+					t.niche = true
+					t.size = error.size
+				} else {
+					if t.count < error.size {
+						t.count = error.size
+					}
+					t.size = aligned(t.count.try_add(1)?, t.align)
+				}
+				if this.tracing {
+					t.align = 8
+					t.size = aligned(t.size, 8).try_add(trace_size)?
+				} else {
+					// A wider union would force a partial store followed by
+					// an overlapping load on every successful return.
+					fits := t.count == 1 || t.count == 2 || t.count == 4 || t.count == 8
+					t.register_result = !t.count || (fits && (by_address || inner.size == t.count))
+				}
+			case Form.optional:
+				t.no_copy = mode != Mode.read && inner.no_copy
+				t.carries = mode == Mode.owner && inner.carries
+				// An empty slice or string may have a null data pointer. A separate tag
+				// keeps an empty view distinct from an absent view.
+				if t.mode == Mode.read && inner.form != Form.slice && inner.form != Form.text {
+					// The data pointer itself indicates presence. Interface
+					// views carry a second word for the method table.
+					t.size = inner.form == Form.contract ? int64(16) : int64(8)
+				} else if inner.form == Form.union && inner.field_count != 256 && inner.field_count != 65536 {
+					// Zero is absent. Every valid variant already writes its
+					// nonzero tag, even for an otherwise empty payload.
+					t.niche = true
+					t.count = inner.count
+					t.size = inner.size
+					t.align = inner.align
+				} else {
+					t.count = inner.size
+					t.align = inner.align
+					t.size = aligned(t.count.wrap_add(1), t.align)
+				}
+			case Form.frozen:
+				// Three immutable views over static keys, values and slot IDs.
+				t.size = view_size.wrap_mul(3)
+			case Form.list:
+				t.carries = mode == Mode.owner && inner.carries
+				t.size = list_size
+			case Form.tracked, Form.weak, Form.read_access, Form.write_access:
+				if mode != Mode.owner || inner.form != Form.object {
+					return_err Error.literal("tracking requires an owned class")
+				}
+				if form == Form.write_access && immutable {
+					return_err Error.literal("immutable objects cannot grant write access")
+				}
+				t.carries = inner.carries
+				t.size = 8
+			case Form.shared:
+				t.carries = inner.carries
+				record := inner.form == Form.resource && inner.automatic && !inner.custom_lifetime && immutable
+				if mode != Mode.owner || (inner.form != Form.object && !record) {
+					return_err Error.literal("Shared requires a class or a structurally managed owning struct")
+				}
+				t.size = 8
+			case Form.thread, Form.slice:
+				t.size = view_size
+			case Form.array:
+				t.no_copy = inner.no_copy
+				t.custom_default = inner.custom_default
+				t.needs_value = inner.needs_value
+				t.align = inner.align
+				t.size = inner.size.try_mul(count)?
+				if !count || t.size > 1048576 {
+					return_err Error.literal("invalid fixed array size")
+				}
+			default:
+				return_err Error.literal("invalid compound type")
+		}
+		id := this.types.len
+		this.types.append(t)?
+		this.compounds.append(Compounds{next: bucket.head})?
+		bucket.head = id
+		this.compounds.set(elem, bucket)?
+		return id
+	}
+
+	func result(elem int64, mode Mode) Result<int64, Error> {
+		return this.compound(Form.result, elem, 0, mode)
+	}
+
+	func optional(elem int64) Result<int64, Error> {
+		return this.compound(Form.optional, elem, 0, Mode.plain)
+	}
+}
