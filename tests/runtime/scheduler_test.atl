@@ -1,0 +1,114 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+import std.thread
+from std.memory import Block
+from std.errors import CommonError
+
+// A cooperatively scheduled task. Polling runs the callback on the caller's
+// thread. Destruction before polling cancels the job without invoking it.
+@no_copy
+struct Task<R> {
+	@internal var entry, input uint64
+	@internal var storage Block
+
+	@internal
+	func new(entry, input uint64, size int64) {
+		this.entry = entry
+		this.input = input
+		unsafe {
+			offset := checked(raw.size<R>() + 7)? & -8
+			this.storage = Block.new(checked(offset + size)?)?
+			if size {
+				// An input aggregate can have stricter alignment than R.
+				this.input = this.storage.ptr().wrap_add(uint64.wrap(offset))
+				raw.move_bytes(this.input, input, size)
+			}
+		}
+	}
+
+	func destroy() {
+		this.storage.destroy()
+	}
+}
+
+@worker_start
+func schedule<R>(entry, input uint64, copy_size int64) Result<Task<R>> {
+	return Task<R>.new(entry, input, copy_size)
+}
+
+func poll<R>(@owned task Task<R>) R {
+	defer task.destroy()
+	unsafe {
+		output := task.storage.ptr()
+		raw.invoke_result(task.entry, output, task.input)
+		return raw.take<R>(output)
+	}
+}
+
+struct Message {
+	var id, value, mask uint64
+}
+
+func transform(message Message) Result<uint64> {
+	return message.id ^ message.value ^ message.mask
+}
+
+func append(@borrow_mut log bytes) Result {
+	log.extend("called")?
+}
+
+func discard(@borrow_mut log bytes) Result {
+	pending task := schedule(append, log)?
+	return_err CommonError.Cancelled
+}
+
+oneof Failure {
+	Offline
+	Busy(delay int64)
+}
+
+func reject(delay int64) Result<uint64, Failure> {
+	return_err Failure.Busy(delay)
+}
+
+func label(id int32) Result<@owned string> {
+	return f"task-{id}"?
+}
+
+@test
+func deterministic_tasks() Result {
+	message := Message{id: 8, value: 16, mask: 64}
+	pending first := schedule(transform, message)?
+	message.id = 0
+	pending second := schedule(label, 471)?
+	scoped text := poll(move(second))?
+	value := poll(move(first))?
+	assert(text == "task-471" && value == 88)?
+	scoped log := bytes.new()?
+	cancel := discard(log)
+	stopped := cancel is Result.Err(CommonError.Cancelled)
+	cancel.ignore_error()
+	assert(stopped && !log.len)?
+	task := schedule(append, log)?
+	poll(move(task))?
+	assert(log.text() == "called")?
+}
+
+@test
+func same_worker_two_schedulers() Result {
+	pending job := thread.start(reject, 300)?
+	task := schedule(reject, 300)?
+	first := poll(move(task))
+	second := thread.join(move(job))
+	match := false
+	if first is Result.Err(Failure.Busy(delay)) {
+		if second is Result.Err(Failure.Busy(other)) {
+			match = delay == 300 && delay == other
+		}
+	}
+	first.ignore_error()
+	second.ignore_error()
+	assert(match)?
+}
