@@ -1,0 +1,79 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.arm64.encoding import constant, offset, sp, zr, extra, unary
+from compiler.backend.risc.text import Text
+from compiler.link.object import Object, Part
+
+// Windows expands a stack only at its guard page. Probe in descending
+// order before exposing the new frame, keeping X29 stable for the unwinder.
+// https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions
+func probe(@borrow_mut t Text, size int64) {
+	pages := size >> 12
+	if pages > 1 {
+		constant(t, extra, pages)
+	}
+	offset(t, sp, sp, -4096)
+	t.emit(unary(0xf9000000, zr, sp))
+	if pages > 1 {
+		t.emit(unary(0xf1000400, extra, extra))
+		t.emit(0x54ffffa1)
+	}
+	offset(t, sp, sp, int64(0).wrap_sub(size & 4095))
+}
+
+// The fixed frame is stp x29,lr,[sp,#-16]! followed by mov x29,sp.
+// Local space is below X29. Restoring SP from X29 discards it regardless
+// of how many stack pages have been probed at the interrupted instruction.
+// https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling
+struct Unwind {
+	var section int64
+	var exits List<int64>
+
+	func new(@borrow_mut obj Object, enabled bool) {
+		if enabled {
+			this.section = obj.define(".xdata", Part.unwind, 0, false)?
+		}
+		this.exits = List<int64>.new()?
+	}
+
+	func destroy() {
+		this.exits.destroy()
+	}
+
+	func record(@borrow_mut obj Object, @borrow_mut t Text, start int64) Result<void, Error> {
+		if !this.section {
+			return
+		}
+		words := t.code.len.wrap_sub(start) >> 2
+		count := this.exits.len
+		if words >= 262144 || count > 65535 {
+			return_err Error.literal("Windows ARM64 unwind range exceeded")
+		}
+		if t.split {
+			t.unwind = obj.unwind.len.wrap_add(1)
+		} else {
+			obj.arm_procedure(this.section, start)?
+		}
+		// A final ldp/ret can reference code byte one without a scope table.
+		final := count == 1 && (this.exits[0]?) == t.code.len.wrap_sub(8)
+		header := uint32.wrap(words)
+		if final {
+			obj.unwind.append_le(header | 0x08600000)?
+		} else {
+			if count > 31 {
+				obj.unwind.append_le(header)?
+				obj.unwind.append_le(uint32.wrap(count) | 0x10000)?
+			} else {
+				obj.unwind.append_le(header | 0x08000000 | (uint32.wrap(count) << 22))?
+			}
+			for exit in this.exits {
+				at := uint32.wrap(exit.wrap_sub(start) >> 2)
+				obj.unwind.append_le(at | 0x00400000)?
+			}
+		}
+		// set_fp, save_fplr_x(16), end, nop.
+		obj.unwind.append_le(uint32(0xe3e481e1))?
+		this.exits.clear()
+	}
+}

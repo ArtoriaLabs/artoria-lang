@@ -3,12 +3,14 @@
 
 from compiler.backend.arm64.conditions import Condition, conditional, table, patch
 from compiler.backend.arm64.atomics import atomic
-from compiler.backend.arm64.encoding import register, offset, copy, call, result, fp, sp
+from compiler.backend.arm64.encoding import register, offset, copy, call, result, fp, sp, symbol_address, address_temp, unary
 from compiler.backend.arm64.integer import integer
 from compiler.backend.arm64.memory import slot, indirect, memory
-from compiler.backend.arm64.primitives import entry, memory_helpers
+from compiler.backend.arm64.primitives import entry, memory_helpers, multiply_wide
 from compiler.backend.arm64.linux import process_start, runtime_helpers, kernel_calls
 from compiler.backend.arm64.vector import floating
+from compiler.backend.arm64.windows import Unwind, probe
+from compiler.target.platform import System
 from compiler.backend.risc.conditions import Check, observe
 from compiler.backend.risc.frame import stack_argument
 from compiler.backend.risc.text import Text
@@ -68,6 +70,11 @@ func instruction(@borrow_mut t Text, step Step, check bool, output Output, @borr
 		case .call:
 			call(t, step.value)?
 			copy(t, result, 0)
+		case .import_call:
+			symbol_address(t, address_temp, step.value)?
+			t.emit(unary(0xf9400000, address_temp, address_temp))
+			t.emit(0xd63f0000 | (address_temp << 5))
+			copy(t, result, 0)
 		case .dispatch:
 			t.emit(0xd63f0000 | (src << 5))
 			copy(t, result, 0)
@@ -98,12 +105,17 @@ func instruction(@borrow_mut t Text, step Step, check bool, output Output, @borr
 }
 
 @private
-func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function) Result<void, Error> {
+func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, @borrow_mut unwind Unwind) Result<void, Error> {
+	start := t.code.len
 	t.bind(u.obj, fn.symbol)?
 	t.frame.layout(u.program, fn)?
 	t.emit(0xa9bf7bfd)
 	offset(t, fp, sp, 0)
-	offset(t, sp, sp, int64(0).wrap_sub(t.frame.size))
+	if unwind.section && t.frame.size >= 4096 {
+		probe(t, t.frame.size)
+	} else {
+		offset(t, sp, sp, int64(0).wrap_sub(t.frame.size))
+	}
 	var mode Condition
 	for i in fn.first..fn.end {
 		step := u.program.steps[i]?
@@ -112,26 +124,40 @@ func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function) Result<void,
 			check = observe(u.program, step.op, i, fn.end)? == Check.overflow
 		}
 		instruction(t, step, check, fn.output, mode)?
+		if step.op == Operation.ret && unwind.section {
+			unwind.exits.append(t.code.len.wrap_sub(8))?
+		}
 	}
+	unwind.record(u.obj, t, start)?
 }
 
-func encode(@borrow_mut u Unit, runtime, standalone, library bool) Result<void, Error> {
+func encode(@borrow_mut u Unit, system System, runtime, standalone, library bool) Result<void, Error> {
 	scoped t := Text.new(u.program)?
+	scoped unwind := Unwind.new(u.obj, system == System.windows)?
+	linux := system == System.linux
 	if runtime {
 		u.data_fragments()?
 		t.split = true
-		runtime_helpers(t, u)?
+		if linux {
+			runtime_helpers(t, u)?
+		}
+		multiply_wide(t, u)?
 	} else if !library {
 		if standalone {
-			entry(t, u)?
-			kernel_calls(t, u, false)?
-		} else {
+			entry(t, u, linux)?
+			if linux {
+				kernel_calls(t, u, false)?
+			} else if unwind.section {
+				unwind.exits.append(t.code.len.wrap_sub(8))?
+				unwind.record(u.obj, t, 0)?
+			}
+		} else if linux {
 			process_start(t, u)?
 		}
 	}
 	for i in int64(0)..u.program.functions.len {
 		fn := u.program.functions[i]?
-		procedure(t, u, fn)?
+		procedure(t, u, fn, unwind)?
 	}
 	if (standalone && !library) || runtime {
 		memory_helpers(t, u)?
