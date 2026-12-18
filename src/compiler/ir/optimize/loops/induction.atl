@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Induction recognition by the loop phi, limit and back-edge
+// recurrence, as in Go's bounds-check elimination pass
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.steps import Operation, Args, Cond
+from compiler.ir.optimize.constants.domain import State, narrow
+from compiler.ir.optimize.constants.solver import Solver
+from compiler.ir.optimize.loops.discover import Loop
+
+struct Induction {
+	var slot, value, initial, increment int64
+	var start, trips uint64
+	var constant bool
+	var width byte
+}
+
+@private
+func follows(g Graph, id, name int64) Result<bool> {
+	value := g.values[id]?
+	return value.kind == Kind.load && g.input(id, Role.operand)? == name
+}
+
+// Recognize a half-open, increasing range. The increment must use the
+// same version as the comparison. A similar-looking expression on a
+// different path does not establish the induction variable's bounds.
+func induction(g Graph, s Schedule, solver Solver, loop Loop) Result<Induction> {
+	var result Induction
+	header := g.cfg.graph.blocks[loop.header]?
+	end := header.end.wrap_sub(1)
+	branch := s.control.steps[end]?
+	if branch.op != Operation.branch || (branch.cc != Cond.greater_equal && branch.cc != Cond.above_equal) {
+		return result
+	}
+	comparison := g.input((g.sites[end]?).value, Role.condition)?
+	test := g.values[comparison]?
+	if test.at < 0 || test.block != loop.header || test.kind != Kind.instruction {
+		return result
+	}
+	cmp := s.control.steps[test.at]?
+	if cmp.op != Operation.compare && cmp.op != Operation.compare_values {
+		return result
+	}
+	left := g.input(comparison, Role.left)?
+	if (g.values[left]?).kind != Kind.load {
+		return result
+	}
+	id := g.input(left, Role.operand)?
+	phi := g.values[id]?
+	if phi.kind != Kind.phi || phi.name <= all_memory || phi.block != loop.header {
+		return result
+	}
+	slot := phi.name.wrap_sub(all_memory)
+	home := g.storage.homes[slot]?
+	if home.writes != 2 || home.exposed || home.indirect {
+		return result
+	}
+	var begin, next int64
+	edge := phi.inputs
+	for edge != 0 {
+		arg := g.edges[edge]?
+		if (g.values[arg.value]?).block == loop.latch {
+			next = arg.value
+		} else {
+			begin = arg.value
+		}
+		edge = arg.next_input
+	}
+	update := g.values[next]?
+	if begin == 0 || update.kind != Kind.assign || update.name != phi.name {
+		return result
+	}
+	increment := g.input(next, Role.operand)?
+	inc := g.values[increment]?
+	if inc.kind != Kind.instruction || (s.control.steps[inc.at]?).op != Operation.inc ||
+		!follows(g, g.input(increment, Role.left)?, id)? {
+		return result
+	}
+	result.slot = slot
+	result.value = id
+	result.width = (g.values[left]?).width
+	result.initial = begin
+	result.increment = increment
+	first := (solver.facts[begin]?).value
+	if first.state != State.single {
+		return result
+	}
+	var upper uint64
+	if cmp.args == Args.immediate {
+		upper = uint64.wrap(cmp.value)
+	} else {
+		right := g.input(comparison, Role.right)?
+		limit := (solver.facts[right]?).value
+		if limit.state != State.single {
+			return result
+		}
+		upper = limit.bits
+	}
+	signed := branch.cc == Cond.greater_equal
+	lower := narrow(first.bits, result.width, signed)
+	upper = narrow(upper, cmp.width, signed)
+	if upper != narrow(upper, result.width, signed) ||
+		(signed ? int64.wrap(lower) >= int64.wrap(upper) : lower >= upper) {
+		return result
+	}
+	result.start = lower
+	result.trips = upper.wrap_sub(lower)
+	result.constant = true
+	return result
+}

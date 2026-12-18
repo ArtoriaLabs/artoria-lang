@@ -1,0 +1,80 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.schedule import Schedule
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.discover import Loop, Loops
+
+@private
+func available(g Graph, s Schedule, plan Layout, loop Loop, id int64) Result<bool> {
+	value := g.values[id]?
+	if value.kind == Kind.literal || value.folded {
+		return true
+	}
+	if value.kind != Kind.load || value.origin == 0 {
+		return false
+	}
+	use := s.transfers[value.origin.wrap_sub(1)]?
+	if use.indirect || use.reference || use.slot == 0 {
+		return false
+	}
+	home := g.storage.homes[use.slot]?
+	if home.exposed || home.writes != 1 {
+		return false
+	}
+	def := value.replacement != 0 ? value.replacement : g.input(id, Role.operand)?
+	if def == 0 {
+		return false
+	}
+	source := g.values[def]?
+	return g.dom.dominates(source.block, loop.entry)? ||
+		(source.at >= 0 && plan.removed(source.at)?)
+}
+
+// Speculate only operations with total semantics on their complete input
+// domain. A proof established by an inner guard cannot justify moving a
+// division, shift, indirect load or checked operation before the guard.
+@private
+func movable(op Operator) bool {
+	switch op {
+		case .add, .sub, .mul, .wrap_add, .wrap_sub, .wrap_mul, .bit_and, .bit_or, .bit_xor:
+			return true
+	}
+	return false
+}
+
+func hoist(g Graph, s Schedule, loops Loops, @borrow_mut plan Layout) Result<int64> {
+	var count int64
+	for loop in loops.items {
+		if !loops.scratch_free(loop.header)? {
+			continue
+		}
+		for at in loop.first..loop.end {
+			id := (g.sites[at]?).value
+			if id == 0 {
+				continue
+			}
+			node := g.values[id]?
+			if !node.live || node.kind != Kind.binary || node.name <= all_memory || node.observable ||
+				node.form == Form.real || !movable(node.op) || plan.removed(at)? {
+				continue
+			}
+			home := g.storage.homes[node.name.wrap_sub(all_memory)]?
+			if home.exposed || home.writes != 1 || home.indirect ||
+				!g.dom.dominates(loop.header, node.block)? || !g.dom.dominates(node.block, loop.latch)? {
+				continue
+			}
+			if !available(g, s, plan, loop, g.input(id, Role.left)?)? ||
+				!available(g, s, plan, loop, g.input(id, Role.right)?)? {
+				continue
+			}
+			plan.before(loop.first, s.control.steps[at]?, node.origin)?
+			plan.erase(at, at.wrap_add(1))?
+			count = count.wrap_add(1)
+		}
+	}
+	return count
+}

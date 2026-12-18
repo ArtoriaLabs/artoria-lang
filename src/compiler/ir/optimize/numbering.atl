@@ -1,0 +1,223 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Value equivalence and dead-code elimination are separate passes.
+// Related work in Go's compiler
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/cse.go
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.ssa.model import Graph, Value, Kind, Role, all_memory
+from compiler.ir.optimize.stats import Statistics
+
+@private
+struct Key {
+	var kind Kind
+	var op Operator
+	var form Form
+	var signed bool
+	var width byte
+	var typ, x, y int64
+	var memory, region int64
+
+	@readonly
+	func matches(@borrow other Key) bool {
+		return this.kind == other.kind && this.op == other.op && this.typ == other.typ &&
+			this.width == other.width && this.form == other.form && this.signed == other.signed &&
+			this.x == other.x && this.y == other.y && this.memory == other.memory && this.region == other.region
+	}
+
+	@readonly
+	func hash() uint64 {
+		seed := uint64.wrap(this.x).wrap_mul(0x9e3779b97f4a7c15)
+		seed = seed ^ uint64.wrap(this.y).rotate_left(27)
+		tag := uint64.wrap(this.typ).wrap_add(uint64(this.op) << 17).wrap_add(uint64(this.kind) << 25)
+		seed = seed.wrap_add(tag).wrap_add(uint64.wrap(this.memory)).wrap_add(uint64.wrap(this.region) << 11)
+		return (seed ^ (seed >> 32)).wrap_mul(0xd6e8feb86659fd93) >> 24
+	}
+}
+
+@private
+struct Entry {
+	var key Key
+	var value, next int64
+}
+
+@private
+struct Number {
+	var canonical, available int64
+}
+
+@private
+func commutative(op Operator) bool {
+	switch op {
+		case .add, .wrap_add, .mul, .wrap_mul, .bit_and, .bit_or, .bit_xor:
+			return true
+	}
+	return false
+}
+
+@no_copy
+struct Numbering {
+	@private var buckets List<int64>
+	@private var entries List<Entry>
+	@private var numbers List<Number>
+
+	func new() {
+		pending this.buckets = List<int64>.new()?
+		pending this.entries = List<Entry>.new()?
+		pending this.numbers = List<Number>.new()?
+	}
+
+	func destroy() {
+		this.numbers.destroy()
+		this.entries.destroy()
+		this.buckets.destroy()
+	}
+
+	@private
+	func reset(count int64) Result {
+		this.entries.clear()
+		this.numbers.clear()
+		this.numbers.resize(count)?
+		size := int64(16)
+		for size < (count >> 1) {
+			size = size.try_mul(2)?
+		}
+		this.buckets.clear()
+		this.buckets.resize(size)?
+	}
+
+	@private
+	func intern(@borrow key Key, id int64) Result<int64> {
+		bucket := int64.wrap(key.hash()) & this.buckets.len.wrap_sub(1)
+		start := this.buckets[bucket]?
+		next := start
+		for next != 0 {
+			@borrow item := this.entries[next.wrap_sub(1)]?
+			if key.matches(item.key) {
+				return item.value
+			}
+			next = item.next
+		}
+		this.entries.append(Entry{key: key, value: id, next: start})?
+		this.buckets.set(bucket, this.entries.len)?
+		return id
+	}
+
+	@private @readonly @inline
+	func number(id int64) Result<int64> {
+		n := (this.numbers[id]?).canonical
+		// Loop-carried definitions keep distinct numbers until the phi
+		// can be proven trivial. Their incoming edges can point forward.
+		return n != 0 ? n : id
+	}
+
+	@private
+	func equivalent(g Graph, s Schedule, id int64, @borrow node Value) Result<int64> {
+		key := Key{kind: node.kind, op: node.op, width: node.width, typ: node.typ, form: node.form, signed: node.signed}
+		if node.folded || node.kind == Kind.literal {
+			key.kind = Kind.literal
+			key.x = node.bits
+		} else if node.kind == Kind.binary {
+			key.x = this.number(g.input(id, Role.left)?)?
+			key.y = this.number(g.input(id, Role.right)?)?
+			if key.x > key.y && commutative(node.op) {
+				tmp := key.x
+				key.x = key.y
+				key.y = tmp
+			}
+		} else if node.kind == Kind.assign || node.kind == Kind.load {
+			source := g.input(id, Role.operand)?
+			if source != 0 {
+				def := g.values[source]?
+				if def.width != node.width {
+					return id
+				}
+				return this.number(source)
+			}
+			if node.kind != Kind.load {
+				return id
+			}
+			use := s.transfers[node.origin.wrap_sub(1)]?
+			if !use.indirect || use.slot == 0 || (g.storage.homes[use.slot]?).exposed {
+				return id
+			}
+			key.x = g.input(id, Role.address)?
+			key.y = use.offset
+			key.memory = g.input(id, Role.memory)?
+			key.region = g.input(id, Role.region)?
+		} else {
+			return id
+		}
+		return this.intern(key, id)
+	}
+
+	// Retain the dominating home. Only a full, non-escaping,
+	// single-definition slot remains addressable across intervening stores.
+	@private
+	func remember(g Graph, id, number int64, @borrow node Value) Result {
+		if node.name <= all_memory || node.observable {
+			return
+		}
+		slot := node.name.wrap_sub(all_memory)
+		home := g.storage.homes[slot]?
+		if home.exposed || home.indirect || home.writes != 1 {
+			return
+		}
+		@borrow_mut n := this.numbers[number]?
+		if n.available == 0 || !g.dom.dominates((g.values[n.available]?).block, node.block)? {
+			n.available = id
+		}
+	}
+
+	@private @readonly
+	func reuse(@borrow_mut g Graph, @borrow_mut s Schedule, id, number int64, @borrow node Value,
+				@borrow_mut stats Statistics) Result {
+		leader := (this.numbers[number]?).available
+		if leader == 0 {
+			return
+		}
+		def := g.values[leader]?
+		if def.width != node.width || !g.dom.dominates(def.block, node.block)? {
+			return
+		}
+		slot := def.name.wrap_sub(all_memory)
+		@borrow_mut use := s.transfers[node.origin.wrap_sub(1)]?
+		if use.global_id != 0 || use.reference || (!use.indirect && use.slot == slot) {
+			return
+		}
+		if use.indirect {
+			stats.loads = stats.loads.wrap_add(1)
+		} else {
+			stats.reused = stats.reused.wrap_add(1)
+		}
+		use.slot = slot
+		use.offset = 0
+		use.indirect = false
+		if use.action == Action.read {
+			s.control.steps.set(node.at, access(use))?
+		}
+		(g.values[id]?).replacement = leader
+	}
+
+	func run(@borrow_mut g Graph, @borrow_mut s Schedule, @borrow_mut stats Statistics) Result {
+		this.reset(g.values.len)?
+		// Definitions were numbered in dominator preorder. The current
+		// candidate can come from a sibling, so always check dominance.
+		for id in int64(1)..g.values.len {
+			node := g.values[id]?
+			if node.width == 0 || node.width > 8 || node.form == Form.real {
+				continue
+			}
+			number := this.equivalent(g, s, id, node)?
+			(this.numbers[id]?).canonical = number
+			if node.kind == Kind.load && !node.folded {
+				this.reuse(g, s, id, number, node, stats)?
+			} else if node.kind == Kind.binary || node.kind == Kind.assign {
+				this.remember(g, id, number, node)?
+			}
+		}
+	}
+}

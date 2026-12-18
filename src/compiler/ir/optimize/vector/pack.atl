@@ -1,0 +1,128 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Transfer, Action
+from compiler.ir.lanes import Lane
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.optimize.layout import Layout
+
+// A full-width, in-place lane update with a broadcast operand. Its
+// intermediate values must have no users outside this update. The same
+// proof is used for consecutive statements and consecutive iterations.
+struct Update {
+	var pointer, offset, source, first, end int64
+	var op Operation
+	var scalar Transfer
+
+	@readonly
+	func same_scalar(@borrow other Update) bool {
+		return this.scalar.slot == other.scalar.slot && this.scalar.offset == other.scalar.offset
+	}
+}
+
+@private
+func packed(op Operator) Operation {
+	return switch op {
+		.wrap_add => Operation.vector_add,
+		.wrap_sub => Operation.vector_sub,
+		.bit_and => Operation.vector_and,
+		.bit_or => Operation.vector_or,
+		.bit_xor => Operation.vector_xor,
+		_ => Operation.omit,
+	}
+}
+
+@private
+func single_user(g Graph, id, expected int64) Result<bool> {
+	next := (g.values[id]?).uses
+	for next != 0 {
+		edge := g.edges[next]?
+		if edge.user != expected && (g.values[edge.user]?).live {
+			return false
+		}
+		next = edge.next_use
+	}
+	return true
+}
+
+func update(g Graph, s Schedule, first, entry int64) Result<Update?> {
+	end := first.wrap_add(3)
+	if end > g.sites.len {
+		return null
+	}
+	binary := (g.sites[first]?).value
+	read := (g.sites[first.wrap_add(1)]?).value
+	write := (g.sites[first.wrap_add(2)]?).value
+	node := g.values[binary]?
+	value := g.values[read]?
+	store := g.values[write]?
+	if !node.live || !value.live || !store.live || node.kind != Kind.binary || node.observable ||
+		node.width != 4 || !node.form.numeric() || packed(node.op) == Operation.omit ||
+		value.kind != Kind.load || value.replacement != 0 || value.folded || value.width != 4 ||
+		store.kind != Kind.assign || !store.observable || store.width != 4 {
+		return null
+	}
+	if g.input(read, Role.operand)? != binary || g.input(write, Role.operand)? != read ||
+		!single_user(g, binary, read)? || !single_user(g, read, write)? {
+		return null
+	}
+	dst := s.transfers[store.origin.wrap_sub(1)]?
+	left := s.transfers[node.origin.wrap_sub(3)]?
+	right := s.transfers[node.origin.wrap_sub(2)]?
+	if !dst.indirect || dst.slot == 0 || !left.indirect || left.slot != dst.slot || left.offset != dst.offset ||
+		left.mode != Mode.write || left.width != 4 || left.reference ||
+		right.reference || right.indirect || right.global_id != 0 || right.width != 4 || right.slot == dst.slot {
+		return null
+	}
+	ptr := g.input(write, Role.address)?
+	if ptr == 0 || g.input(g.input(binary, Role.left)?, Role.address)? != ptr {
+		return null
+	}
+	if right.slot != 0 {
+		home := g.storage.homes[right.slot]?
+		right_value := g.input(binary, Role.right)?
+		producer := (g.values[right_value]?).replacement
+		if producer == 0 {
+			producer = g.input(right_value, Role.operand)?
+		}
+		if home.exposed || home.indirect || home.writes != 1 || producer == 0 ||
+			!g.dom.dominates((g.values[producer]?).block, entry)? {
+			return null
+		}
+	}
+	return Update{
+		pointer: dst.slot, offset: dst.offset, source: ptr,
+		first: first, end: end, op: packed(node.op), scalar: right,
+	}
+}
+
+func broadcast(@borrow_mut plan Layout, at int64, @borrow item Update, dst Lane) Result {
+	value := item.scalar
+	if value.literal() {
+		plan.before(at, Step{op: Operation.copy, args: Args.immediate, dst: Lane.result, width: 4, value: value.offset})?
+	} else {
+		value.lane = Lane.result
+		value.action = Action.read
+		plan.before(at, access(value))?
+	}
+	plan.before(at, Step{op: Operation.bit_cast, dst: dst, src: Lane.result, width: 4})?
+	plan.before(at, Step{op: Operation.shuffle, dst: dst, src: dst, width: 16})?
+}
+
+func emit(@borrow_mut plan Layout, at int64, @borrow item Update, @borrow following Update?) Result {
+	plan.before(at, Step{
+		op: Operation.read, args: Args.indirect, target: item.pointer, value: item.offset, dst: Lane.fp0, width: 16,
+	})?
+	plan.before(at, Step{op: item.op, dst: Lane.fp0, src: Lane.fp1, width: 16})?
+	if second := following {
+		src := item.same_scalar(second) ? Lane.fp1 : Lane.fp2
+		plan.before(at, Step{op: second.op, dst: Lane.fp0, src: src, width: 16})?
+	}
+	plan.before(at, Step{
+		op: Operation.write, args: Args.indirect, target: item.pointer, value: item.offset, dst: Lane.fp0, width: 16,
+	})?
+}
