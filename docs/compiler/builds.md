@@ -56,7 +56,7 @@ Use one `#platform linux || macos` in the file header to select the entire file.
 Comments, blank lines, `#define` and `#undef` may come first. Code, conditional
 blocks and global macros end the header.
 Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
-manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
+manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`,
 `ARM64` and `RISCV64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
 for project symbols. Source analysis accepts custom OS names.
 

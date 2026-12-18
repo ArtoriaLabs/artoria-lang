@@ -45,6 +45,7 @@ try {
         python -B "$PSScriptRoot/cleanup.py" $tool $work
         python -B "$PSScriptRoot/encoding.py" $tool $work
         python -B "$PSScriptRoot/network.py" $tool $work
+        python -B "$PSScriptRoot/objects.py" $tool $work
         python -B "$PSScriptRoot/specialization.py" $tool $work
         python -B "$PSScriptRoot/standalone.py" $tool $work
         python -B "$PSScriptRoot/backends.py" $tool $work

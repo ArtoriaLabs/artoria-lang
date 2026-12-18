@@ -9,6 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import objects
 from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
@@ -79,6 +80,7 @@ def hosted(compiler, root, cache, arch, config):
     directory = root / target
     directory.mkdir()
     if not config["paths"]:
+        objects.verify(compiler, directory, target, runner)
         rebuild(compiler, root, directory, target, runner)
     for mode in config["modes"]:
         count = 0
