@@ -24,7 +24,10 @@ def executor(machine):
     if machine == platform.machine():
         return []
     emulator = shutil.which("qemu-" + machine)
-    return [emulator] if emulator else None
+    if not emulator:
+        return None
+    sysroot = Path("/usr") / f"{machine}-linux-gnu"
+    return [emulator, "-L", sysroot] if sysroot.is_dir() else [emulator]
 
 
 def linked_program(compiler, directory, target, source, mode, runtime="-"):
@@ -39,6 +42,24 @@ def linked_program(compiler, directory, target, source, mode, runtime="-"):
     if not filecmp.cmp(binary, linked, shallow=False):
         raise RuntimeError(f"Object link differs from direct build of {binary}")
     return binary
+
+
+def native_libraries(compiler, directory, target, runner):
+    """Link two independent no_std libraries with shared C imports."""
+    source = SOURCE / "kernel"
+    for mode in ("release", "debug"):
+        files = []
+        for name in ("client", "numbers", "system"):
+            options = ["-lib"] if files else []
+            obj = directory / f"{target}-{name}.o"
+            run([compiler, "obj", *options, "-target", target, "-" + mode, "-o", obj, source / f"{name}.atl"])
+            files.append(obj)
+        binary = directory / f"{target}-native"
+        for libraries in (files[1:], reversed(files[1:])):
+            run([compiler, "link", files[0], *libraries, "-", binary])
+            if runner is not None:
+                binary.chmod(0o755)
+                run([*runner, binary])
 
 
 def desktop_images(compiler, directory):
@@ -67,6 +88,7 @@ def verify(compiler, work):
     for arch, machine in MACHINES.items():
         target = "linux-" + arch
         runner = executor(machine)
+        native_libraries(compiler, directory, target, runner)
         for name, status in PROGRAMS.items():
             for mode in ("release", "debug"):
                 binary = linked_program(compiler, directory, target, SOURCE / name, mode)
@@ -108,6 +130,7 @@ def hosted(compiler, root, cache, arch, config):
     directory.mkdir()
     if not config["paths"]:
         objects.verify(compiler, directory, target, runner)
+        native_libraries(compiler, directory, target, runner)
         rebuild(compiler, root, directory, target, runner)
     for mode in config["modes"]:
         count = 0

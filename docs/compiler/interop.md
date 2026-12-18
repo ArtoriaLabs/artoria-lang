@@ -22,13 +22,20 @@ Pass scalar values or explicit borrows of plain data. Return a scalar or
 void. The binding must keep borrowed storage valid and respect write access.
 The optional second argument names the imported symbol.
 
-- Windows accepts a DLL name without the extension. The example passes a
-  pointer to an eight-byte output slot.
-- macOS accepts `libSystem`. Its AMD64 adapter accepts up to six integer
-  or pointer arguments.
+- Windows accepts a DLL name without its extension or a quoted filename.
+  The example passes a pointer to an eight-byte output slot.
+- macOS accepts `libSystem`.
+- Linux accepts a quoted shared library filename. ATL emits a glibc
+  interpreter and load-time bindings only when the program imports a
+  shared library. Provide the corresponding libraries on the target.
 - Linux `@extern(syscall)` takes a `uint64` call number followed by three
   or six machine words or borrows and returns the raw `int64` kernel result.
   Call numbers and memory layouts depend on the target.
+
+```atl
+@extern("libm.so.6", "frexp")
+func split(x float64, @borrow_mut exponent int32) float64
+```
 
 Declare every C variadic argument with its promoted type. For example,
 macOS ARM64 places `mode` on the stack for this binding.
@@ -42,9 +49,8 @@ The binding has a fixed argument count. For a different call shape,
 declare another ATL name with the same external symbol.
 
 `@extern(indirect)` takes a function address as its first argument. The
-remaining arguments use the target's native ABI. On AMD64 Unix the adapter
-supports up to six integer or pointer arguments. Use explicit borrows for
-floating-point inputs outside Windows. The address must be live and its
+remaining arguments use the target's native ABI, including floating-point
+and variadic arguments. The address must be live and its
 signature must match the declaration. For example, Linux can call a clock
 function in the kernel-provided vDSO without a C library.
 

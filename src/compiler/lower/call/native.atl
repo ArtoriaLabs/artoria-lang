@@ -1,0 +1,128 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.types.model import Model, Form
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane, argument_lane, float_arg
+from compiler.ir.steps import Step, Operation
+from compiler.ir.values.machine import argument, load, word
+from compiler.target.abi.layout import aligned
+from compiler.target.platform import Arch, System
+
+@private
+func has_tail(m Model, first int64) bool {
+	p := first
+	for p {
+		param := m.tree.node(p)
+		if param.attrs && m.tree.has(param.attrs, "vararg") {
+			return true
+		}
+		p = param.next
+	}
+	return false
+}
+
+// Materialize one argument as bits, including floats sent through an
+// integer register by a C variadic convention.
+@private
+func bits(@borrow_mut c Code, value Value, index int64, width int64 = 8, offset int64 = 0) {
+	if index < 4 {
+		load(c, value, argument_lane(index))
+		return
+	}
+	load(c, value, Lane.result)
+	c.emit(Step{
+		op: Operation.argument, dst: Lane.result, value: index, width: uint8.wrap(width), target: offset,
+	})
+	if c.outgoing <= index {
+		c.outgoing = index.wrap_add(1)
+	}
+}
+
+// The Windows x64 ABI uses positions even when a parameter is a float.
+// Variadic functions also require the same bits in the integer lane.
+@private
+func win64(@borrow_mut c Code, start int64, variadic bool) Result {
+	for i in start..c.args.len {
+		value := c.args[i]?
+		index := i.wrap_sub(start)
+		argument(c, index, value)
+		if variadic && index < 4 && value.form == Form.real && !value.reference {
+			c.pair(Operation.bit_cast, argument_lane(index), float_arg(index), value.size)
+		}
+	}
+	c.args.truncate(start)?
+}
+
+// Integer and floating-point banks advance independently on AAPCS64,
+// LP64D and System V. Only arguments which miss a bank use stack space.
+// The System V adapter accepts XMM0..5 directly. Its remaining inputs
+// use slots 6..9 for XMM6..7, spill byte count and vector count.
+func native_arguments(m Model, @borrow_mut c Code, start, param int64) Result<bool> {
+	windows := m.target.system == System.windows
+	variadic := windows && has_tail(m, param)
+	if windows && m.target.arch == Arch.amd64 {
+		win64(c, start, variadic)?
+		return false
+	}
+	apple := m.target.system == System.macos && m.target.arch == Arch.arm64
+	riscv := m.target.arch == Arch.riscv64
+	adapter := m.target.sysv_adapter()
+	gp_limit := adapter ? int64(6) : int64(8)
+	stack_base := adapter ? int64(10) : int64(8)
+	var gp, fp, stack int64
+	var tail bool
+	current := param
+	for i in start..c.args.len {
+		p := m.tree.node(current)
+		current = p.next
+		tail = tail || (p.attrs && m.tree.has(p.attrs, "vararg"))
+		value := c.args[i]?
+		real := value.form == Form.real && !value.reference
+		stack_only := apple && tail
+		if real && !variadic && !(riscv && tail) && !stack_only {
+			if fp < 8 {
+				if adapter && fp >= 6 {
+					bits(c, value, fp)
+				} else {
+					load(c, value, float_arg(fp))
+				}
+				fp = fp.wrap_add(1)
+				continue
+			}
+			// LP64D falls back to the integer convention after fa7.
+			stack_only = !riscv
+		}
+		if riscv && !value.reference && !real && value.size == 4 {
+			// Even an unsigned 32-bit integer is sign-extended to XLEN.
+			value.signed_enum = true
+			if value.immediate {
+				value.bits = int64(int32.wrap(value.bits))
+			}
+		}
+		if !stack_only && gp < gp_limit {
+			bits(c, value, gp)
+			gp = gp.wrap_add(1)
+			continue
+		}
+		// Apple packs fixed arguments at their natural alignment. The
+		// trailing arguments start on the next machine-word boundary.
+		width := apple && !tail && !value.reference ? value.size : int64(8)
+		stack = aligned(stack, width)
+		bits(c, value, stack_base.wrap_add(stack >> 3), width, stack & 7)
+		stack = stack.wrap_add(width)
+	}
+	c.args.truncate(start)?
+	if adapter {
+		if stack || fp > 6 || (fp && tail) {
+			bits(c, word(stack), 8)
+			bits(c, word(fp), 9)
+			return true
+		}
+		if c.outgoing < 6 {
+			c.outgoing = 6
+		}
+	}
+	return false
+}
