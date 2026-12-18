@@ -87,6 +87,12 @@ and exclusive writes. An address does not pin its owner. An unsafe block
 keeps ordinary ownership, error handling and effect checks in force.
 `std.raw` documents each operation's requirements.
 
+`raw.put<T>(slot, owner)` transfers one owner into empty aligned storage.
+`raw.take<T>(slot)` recovers it. Keep every dependency alive and consume
+each owner exactly once. A stored class occupies one pointer.
+`raw.borrow<T>(owner, slot)` and `raw.borrow_mut<T>(owner, slot)` tie
+access to that owner. A write needs exclusive access to the whole slot.
+
 ## Preventing implicit copies
 
 `@no_copy` on a struct, class or oneof rejects implicit duplication at compile

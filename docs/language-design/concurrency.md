@@ -21,7 +21,23 @@ value := job.join()?
   is supported. Mutable globals and direct console output are excluded.
 - Import `std.os` for `os.parallelism()`. It estimates available CPUs and
   returns at least one.
-  Thread pools, public mutexes and channels remain open.
+  Thread pools and channels remain open.
+
+## Protected storage
+
+```atl
+from std.sync.mutex import Mutex
+
+func bump(counter Mutex<int64>) Result {
+	scoped guard := counter.lock()?
+	@borrow_mut n := guard.value()
+	n = checked(n + 1)?
+}
+```
+
+The guard keeps its mutex alive and releases the lock on destruction,
+including on error exits. A view of the data cannot outlive its guard.
+Release it before taking the same non-recursive lock again.
 
 ## Atomic words
 
@@ -35,6 +51,9 @@ Addition wraps.
 An `@thread_safe` foreign declaration promises its implementation is safe
 to call from a worker. On an ATL function the author vouches for the raw
 storage accesses. The compiler still checks the rest of its call graph.
+On a `@no_copy` handle, `@thread_safe` allows concurrent readonly borrows
+and places responsibility for its raw storage on the author. A generic
+handle to an ordinary class requires an immutable or synchronized target.
 
 ## Embedded targets
 

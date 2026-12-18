@@ -2,27 +2,26 @@
 
 ## Persistent references
 
-- A checked borrow has no reference count. Its source outlives every use.
+Import `Shared` from `std.memory.shared` and `Tracked` or `Weak` from
+`std.memory.tracked`.
+Handles use ordinary `scoped`, `pending` and `destroy()` rules.
+
 - `Shared<T>.adopt(move(item))?` takes ownership. `retain()` creates another
-  owner, `release()` consumes one, and the last release destroys the target.
-  `value()` borrows it. Copying a reference never silently retains it.
-- `Tracked<T>.adopt(move(item))?` takes an owned class. The owner can issue
-  `weak()` links. Each `Weak<T>` can be retained and must be released.
-  Destroying the owner closes access immediately. Existing access stays
-  valid until released, even on the closing thread.
-- `read()` and `write()` on the owner or a link grant concurrent readers or
-  one exclusive writer. They never wait. Release every token, including a
-  failed acquisition. `value()` requires proof that `exists()` succeeded.
-  Failed acquisition means closed or busy. Immutable targets reject writes.
-  Workers accept readonly handles to immutable or synchronized targets.
+  owner. The last owner destroys the target. `value()` borrows it.
+- `Tracked<T>.adopt(move(item))?` creates a unique owner. `weak()?` creates
+  a `Weak<T>` link. Destroying the owner closes access immediately, even
+  when a reader or writer on the same thread still has the target pinned.
+- `read()` and `write()` acquire a guard without waiting. Multiple readers
+  can coexist. A writer needs exclusive access. Conflicts return
+  `CommonError.Busy` and a closed target returns `CommonError.NotFound`.
+  Only a successful acquisition creates a cleanup obligation.
 
 ```atl
-func update(link Weak<Scene>) {
-	access := link.write()
-	defer access.release()
-	if access.exists() {
-		access.value().advance()
-	}
+from std.memory.tracked import Weak
+
+func update(link Weak<Scene>) Result {
+	scoped access := link.write()?
+	access.value().advance()
 }
 ```
 

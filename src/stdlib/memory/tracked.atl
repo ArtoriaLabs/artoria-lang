@@ -1,0 +1,210 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Conditional acquisition draws on Rust's Weak::upgrade.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/alloc/src/rcs/arc.rs#L3441-L3476
+
+import std.memory
+import std.raw
+from std.errors import CommonError
+
+// The owner and all live accesses share one weak count. Closing prevents
+// future acquisitions. The last active access then finalizes the target.
+// A weak handle only keeps the control block alive.
+@private
+const (
+	closed uint32 = 0x80000000
+	writer uint32 = 0x40000000
+	readers uint32 = 0x3fffffff
+)
+
+// The allocation contains a weak count, an access word and an aligned T.
+// Each address passed to these helpers must hold one live reference.
+@private @unsafe @thread_safe @no_heap
+func release(header uint64) {
+	unsafe {
+		if raw.atomic_add<uint64>(header, 0xffffffffffffffff) == 1 {
+			memory.free(header)
+		}
+	}
+}
+
+@private @unsafe @thread_safe @no_heap
+func final_access(header uint64, delta uint32) bool {
+	unsafe {
+		previous := raw.atomic_add<uint32>(header.wrap_add(8), delta)
+		return previous.wrap_add(delta) == closed
+	}
+}
+
+@private @unsafe @thread_safe @no_heap
+func take_target<T>(header uint64) @owned T {
+	unsafe {
+		return raw.take<T>(header.wrap_add(16))
+	}
+}
+
+@private @unsafe
+func finish<T>(header uint64, delta uint32) {
+	unsafe {
+		if final_access(header, delta) {
+			target := take_target<T>(header)
+			target.destroy()
+			release(header)
+		}
+	}
+}
+
+// The sole owner. Its destruction closes access without waiting.
+@no_copy @thread_safe
+struct Tracked<T> {
+	@private var header uint64
+
+	@inline
+	static func adopt(@owned value T) Result<Tracked<T>> {
+		return Tracked<T>.new(move(value))
+	}
+
+	@private
+	func new(@owned value T) {
+		pending original := move(value)
+		unsafe {
+			this.header = memory.allocate(raw.size<T>().wrap_add(16))?
+			raw.store(this.header, uint64(1))
+			raw.store(this.header.wrap_add(8), uint32(0))
+			raw.put<T>(this.header.wrap_add(16), original)
+		}
+	}
+
+	@readonly @no_heap
+	func weak() Result<Weak<T>> {
+		return Weak<T>.new(this.header)
+	}
+
+	@readonly @no_heap
+	func read() Result<ReadAccess<T>> {
+		return ReadAccess<T>.new(this.header)
+	}
+
+	@requires_mutable(T) @readonly @no_heap
+	func write() Result<WriteAccess<T>> {
+		return WriteAccess<T>.new(this.header)
+	}
+
+	func destroy() {
+		unsafe {
+			finish<T>(this.header, closed)
+		}
+	}
+}
+
+@no_copy @thread_safe
+struct Weak<T> {
+	@private var header uint64
+
+	@internal @no_heap
+	func new(header uint64) {
+		this.header = header
+		unsafe {
+			_ = raw.atomic_add<uint64>(header, 1)
+		}
+	}
+
+	@readonly @no_heap
+	func retain() Weak<T> {
+		unsafe {
+			_ = raw.atomic_add<uint64>(this.header, 1)
+			return raw.take<Weak<T>>(raw.address(this))
+		}
+	}
+
+	@readonly @no_heap
+	func read() Result<ReadAccess<T>> {
+		return ReadAccess<T>.new(this.header)
+	}
+
+	@requires_mutable(T) @readonly @no_heap
+	func write() Result<WriteAccess<T>> {
+		return WriteAccess<T>.new(this.header)
+	}
+
+	@no_heap
+	func destroy() {
+		unsafe {
+			release(this.header)
+		}
+	}
+}
+
+// A successful read pins the target and excludes writers until destruction.
+@no_copy @thread_safe
+struct ReadAccess<T> {
+	@private var header uint64
+
+	@internal @no_heap
+	func new(header uint64) {
+		unsafe {
+			address := header.wrap_add(8)
+			var state uint32
+			for state < readers {
+				observed := raw.atomic_compare_exchange<uint32>(address, state, state.wrap_add(1))
+				if observed == state {
+					this.header = header
+					return
+				}
+				state = observed
+			}
+			if state & closed {
+				return_err CommonError.NotFound
+			}
+			return_err CommonError.Busy
+		}
+	}
+
+	@readonly @inline @no_heap
+	func value() @borrow(this) T {
+		unsafe {
+			return raw.borrow<T>(this, this.header.wrap_add(16))
+		}
+	}
+
+	func destroy() {
+		unsafe {
+			finish<T>(this.header, 0xffffffff)
+		}
+	}
+}
+
+// A successful write excludes all other accesses until destruction.
+@no_copy @thread_safe
+struct WriteAccess<T> {
+	@private var header uint64
+
+	@internal @no_heap
+	func new(header uint64) {
+		unsafe {
+			state := raw.atomic_compare_exchange<uint32>(header.wrap_add(8), 0, writer)
+			if state & closed {
+				return_err CommonError.NotFound
+			}
+			if state {
+				return_err CommonError.Busy
+			}
+			this.header = header
+		}
+	}
+
+	@requires_mutable(T) @inline @no_heap
+	func value() @borrow_mut(this) T {
+		address := this.header.wrap_add(16)
+		unsafe {
+			return raw.borrow_mut<T>(this, address)
+		}
+	}
+
+	func destroy() {
+		unsafe {
+			finish<T>(this.header, uint32(0).wrap_sub(writer))
+		}
+	}
+}

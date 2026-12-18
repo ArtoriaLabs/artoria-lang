@@ -309,12 +309,28 @@ if options.has(RenderOptions.Lighting) {
 
 ## Generics
 
-Generic functions, structs and classes specialize for plain values and strings.
+Generic functions, structs and classes specialize for values and owners.
 A direct `if T is string` selects a branch at specialization time. In generic
 storage, `@owned T` owns strings and stores plain values inline. A return
 of `@borrow(this) T` borrows text and copies plain values.
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
+
+An `@immutable` type argument stays immutable through nested generic types.
+`if T is immutable` selects a branch during specialization. To exclude a
+method entirely, put `@requires_mutable(T)` on the declaration.
+
+```atl
+@requires_mutable(T) @readonly
+func write() Result<WriteAccess<T>> {
+	return WriteAccess<T>.new(this.header)
+}
+```
+
+`Weak<Scene>` allows this call. `Weak<@immutable Scene>` rejects it even
+inside `unsafe`. The compiler checks the enclosing type parameter and skips
+the unavailable method body. The condition cannot change a virtual slot,
+operator, error conversion or lifecycle method.
 
 ### Explicit phantom parameters
 
