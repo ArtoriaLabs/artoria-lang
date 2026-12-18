@@ -191,9 +191,9 @@ if result is Result.Success {
   the expression's result type.
 - `@pure` guarantees that output depends only on explicit input values and the
   function has no externally observable side effects. Exclude mutable-global
-  reads, clocks/randomness, I/O and caller-visible mutation. Local computation is
-  allowed. This is stronger than shallow `@readonly`, independent of `@no_heap`,
-  and not needed for ownership checking. No implicit memoization is proposed.
+  reads, clocks/randomness, I/O, caller-visible mutation and heap allocation.
+  This includes indirect calls and cleanup. `@pure` implies `@no_heap` because
+  allocation failure depends on the state of the heap.
 
 ## Diagnostics
 

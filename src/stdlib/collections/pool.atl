@@ -31,7 +31,7 @@ struct Slot {
 @no_copy
 struct Pool<T> {
 	@private var identity uint64
-	@private var free uint32
+	@private var free, retired uint32
 	@private var slots List<Slot>
 	@private var indices List<uint32>
 	@private var items List<@owned T>
@@ -81,40 +81,78 @@ struct Pool<T> {
 		return this.items[row]?
 	}
 
-	@private
-	func prepare() Result<Handle<T>> {
-		if this.free == 0 && this.slots.len == int64(mask) {
+	// Reserve before moving an owner. Retired slots can never be reused,
+	// but every other vacant slot backs one future insertion.
+	func reserve_additional(count int64) Result {
+		if count < 0 {
+			return_err CommonError.InvalidArgument
+		}
+		used := this.items.len.wrap_add(int64(this.retired))
+		if count > int64(mask).wrap_sub(used) {
 			return_err CommonError.CapacityExceeded
 		}
-		count := this.items.len
-		if count == this.items.capacity || count == this.indices.capacity {
-			size := count < 8 ? int64(8) : count.wrap_add(count / 2)
-			this.items.reserve(size)?
-			this.indices.reserve(size)?
-		}
-		if this.free != 0 {
-			index := this.free.wrap_sub(1)
-			slot := this.slots[int64(index)]?
-			return Handle<T>{pool: this.identity, index: index, generation: slot.generation}
-		}
-		used := this.slots.len
-		if used == this.slots.capacity {
-			this.slots.reserve(used < 8 ? int64(8) : used.wrap_add(used / 2))?
-		}
-		return Handle<T>{pool: this.identity, index: uint32.wrap(used)}
+		dense := this.items.len.wrap_add(count)
+		this.items.reserve(dense)?
+		this.indices.reserve(dense)?
+		this.slots.reserve(used.wrap_add(count))?
 	}
 
-	// Reserve every column before publishing the slot or consuming the input.
+	@private @pure @inline
+	func full() bool {
+		return this.items.len == this.items.capacity || this.indices.len == this.indices.capacity ||
+			(this.free == 0 && (this.slots.len == this.slots.capacity || this.slots.len == int64(mask)))
+	}
+
+	@private
+	func grow() Result {
+		available := int64(mask).wrap_sub(this.items.len).wrap_sub(int64(this.retired))
+		if available == 0 {
+			return_err CommonError.CapacityExceeded
+		}
+		batch := this.items.len < 8 ? int64(8) : this.items.len / 2
+		this.reserve_additional(batch < available ? batch : available)?
+	}
+
 	@retains(this, value)
 	func add(value @owned T) Result<Handle<T>> {
-		ready := this.prepare()
-		if unlikely(ready is Result.Err(error)) {
+		if unlikely(this.full()) {
+			ready := this.grow()
+			if ready is Result.Err(error) {
+				if T is owned {
+					value.destroy()
+				}
+				return_err error
+			}
+		}
+		if T is plain {
+			return this.insert(value)
+		} else {
+			return this.insert(move(value))
+		}
+	}
+
+	// Never grows the pool. Like add, this consumes value even on failure.
+	@retains(this, value)
+	func add_reserved(value @owned T) Result<Handle<T>> {
+		if unlikely(this.full()) {
 			if T is owned {
 				value.destroy()
 			}
-			return_err error
+			return_err CommonError.CapacityExceeded
 		}
-		handle := ready.value
+		if T is plain {
+			return this.insert(value)
+		} else {
+			return this.insert(move(value))
+		}
+	}
+
+	@private @retains(this, value)
+	func insert(value @owned T) Result<Handle<T>> {
+		handle := Handle<T>{pool: this.identity, index: uint32.wrap(this.slots.len)}
+		if this.free != 0 {
+			handle.index = this.free.wrap_sub(1)
+		}
 		row := uint32.wrap(this.items.len)
 		if T is plain {
 			this.items.append_reserved(value)?
@@ -124,6 +162,7 @@ struct Pool<T> {
 		this.indices.append_reserved(handle.index)?
 		if this.free != 0 {
 			@borrow_mut slot := this.slots[int64(handle.index)]?
+			handle.generation = slot.generation
 			this.free = slot.row & mask
 			slot.row = row
 		} else {
@@ -146,6 +185,8 @@ struct Pool<T> {
 			slot.generation = slot.generation.wrap_add(1)
 			slot.row = vacant | this.free
 			this.free = handle.index.wrap_add(1)
+		} else {
+			this.retired = this.retired.wrap_add(1)
 		}
 		return this.items.swap_remove(row)
 	}

@@ -326,7 +326,7 @@ if options.has(RenderOptions.Lighting) {
   Extract the raw value with `uint32(options)`.
 - Use `|`, `&`, `^`, their compound assignments and equality only between
   values of the same flag type. `~x` flips only known bits. No arithmetic,
-  ordering or implicit mixing with integers. An empty set is falsy.
+  ordering or implicit mixing with integers. Test individual bits with `.has_any(mask)`.
 - `x.has(mask)` requires every requested bit. `x.has_any(mask)` requires at
   least one. For an empty mask these return true and false respectively.
   `x.without(mask)` returns `x & ~mask` without modifying `x`.
@@ -406,13 +406,10 @@ passed as a phantom argument. It still cannot be stored or constructed.
   function, lazy object initialization is
   `slot ??= UserInfo.new()?`. Failure leaves the slot
   null and follows the normal error-return/cleanup path.
-- Prefer implicit truthiness checks through `if value` and `if !value`. Null,
-  boolean false, numeric zero, and empty strings/arrays/maps are falsy. Non-null
-  object references are truthy; do not inspect their fields. Container emptiness
-  uses length/count, not a scan of elements. Explicit null comparisons test presence
-  alone. For nullable values, a true condition proves presence; a false condition
-  may mean null or a present falsy value. In particular, `!value` does not generally
-  prove that the value is safe to dereference.
+- Conditions, logical operators, assertions and the test in `?:` require
+  `bool`. Compare counts with zero and nullable values with `null`.
+  `if index := map.find(key)?` accepts a present index of zero. To read
+  a nullable boolean with a fallback use `if enabled ?? false`.
 - Branch checks refine access until invalidated; shared mutable fields cannot rely
   on a stale check. Null checks do not replace ownership, borrowing, or weak-access
   tokens. Nulling an owned slot must not leak its previous resource. `?.` and `??`

@@ -1,7 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.errors import CommonError
 from compiler.target.abi.layout import trace_size
+from compiler.ir.policy import Level
 from compiler.ir.cleanup import CleanupPlan
 from compiler.ir.dispatch.numbers import IntegerCases
 from compiler.ir.dispatch.table import Table
@@ -43,6 +45,11 @@ struct Branches {
 	var has_break bool
 }
 
+oneof EmissionError {
+	InvalidOperand
+	Storage(CommonError)
+}
+
 @no_copy
 class Code {
 	var unit Unit
@@ -74,9 +81,11 @@ class Code {
 	var last_check CheckExit
 	var branches Branches
 	var math Arithmetic
-	var debug, checking bool
+	var level Level
+	var optimizing, debug, checking bool
 	var effect int64
-	var failed, heap, external bool
+	var heap, external bool
+	@private var failure EmissionError?
 
 	func new() {
 		pending this.templates = Templates.new()?
@@ -125,7 +134,7 @@ class Code {
 		this.frame.reset()
 		this.next_slot = 0
 		this.outgoing = 4
-		this.budget = 2048
+		this.budget = this.level.inline_budget()
 		this.ret = Value{}
 		this.register_return = false
 		this.mixed_exit = false
@@ -142,6 +151,29 @@ class Code {
 		this.done = this.label()
 	}
 
+	@readonly @inline
+	func failed() bool {
+		return this.failure != null
+	}
+
+	func fail(error CommonError) {
+		if this.failure == null {
+			this.failure = EmissionError.Storage(error)
+		}
+	}
+
+	@readonly
+	func status() Result<void, Error> {
+		if cause := this.failure {
+			switch cause {
+				case .InvalidOperand:
+					return_err Error.literal("operand has no local or global storage")
+				case .Storage(error):
+					return_err Error.Common(error)
+			}
+		}
+	}
+
 	func label() int64 {
 		this.serial = this.serial.wrap_add(1)
 		return this.serial
@@ -153,11 +185,10 @@ class Code {
 		}
 		this.next_slot = this.next_slot.wrap_add(1)
 		slot := this.next_slot
-		if !this.checking && !this.failed {
+		if !this.checking && !this.failed() {
 			added := this.frame.slots.append(Slot{width: size, split: split})
-			if added is Result.Err {
-				added.ignore_error()
-				this.failed = true
+			if added is Result.Err(err) {
+				this.fail(err)
 			}
 		}
 		if split != 0 {
@@ -167,7 +198,7 @@ class Code {
 	}
 
 	func transfer(action Action, @borrow v Value, reg Lane) {
-		if this.checking || this.failed {
+		if this.checking || this.failed() {
 			return
 		}
 		// A zero-sized value has no storage. ABI positions that require
@@ -177,7 +208,7 @@ class Code {
 			return
 		}
 		if v.slot == 0 && v.global_id == 0 {
-			this.failed = true
+			this.failure = EmissionError.InvalidOperand
 			return
 		}
 		use := Transfer{
@@ -187,20 +218,18 @@ class Code {
 		}
 		if action == Action.commit {
 			use.action = Action.write
-			use.final = !this.debug
+			use.final = this.optimizing
 		}
 		if use.global_id != 0 && !this.collecting {
 			recorded := this.constants.reference(use)
-			if recorded is Result.Err {
-				recorded.ignore_error()
-				this.failed = true
+			if recorded is Result.Err(err) {
+				this.fail(err)
 				return
 			}
 		}
 		added := this.frame.moves.append(use)
-		if added is Result.Err {
-			added.ignore_error()
-			this.failed = true
+		if added is Result.Err(err) {
+			this.fail(err)
 		}
 	}
 
@@ -255,13 +284,12 @@ class Code {
 	// Report storage failures at the function boundary. A failed instruction
 	// stream never reaches the encoder.
 	func emit(ins Step) {
-		if this.failed || this.checking {
+		if this.failed() || this.checking {
 			return
 		}
 		added := this.body.append(ins)
-		if added is Result.Err {
-			added.ignore_error()
-			this.failed = true
+		if added is Result.Err(err) {
+			this.fail(err)
 		}
 	}
 
@@ -307,13 +335,12 @@ class Code {
 
 	@private
 	func named_call(op Operation, name string) {
-		if this.failed || this.checking {
+		if this.failed() || this.checking {
 			return
 		}
 		id := this.unit.named(name)
-		if id is Result.Err {
-			id.ignore_error()
-			this.failed = true
+		if id is Result.Err(err) {
+			this.fail(err)
 			return
 		}
 		this.emit(Step{op: op, value: id.value})
@@ -321,9 +348,8 @@ class Code {
 
 	func direct(fn int64) {
 		edge := this.calls.append(fn)
-		if edge is Result.Err {
-			this.failed = true
-			edge.ignore_error()
+		if edge is Result.Err(err) {
+			this.fail(err)
 		}
 		this.emit(Step{op: Operation.direct, value: fn})
 	}
@@ -336,7 +362,7 @@ class Code {
 
 	@readonly
 	func can_outline() bool {
-		return !this.debug && !this.checking && !this.outlining
+		return this.optimizing && !this.debug && !this.checking && !this.outlining
 	}
 
 	func begin_cold(label int64) {
@@ -401,7 +427,7 @@ class Code {
 
 	func begin_cycle(label int64) Result {
 		this.frame.begin_cycle()?
-		this.emit(Step{op: Operation.label, value: label, width: this.debug ? uint8(0) : uint8(9)})
+		this.emit(Step{op: Operation.label, value: label, width: this.optimizing && this.level != Level.size ? uint8(9) : uint8(0)})
 	}
 
 	func mark(label int64) {

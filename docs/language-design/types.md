@@ -116,7 +116,9 @@ something := int64(my_uint8)
   its target unchanged. Earlier completed side effects remain.
 - Path composition requires `checked(root / "assets" / "textures")`.
   It returns `Result<@owned Path>`, like `root.join("assets")`.
-  Intermediate paths are released on both success and failure.
+  An `@operator(div)` method can allocate the joined string. It must be free
+  of other external effects. Ordinary calls in its operands still require
+  `@pure`. Intermediate paths are released on both success and failure.
   Apply `?` once to propagate, or match the result locally.
 - `unchecked(expr)` requests wrapping integer arithmetic with a plain result.
   Addition, subtraction, multiplication and explicit integer casts wrap at

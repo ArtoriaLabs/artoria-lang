@@ -97,10 +97,12 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - Other structs and classes can opt into brackets with `@operator(index)`
   on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
   Both return results. An `@operator(len) @pure func len() int64` method
-  also supplies `x.len`, `len(x)` and the nonempty test `if x`.
+  also supplies `x.len` and `len(x)`. Test `x.len != 0` explicitly.
 
 Use `GroupedMap` from `std.collections.maps.grouped` for grouped probing
-with dense iteration. `FlatMap` from `std.collections.maps.flat` keeps
+with dense iteration. `reserve(n)` budgets for `n` live rows including any
+deleted slots that cannot be reused. Cloning keys or values may still allocate.
+`FlatMap` from `std.collections.maps.flat` keeps
 plain values in their hash slots. It favors lookup and repeated deletion
 over scanning sparse tables. Treat indices from `find` as valid until the
 next mutation. Neither hash order nor `hash.table(text)` is stable storage.
@@ -108,6 +110,11 @@ next mutation. Neither hash order nor `hash.table(text)` is stable storage.
 `uint8[16].match_mask(byte)` and `.high_mask()` produce a `uint32` with
 bit i set for equal lanes or lanes with the high bit set, respectively.
 For two `uint64` values, `a.mul_fold(b)` XORs the halves of the full product.
+
+For an owning `Pool<T>`, call `pool.reserve_additional(n)?` before handing
+over resources. Then `pool.add_reserved(move(value))?` never grows the
+columns. Like `add`, it consumes the owner even on error. It reports
+`CapacityExceeded` if storage is full.
 
 ## Strings
 
