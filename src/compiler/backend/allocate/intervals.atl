@@ -1,0 +1,215 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Live ranges follow incoming CFG edges. Related approach in Go's allocator
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/regalloc.go
+from compiler.ir.graph import Control
+from compiler.ir.lanes import vector
+from std.codegen.program import Function, Program
+from std.codegen.steps import Step, Operation, Args
+
+// All positions use the final instruction stream, after branch layout.
+// Resolving a loop or a cold back edge must extend the value even if its
+// last textual read occurs before a call in the body of the loop.
+struct Span {
+	var first, past, width, uses, next int64
+	var weight int32
+	var pinned, escaped, floating, used, across_call bool
+}
+
+@private
+struct Access {
+	var block, prev int64
+	var definition bool
+}
+
+@private
+struct Mark {
+	var defined, visited, depth int64
+}
+
+@no_copy
+struct Intervals {
+	var control Control
+	var slots List<Span>
+	var starts List<int64>
+	@private var uses List<Access>
+	@private var marks List<Mark>
+	@private var work, calls List<int64>
+
+	func new() {
+		pending this.control = Control.new()?
+		pending this.slots = List<Span>.new()?
+		pending this.starts = List<int64>.new()?
+		pending this.uses = List<Access>.new()?
+		pending this.marks = List<Mark>.new()?
+		pending this.work = List<int64>.new()?
+		pending this.calls = List<int64>.new()?
+	}
+
+	func destroy() {
+		this.calls.destroy()
+		this.work.destroy()
+		this.marks.destroy()
+		this.uses.destroy()
+		this.starts.destroy()
+		this.slots.destroy()
+		this.control.destroy()
+	}
+
+	@private
+	func references(p Program, fn Function) Result {
+		this.slots.clear()
+		this.slots.reserve(fn.limit.wrap_sub(fn.slots))?
+		for width in p.widths.slice(fn.slots, fn.limit)? {
+			this.slots.append_reserved(Span{width: width})?
+		}
+		this.calls.clear()
+		this.uses.clear()
+		this.marks.clear()
+		this.marks.resize(this.control.graph.blocks.len)?
+		// Weight a lexical loop once, irrespective of nesting depth.
+		for id in int64(0)..this.control.graph.blocks.len {
+			block := this.control.graph.blocks[id]?
+			for dest in this.control.graph.edges.slice(block.edges, block.limit)? {
+				if dest <= id {
+					start := (this.control.graph.blocks[dest]?).first
+					if (p.steps[start]?).width != 0 {
+						@borrow_mut enter := this.marks[dest]?
+						enter.depth = enter.depth.wrap_add(1)
+						@borrow_mut leave := this.marks[id]?
+						leave.depth = leave.depth.wrap_sub(1)
+					}
+				}
+			}
+		}
+		var depth int64
+		for id in int64(0)..this.control.graph.blocks.len {
+			block := this.control.graph.blocks[id]?
+			depth = depth.wrap_add((this.marks[id]?).depth)
+			weight := depth > 0 ? int32(16) : int32(1)
+			for i in block.first..block.end {
+				step := p.steps[i]?
+				if step.args == Args.local || step.args == Args.indirect {
+					this.touch(step, i, id, weight)?
+				} else if step.op == Operation.call || step.op == Operation.import_call || step.op == Operation.dispatch {
+					this.calls.append(i)?
+				}
+			}
+		}
+	}
+
+	@private
+	func touch(step Step, at, block int64, weight int32) Result {
+		@borrow_mut slot := this.slots[step.target.wrap_sub(1)]?
+		if slot.past == 0 {
+			slot.first = at
+		}
+		slot.past = at.wrap_add(1)
+		slot.weight = slot.weight.wrap_add(weight)
+		local := step.args == Args.local
+		if local {
+			if vector(step.dst) {
+				slot.floating = true
+			}
+			if step.op == Operation.reference {
+				slot.escaped = true
+			}
+			if slot.escaped || step.value != 0 || int64(step.width) != slot.width {
+				slot.pinned = true
+			}
+		}
+		defines := local && step.op == Operation.write
+		if !defines {
+			slot.used = true
+		}
+		if !slot.escaped {
+			this.uses.append(Access{block: block, prev: slot.uses, definition: defines && !slot.pinned})?
+			slot.uses = this.uses.len
+		}
+	}
+
+	// Sparse backwards liveness. Visit a (slot, block) pair at most once,
+	// stopping at full definitions. Partial stores never kill other fields.
+	@private
+	func extend(@borrow_mut slot Span, stamp int64) Result {
+		cursor := slot.uses
+		var current int64 = -1
+		var reads bool
+		this.work.clear()
+		for cursor != 0 {
+			item := this.uses[cursor.wrap_sub(1)]?
+			if item.block != current {
+				if reads {
+					this.work.append(current)?
+				}
+				current = item.block
+			}
+			reads = !item.definition || slot.pinned
+			if !reads {
+				(this.marks[current]?).defined = stamp
+			}
+			cursor = item.prev
+		}
+		if reads {
+			this.work.append(current)?
+		}
+		for this.work.len != 0 {
+			id := this.work.pop()?
+			if (this.marks[id]?).visited == stamp {
+				continue
+			}
+			(this.marks[id]?).visited = stamp
+			first := (this.control.graph.blocks[id]?).first
+			if first < slot.first {
+				slot.first = first
+			}
+			for pred in this.control.predecessors(id)? {
+				block := this.control.graph.blocks[pred.block]?
+				if block.end > slot.past {
+					slot.past = block.end
+				}
+				mark := this.marks[pred.block]?
+				if mark.defined != stamp && mark.visited != stamp {
+					this.work.append(pred.block)?
+				}
+			}
+		}
+	}
+
+	func build(p Program, fn Function) Result {
+		this.control.build(p, fn)?
+		this.references(p, fn)?
+		this.starts.clear()
+		this.starts.resize(fn.end.wrap_sub(fn.first))?
+		var call int64
+		for index in int64(0)..this.slots.len {
+			slot := this.slots[index]?
+			if slot.past == 0 {
+				continue
+			}
+			id := index.wrap_add(1)
+			if slot.used && !slot.escaped {
+				this.extend(slot, id)?
+			}
+			start := slot.first.wrap_sub(fn.first)
+			slot.next = this.starts[start]?
+			this.starts.set(start, id)?
+			this.slots.set(index, slot)?
+		}
+		for i, head in this.starts {
+			if head == 0 {
+				continue
+			}
+			for call < this.calls.len && this.calls[call]? < fn.first.wrap_add(i) {
+				call = call.wrap_add(1)
+			}
+			id := head
+			for id != 0 {
+				@borrow_mut slot := this.slots[id.wrap_sub(1)]?
+				slot.across_call = call < this.calls.len && this.calls[call]? < slot.past
+				id = slot.next
+			}
+		}
+	}
+}
