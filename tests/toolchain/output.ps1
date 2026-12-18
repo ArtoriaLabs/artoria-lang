@@ -40,6 +40,7 @@ $project = Join-Path $work 'reachability'
 $null = New-Item -ItemType Directory -Path $project
 Set-Content "$project/atl.mod" 'module probe'
 Set-Content "$project/main.atl" @'
+from std.build import build_id
 from probe.util import used
 
 #define CHECK(value) assert(value == EXPECTED)?
@@ -67,7 +68,7 @@ DECL ENTRY() int32 {
 	if check() is Result.Err {
 		return 1
 	}
-	println(os.build_id())
+	println(build_id())
 	return 0
 }
 '@

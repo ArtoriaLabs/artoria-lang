@@ -29,6 +29,7 @@ Set-Content "$project/suite.atl" @'
 #ifndef EXPECTED
 #define EXPECTED 42
 #endif
+import std.os.arguments as os
 from project.lib import read as answer
 
 func constant() int32 {
@@ -79,10 +80,11 @@ Assert-TestRun $false $false
 Assert-TestRun $false $false
 
 # External reads through inline expansion and deferred cleanup prevent reuse.
-Set-Content "$project/lib.atl" '@inline func read() int32 { return os.arg_count().wrap_add(42) }'
+Set-Content "$project/lib.atl" 'import std.os.arguments as os', '@inline func read() int32 { return os.arg_count().wrap_add(42) }'
 Assert-TestRun $true $false
 Assert-TestRun $true $false
 Set-Content "$project/lib.atl" @'
+import std.os.clock as os
 func audit() {
 	_ = os.monotonic_ns()
 }
