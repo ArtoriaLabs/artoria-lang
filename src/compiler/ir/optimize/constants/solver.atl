@@ -1,0 +1,169 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Role, Kind
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.constants.domain import State
+from compiler.ir.optimize.constants.evaluate import evaluate, Fact
+from compiler.ir.optimize.constants.conditions import test
+
+struct BlockState {
+	var first int64
+	var active bool
+}
+
+// Positive work items are values. A negative item enables a CFG edge.
+// A value can change at most twice and an edge becomes executable once.
+// Only its users or the phis in its destination need to be reconsidered.
+@no_copy
+struct Solver {
+	var facts List<Fact>
+	var blocks List<BlockState>
+	var edges List<bool>
+	@private var work List<int64>
+
+	func new() {
+		pending this.facts = List<Fact>.new()?
+		pending this.blocks = List<BlockState>.new()?
+		pending this.edges = List<bool>.new()?
+		pending this.work = List<int64>.new()?
+	}
+
+	func destroy() {
+		this.work.destroy()
+		this.edges.destroy()
+		this.blocks.destroy()
+		this.facts.destroy()
+	}
+
+	@private
+	func reset(g Graph) Result {
+		this.work.clear()
+		this.edges.clear()
+		this.edges.resize(g.cfg.graph.edges.len)?
+		this.blocks.clear()
+		this.blocks.resize(g.cfg.graph.blocks.len)?
+		this.facts.clear()
+		this.facts.resize(g.values.len)?
+		i := g.values.len
+		for i > 1 {
+			i = i.wrap_sub(1)
+			node := g.values[i]?
+			if node.uses == 0 && node.kind != Kind.control {
+				continue
+			}
+			@borrow_mut block := this.blocks[node.block]?
+			(this.facts[i]?).next = block.first
+			block.first = i
+		}
+	}
+
+	@private @inline
+	func enqueue(id int64) Result {
+		@borrow_mut f := this.facts[id]?
+		if !f.queued && f.value.state != State.varying {
+			f.queued = true
+			this.work.append(id)?
+		}
+	}
+
+	@private
+	func follow(edge int64) Result {
+		if !this.edges[edge]? {
+			this.edges.set(edge, true)?
+			this.work.append(int64(-1).wrap_sub(edge))?
+		}
+	}
+
+	@private
+	func visit(g Graph, s Schedule, block int64) Result {
+		state := this.blocks[block]?
+		(this.blocks[block]?).active = true
+		id := state.first
+		for id != 0 {
+			if !state.active || (g.values[id]?).kind == Kind.phi {
+				this.enqueue(id)?
+			}
+			id = (this.facts[id]?).next
+		}
+		if !state.active {
+			b := g.cfg.graph.blocks[block]?
+			if (s.control.steps[b.end.wrap_sub(1)]?).op != Operation.branch {
+				for edge in b.edges..b.limit {
+					this.follow(edge)?
+				}
+			}
+		}
+	}
+
+	@private
+	func process(g Graph, s Schedule, id int64) Result {
+		(this.facts[id]?).queued = false
+		node := g.values[id]?
+		if node.kind == Kind.control {
+			step := s.control.steps[node.at]?
+			if step.op != Operation.branch {
+				return
+			}
+			first := (g.cfg.graph.blocks[node.block]?).edges
+			control := g.input(id, Role.condition)?
+			p := (this.facts[control]?).value
+			if p.state == State.single {
+				this.follow(test(p.bits, step.cc) ? first : first.wrap_add(1))?
+			} else if p.state == State.varying {
+				this.follow(first)?
+				this.follow(first.wrap_add(1))?
+			}
+			return
+		}
+		before := (this.facts[id]?).value
+		now := before.meet(evaluate(g, s, this.facts, this.edges, id)?)
+		if now.state == before.state {
+			return
+		}
+		(this.facts[id]?).value = now
+		next := node.uses
+		for next != 0 {
+			usage := g.edges[next]?
+			block := (g.values[usage.user]?).block
+			if (this.blocks[block]?).active {
+				this.enqueue(usage.user)?
+			}
+			next = usage.next_use
+		}
+	}
+
+	func solve(g Graph, s Schedule) Result {
+		this.reset(g)?
+		this.visit(g, s, 0)?
+		var cursor int64
+		for {
+			for cursor < this.work.len {
+				item := this.work[cursor]?
+				cursor = cursor.wrap_add(1)
+				if item < 0 {
+					edge := int64(-1).wrap_sub(item)
+					this.visit(g, s, g.cfg.graph.edges[edge]?)?
+				} else {
+					this.process(g, s, item)?
+				}
+			}
+			// A branch depending only on an unresolved cycle cannot
+			// justify erasing either path. Open both and finish the walk.
+			for block in g.dom.preorder {
+				if !(this.blocks[block]?).active {
+					continue
+				}
+				b := g.cfg.graph.blocks[block]?
+				if b.limit.wrap_sub(b.edges) == 2 && !this.edges[b.edges]? && !this.edges[b.edges.wrap_add(1)]? {
+					this.follow(b.edges)?
+					this.follow(b.edges.wrap_add(1))?
+				}
+			}
+			if cursor == this.work.len {
+				break
+			}
+		}
+	}
+}

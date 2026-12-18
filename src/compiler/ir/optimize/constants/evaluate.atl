@@ -1,0 +1,139 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.constants import fold_integer
+from compiler.frontend.types.model import Form
+from compiler.ir.ssa.model import Graph, Role, Kind, condition_name
+from compiler.ir.steps import Args, Step, Operation
+from compiler.ir.schedule import Schedule
+from compiler.ir.optimize.constants.domain import Constant, State, single, varying, narrow
+from compiler.ir.optimize.constants.conditions import test, checked_flags, compare
+
+struct Fact {
+	var value Constant
+	var next int64
+	var queued bool
+}
+
+@private
+func input(g Graph, facts List<Fact>, id int64, role Role) Result<Constant> {
+	value := g.input(id, role)?
+	if value == 0 {
+		return varying()
+	}
+	return (facts[value]?).value
+}
+
+@private
+func operand(g Graph, facts List<Fact>, id int64, width byte, signed bool) Result<Constant> {
+	if width > 8 {
+		return varying()
+	}
+	x := input(g, facts, id, Role.operand)?
+	if x.state == State.single {
+		x.bits = narrow(x.bits, width, signed)
+	}
+	return x
+}
+
+// An unresolved input can become constant after visiting a predecessor.
+// A varying input can never return to the constant state.
+@private @inline
+func unresolved(a, b Constant) Constant {
+	if a.state == State.varying || b.state == State.varying {
+		return varying()
+	}
+	return Constant{}
+}
+
+@private
+func binary(g Graph, facts List<Fact>, id int64, flags bool) Result<Constant> {
+	node := g.values[id]?
+	if node.form == Form.real || node.width > 8 {
+		return varying()
+	}
+	x := input(g, facts, id, Role.left)?
+	y := input(g, facts, id, Role.right)?
+	if x.state != State.single || y.state != State.single {
+		return unresolved(x, y)
+	}
+	if flags {
+		return checked_flags(x.bits, y.bits, node.width, node.signed, node.op)
+	}
+	if node.kind == Kind.predicate {
+		return compare(x.bits, y.bits, node.width, false)
+	}
+	switch fold_integer(x.bits, y.bits, node.signed, node.op) {
+		case .Success(bits):
+			return single(narrow(bits, node.width, node.signed))
+		case .Err(err):
+			// A failing division is represented by its control edge.
+			// The success block can be temporarily unreachable.
+			err.destroy()
+			return varying()
+	}
+}
+
+@private
+func primitive(g Graph, facts List<Fact>, id int64, step Step) Result<Constant> {
+	if step.args == Args.load || step.args == Args.memory_immediate || step.args == Args.store {
+		return varying()
+	}
+	switch step.op {
+		case .set_if:
+			p := input(g, facts, id, Role.condition)?
+			if p.state == State.single {
+				return single(test(p.bits, step.cc) ? uint64(1) : uint64(0))
+			}
+			return p
+		case .compare, .compare_values, .test:
+			x := input(g, facts, id, Role.left)?
+			y := step.args == Args.immediate ? single(uint64.wrap(step.value)) : input(g, facts, id, Role.right)?
+			if x.state != State.single || y.state != State.single {
+				return unresolved(x, y)
+			}
+			return compare(x.bits, y.bits, step.width, step.op == Operation.test)
+		case .copy, .sign_extend, .zero_extend:
+			return operand(g, facts, id, step.width, step.op == Operation.sign_extend)
+	}
+	return varying()
+}
+
+func evaluate(g Graph, s Schedule, facts List<Fact>, edges List<bool>, id int64) Result<Constant> {
+	node := g.values[id]?
+	switch node.kind {
+		case .phi:
+			var value Constant
+			next := node.inputs
+			for next != 0 {
+				arg := g.edges[next]?
+				if edges[arg.edge]? {
+					value = value.meet((facts[arg.value]?).value)
+					if value.state == State.varying {
+						break
+					}
+				}
+				next = arg.next_input
+			}
+			return value
+		case .literal:
+			return single(narrow(uint64.wrap(node.bits), node.width, node.signed))
+		case .load, .assign:
+			if node.form == Form.real {
+				return varying()
+			}
+			return operand(g, facts, id, node.width, node.kind == Kind.load && node.signed)
+		case .binary, .predicate, .guarded:
+			return binary(g, facts, id, false)
+		case .projection:
+			if node.name == condition_name {
+				producer := g.input(id, Role.operand)?
+				if (g.values[producer]?).kind == Kind.guarded {
+					return binary(g, facts, producer, true)
+				}
+			}
+		case .instruction:
+			return primitive(g, facts, id, s.control.steps[node.at]?)
+	}
+	return varying()
+}
