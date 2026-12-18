@@ -59,6 +59,13 @@ def test(target, config):
         atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
             "--", folder, WORK / "src/stdlib")
 
+    if config["cross"]:
+        import cross
+
+        for arch in config["cross"]:
+            cross.hosted(compiler, WORK, cache, arch, config)
+        return
+
     if not paths:
         atl("check", WORK / "src/compiler")
         atl("check", "-runtime", WORK / "src/runtime")

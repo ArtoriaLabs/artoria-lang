@@ -68,7 +68,8 @@ def main():
     parser.add_argument("paths", nargs="*", help="test files or directories, default full suite")
     parser.add_argument("--compiler", type=Path, default=ROOT / ".local-build/toolchain/atl")
     parser.add_argument("--host", help="OpenSSH destination instead of the private VM configuration")
-    parser.add_argument("--target", choices=["linux", "macos", "both"], default="both")
+    parser.add_argument("--target", choices=["linux", "macos", "both", "arm64", "riscv64", "cross"],
+                        default="both", help="both selects AMD64 hosts, cross selects both Linux QEMU targets")
     parser.add_argument("--mode", choices=["release", "debug", "both"], default="both")
     parser.add_argument("--force", action="store_true", help="rerun unchanged ATL tests")
     parser.add_argument("--clean", action="store_true", help="remove only this runner's VM files and exit")
@@ -80,9 +81,15 @@ def main():
             parser.error(f"Expected a path under tests, got {name}")
         paths.append(path.relative_to(ROOT).as_posix())
 
-    targets = ["linux", "macos"] if args.target == "both" else [args.target]
+    cross = []
+    if args.target in ("arm64", "riscv64", "cross"):
+        cross = ["arm64", "riscv64"] if args.target == "cross" else [args.target]
+        targets = ["linux"]
+    else:
+        targets = ["linux", "macos"] if args.target == "both" else [args.target]
     modes = ["release", "debug"] if args.mode == "both" else [args.mode]
-    config = dict(targets=targets, modes=modes, paths=paths, force=args.force, clean=args.clean)
+    config = dict(targets=targets, cross=cross, modes=modes, paths=paths,
+                  force=args.force, clean=args.clean)
     guest = shlex.join(["python3", "-B", "-u", "-c", RUNNER.read_text(encoding="utf-8"), json.dumps(config)])
     # Execute tests as an ordinary account even on VMs reached via a root login.
     command = 'if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi\n'

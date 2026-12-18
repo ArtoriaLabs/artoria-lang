@@ -30,8 +30,9 @@ You can also find a list of reference ecosystems/languages that we've been inspi
 
 The [compiler](src/compiler/), assembler, linker, [runtime](src/runtime/) and [standard library](src/stdlib)
 are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
-for your host can target Windows, Linux and macOS on AMD64. The macOS
-toolchain runs under Darling on Linux. Native Apple hardware is unverified.
+for your host can target Windows, Linux and macOS on AMD64, plus Linux on
+ARM64 and RISC-V (RV64G). We test the latter two with QEMU and macOS with
+Darling on Linux. Native Apple hardware is unverified.
 
 You can find benchmarks and comparisons with different programming languages in [here](https://github.com/ArtoriaLabs/atl-benchmarks).
 

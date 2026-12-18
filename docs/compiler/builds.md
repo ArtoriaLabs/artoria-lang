@@ -57,7 +57,7 @@ Comments, blank lines, `#define` and `#undef` may come first. Code, conditional
 blocks and global macros end the header.
 Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
 manifests. Target symbols include `WINDOWS`, `LINUX`, `MACOS`, `UNIX`, `AMD64`
-and `ARM64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
+`ARM64` and `RISCV64`. Build symbols include `TEST`, `DEBUG` and `RELEASE`. Use `-D NAME`
 for project symbols. Source analysis accepts custom OS names.
 
 ## C-style preprocessor macros

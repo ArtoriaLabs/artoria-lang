@@ -135,4 +135,6 @@ Use `python -B scripts/test-vm.py tests/ownership` for focused checks. Select a 
 
 The runner reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. A replacement Linux AMD64 VM needs Python 3.12+, Darling for macOS checks and protoc for protobuf interoperability. All runner code lives in this repository.
 
+For machine-code changes, `python -B scripts/test-vm.py --target cross` uses Linux qemu-user to rebuild the compiler on ARM64 and RISC-V, compare objects and executables, then execute both test modes. Select `--target arm64` or `--target riscv64` and a test path for a focused run.
+
 Use the runner's unprivileged, isolated Darling prefix. The shared VM session has stalled in clock and concurrency tests that pass in isolation. Let the runner shut down only its own session. It removes uploaded sources and builds. The most recently used compiler cache per target stays warm. Older test caches expire after seven idle days or are evicted oldest first above a shared 128 MiB budget. Benchmark data stays separate. `python -B scripts/test-vm.py --clean` reclaims its workspace and cache.

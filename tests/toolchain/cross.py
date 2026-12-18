@@ -13,7 +13,7 @@ from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
 MACHINES = {"amd64": "x86_64", "arm64": "aarch64", "riscv64": "riscv64"}
-PROGRAMS = {"controller": 37, "standalone": 0, "numeric": 0}
+PROGRAMS = {"controller": 37, "standalone": 0, "numeric": 0, "kernel": 0}
 
 
 def executor(machine):
@@ -48,6 +48,54 @@ def verify(compiler, work):
                     expect_status([*runner, binary], status)
         action = "linking and execution" if runner is not None else "linking only"
         print(f"Verified {target} standalone {action}")
+
+
+def rebuild(compiler, root, directory, target, runner):
+    """Have the guest itself generate and link the same two objects."""
+    guest = directory / "atl"
+    standard = root / "src/stdlib"
+    for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
+        run([compiler, "obj", "-target", target, *flags, root / "src" / name,
+             directory / (name + ".o"), standard])
+    run([compiler, "link", directory / "compiler.o", directory / "runtime.o", guest])
+    guest.chmod(0o755)
+    for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
+        run([*runner, guest, "obj", *flags, root / "src" / name,
+             directory / (name + ".native"), standard], timeout=180)
+        if not filecmp.cmp(directory / (name + ".o"), directory / (name + ".native"), shallow=False):
+            raise RuntimeError(f"{target} rebuilt a different {name} object")
+    rebuilt = directory / "rebuilt"
+    run([*runner, guest, "link", directory / "compiler.native", directory / "runtime.native", rebuilt])
+    if not filecmp.cmp(guest, rebuilt, shallow=False):
+        raise RuntimeError(f"{target} rebuilt a different compiler image")
+    print(f"Verified {target} compiler and runtime objects and executable")
+
+
+def hosted(compiler, root, cache, arch, config):
+    target = "linux-" + arch
+    runner = executor(MACHINES[arch])
+    if runner is None:
+        raise RuntimeError(f"Execution of {target} requires qemu-{MACHINES[arch]}")
+    directory = root / target
+    directory.mkdir()
+    if not config["paths"]:
+        rebuild(compiler, root, directory, target, runner)
+    for mode in config["modes"]:
+        count = 0
+        for index, name in enumerate(config["paths"] or ["tests"]):
+            source = root / name
+            output = directory / f"{mode}-{index}"
+            force = ["-force"] if config["force"] else []
+            run([compiler, "test", "-c", "-" + mode, *force, "-target", target,
+                 "-cache", cache, "-o", output, source], timeout=180)
+            binaries = [output] if source.is_file() else sorted(p for p in output.rglob("*") if p.is_file())
+            if not binaries:
+                raise RuntimeError(f"No {target} test programs for {source}")
+            for binary in binaries:
+                binary.chmod(0o755)
+                run([*runner, binary])
+                count += 1
+        print(f"Verified {count} {mode} test programs on {target}")
 
 
 if __name__ == "__main__":
