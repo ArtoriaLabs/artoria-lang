@@ -3,25 +3,56 @@
 ## Native threads
 
 ```atl
-job := Thread.start(checksum, bytes.view())?
-@on_error defer job.join_discard()
-other_work()?
-value := job.join()?
+import std.thread
+
+func both(data byte[]) Result<int64> {
+	pending job := thread.start(checksum, data)?
+	other_work()?
+	return thread.join(move(job))
+}
 ```
 
-- Each start creates an OS thread. A named worker takes one argument and
-  returns `Result` or `Result<T>`. It can return plain data, an owned string,
-  or an owned list of these values.
-- Plain inputs are copied. Strings, slices, and lists of plain elements can
-  be borrowed until join. A mutable borrow also excludes reads by the caller.
-- `join()` consumes the handle and returns the worker's result. Use
-  `join_discard()` to wait and release any payload. An error-path defer
-  becomes inactive after a normal join. Join within a loop iteration.
-- Worker checks follow callees, including interface methods. Reading files
-  is supported. Mutable globals and direct console output are excluded.
-- Import `std.os` for `os.parallelism()`. It estimates available CPUs and
-  returns at least one.
-  Thread pools and channels remain open.
+Each start creates an OS thread. The named worker takes one argument and
+returns a self-contained Result. Plain inputs are copied. A string, slice,
+list of plain elements or thread-safe handle can be borrowed until join.
+A mutable borrow also excludes reads. A borrowed worker must finish within
+the starting function, even with `@depends`. It can hold a local descriptor.
+
+`thread.join(move(job))` consumes the owner and returns the worker's typed
+result. Destruction waits and releases any result. A pending job therefore
+finishes on an early error, before an earlier pending input is freed. If
+the input is scoped, start and join in a helper taking a borrow, as above.
+A scoped input would otherwise be destroyed before pending cleanup.
+
+Checks follow callees, including interface methods. Workers may read files.
+Mutable globals and direct console output are excluded. `std.os` provides
+`parallelism()`, an estimate of at least one available CPU.
+
+## Library schedulers
+
+```atl
+@worker_start
+func schedule<R>(entry, input uint64, copy_size int64) Result<Task<R>> {
+	return Task<R>.new(entry, input, copy_size)
+}
+
+// Callers see only the worker and its input.
+pending task := schedule(checksum, data)?
+```
+
+The compiler checks the worker and infers its **whole** return type `R`.
+The adapter must return an owning struct parameterized by `R`. Passing
+addresses directly, providing explicit type arguments or taking the
+adapter as a callback is invalid.
+
+The scheduler owns the execution policy. If `copy_size` is positive, copy
+that many bytes from `input` before returning. Otherwise preserve the word
+as supplied, including a possible address. Call `raw.invoke_result` once
+with separate aligned storage for `R`, then move the result out exactly
+once with `raw.take<R>`. For a fresh native thread use `std.thread.context`
+to prepare shared runtime state before launch and enter the thread heap
+on the worker. Failure or destruction must leave no work using the input.
+A cooperative scheduler can cancel a task that has yet to start.
 
 ## Protected storage
 

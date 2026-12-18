@@ -317,20 +317,28 @@ Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 
 An `@immutable` type argument stays immutable through nested generic types.
-`if T is immutable` selects a branch during specialization. To exclude a
-method entirely, put `@requires_mutable(T)` on the declaration.
+`if T is immutable` selects a branch at specialization time.
 
 ```atl
-@requires_mutable(T) @readonly
-func write() Result<WriteAccess<T>> {
-	return WriteAccess<T>.new(this.header)
+@requires_mutable(A, C)
+class Layout<A, B, C> {
+	func measure(@borrow_mut first A, template B, @borrow_mut last C) {
+		first.size = template.size
+		last.size = template.size
+	}
 }
 ```
 
-`Weak<Scene>` allows this call. `Weak<@immutable Scene>` rejects it even
-inside `unsafe`. The compiler checks the enclosing type parameter and skips
-the unavailable method body. The condition cannot change a virtual slot,
-operator, error conversion or lifecycle method.
+`Layout<Widget, @immutable Widget, Widget>` is valid. Freezing `A` or `C`
+is a compile error, even through an alias or a forwarded argument. The
+same rule applies to structs and generic functions. List each required
+type parameter once. Extents and phantom parameters are ineligible.
+
+On an ordinary method the requirement restricts just that method.
+`Weak<T>.write` uses `@requires_mutable(T)`, so `Weak<@immutable Scene>`
+can read but cannot write, even inside `unsafe`. Unavailable bodies are
+skipped. The condition cannot change a virtual slot, operator, error
+conversion or lifecycle method. No runtime metadata is needed.
 
 ### Explicit phantom parameters
 
