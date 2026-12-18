@@ -74,6 +74,30 @@ class MyClass {
 }
 ```
 
+## Variadic calls
+
+```atl
+@no_heap
+func sum(@vararg values int32[]) int32 {
+	var result int32
+	for value in values {
+		result = result.wrap_add(value)
+	}
+	return result
+}
+
+sum()
+sum(1, 2, 3)
+sum(values: numbers.view())
+```
+
+Use one trailing readonly slice of copyable values or borrowed strings.
+Positional entries are evaluated once in source order in the caller's frame.
+Pass a named slice to forward existing storage without copying its elements.
+The callee cannot retain the slice. A deferred call keeps borrowed strings
+live until its block exits. Native C bindings declare individual promoted
+arguments as described in the interop rules.
+
 ## Class inheritance
 
 `class Name: Parent, Interface1, Interface2` has one class parent. A derived
