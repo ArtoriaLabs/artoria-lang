@@ -1,0 +1,261 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code, InlineExits
+from compiler.ir.frame import Transfer, Action
+from compiler.ir.steps import Operation, Args, ColdRange
+from compiler.ir.lanes import Lane
+from compiler.ir.values.machine import load, store, store_float, receive
+from compiler.ir.inline.templates import Template
+from compiler.analysis.bindings import Value
+from compiler.types.model import Info, Form
+
+// Lexical cleanup code is part of the ordinary instruction template.
+func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
+	cost := source.body.len.wrap_add(source.frame.moves.len)
+	if cost > 128 || source.unit.procedures.len || source.unit.storage.len || source.constants.tables.len || source.constants.schemas.symbol {
+		return 0
+	}
+	local := true
+	var exits int64
+	for ins in source.body {
+		if (ins.op == Operation.jump || ins.op == Operation.branch) && ins.value == source.done {
+			exits = exits.wrap_add(1)
+		}
+		if ins.op == Operation.direct || ins.op == Operation.call || ins.op == Operation.import_call || ins.op == Operation.dispatch {
+			local = false
+		}
+		if ins.op == Operation.jump_table {
+			return 0
+		}
+	}
+	if local {
+		// Positive IDs name the same global in all lowering contexts.
+		// Negative IDs belong to the literal pool of their immediate caller.
+		for transfer in source.frame.moves {
+			if transfer.global_id < 0 {
+				local = false
+				break
+			}
+		}
+	}
+	if c.collecting && !local {
+		return 0
+	}
+	item := Template{
+		local: local,
+		separate_exits: source.success_exit && !source.mixed_exit && !source.cleanup.actions.len,
+		tag_start: source.exits.tag_start, tag_moves: source.exits.tag_moves,
+		first: c.templates.instructions.len, offset: c.templates.moves.len,
+		slots: c.templates.slots.len, count: source.frame.slots.len,
+		parameters: source.parameters, header: source.header, outgoing: source.outgoing, cost: cost,
+		label: source.done, labels: source.serial.wrap_sub(source.done).wrap_add(1),
+	}
+	// A direct return needs no ABI shuffle when expanded. Bind the
+	// template's result slot directly to the call's destination.
+	item.result = source.inline_slot
+	if item.result && source.last_check.slot == item.result && !source.cleanup.actions.len {
+		item.check = source.last_check
+	}
+	item.alias_start = readonly_inputs(source)?
+	// A single final return falls through into the caller. Keeping its
+	// jump and label would split the producer from its first use.
+	limit := source.body.len
+	if exits == 1 && !source.success_exit && !source.cold.len && !source.cleanup.actions.len && limit >= source.header.wrap_add(2) {
+		jump := source.body[limit.wrap_sub(2)]?
+		label := source.body[limit.wrap_sub(1)]?
+		if jump.op == Operation.jump && label.op == Operation.label && jump.value == source.done && label.value == source.done {
+			limit = limit.wrap_sub(2)
+		}
+	}
+	// A candidate has a private lowering context. Only symbol and literal
+	// references have to be interned in the surrounding compilation unit.
+	for i in source.header..limit {
+		ins := source.body[i]?
+		if ins.op == Operation.call || ins.op == Operation.import_call {
+			ins.value = c.unit.named(source.unit.name(ins.value)?)?
+		}
+		c.templates.instructions.append(ins)?
+	}
+	for transfer in source.frame.moves {
+		var use Transfer = transfer
+		if use.at > limit {
+			use.at = limit
+		}
+		if use.global_id < 0 {
+			text := source.constants.data(int64(0).wrap_sub(use.global_id))?
+			use.global_id = int64(0).wrap_sub(c.constants.intern(text)?)
+		}
+		c.templates.moves.append(use)?
+	}
+	item.cold_start = c.templates.cold.len
+	c.templates.cold.extend(source.cold)?
+	item.cold_end = c.templates.cold.len
+	item.first_cycle = c.templates.cycles.len
+	c.templates.cycles.extend(source.frame.cycles)?
+	item.end_cycle = c.templates.cycles.len
+	c.templates.slots.extend(source.frame.slots)?
+	item.limit = c.templates.instructions.len
+	item.end = c.templates.moves.len
+	c.templates.items.append(item)?
+	return c.templates.items.len
+}
+
+// With no calls or externally visible stores, a read-only scalar
+// parameter can read the caller's slot directly. Reject address-taking
+// and assignments even in a cold branch.
+@private
+func readonly_inputs(source Code) Result<int64> {
+	if !source.parameters || source.parameters > 4 {
+		return 0
+	}
+	first := (source.frame.moves[0]?).slot
+	limit := first.wrap_add(source.parameters)
+	for i in int64(0)..source.parameters {
+		if (source.frame.moves[i]?).slot != first.wrap_add(i) {
+			return 0
+		}
+	}
+	for ins in source.body {
+		if ins.op == Operation.direct || ins.op == Operation.call || ins.op == Operation.dispatch || ins.op == Operation.import_call ||
+			ins.args == Args.store || ins.args == Args.memory_immediate {
+			return 0
+		}
+	}
+	for i in source.parameters..source.frame.moves.len {
+		use := source.frame.moves[i]?
+		if use.action != Action.read && (use.global_id || use.indirect || (use.slot >= first && use.slot < limit)) {
+			return 0
+		}
+	}
+	return first
+}
+
+@private
+func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases int64[4]) Result<void, Error> {
+	if c.args.len.wrap_sub(first) != item.parameters {
+		return_err Error.literal("inline argument count mismatch")
+	}
+	for i in int64(0)..item.parameters {
+		param := c.templates.moves[item.offset.wrap_add(i)]?
+		dst := Value{slot: slots.wrap_add(param.slot), size: param.width}
+		arg := c.args[first.wrap_add(i)]?
+		if item.alias_start && arg.slot && !arg.indirect && !arg.reference && !arg.immediate &&
+			!arg.offset && !arg.global_id && arg.size == param.width {
+			aliases.set(i, arg.slot)?
+			continue
+		}
+		if arg.form == Form.real && !arg.reference {
+			load(c, arg, Lane.fp0)
+			store_float(c, dst, Lane.fp0)
+		} else {
+			load(c, arg, Lane.result)
+			store(c, dst)
+		}
+	}
+	c.args.truncate(first)?
+}
+
+func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Value) Result<bool, Error> {
+	item := c.templates.items[info.expansion.wrap_sub(1)]?
+	// Outlined failures rely on being moved out of the fall-through path.
+	// Keep the call when its caller is already emitting a cold block.
+	if (c.collecting && !item.local) || item.cost > c.budget || (item.cold_start != item.cold_end && !c.can_outline()) {
+		return false
+	}
+	if item.result && (!dst.slot || dst.offset || dst.indirect || dst.global_id || dst.typ != info.typ) {
+		return false
+	}
+	c.budget = c.budget.wrap_sub(item.cost)
+	slots := c.next_slot
+	c.frame.slots.extend(c.templates.slots.slice(item.slots, item.slots.wrap_add(item.count))?)?
+	c.next_slot = c.next_slot.wrap_add(item.count)
+	var aliases int64[4]
+	arguments(c, item, start, slots, aliases)?
+
+	// Every copied branch, slot and transfer is local to this invocation.
+	distance := c.serial.wrap_add(1).wrap_sub(item.label)
+	c.serial = c.serial.wrap_add(item.labels)
+	offset := c.body.len.wrap_sub(item.header)
+	moves := c.frame.moves.len.wrap_sub(item.parameters)
+	// A copied loop must keep its live inputs across the back edge. Rebase
+	// both interval limits and attach outer loops to the caller's loop.
+	cycles := c.frame.cycles.len
+	for i in item.first_cycle..item.end_cycle {
+		loop := c.templates.cycles[i]?
+		loop.parent = loop.parent ? loop.parent.wrap_add(cycles) : c.frame.cycle
+		loop.slots = loop.slots.wrap_add(slots)
+		loop.past = loop.past.wrap_add(moves)
+		loop.end = loop.end.wrap_add(offset)
+		c.frame.cycles.append(loop)?
+	}
+	if item.cold_start != item.cold_end {
+		for i in item.cold_start..item.cold_end {
+			block := c.templates.cold[i]?
+			c.cold.append(ColdRange{
+				first: offset.wrap_add(block.first), limit: offset.wrap_add(block.limit),
+				moves: moves.wrap_add(block.moves), end: moves.wrap_add(block.end),
+			})?
+		}
+	}
+	for i in item.first..item.limit {
+		ins := c.templates.instructions[i]?
+		if ins.op == Operation.branch || ins.op == Operation.jump || ins.op == Operation.label {
+			ins.value = ins.value.wrap_add(distance)
+		}
+		c.body.append(ins)?
+	}
+	for i in item.offset.wrap_add(item.parameters)..item.end {
+		use := c.templates.moves[i]?
+		use.at = use.at.wrap_add(offset)
+		use.cycle = use.cycle ? use.cycle.wrap_add(cycles) : c.frame.cycle
+		if use.slot {
+			var alias int64
+			if item.alias_start && use.slot >= item.alias_start && use.slot < item.alias_start.wrap_add(item.parameters) {
+				alias = aliases[use.slot.wrap_sub(item.alias_start)]?
+			}
+			if item.result == use.slot {
+				use.slot = dst.slot
+			} else {
+				use.slot = alias ? alias : use.slot.wrap_add(slots)
+			}
+		}
+		if use.global_id && !c.collecting {
+			c.constants.reference(use)?
+		}
+		c.frame.moves.append(use)?
+	}
+	if item.outgoing > c.outgoing {
+		c.outgoing = item.outgoing
+	}
+	if info.effect {
+		c.effect = info.effect
+	}
+	c.heap = c.heap || info.heap
+	c.external = c.external || info.external
+	for edge in info.calls..info.limit {
+		target := c.calls[edge]?
+		c.calls.append(target)?
+	}
+	if !item.result {
+		receive(c, dst)
+	} else if item.check.slot && !dst.indirect && !dst.offset {
+		tail := item.check
+		tail.slot = dst.slot
+		tail.start = tail.start.wrap_add(offset)
+		tail.transfers = tail.transfers.wrap_add(moves)
+		if tail.failure {
+			tail.failure = tail.failure.wrap_add(distance)
+		}
+		tail.length = c.body.len
+		tail.moves = c.frame.moves.len
+		c.last_check = tail
+	} else if item.separate_exits {
+		c.exits = InlineExits{
+			slot: dst.slot, failure: item.label.wrap_add(distance),
+			length: c.body.len, moves: c.frame.moves.len,
+			tag_start: item.tag_start.wrap_add(offset), tag_moves: item.tag_moves.wrap_add(moves),
+		}
+	}
+	return true
+}

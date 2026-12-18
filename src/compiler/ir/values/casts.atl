@@ -1,0 +1,246 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.analysis.copies import check_copy
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Cond
+from compiler.ir.lanes import Lane
+from compiler.ir.values.blocks import zero, copy
+from compiler.ir.values.machine import address, load, store, branch_zero, constant
+from compiler.ir.values.values import flag, unwrapped, present
+from compiler.analysis.bindings import Value
+from compiler.analysis.loans import require_complete
+from compiler.types.diagnostics import mismatch
+from compiler.types.interfaces import implementation
+from compiler.types.model import Model, Form, Mode
+
+// Check the lifetime once, before erasing a concrete receiver's type.
+@private
+func borrow(m Model, c Code, @borrow v Value, token int64, @borrow_mut out Value) Result<void, Error> {
+	require_complete(m, c.flow, v)?
+	if v.transient || v.temporary || !v.origin().id || (v.mode == Mode.owner && !v.local) {
+		return_err m.tree.error_at(token, "bind the receiver before borrowing it as a view")
+	}
+	out.derive(v)
+	out.via = v.local ? v.local : v.via
+	out.readonly = v.readonly || v.immutable || v.mode == Mode.read
+	if !out.readonly {
+		out.mode = Mode.write
+	}
+}
+
+// Static views use a direct table address. Dynamic tests compare the type
+// word, or look up the target interface table by that same opaque ID.
+func cast_view(m Model, @borrow_mut c Code, @borrow input Value, target, result_type, token int64, absent int64 = 0) Result<Value, Error> {
+	dest := m.typ(target)
+	test := result_type == m.boolean
+	out := c.temp(m, result_type)
+	var v Value = input
+	nullable := m.typ(v.typ).optional_ref()
+	// Conditional bindings already have a failure edge. Branch there
+	// directly instead of constructing and immediately testing a null.
+	failure := absent
+	if nullable {
+		if !failure {
+			failure = c.label()
+		}
+		branch_zero(c, flag(m, v), failure)
+		v = unwrapped(m, c, input)
+	}
+	if !m.typ(v.typ).can_view() || !dest.can_view() {
+		return_err mismatch(m, token, target, v.typ)?
+	}
+	if test {
+		require_complete(m, c.flow, v)?
+	} else {
+		borrow(m, c, v, token, out)?
+	}
+	source := m.typ(v.typ)
+	var table int64
+	if dest.form == Form.contract && v.form != Form.contract {
+		table = implementation(m, v.typ, target)
+		if result_type == target && !table {
+			return_err mismatch(m, token, target, v.typ)?
+		}
+	}
+	var kept_object bool
+	if v.typ == target || (dest.form == Form.object && m.derives(v.typ, target)) {
+		if !test && dest.form == Form.contract {
+			load(c, v.part(8, 8), Lane.result)
+			store(c, out.part(8, 8))
+		}
+	} else if table && source.subclassed {
+		if !test {
+			edge := int64(m.info(table).slot)
+			c.calls.append(edge)?
+			load(c, v.part(0, 8), Lane.arg0)
+			kept_object = true
+			c.read(Operation.copy, Lane.result, Lane.arg0, 0, 8)
+			c.read(Operation.copy, Lane.result, Lane.result, m.info(edge).offset, 8)
+			store(c, out.part(8, 8))
+		}
+	} else if v.form != Form.contract && !source.subclassed {
+		if !table {
+			if absent {
+				c.jump(absent)
+				return out
+			}
+			if failure {
+				c.mark(failure)
+			}
+			zero(c, out)
+			return out
+		}
+		if !test {
+			c.calls.append(table)?
+			address(c, Value{global_id: table, size: 8}, Lane.result)
+			store(c, out.part(8, 8))
+		}
+	} else {
+		header := v.form == Form.contract ? v.part(8, 8) : v.part(0, 8)
+		if v.form == Form.object {
+			load(c, header, Lane.arg0)
+			c.read(Operation.copy, Lane.result, Lane.arg0, 0, 8)
+			kept_object = dest.form == Form.object && !dest.subclassed
+		} else {
+			load(c, header, Lane.result)
+		}
+		var success Cond
+		if dest.form == Form.contract || dest.subclassed {
+			c.calls.append(dest.decl)?
+			c.read(Operation.copy, Lane.arg1, Lane.result, 0, 4)
+			address(c, Value{global_id: dest.decl, size: 8}, Lane.arg0)
+			if dest.subclassed {
+				c.call("atl_is_class")
+				c.pair(Operation.test, Lane.result, Lane.result, 1)
+			} else {
+				c.call("atl_find_table")
+				c.pair(Operation.test, Lane.result, Lane.result, 8)
+			}
+			success = Cond.unequal
+		} else {
+			c.read(Operation.copy, Lane.result, Lane.result, 0, 4)
+			c.immediate(Operation.compare, Lane.result, target, 4)
+			success = Cond.equal
+		}
+		if test && !failure {
+			c.set_if(success, Lane.result)
+			store(c, out)
+			return out
+		}
+		if !failure {
+			failure = c.label()
+		}
+		c.branch(success.inverse(), failure)
+		if !test && dest.form == Form.contract {
+			store(c, out.part(8, 8))
+		}
+	}
+
+	if test {
+		constant(c, out, 1)
+	} else {
+		if kept_object {
+			c.pair(Operation.copy, Lane.result, Lane.arg0, 8)
+		} else if v.form == Form.object || v.form == Form.contract {
+			load(c, v.part(0, 8), Lane.result)
+		} else {
+			address(c, v, Lane.result)
+		}
+		store(c, out.part(0, 8))
+	}
+	if failure && !absent {
+		end := c.label()
+		c.jump(end)
+		c.mark(failure)
+		zero(c, out)
+		c.mark(end)
+	}
+	return out
+}
+
+func as_parent(m Model, c Code, @borrow v Value, target, token int64) Result<Value, Error> {
+	var out Value = v
+	borrow(m, c, v, token, out)?
+	out.typ = target
+	if out.readonly {
+		out.mode = Mode.read
+	}
+	return out
+}
+
+func set_identity(m Model, @borrow_mut c Code, @borrow object Value, typ int64) Result {
+	if c.checking {
+		return
+	}
+	table := m.classes[int64(m.typ(typ).class_id).wrap_sub(1)]?
+	load(c, object, Lane.result)
+	address(c, Value{global_id: table.symbol, size: 8}, Lane.arg1)
+	c.write(Operation.copy, Lane.result, 0, Lane.arg1, 8)
+}
+
+func coerce(m Model, @borrow_mut c Code, @borrow v Value, expected, token int64, borrowing bool = false) Result<Value, Error> {
+	if !expected || v.typ == expected {
+		if v.no_copy && !borrowing {
+			check_copy(m, v, token)?
+		}
+		return v
+	}
+	t := m.typ(expected)
+	if t.optional_ref() && m.derives(v.typ, t.elem) {
+		return cast_view(m, c, v, t.elem, expected, token)
+	}
+	if t.form == Form.optional && t.mode == Mode.owner && m.derives(v.typ, t.elem) && v.mode == Mode.owner {
+		if v.no_copy {
+			check_copy(m, v, token)?
+		}
+		dst := c.temp(m, expected)
+		copy(c, dst.part(0, v.size), v)
+		if !t.niche {
+			constant(c, dst.part(t.count, 1), 1)
+		}
+		dst.local = v.local
+		dst.unbound = v.unbound
+		dst.immutable = v.immutable
+		dst.inherit(v)
+		dst.pooled = v.pooled
+		return dst
+	}
+	view := v.form == Form.slice || (v.form == Form.text && t.mode == Mode.read)
+	if t.form == Form.optional && t.mode != Mode.owner && t.elem == v.typ && (v.mode == Mode.plain || view) && !v.transient {
+		if v.no_copy {
+			check_copy(m, v, token)?
+		}
+		dst := c.temp(m, expected)
+		copy(c, dst.part(0, v.size), v)
+		if !t.niche {
+			constant(c, dst.part(t.count, 1), 1)
+		}
+		if view {
+			dst.derive(v)
+			dst.literal = v.literal
+		}
+		return dst
+	}
+	inner := present(m, c, v)
+	if inner.typ == expected {
+		if inner.no_copy && !borrowing {
+			check_copy(m, inner, token)?
+		}
+		return inner
+	}
+	if t.form == Form.object && m.derives(inner.typ, expected) {
+		if !borrowing && inner.mode == Mode.owner && !inner.local {
+			// The allocation and its dependencies follow the moved owner.
+			// The class descriptor still identifies the concrete destructor.
+			out := inner
+			out.typ = expected
+			return out
+		}
+		return as_parent(m, c, inner, expected, token)?
+	}
+	if t.form == Form.contract && inner.form != Form.contract {
+		return cast_view(m, c, inner, expected, expected, token)
+	}
+	return_err mismatch(m, token, expected, v.typ)?
+}

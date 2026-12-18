@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Args, Cond, Step, fits_imm32
+from compiler.ir.lanes import Lane
+from compiler.ir.values.machine import address, load, store, constant
+from compiler.analysis.bindings import Value
+
+enum Match: uint8 {
+	@default equal, different, prefix, suffix
+}
+
+struct Words {
+	var length, width, first, last int64
+
+	@readonly @inline
+	func byte_at(position int64) int64 {
+		var bits int64 = this.first
+		var offset int64 = position
+		if position >= this.width {
+			bits = this.last
+			offset = position.wrap_sub(this.length.wrap_sub(this.tail_width()))
+		}
+		return (bits >> (offset.wrap_mul(8) & 63)) & 255
+	}
+
+	@readonly
+	func read(at, length int64) uint64 {
+		if !this.length {
+			return 0
+		}
+		var result uint64
+		for i in int64(0)..length {
+			b := uint64.wrap(this.byte_at(at.wrap_add(i)))
+			result = result | (b << (uint64.wrap(i.wrap_mul(8)) & 63))
+		}
+		return result
+	}
+
+	// Prefer the smallest power of two covering the remaining bytes.
+	@readonly @inline
+	func tail_width() int64 {
+		n := this.length.wrap_sub(this.width)
+		if n <= 2 {
+			return n
+		}
+		return n <= 4 ? int64(4) : int64(8)
+	}
+}
+
+@private @no_heap
+func chunk(text string, at, width int64) Result<int64> {
+	switch width {
+		case 1:
+			return int64(text[at]?)
+		case 2:
+			return int64(text.read_le<uint16>(at)?)
+		case 4:
+			return int64(text.read_le<int32>(at)?)
+	}
+	return text.read_le<int64>(at)
+}
+
+// Two fixed-width loads suffice up to sixteen bytes. Let them overlap when
+// needed so neither end is ever read outside the string, even on a page edge.
+@private
+func words(c Code, id int64) Result<Words> {
+	return pack(c.constants.data(id)?)
+}
+
+func pack(text string) Result<Words> {
+	result := Words{length: text.len}
+	if !text.len || text.len > 16 {
+		return result
+	}
+	width := int64(1)
+	if text.len >= 8 {
+		width = 8
+	} else if text.len >= 4 {
+		width = 4
+	} else if text.len >= 2 {
+		width = 2
+	}
+	result.width = width
+	result.first = chunk(text, 0, width)?
+	if width < text.len {
+		tail := result.tail_width()
+		result.last = chunk(text, text.len.wrap_sub(tail), tail)?
+	}
+	return result
+}
+
+func compare_chunk(@borrow_mut c Code, at, width, bits int64) {
+	if width == 8 && !fits_imm32(bits) {
+		c.immediate(Operation.copy, Lane.arg1, bits, 8)
+		c.read(Operation.compare, Lane.arg1, Lane.arg0, at, 8)
+		return
+	}
+	c.emit(Step{
+		op: Operation.compare, args: Args.memory_immediate, src: Lane.arg0,
+		value: at, target: bits, width: uint8.wrap(width),
+	})
+}
+
+// RCX holds the byte pointer and the caller has checked the length.
+func compare_bytes(@borrow_mut c Code, @borrow key Words, start, done int64) {
+	compare_chunk(c, start, key.width, key.first)
+	if key.width < key.length {
+		c.branch(Cond.unequal, done)
+		tail := key.tail_width()
+		compare_chunk(c, start.wrap_add(key.length).wrap_sub(tail), tail, key.last)
+	}
+}
+
+func load_key(@borrow_mut c Code, @borrow subject Value) {
+	if subject.indirect {
+		address(c, subject, Lane.result)
+		c.read(Operation.copy, Lane.arg0, Lane.result, 0, 8)
+		c.read(Operation.copy, Lane.result, Lane.result, 8, 8)
+	} else {
+		load(c, subject.part(0, 8), Lane.arg0)
+		load(c, subject.part(8, 8), Lane.result)
+	}
+}
+
+func compare_literal(@borrow_mut c Code, @borrow subject Value, symbol int64, match Match, @borrow out Value) bool {
+	partial := match == Match.prefix || match == Match.suffix
+	equal := match != Match.different
+	if !partial && subject.global_id < 0 {
+		same := subject.global_id == symbol
+		constant(c, out, same == equal ? int64(1) : int64(0))
+		return true
+	}
+	packed := words(c, int64(0).wrap_sub(symbol))
+	if packed is Result.Err {
+		packed.ignore_error()
+		c.failed = true
+		return false
+	}
+	key := packed.value
+	if key.length > 16 {
+		return false
+	}
+	if partial && !key.length {
+		constant(c, out, 1)
+		return true
+	}
+	load(c, subject.part(8, 8), Lane.result)
+	c.immediate(Operation.compare, Lane.result, key.length, 8)
+	if key.length {
+		// Each edge arrives with ZF describing the last comparison.
+		done := c.label()
+		c.branch(partial ? Cond.below : Cond.unequal, done)
+		load(c, subject.part(0, 8), Lane.arg0)
+		var start int64
+		if match == Match.suffix {
+			c.pair(Operation.add, Lane.arg0, Lane.result, 8)
+			start = int64(0).wrap_sub(key.length)
+		}
+		compare_bytes(c, key, start, done)
+		c.mark(done)
+	}
+	c.set_if(equal ? Cond.equal : Cond.unequal, Lane.result)
+	store(c, out)
+	return true
+}

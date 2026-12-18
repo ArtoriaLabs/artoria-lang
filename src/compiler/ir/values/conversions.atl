@@ -1,0 +1,96 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.syntax.diagnostics import Reason
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Cond
+from compiler.ir.lanes import Lane
+from compiler.ir.values.machine import store_float, load, store
+from compiler.analysis.bindings import shape, Value
+from compiler.analysis.constants import integer_constant
+from compiler.analysis.numeric_diagnostics import conversion_error
+from compiler.analysis.ranges import range_of
+from compiler.types.model import Model, Form
+
+func convert(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
+	if x.form == Form.enumeration && m.typ(typ).numeric() {
+		number := shape(m, x, m.typ(x.typ).elem)
+		return convert(m, c, number, typ, wrapping, token)
+	}
+	target := m.typ(typ)
+	if target.numeric() && m.typ(x.typ).numeric() {
+		if !wrapping {
+			bounds := range_of(x.bounds, m.typ(x.typ))
+			if !bounds.fits(x.form == Form.signed_number, target) {
+				scoped message := conversion_error(m.typ(x.typ), bounds, target)?
+				return_err m.tree.issue(token, Reason.narrowing, message)
+			}
+		}
+		if x.immediate {
+			return integer_constant(m, typ, uint64.wrap(x.bits))
+		}
+	} else if wrapping || !(target.form == Form.real && (x.form == Form.real || m.typ(x.typ).numeric())) {
+		return_err m.tree.error_at(token, "invalid numeric conversion")
+	}
+	out := c.temp(m, typ)
+	if out.form == Form.real {
+		if x.form == Form.real {
+			load(c, x, Lane.fp0)
+			if x.size != out.size {
+				if out.size == 4 {
+					c.pair(Operation.convert_float, Lane.fp0, Lane.fp0, 8)
+				} else {
+					c.pair(Operation.convert_float, Lane.fp0, Lane.fp0, 4)
+				}
+			}
+		} else {
+			load(c, x, Lane.result)
+			if x.typ == m.u64 {
+				// The signed instruction cannot accept the upper half of uint64.
+				// Fold the discarded bit into the mantissa before scaling back.
+				normal := c.label()
+				done := c.label()
+				c.pair(Operation.test, Lane.result, Lane.result, 8)
+				c.branch(Cond.nonnegative, normal)
+				c.pair(Operation.copy, Lane.arg0, Lane.result, 8)
+				c.immediate(Operation.bit_and, Lane.arg0, 1, 4)
+				c.immediate(Operation.shr, Lane.result, 1, 8)
+				c.pair(Operation.bit_or, Lane.result, Lane.arg0, 8)
+				c.pair(Operation.int_to_float, Lane.fp0, Lane.result, out.size)
+				c.pair(Operation.fadd, Lane.fp0, Lane.fp0, out.size)
+				c.jump(done)
+				c.mark(normal)
+				c.pair(Operation.int_to_float, Lane.fp0, Lane.result, out.size)
+				c.mark(done)
+			} else {
+				c.pair(Operation.int_to_float, Lane.fp0, Lane.result, out.size)
+			}
+		}
+		store_float(c, out, Lane.fp0)
+		return out
+	}
+	if !wrapping {
+		out.bounds = range_of(x.bounds, m.typ(x.typ))
+	}
+	load(c, x, Lane.result)
+	store(c, out)
+	return out
+}
+
+func checked_integer(@borrow_mut c Code, @borrow x, dst Value, fail int64) {
+	load(c, x, Lane.result)
+	if fail && x.form != dst.form {
+		// Equal-width signedness changes reject the source sign bit.
+		// A zero-extended uint8, for example, never sets bit 63.
+		c.pair(Operation.test, Lane.result, Lane.result, x.size)
+		c.branch(Cond.negative, fail)
+	}
+	store(c, dst)
+	if fail && x.size > dst.size {
+		// A narrowing conversion must round-trip to the original value.
+		load(c, dst, Lane.arg0)
+		load(c, x, Lane.result)
+		c.pair(Operation.compare, Lane.result, Lane.arg0, 8)
+		c.branch(Cond.unequal, fail)
+	}
+}

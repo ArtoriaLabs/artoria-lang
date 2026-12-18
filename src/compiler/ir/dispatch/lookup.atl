@@ -1,0 +1,194 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.dispatch.index import Index, span, multiplier64
+from compiler.ir.dispatch.storage import indexed, read_op, table_address
+from compiler.ir.steps import Operation, Args, Cond, Step
+from compiler.ir.lanes import Lane
+from compiler.ir.values.strings import compare_bytes
+
+@private
+func column(@borrow_mut c Code, op Operation, reg Lane, at, width int64) {
+	indexed(c, op, reg, Lane.aux, at, width)
+}
+
+@private
+func ends(@borrow_mut c Code, width int64) {
+	op := read_op(width)
+	c.read(op, Lane.arg2, Lane.arg0, 0, width)
+	c.emit(Step{
+		op: op, args: Args.load, dst: Lane.arg3, src: Lane.arg0, index: Lane.result,
+		scale: 1, width: uint8.wrap(width), value: int64(0).wrap_sub(width),
+	})
+}
+
+// RAX still holds the checked length. Keep both input words in registers
+// across collisions, and only reload rows from the read-only table.
+@private
+func probe(@borrow_mut c Code, @borrow index Index, missing int64) {
+	width := index.fixed.width
+	if width {
+		c.pair(Operation.copy, Lane.aux, Lane.arg2, 8)
+	} else {
+		c.pair(Operation.copy, Lane.aux, Lane.arg3, 8)
+		c.immediate(Operation.rol, Lane.aux, 29, 8)
+		c.pair(Operation.bit_xor, Lane.aux, Lane.arg2, 8)
+		c.pair(Operation.bit_xor, Lane.aux, Lane.result, 8)
+		width = span(index.longest)
+	}
+	c.immediate(Operation.copy, Lane.arg1, int64.wrap(multiplier64), 8)
+	c.pair(Operation.multiply, Lane.aux, Lane.arg1, 8)
+	c.immediate(Operation.shr, Lane.aux, index.shift, 8)
+	table_address(c, index.data)
+	start := index.size.wrap_add(index.rows).wrap_mul(2)
+	end := start.wrap_add(index.rows.wrap_mul(width))
+	values := index.fixed.width ? end : end.wrap_add(index.rows.wrap_mul(width))
+	check := c.label()
+	next := c.label()
+	found := c.label()
+	column(c, Operation.zero_extend, Lane.aux, 0, 2)
+	c.mark(check)
+	c.pair(Operation.test, Lane.aux, Lane.aux, 4)
+	c.branch(Cond.equal, missing)
+	if index.shortest != index.longest {
+		lengths := values.wrap_add(index.rows.wrap_mul(index.value_width))
+		column(c, Operation.compare, Lane.result, lengths.wrap_sub(1), 1)
+		c.branch(Cond.unequal, next)
+	}
+	column(c, Operation.compare, Lane.arg2, start.wrap_sub(width), width)
+	if !index.fixed.width {
+		c.branch(Cond.unequal, next)
+		column(c, Operation.compare, Lane.arg3, end.wrap_sub(width), width)
+	}
+	c.branch(Cond.equal, found)
+	c.mark(next)
+	column(c, Operation.zero_extend, Lane.aux, index.size.wrap_mul(2).wrap_sub(2), 2)
+	c.jump(check)
+	c.mark(found)
+	if index.value_width {
+		column(c, read_op(index.value_width), Lane.result, values.wrap_sub(index.value_width), index.value_width)
+	} else {
+		c.pair(Operation.copy, Lane.result, Lane.aux, 8)
+	}
+}
+
+// R11 contains the discriminator. Variable-length signatures also check
+// the stored length byte before the candidate row can be used.
+@private
+func candidate(@borrow_mut c Code, @borrow index Index, missing int64) {
+	fixed := index.shortest == index.longest
+	if !fixed {
+		c.pair(Operation.bit_xor, Lane.aux, Lane.result, 4)
+	}
+	c.immediate(Operation.multiply, Lane.aux, index.multiplier, 4)
+	c.immediate(Operation.shr, Lane.aux, index.shift, 4)
+	table_address(c, index.data)
+	if fixed {
+		column(c, Operation.zero_extend, Lane.aux, 0, 1)
+		return
+	}
+	row := Step{
+		op: Operation.compare, args: Args.load, dst: Lane.result, src: Lane.arg1,
+		index: Lane.aux, scale: 2, width: 1, value: 1,
+	}
+	c.emit(row)
+	c.branch(Cond.unequal, missing)
+	row.op = Operation.zero_extend
+	row.dst = Lane.aux
+	row.value = 0
+	c.emit(row)
+}
+
+// A packed string and a scalar key use the same one-word verification.
+func lookup_word(@borrow_mut c Code, @borrow index Index, missing int64) {
+	if index.chained {
+		probe(c, index, missing)
+		return
+	}
+	if index.offset == index.fixed.offset {
+		c.pair(Operation.copy, Lane.aux, Lane.arg2, 4)
+	} else {
+		c.pair(Operation.copy, Lane.aux, Lane.arg2, 8)
+		c.immediate(Operation.shr, Lane.aux, index.offset.wrap_sub(index.fixed.offset).wrap_mul(8), 8)
+	}
+	candidate(c, index, missing)
+	column(c, Operation.compare, Lane.arg2, index.size, index.fixed.width)
+	c.branch(Cond.unequal, missing)
+	result(c, index, index.size.wrap_add(index.rows.wrap_mul(index.fixed.width)))
+}
+
+func lookup(@borrow_mut c Code, @borrow index Index, missing int64) {
+	fixed := index.shortest == index.longest
+	if fixed {
+		c.immediate(Operation.compare, Lane.result, index.shortest, 8)
+		c.branch(Cond.unequal, missing)
+	} else {
+		// BT wraps the index. Exclude long inputs before testing the mask.
+		c.immediate(Operation.compare, Lane.result, 31, 8)
+		c.branch(Cond.above, missing)
+		c.immediate(Operation.copy, Lane.arg1, index.lengths, 4)
+		c.pair(Operation.test_bit, Lane.arg1, Lane.result, 4)
+		c.branch(Cond.above_equal, missing)
+	}
+	if index.fixed.width {
+		if index.fixed.shared.length {
+			at := index.fixed.offset ? int64(0) : index.fixed.width
+			compare_bytes(c, index.fixed.shared, at, missing)
+			c.branch(Cond.unequal, missing)
+		}
+		c.read(read_op(index.fixed.width), Lane.arg2, Lane.arg0, index.fixed.offset, index.fixed.width)
+		lookup_word(c, index, missing)
+		return
+	}
+	if !index.chained {
+		c.read(read_op(index.width), Lane.aux, Lane.arg0, index.offset, index.width)
+		candidate(c, index, missing)
+	}
+	width := span(index.longest)
+	ready := c.label()
+	if !index.shortest {
+		nonempty := c.label()
+		c.pair(Operation.test, Lane.result, Lane.result, 8)
+		c.branch(Cond.unequal, nonempty)
+		c.pair(Operation.bit_xor, Lane.arg2, Lane.arg2, 4)
+		c.pair(Operation.bit_xor, Lane.arg3, Lane.arg3, 4)
+		c.jump(ready)
+		c.mark(nonempty)
+	}
+	size := span(index.shortest)
+	for size < width {
+		larger := c.label()
+		size = size.wrap_mul(2)
+		threshold := size == 8 ? int64(9) : size
+		c.immediate(Operation.compare, Lane.result, threshold, 8)
+		c.branch(Cond.above_equal, larger)
+		ends(c, size >> 1)
+		c.jump(ready)
+		c.mark(larger)
+	}
+	ends(c, width)
+	c.mark(ready)
+	if index.chained {
+		probe(c, index, missing)
+		return
+	}
+	start := fixed ? index.size : index.size.wrap_mul(2)
+	last := start.wrap_add(index.rows.wrap_mul(width))
+	values := last.wrap_add(index.rows.wrap_mul(width))
+	column(c, Operation.bit_xor, Lane.arg2, start, width)
+	column(c, Operation.bit_xor, Lane.arg3, last, width)
+	c.pair(Operation.bit_or, Lane.arg2, Lane.arg3, width)
+	c.branch(Cond.unequal, missing)
+	result(c, index, values)
+}
+
+@private
+func result(@borrow_mut c Code, @borrow index Index, values int64) {
+	if index.value_width {
+		column(c, read_op(index.value_width), Lane.result, values, index.value_width)
+	} else {
+		// FrozenMap row IDs are one-based. Reuse the verified index.
+		c.read(Operation.address, Lane.result, Lane.aux, 1, 8)
+	}
+}

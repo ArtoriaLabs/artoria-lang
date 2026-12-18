@@ -46,6 +46,7 @@ try {
         python -B "$PSScriptRoot/encoding.py" $tool $work
         python -B "$PSScriptRoot/network.py" $tool $work
         python -B "$PSScriptRoot/specialization.py" $tool $work
+        python -B "$PSScriptRoot/standalone.py" $tool $work
     }
     & "$PSScriptRoot/output.ps1"
     & "$PSScriptRoot/targets.ps1"

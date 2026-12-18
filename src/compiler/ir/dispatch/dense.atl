@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.dispatch.storage import append_value, indexed, read_op, storage_width, table_address
+from compiler.ir.data.constants import Constants
+from compiler.ir.steps import Operation, Cond, fits_imm32
+from compiler.ir.lanes import Lane
+
+// Subtracting the minimum and comparing unsigned rejects both ends of the
+// range, including negative inputs and ranges adjacent to an integer limit.
+struct Dense {
+	var low, size, width, data int64
+	var mask uint64
+	var holes bool
+
+	@readonly
+	func position(@borrow_mut c Code, missing int64) {
+		if this.low {
+			if fits_imm32(this.low) {
+				c.immediate(Operation.sub, Lane.result, this.low, 8)
+			} else {
+				c.immediate(Operation.copy, Lane.arg1, this.low, 8)
+				c.pair(Operation.sub, Lane.result, Lane.arg1, 8)
+			}
+		}
+		c.immediate(Operation.compare, Lane.result, this.size.wrap_sub(1), 8)
+		c.branch(Cond.above, missing)
+		if this.mask {
+			c.immediate(Operation.copy, Lane.arg1, int64.wrap(this.mask), 8)
+			c.pair(Operation.test_bit, Lane.arg1, Lane.result, 8)
+			c.branch(Cond.above_equal, missing)
+		}
+	}
+
+	@readonly
+	func lookup(@borrow_mut c Code, missing int64) {
+		this.position(c, missing)
+		if !this.data {
+			c.unary(Operation.inc, Lane.result, 8)
+			return
+		}
+		table_address(c, this.data)
+		indexed(c, read_op(this.width), Lane.result, Lane.result, 0, this.width)
+		if this.holes && !this.mask {
+			c.pair(Operation.test, Lane.result, Lane.result, 4)
+			c.branch(Cond.equal, missing)
+		}
+	}
+}
+
+struct Label {
+	var key, arm, value int64
+
+	@readonly
+	func target(select bool) int64 {
+		return select ? this.value : this.arm
+	}
+}
+
+// Index a small interval directly. Keep the first occurrence of each key
+// so a repeated label cannot overwrite a previous arm.
+func dense_table(@borrow_mut data bytes, @borrow_mut constants Constants, labels Label[], low, size int64, select bool) Result<Dense> {
+	var positions uint16[256]
+	var bits uint64
+	var count int64
+	for i, label in labels {
+		slot := label.key.wrap_sub(low)
+		if !positions[slot]? {
+			positions.set(slot, uint16.wrap(i.wrap_add(1)))?
+			count = count.wrap_add(1)
+			bits = bits | uint64.wrap(label.target(select))
+		}
+	}
+	if size > count.wrap_mul(4) || (select && count != size && size > 64) {
+		return Dense{}
+	}
+	table := Dense{low: low, size: size, width: storage_width(bits), holes: count != size}
+	data.clear()
+	data.reserve(size.wrap_mul(table.width))?
+	var ordinal bool = true
+	for i in int64(0)..size {
+		row := positions[i]?
+		var value int64
+		if row {
+			value = (labels[int64(row).wrap_sub(1)]?).target(select)
+			// A selected value can itself be zero. Only arm IDs may use
+			// zero as a missing row, so use a separate mask for values.
+			if select && table.holes {
+				table.mask = table.mask | (uint64(1) << (uint64.wrap(i) & 63))
+			}
+		}
+		if value != i.wrap_add(1) {
+			ordinal = false
+		}
+		append_value(data, table.width, uint64.wrap(value))?
+	}
+	if !ordinal {
+		table.data = constants.intern(data.text())?
+	}
+	return table
+}

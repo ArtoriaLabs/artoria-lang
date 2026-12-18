@@ -1,0 +1,382 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.data.schema import Schemas
+from compiler.ir.data.shapes import shape, store_shape, write_type
+from compiler.syntax.diagnostics import Reason
+from compiler.types.attributes.groups import alternative, group_type
+from compiler.syntax.tree import Op
+from compiler.types.attributes.data import Application, Definition, Fact
+from compiler.types.defaults import defaults
+from compiler.types.model import Model, Mode, Form, Info
+from compiler.analysis.bindings import Value
+from std.attributes.layout import Option, Kind, header_size, field_size
+
+struct Binding {
+	var marker, index, next int64
+}
+
+struct Projection {
+	var typ, marker, start, count, stride int64
+	var first, limit, restricted int64
+	var checked_write bool
+}
+
+func definition(m Model, decl int64) Definition {
+	return m.metadata.definitions.get(m.typ(m.info(decl).typ).first_field) ?? Definition{}
+}
+
+// Intern complete layouts, including unselected owners needed for
+// destruction. The marker fixes property widths. String IDs denote exact
+// bytes and the table compares whole keys even when their hashes collide.
+@private
+func key_values(m Model, @borrow_mut key bytes, d Definition, a Application) Result {
+	for i in int64(0)..d.count {
+		if (m.metadata.properties[d.first.wrap_add(i)]?).source != Fact.field_type {
+			key.append_le(m.metadata.values[a.start.wrap_add(i)]?)?
+		}
+	}
+}
+
+@private
+func reserve(m Model, @borrow_mut arena Schemas, typ, marker, token int64) Result<int64, Error> {
+	if typ >= arena.heads.len {
+		arena.heads.resize(typ.wrap_add(1))?
+	}
+	head := arena.heads[typ]?
+	current := head
+	for current {
+		binding := arena.bindings[current.wrap_sub(1)]?
+		if binding.marker == marker {
+			return binding.index
+		}
+		current = binding.next
+	}
+	d := definition(m, marker)
+	t := m.typ(typ)
+	projection := Projection{typ: typ, marker: marker}
+	index := arena.queue.len
+	share := (t.form == Form.record || t.form == Form.resource) && !t.custom_lifetime && !t.opaque && !t.carries
+	if share {
+		arena.key.clear()
+		arena.key.append_le(marker)?
+	}
+	projection.stride = field_size.wrap_add(d.size)
+	var root_size int64
+	if t.form.record_like() {
+		if d.owner {
+			required := m.metadata.find(m.info(m.original(t.decl)).annotations, d.owner)
+			if !required.node {
+				return_err m.tree.issue(token, Reason.metadata_access, f"record needs @{m.tree.text(m.tree.node(d.owner).token)}"?)
+			}
+			owner := definition(m, d.owner)
+			root_size = owner.size
+			if share {
+				key_values(m, arena.key, owner, required)?
+			}
+		}
+		member := m.node(t.decl).left
+		for member {
+			n := m.tree.node(member)
+			if n.op == Op.field && !m.tree.has(n.attrs, "static") {
+				info := m.param_info(t.decl, member)
+				a := m.metadata.find(m.info(member).annotations, marker)
+				if share {
+					arena.key.append_le(uint32.try_from(info.typ)?)?
+					arena.key.append(uint8(info.mode))?
+					arena.key.append(info.immutable || m.tree.has(n.attrs, "readonly") ? 1 : 0)?
+					arena.key.append(a.is_group() ? 2 : (a.node ? 1 : 0))?
+					if a.node && !a.is_group() {
+						key_values(m, arena.key, d, a)?
+					}
+				}
+				if a.is_group() {
+					id := group_type(m, info.typ, n.token)?
+					projection.count = projection.count.try_add(m.typ(id).field_count)?
+				} else if a.node {
+					projection.count = projection.count.wrap_add(1)
+				}
+			}
+			member = n.next
+		}
+	} else {
+		projection.count = 1
+	}
+	if share {
+		key := arena.layouts_by_shape.intern(arena.key.text(), index)?
+		index = arena.layouts_by_shape.value(key)?
+	}
+	if index == arena.queue.len {
+		size := projection.stride.try_mul(projection.count)?
+		projection.start = arena.reserve(m, (size.try_add(header_size)?).try_add(root_size)?)?
+		arena.queue.append(projection)?
+	}
+	arena.bindings.append(Binding{marker: marker, index: index, next: head})?
+	arena.heads.set(typ, arena.bindings.len)?
+	return index
+}
+
+@private
+func text_offset(m Model, @borrow_mut arena Schemas, id int64) Result<int64, Error> {
+	if id >= arena.strings.len {
+		arena.strings.resize(id.wrap_add(1))?
+	}
+	pos := arena.strings[id]?
+	if pos {
+		return pos.wrap_sub(1)
+	}
+	text := m.metadata.strings.key(id)?
+	start := arena.reserve(m, 4)?
+	arena.bytes.write_le(start, uint32.try_from(text.len)?)?
+	arena.bytes.extend(text)?
+	arena.strings.set(id, start.wrap_add(1))?
+	return start
+}
+
+func properties(m Model, @borrow_mut arena Schemas, @borrow a Application, start, shape_at int64) Result<void, Error> {
+	d := definition(m, a.schema)
+	for i in int64(0)..d.count {
+		p := m.metadata.properties[d.first.wrap_add(i)]?
+		pos := start.wrap_add(p.offset)
+		bits := m.metadata.values[a.start.wrap_add(i)]?
+		if p.typ == m.text {
+			target := text_offset(m, arena, bits)?
+			arena.bytes.write_le(pos, int32.try_from(target.wrap_sub(pos))?)?
+		} else if p.source == Fact.field_type || p.source == Fact.return_type {
+			arena.bytes.write_le(pos, int32.try_from(shape_at.wrap_sub(pos))?)?
+		} else {
+			switch m.typ(p.typ).size {
+				case 1:
+					arena.bytes.set(pos, uint8.wrap(bits))?
+				case 2:
+					arena.bytes.write_le(pos, uint16.wrap(bits))?
+				case 4:
+					arena.bytes.write_le(pos, uint32.wrap(bits))?
+				case 8:
+					arena.bytes.write_le(pos, bits)?
+			}
+		}
+	}
+}
+
+@private
+func enum_table(m Model, @borrow_mut arena Schemas, typ int64) Result<int64, Error> {
+	if typ >= arena.enums.len {
+		arena.enums.resize(typ.wrap_add(1))?
+	}
+	at := arena.enums[typ]?
+	if at {
+		return at.wrap_sub(1)
+	}
+	t := m.typ(typ)
+	start := arena.reserve(m, 8)?
+	arena.enums.set(typ, start.wrap_add(1))?
+	if t.flags {
+		arena.bytes.write_le(start, int64(-1))?
+		arena.bytes.append_le(t.mask)?
+	} else {
+		arena.bytes.write_le(start, t.field_count)?
+		for i in int64(0)..t.field_count {
+			span := m.ranges[t.first_field.wrap_add(i)]?
+			arena.bytes.append_le(span.lo)?
+			arena.bytes.append_le(span.hi.wrap_sub(span.lo))?
+		}
+	}
+	return start
+}
+
+@private
+func write_field(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, @borrow info Info, @borrow a Application,
+				pos, token, selection int64) Result<void, Error> {
+	field := shape(m, info)
+	field.group = uint32.try_from(selection)?
+	id := info.typ
+	if field.options.has(Option.nullable) {
+		if m.typ(id).optional_ref() || m.typ(id).niche {
+			field.kind = Kind.opaque
+			field.options = Option.restricted
+		}
+		id = m.typ(id).elem
+	}
+	if field.options.has(Option.repeated) {
+		if m.typ(m.typ(id).elem).resource() && m.typ(id).mode != Mode.owner {
+			field.options |= Option.restricted
+		}
+		id = m.typ(id).elem
+	}
+	if field.options.has_any(Option.readonly | Option.borrowed) ||
+		(m.typ(info.typ).resource() && info.mode != Mode.owner) ||
+		((field.kind == Kind.text || field.kind == Kind.bytes) && !field.options.has(Option.owned)) ||
+		m.typ(id).custom_lifetime || m.typ(id).opaque || (field.kind == Kind.record && m.typ(id).needs_value) {
+		field.options |= Option.restricted
+	}
+	structural := field.scalar() || field.kind == Kind.decimal || field.kind == Kind.record ||
+		field.kind == Kind.bytes || field.kind == Kind.text
+	if !structural {
+		field.options |= Option.restricted
+	}
+	if definition(m, row.marker).owner {
+		if !structural || field.options.has(Option.nullable | Option.repeated) {
+			return_err m.tree.issue(token, Reason.metadata_access, "unsupported structural field shape")
+		}
+		if field.options.has(Option.restricted) {
+			row.restricted = token
+		}
+	}
+	if selection && field.options.has(Option.restricted) {
+		// Switching alternatives also releases the old member, even when
+		// the new member would be writable in isolation.
+		row.restricted = token
+	}
+	if field.options.has(Option.enumeration) {
+		child := enum_table(m, arena, id)?
+		field.child = int32.try_from(child.wrap_sub(pos))?
+	} else if field.kind == Kind.array || field.kind == Kind.slice {
+		inner := m.typ(id)
+		child := arena.reserve(m, field_size)?
+		field.child = int32.try_from(child.wrap_sub(pos))?
+		write_type(m, arena, child, Info{typ: inner.elem, mode: inner.mode})?
+	} else if field.kind == Kind.record {
+		index := reserve(m, arena, id, row.marker, token)?
+		arena.edges.append(index)?
+		child := arena.queue[index]?
+		field.child = int32.try_from(child.start.wrap_sub(pos))?
+	}
+	store_shape(arena.bytes, pos, field)?
+	if a.node {
+		properties(m, arena, a, pos.wrap_add(field_size), pos)?
+	}
+}
+
+@private
+func write_group(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, owner, index int64, @borrow slot Info) Result<void, Error> {
+	t := m.typ(owner)
+	tag_size := m.typ(t.elem).size
+	presence := m.typ(slot.typ).niche ? int64(0) : t.size
+	variant := m.node(t.decl).left
+	at := index
+	for variant {
+		n := m.tree.node(variant)
+		if n.op == Op.variant {
+			a := alternative(m, t.decl, variant, row.marker, n)?
+			info := m.param_info(t.decl, n.left)
+			info.offset = slot.offset
+			info.readonly = slot.readonly || slot.immutable
+			selection := arena.reserve(m, 0)?
+			arena.bytes.append_le(uint32.wrap(t.count))?
+			arena.bytes.append_le(uint32.wrap(tag_size))?
+			arena.bytes.append_le(uint32.wrap(m.param_info(t.decl, variant).offset))?
+			arena.bytes.append_le(uint32.wrap(index))?
+			arena.bytes.append_le(uint32.wrap(presence))?
+			pos := row.start.wrap_add(header_size).wrap_add(at.wrap_mul(row.stride))
+			write_field(m, arena, row, info, a, pos, n.token, selection.wrap_sub(row.start))?
+			at = at.wrap_add(1)
+		}
+		variant = n.next
+	}
+}
+
+@private
+func emit(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, token int64) Result<void, Error> {
+	t := m.typ(row.typ)
+	decl := m.original(t.decl)
+	d := definition(m, row.marker)
+	start := row.start
+	arena.bytes.write_le(start, uint32.wrap(t.size))?
+	arena.bytes.write_le(start.wrap_add(4), uint32.try_from(row.count)?)?
+	arena.bytes.write_le(start.wrap_add(8), uint32.try_from(row.stride)?)?
+	arena.bytes.write_le(start.wrap_add(16), uint32.try_from(m.info(row.marker).typ)?)?
+	if t.custom_default && !t.needs_value {
+		image := arena.reserve(m, t.size)?
+		defaults(m, row.typ, token, 0, image, arena.bytes)?
+		arena.bytes.write_le(start.wrap_add(12), int32.try_from(image.wrap_sub(start))?)?
+	}
+	if t.immutable || (d.owner && (t.needs_value || t.form == Form.object)) {
+		row.restricted = token
+	}
+	if !t.form.record_like() {
+		arena.bytes.set(start.wrap_add(20), 1)?
+		info := Info{typ: row.typ, mode: t.resource() ? Mode.owner : Mode.plain}
+		return write_field(m, arena, row, info, Application{}, start.wrap_add(header_size), token, 0)
+	}
+	if d.owner {
+		// Owned projections check every selected field before admitting a
+		// mutable view. Only those views can use transactional replacement.
+		arena.bytes.set(start.wrap_add(21), 1)?
+		root := m.metadata.find(m.info(decl).annotations, d.owner)
+		properties(m, arena, root, start.wrap_add(header_size).wrap_add(row.count.wrap_mul(row.stride)), start)?
+	}
+	var index int64
+	member := m.node(t.decl).left
+	for member {
+		n := m.tree.node(member)
+		if n.op == Op.field && !m.tree.has(n.attrs, "static") {
+			info := m.param_info(t.decl, member)
+			info.readonly = m.tree.has(n.attrs, "readonly")
+			a := m.metadata.find(m.info(member).annotations, row.marker)
+			if a.is_group() {
+				group_id := group_type(m, info.typ, n.token)?
+				write_group(m, arena, row, group_id, index, info)?
+				index = index.wrap_add(m.typ(group_id).field_count)
+			} else if a.node {
+				pos := start.wrap_add(header_size).wrap_add(index.wrap_mul(row.stride))
+				write_field(m, arena, row, info, a, pos, n.token, 0)?
+				index = index.wrap_add(1)
+			}
+		}
+		member = n.next
+	}
+}
+
+// A read and a later write share the same rows. Only writers require a
+// structural cleanup image. Visit each reachable child once, including
+// through recursive lists, without recursive compiler calls.
+@private
+func writable_projection(m Model, @borrow_mut arena Schemas, index int64) Result<void, Error> {
+	arena.writes.clear()
+	arena.writes.append(index)?
+	var i int64
+	for i < arena.writes.len {
+		current := arena.writes[i]?
+		i = i.wrap_add(1)
+		row := arena.queue[current]?
+		if row.checked_write {
+			continue
+		}
+		if row.restricted {
+			return_err m.tree.issue(row.restricted, Reason.metadata_access, "fresh writes require mutable owned storage and a structural default")
+		}
+		row.checked_write = true
+		arena.queue.set(current, row)?
+		t := m.typ(row.typ)
+		if t.resource() && !t.custom_lifetime && !t.carries && t.form != Form.object {
+			layout := arena.reference(m, row.typ)?
+			arena.bytes.write_le(row.start.wrap_add(24), int32.try_from(layout.offset.wrap_sub(row.start))?)?
+		}
+		for j in row.first..row.limit {
+			child := arena.edges[j]?
+			arena.writes.append(child)?
+		}
+	}
+}
+
+func descriptor(m Model, @borrow_mut arena Schemas, typ, marker, token int64, writable bool) Result<Value, Error> {
+	if !m.typ(typ).form.record_like() && !definition(m, marker).values {
+		return_err m.tree.issue(token, Reason.metadata_access, "this projection requires a record")
+	}
+	next := arena.queue.len
+	index := reserve(m, arena, typ, marker, token)?
+	for next < arena.queue.len {
+		row := arena.queue[next]?
+		row.first = arena.edges.len
+		emit(m, arena, row, token)?
+		row.limit = arena.edges.len
+		arena.queue.set(next, row)?
+		next = next.wrap_add(1)
+	}
+	if writable {
+		writable_projection(m, arena, index)?
+	}
+	start := (arena.queue[index]?).start
+	return Value{global_id: arena.symbol, offset: start, reference: true}
+}

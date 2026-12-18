@@ -1,0 +1,251 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.dispatch.index import multiplier64
+from compiler.ir.dispatch.keys import Entry
+from compiler.ir.dispatch.lookup import lookup_word
+from compiler.ir.dispatch.storage import indexed, read_op, table_address
+from compiler.ir.dispatch.table import prepare_index
+from compiler.ir.values.strings import pack
+from compiler.ir.steps import Operation, Args, Cond, Step
+from compiler.ir.lanes import Lane
+
+@private
+func compare_at(@borrow_mut c Code, offset int64, miss int64) {
+	c.read(Operation.copy, Lane.arg3, Lane.arg0, offset, 8)
+	c.read(Operation.compare, Lane.arg3, Lane.arg2, offset, 8)
+	c.branch(Cond.unequal, miss)
+}
+
+@private
+func compare_indexed(@borrow_mut c Code, pos Lane, offset, miss int64) {
+	word := Step{
+		op: Operation.copy, args: Args.load, dst: Lane.temp, src: Lane.arg0,
+		index: pos, scale: 1, value: offset, width: 8,
+	}
+	c.emit(word)
+	word.op = Operation.compare
+	word.src = Lane.arg2
+	c.emit(word)
+	c.branch(Cond.unequal, miss)
+}
+
+// RCX and R8 point to keys of the same length, known to be at least eight bytes.
+// Overlap the final load so neither pointer needs readable padding.
+@private
+func verify(@borrow_mut c Code, length, miss int64) {
+	if length && length <= 64 {
+		var offset int64
+		last := length.wrap_sub(8)
+		for offset < last {
+			compare_at(c, offset, miss)
+			offset = offset.wrap_add(8)
+		}
+		compare_at(c, last, miss)
+		return
+	}
+	more := c.label()
+	c.pair(Operation.bit_xor, Lane.arg3, Lane.arg3, 4)
+	c.mark(more)
+	compare_indexed(c, Lane.arg3, 0, miss)
+	c.immediate(Operation.add, Lane.arg3, 8, 8)
+	c.read(Operation.address, Lane.temp, Lane.arg3, 8, 8)
+	c.pair(Operation.compare, Lane.temp, Lane.result, 8)
+	c.branch(Cond.below, more)
+	compare_indexed(c, Lane.result, -8, miss)
+}
+
+@private
+func common_prefix(a, b string, limit int64) Result<int64> {
+	end := limit < b.len ? limit : b.len
+	var i int64
+	for i.wrap_add(8) <= end && a.read_le<uint64>(i)? == b.read_le<uint64>(i)? {
+		i = i.wrap_add(8)
+	}
+	for i < end && a[i]? == b[i]? {
+		i = i.wrap_add(1)
+	}
+	return i
+}
+
+// Long keys live in a separate length partition. Keep a link, byte count
+// and target immediately before each key. A zero offset means no candidate.
+struct LongCases {
+	@private var data bytes
+	@private var head, shortest, longest, prefix int64
+	var count int64
+
+	func new() {
+		this.data = bytes.new()?
+	}
+
+	func destroy() {
+		this.data.destroy()
+	}
+
+	func add(key string, target int64) Result<bool> {
+		// Bucket addressing uses a signed 32-bit displacement.
+		if this.data.len.wrap_add(key.len).wrap_add(16) > 0x7fffffff {
+			return false
+		}
+		if !this.count {
+			this.shortest = key.len
+			this.prefix = key.len
+		} else {
+			if this.shortest > key.len {
+				this.shortest = key.len
+			}
+			this.prefix = common_prefix(this.data.text().drop(16), key, this.prefix)?
+		}
+		if this.longest < key.len {
+			this.longest = key.len
+		}
+		this.data.append_le(uint32.wrap(this.head))?
+		this.data.append_le(uint32.wrap(key.len))?
+		this.data.append_le(target)?
+		this.head = this.data.len
+		this.data.extend(key)?
+		this.count = this.count.wrap_add(1)
+		return true
+	}
+
+	// A fixed shared prefix leaves a single machine word per row. Verify
+	// the prefix once, then reuse the scalar index and its exact comparison.
+	@private
+	func compact(@borrow_mut c Code, missing int64) Result<bool> {
+		if this.shortest != this.longest || this.count < 4 || this.shortest.wrap_sub(this.prefix) > 8 {
+			return false
+		}
+		var width int64 = 1
+		for width < this.shortest.wrap_sub(this.prefix) {
+			width = width.wrap_mul(2)
+		}
+		start := this.shortest.wrap_sub(width)
+		scoped entries := List<Entry>.new(this.count)?
+		entries.resize(this.count)?
+		row := this.head
+		i := this.count
+		for row {
+			i = i.wrap_sub(1)
+			tail := this.data.text().slice(row.wrap_add(start), row.wrap_add(this.shortest))?
+			key := pack(tail)?
+			target := this.data.read_le<int64>(row.wrap_sub(8))?
+			entries.set(i, Entry{key: key, target: target})?
+			row = int64(this.data.read_le<uint32>(row.wrap_sub(16))?)
+		}
+		index := prepare_index(c.decoded, c.constants, entries.view())?
+		if !index.data {
+			return false
+		}
+		shared := c.constants.intern(this.data.text().drop(16).prefix(start))?
+		table_address(c, shared)
+		c.pair(Operation.copy, Lane.arg2, Lane.arg1, 8)
+		if start > 64 {
+			c.immediate(Operation.copy, Lane.result, start, 8)
+		}
+		verify(c, start, missing)
+		c.read(read_op(width), Lane.arg2, Lane.arg0, start, width)
+		lookup_word(c, index, missing)
+		return true
+	}
+
+	// Turn the reverse insertion list into bucket chains in place. Duplicate
+	// labels stay in source order. Use the first non-common word as a filter.
+	@private
+	func buckets(@borrow_mut c Code, offset int64) Result {
+		var size int64 = 1
+		var shift int64 = 64
+		for size < this.count.wrap_mul(2) {
+			size = size.wrap_mul(2)
+			shift = shift.wrap_sub(1)
+		}
+		mix_end := offset.wrap_add(8) < this.shortest
+		heads := this.data.len
+		this.data.resize(heads.wrap_add(size.wrap_mul(4)))?
+		row := this.head
+		for row {
+			link := row.wrap_sub(16)
+			prev := int64(this.data.read_le<uint32>(link)?)
+			bits := this.data.read_le<uint64>(row.wrap_add(offset))?
+			if mix_end || this.shortest != this.longest {
+				length := this.data.read_le<uint32>(row.wrap_sub(12))?
+				if mix_end {
+					tail := this.data.read_le<uint64>(row.wrap_add(int64(length)).wrap_sub(8))?
+					bits = bits ^ ((tail << 29) | (tail >> 35))
+				}
+				if this.shortest != this.longest {
+					bits = bits ^ uint64(length)
+				}
+			}
+			slot := int64.wrap(bits.wrap_mul(multiplier64) >> (uint64.wrap(shift) & 63))
+			pos := heads.wrap_add(slot.wrap_mul(4))
+			this.data.write_le(link, this.data.read_le<uint32>(pos)?)?
+			this.data.write_le(pos, uint32.wrap(row))?
+			row = prev
+		}
+
+		c.read(Operation.copy, Lane.aux, Lane.arg0, offset, 8)
+		if mix_end {
+			c.emit(Step{
+				op: Operation.copy, args: Args.load, dst: Lane.arg3, src: Lane.arg0,
+				index: Lane.result, scale: 1, value: -8, width: 8,
+			})
+			c.immediate(Operation.rol, Lane.arg3, 29, 8)
+			c.pair(Operation.bit_xor, Lane.aux, Lane.arg3, 8)
+		}
+		if this.shortest != this.longest {
+			c.pair(Operation.bit_xor, Lane.aux, Lane.result, 8)
+		}
+		c.immediate(Operation.copy, Lane.arg1, int64.wrap(multiplier64), 8)
+		c.pair(Operation.multiply, Lane.aux, Lane.arg1, 8)
+		c.immediate(Operation.shr, Lane.aux, shift, 8)
+		data := c.constants.intern(this.data.text())?
+		table_address(c, data)
+		indexed(c, Operation.copy, Lane.aux, Lane.aux, heads, 4)
+	}
+
+	func lookup(@borrow_mut c Code, missing int64) Result {
+		var fixed int64
+		c.immediate(Operation.compare, Lane.result, this.shortest, 8)
+		if this.shortest == this.longest {
+			fixed = this.shortest
+			c.branch(Cond.unequal, missing)
+		} else {
+			c.branch(Cond.below, missing)
+			c.immediate(Operation.compare, Lane.result, this.longest, 8)
+			c.branch(Cond.above, missing)
+		}
+		if this.count == 1 {
+			data := c.constants.intern(this.data.text().drop(16))?
+			table_address(c, data)
+			c.pair(Operation.copy, Lane.arg2, Lane.arg1, 8)
+			verify(c, fixed, missing)
+			c.immediate(Operation.copy, Lane.result, this.data.read_le<int64>(8)?, 8)
+			return
+		}
+		if this.compact(c, missing)? {
+			return
+		}
+		last := this.shortest.wrap_sub(8)
+		this.buckets(c, this.prefix < last ? this.prefix : last)?
+		check := c.label()
+		next := c.label()
+		done := c.label()
+		c.mark(check)
+		c.pair(Operation.test, Lane.aux, Lane.aux, 4)
+		c.branch(Cond.equal, missing)
+		c.emit(Step{op: Operation.address, args: Args.load, dst: Lane.arg2, src: Lane.arg1, index: Lane.aux, scale: 1, width: 8})
+		if !fixed {
+			c.read(Operation.compare, Lane.result, Lane.arg2, -12, 4)
+			c.branch(Cond.unequal, next)
+		}
+		verify(c, fixed, next)
+		c.read(Operation.copy, Lane.result, Lane.arg2, -8, 8)
+		c.jump(done)
+		c.mark(next)
+		c.read(Operation.copy, Lane.aux, Lane.arg2, -16, 4)
+		c.jump(check)
+		c.mark(done)
+	}
+}

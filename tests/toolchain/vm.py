@@ -80,11 +80,12 @@ def test(target, config):
         import encoding
         import network
         import specialization
+        import standalone
 
         diagnostics(WORK / "tests/rejected")
         scratch = WORK / (target + "-checks")
         scratch.mkdir()
-        for check in (arithmetic, cleanup, encoding, network, specialization):
+        for check in (arithmetic, cleanup, encoding, network, specialization, standalone):
             check.verify(compiler, scratch)
     print(f"{target} passed")
 

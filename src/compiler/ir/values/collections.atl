@@ -1,0 +1,174 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.steps import Step, Args, Operation, Cond
+from compiler.ir.lanes import Lane
+from compiler.ir.values.machine import compare_words, load, store, word
+from compiler.analysis.bindings import Value, shape
+from compiler.analysis.constants import integer_constant
+from compiler.analysis.ranges import size_range
+from compiler.types.model import Model, Form, Mode
+
+@private
+func advance(@borrow_mut c Code, stride int64) {
+	switch stride {
+		case 1, 2, 4, 8:
+			c.emit(Step{
+				op: Operation.address, args: Args.load, dst: Lane.result, src: Lane.result,
+				index: Lane.arg0, scale: uint8.wrap(stride), width: 8,
+			})
+		default:
+			c.immediate(Operation.multiply, Lane.arg0, stride, 8)
+			c.pair(Operation.add, Lane.result, Lane.arg0, 8)
+	}
+}
+
+// Produce the half-open address range once. All subsequent steps have
+// the same stride and the loop never dereferences the end pointer.
+func cursor(m Model, @borrow_mut c Code, @borrow ptr, count Value, stride int64, @borrow_mut end Value) Value {
+	current := c.temp(m, m.u64)
+	end = c.temp(m, m.u64)
+	load(c, count, Lane.arg0)
+	load(c, ptr, Lane.result)
+	store(c, current)
+	advance(c, stride)
+	store(c, end)
+	return current
+}
+
+func element(m Model, @borrow_mut c Code, @borrow operand, index Value, typ int64) Value {
+	v := c.allocate(8)
+	load(c, index, Lane.arg0)
+	load(c, operand, Lane.result)
+	advance(c, m.typ(typ).size)
+	store(c, v)
+	v.indirect = true
+	return shape(m, v, typ)
+}
+
+func bounds(@borrow_mut c Code, @borrow index, count Value, fail int64, inclusive bool) {
+	compare_words(c, index, count)
+	if inclusive {
+		c.branch(Cond.above, fail)
+	} else {
+		c.branch(Cond.above_equal, fail)
+	}
+}
+
+// For a fixed offset compare against the end once, before touching any
+// byte. For a variable offset subtract the width first to avoid overflow.
+func byte_bounds(@borrow_mut c Code, @borrow index, count Value, width, fail int64) {
+	if width == 1 {
+		bounds(c, index, count, fail, false)
+		return
+	}
+	if index.immediate && index.bits >= 0 {
+		compare_words(c, count, word(index.bits.wrap_add(width)))
+		c.branch(Cond.below, fail)
+		return
+	}
+	load(c, count, Lane.arg0)
+	load(c, index, Lane.result)
+	c.immediate(Operation.sub, Lane.arg0, width, 8)
+	c.branch(Cond.below, fail)
+	c.pair(Operation.compare, Lane.result, Lane.arg0, 8)
+	c.branch(Cond.above, fail)
+}
+
+func data(@borrow x Value) Value {
+	if x.form == Form.array {
+		return x.ref()
+	}
+	return x.part(0, 8)
+}
+
+func length(m Model, @borrow_mut c Code, @borrow x Value) Result<Value, Error> {
+	if x.form == Form.array || x.form == Form.catalog {
+		n := m.typ(x.typ).count
+		return integer_constant(m, m.i64, uint64.wrap(n))
+	}
+	if x.form == Form.frozen {
+		id := x.frozen_literal(m)
+		if id {
+			return integer_constant(m, m.i64, uint64.wrap(m.tree.node(id).third))
+		}
+	}
+	if x.form == Form.list || x.form == Form.text || x.form == Form.slice || x.form == Form.frozen {
+		size := shape(m, x.part(8, 8), m.i64)
+		size.bounds = size_range()
+		size.readonly = true
+		return size
+	}
+	return_err Error.literal("expected collection")
+}
+
+func element_type(m Model, @borrow x Value) int64 {
+	if x.form == Form.text {
+		return m.u8
+	}
+	return m.typ(x.typ).elem
+}
+
+func element_mode(m Model, @borrow x Value) Mode {
+	if m.typ(x.typ).mode != Mode.plain {
+		return Mode.read
+	}
+	return Mode.plain
+}
+
+// Total prefix/drop operations clamp the cut point to [0,len]. Their
+// result borrows the same byte storage, including for an empty view.
+func cut(@borrow_mut c Code, @borrow source, count, index, out Value, stride int64, drop bool) {
+	load(c, count, Lane.arg1)
+	load(c, index, Lane.result)
+	if !index.immediate || index.bits < 0 {
+		positive := c.label()
+		c.pair(Operation.test, Lane.result, Lane.result, 8)
+		c.branch(Cond.nonnegative, positive)
+		c.pair(Operation.bit_xor, Lane.result, Lane.result, 4)
+		c.mark(positive)
+	}
+	valid := c.label()
+	c.pair(Operation.compare, Lane.result, Lane.arg1, 8)
+	c.branch(Cond.below_equal, valid)
+	c.pair(Operation.copy, Lane.result, Lane.arg1, 8)
+	c.mark(valid)
+	if drop {
+		c.pair(Operation.sub, Lane.arg1, Lane.result, 8)
+		if stride != 1 {
+			c.immediate(Operation.multiply, Lane.result, stride, 8)
+		}
+		load(c, data(source), Lane.arg0)
+		c.pair(Operation.add, Lane.result, Lane.arg0, 8)
+		store(c, out.part(0, 8))
+		c.pair(Operation.copy, Lane.result, Lane.arg1, 8)
+		store(c, out.part(8, 8))
+	} else {
+		store(c, out.part(8, 8))
+		load(c, data(source), Lane.result)
+		store(c, out.part(0, 8))
+	}
+}
+
+// Each consumed mask describes the previous block. Its lowest remaining
+// bit gives the next row and x & (x - 1) removes precisely that bit.
+func take_lane(@borrow_mut c Code, @borrow remaining, offset, index Value, width int64) {
+	load(c, remaining, Lane.result)
+	c.pair(Operation.scan_forward, Lane.arg0, Lane.result, 8)
+	c.pair(Operation.copy, Lane.arg1, Lane.result, 8)
+	c.unary(Operation.dec, Lane.arg1, 8)
+	c.pair(Operation.bit_and, Lane.result, Lane.arg1, 8)
+	c.transfer(Action.commit, remaining, Lane.result)
+	load(c, offset, Lane.result)
+	c.immediate(Operation.sub, Lane.result, width, 8)
+	c.pair(Operation.add, Lane.result, Lane.arg0, 8)
+	store(c, index)
+}
+
+func advance_block(@borrow_mut c Code, @borrow offset Value, width int64) {
+	load(c, offset, Lane.result)
+	c.immediate(Operation.add, Lane.result, width, 8)
+	c.transfer(Action.commit, offset, Lane.result)
+}

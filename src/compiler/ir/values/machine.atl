@@ -1,0 +1,161 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.steps import fits_imm32, Operation, Cond, Step
+from compiler.ir.lanes import Lane, float_arg, argument_lane, vector
+from compiler.analysis.bindings import Value
+from compiler.types.model import Form
+
+func address(@borrow_mut c Code, @borrow v Value, reg Lane) {
+	if v.immediate {
+		temp := c.allocate(v.size)
+		constant(c, temp, v.bits)
+		c.transfer(Action.address, temp, reg)
+		return
+	}
+	if v.indirect && !v.offset && v.slot {
+		// A whole borrowed value already lives behind a pointer. Reading
+		// that pointer also lets the allocator forward an inline argument.
+		c.transfer(Action.read, Value{slot: v.slot, size: 8}, reg)
+		return
+	}
+	c.transfer(Action.address, v, reg)
+}
+
+func load(@borrow_mut c Code, @borrow v Value, reg Lane) {
+	if v.reference {
+		address(c, v, reg)
+	} else if v.immediate && vector(reg) {
+		if !v.bits {
+			c.pair(Operation.vector_xor, reg, reg, 16)
+		} else {
+			c.immediate(Operation.copy, Lane.aux, v.bits, v.size)
+			c.pair(Operation.bit_cast, reg, Lane.aux, v.size)
+		}
+	} else if v.immediate {
+		c.immediate(Operation.copy, reg, v.bits, 8)
+	} else {
+		c.transfer(Action.read, v, reg)
+	}
+}
+
+func store(@borrow_mut c Code, @borrow v Value) {
+	c.transfer(Action.write, v, Lane.result)
+}
+
+func store_float(@borrow_mut c Code, @borrow v Value, reg Lane) {
+	c.transfer(Action.write, v, reg)
+}
+
+func constant(@borrow_mut c Code, @borrow dst Value, number int64) {
+	if number {
+		c.immediate(Operation.copy, Lane.result, number, 8)
+	} else {
+		c.pair(Operation.bit_xor, Lane.result, Lane.result, 4)
+	}
+	store(c, dst)
+}
+
+func word(number int64) Value {
+	return Value{immediate: true, bits: number, size: 8, form: Form.signed_number}
+}
+
+func compare_words(@borrow_mut c Code, @borrow x, y Value) {
+	op := c.debug ? Operation.compare : Operation.compare_values
+	width := x.typ == y.typ ? x.size : int64(8)
+	if y.immediate && fits_imm32(y.bits) {
+		load(c, x, Lane.result)
+		c.immediate(op, Lane.result, y.bits, width < 4 ? int64(8) : width)
+	} else {
+		load(c, y, Lane.arg0)
+		load(c, x, Lane.result)
+		c.pair(op, Lane.result, Lane.arg0, width)
+	}
+}
+
+func branch_at_end(@borrow_mut c Code, @borrow index, limit Value, label int64) {
+	compare_words(c, index, limit)
+	if index.form == Form.signed_number {
+		c.branch(Cond.greater_equal, label)
+	} else {
+		c.branch(Cond.above_equal, label)
+	}
+}
+
+func branch_zero(@borrow_mut c Code, @borrow v Value, label int64) {
+	load(c, v, Lane.result)
+	c.pair(Operation.test, Lane.result, Lane.result, 8)
+	c.branch(Cond.equal, label)
+}
+
+func branch_nonzero(@borrow_mut c Code, @borrow v Value, label int64) {
+	load(c, v, Lane.result)
+	c.pair(Operation.test, Lane.result, Lane.result, 8)
+	c.branch(Cond.unequal, label)
+}
+
+func argument(@borrow_mut c Code, index int64, @borrow v Value) {
+	// A regular call consumes its by-value argument and result buffers
+	// before the next local store. Inlining takes the ordinary address
+	// path because its body can allocate other locals while using them.
+	reg := index < 4 ? argument_lane(index) : Lane.result
+	if v.by_value {
+		c.transfer(Action.buffer, v, reg)
+	} else if index < 4 && v.form == Form.real && !v.reference {
+		load(c, v, float_arg(index))
+	} else {
+		load(c, v, reg)
+	}
+	if index >= 4 {
+		c.emit(Step{op: Operation.argument, dst: Lane.result, value: index, width: 8})
+		if index >= c.outgoing {
+			c.outgoing = index.wrap_add(1)
+		}
+	}
+}
+
+func pass_arguments(@borrow_mut c Code, start int64) Result {
+	index := start
+	for index < c.args.len {
+		v := c.args[index]?
+		argument(c, index.wrap_sub(start), v)
+		index = index.wrap_add(1)
+	}
+	return c.args.truncate(start)
+}
+
+func receive(@borrow_mut c Code, @borrow out Value) {
+	if out.split {
+		width := int64(out.split)
+		c.transfer(Action.write, out.part(0, width), Lane.result)
+		c.transfer(Action.write, out.part(width, 1), Lane.arg1)
+	} else if out.size {
+		if out.form == Form.real {
+			store_float(c, out, Lane.fp0)
+		} else {
+			store(c, out)
+		}
+	}
+}
+
+func invoke(@borrow_mut c Code, fn, start int64, @borrow out Value) Result {
+	pass_arguments(c, start)?
+	c.direct(fn)
+	receive(c, out)
+}
+
+// Fallible runtime calls return their status in AL. A direct consumer
+// can branch on it without a store and reload through the result slot.
+func runtime_status(@borrow_mut c Code, name string, start int64) Result {
+	pass_arguments(c, start)?
+	c.call(name)
+	c.pair(Operation.test, Lane.result, Lane.result, 1)
+}
+
+func invoke_runtime(@borrow_mut c Code, name string, start int64, @borrow out Value) Result {
+	pass_arguments(c, start)?
+	c.call(name)
+	receive(c, out)
+}

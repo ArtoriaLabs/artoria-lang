@@ -1,0 +1,242 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// String switch grouping inspired by
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/walk/switch.go#L178-L248
+
+from compiler.ir.code import Code
+from compiler.ir.dispatch.index import Index
+from compiler.ir.dispatch.keys import Entry
+from compiler.ir.dispatch.long import LongCases
+from compiler.ir.dispatch.lookup import lookup
+from compiler.ir.dispatch.table import prepare_index
+from compiler.ir.steps import Operation, Cond, Step
+from compiler.ir.lanes import Lane
+from compiler.ir.values.strings import compare_bytes, pack
+
+enum MatchAction {
+	@default jump, return_id, select_value
+}
+
+@private
+struct Group {
+	var length, first, end int64
+}
+
+// Keep short keys grouped by byte length, in original order for duplicate labels.
+@no_copy
+struct StringCases {
+	@private var entries Entry[64]
+	@private var spill List<Entry>
+	@private var order int64[64]
+	@private var groups Group[17]
+	@private var missing, selected int64
+	@private var action MatchAction
+	@private var wide LongCases
+	@private var count, last_target int64
+
+	func new() {
+		pending this.spill = List<Entry>.new()?
+		pending this.wide = LongCases.new()?
+	}
+
+	func destroy() {
+		this.wide.destroy()
+		this.spill.destroy()
+	}
+
+	@readonly
+	func len() int64 {
+		return this.count.wrap_add(this.wide.count)
+	}
+
+	@readonly
+	func has_long_keys() bool {
+		return this.wide.count != 0
+	}
+
+	func add(text string, target int64) Result<bool> {
+		if this.len() == 65535 {
+			return false
+		}
+		this.last_target = target
+		if text.len >= this.groups.len {
+			return this.wide.add(text, target)
+		}
+		entry := Entry{key: pack(text)?, target: target}
+		if this.count < this.entries.len {
+			this.entries.set(this.count, entry)?
+		} else {
+			if !this.spill.len {
+				this.spill.reserve(this.entries.len.wrap_mul(2))?
+				for i in int64(0)..this.count {
+					previous := this.entries[i]?
+					this.spill.append_reserved(previous)?
+				}
+			}
+			this.spill.append(entry)?
+		}
+		this.count = this.count.wrap_add(1)
+		return true
+	}
+
+	@private
+	func group_lengths() Result<int64> {
+		var positions int64[17]
+		for i in int64(0)..this.count {
+			length := (this.entries[i]?).key.length
+			positions.set(length, (positions[length]?).wrap_add(1))?
+		}
+		var n, offset int64
+		for length in int64(0)..positions.len {
+			size := positions[length]?
+			if !size {
+				continue
+			}
+			positions.set(length, offset)?
+			end := offset.wrap_add(size)
+			this.groups.set(n, Group{length: length, first: offset, end: end})?
+			n = n.wrap_add(1)
+			offset = end
+		}
+		for i in int64(0)..this.count {
+			length := (this.entries[i]?).key.length
+			at := positions[length]?
+			this.order.set(at, i)?
+			positions.set(length, at.wrap_add(1))?
+		}
+		return n
+	}
+
+	@private @readonly
+	func entry(i int64) Result<Entry> {
+		return this.entries[this.order[i]?]?
+	}
+
+	@private @readonly
+	func emit_group(@borrow_mut c Code, run Group) Result {
+		for i in run.first..run.end {
+			entry := this.entry(i)?
+			next := i.wrap_add(1) < run.end ? c.label() : this.missing
+			if run.length {
+				compare_bytes(c, entry.key, 0, next)
+			}
+			if this.action == MatchAction.jump {
+				target := this.missing.wrap_add(entry.target)
+				if run.length {
+					c.branch(Cond.equal, target)
+				} else {
+					c.jump(target)
+				}
+			} else {
+				if run.length {
+					c.branch(Cond.unequal, next)
+				}
+				c.immediate(Operation.copy, Lane.result, entry.target, 8)
+				if this.action == MatchAction.select_value {
+					c.jump(this.selected)
+				} else {
+					c.emit(Step{op: Operation.ret})
+				}
+			}
+			if next != this.missing {
+				c.mark(next)
+			}
+		}
+		if this.action == MatchAction.jump && run.length {
+			c.jump(this.missing)
+		}
+	}
+
+	@private
+	func emit_lengths(@borrow_mut c Code, first, end int64) Result {
+		if end.wrap_sub(first) >= 12 {
+			mid := first.wrap_add(end) >> 1
+			right := c.label()
+			c.immediate(Operation.compare, Lane.result, (this.groups[mid]?).length, 8)
+			c.branch(Cond.above_equal, right)
+			this.emit_lengths(c, first, mid)?
+			c.mark(right)
+			return this.emit_lengths(c, mid, end)
+		}
+		for i in first..end {
+			run := this.groups[i]?
+			next := i.wrap_add(1) < end ? c.label() : this.missing
+			c.immediate(Operation.compare, Lane.result, run.length, 8)
+			c.branch(Cond.unequal, next)
+			this.emit_group(c, run)?
+			if next != this.missing {
+				c.mark(next)
+			}
+		}
+	}
+
+	@readonly
+	func prepare(@borrow_mut c Code) Result<Index> {
+		if this.spill.len {
+			return prepare_index(c.decoded, c.constants, this.spill.view())
+		}
+		return prepare_index(c.decoded, c.constants, this.entries.slice(0, this.count)?)
+	}
+
+	@private
+	func finish(@borrow_mut c Code) {
+		switch this.action {
+			case MatchAction.select_value:
+				c.jump(this.selected)
+			case MatchAction.return_id:
+				c.emit(Step{op: Operation.ret})
+			case MatchAction.jump:
+				first := this.missing.wrap_add(1)
+				if this.last_target == 1 {
+					c.jump(first)
+				} else {
+					c.emit(Step{op: Operation.jump_table, value: first, target: this.last_target})
+				}
+		}
+	}
+
+	// RAX holds the length, RCX the data pointer. Long labels never force
+	// the short partition back to sequential comparisons.
+	func emit(@borrow_mut c Code, action MatchAction, missing, selected int64) Result {
+		this.selected = selected
+		this.missing = missing
+		this.action = action
+		var large, hit int64
+		if this.count && this.wide.count {
+			large = c.label()
+			c.immediate(Operation.compare, Lane.result, 16, 8)
+			c.branch(Cond.above, large)
+		}
+		if this.count {
+			var index Index
+			// For small switches, direct branches avoid an indirect jump.
+			if action != MatchAction.jump || this.count >= 24 {
+				index = this.prepare(c)?
+			}
+			if index.data {
+				lookup(c, index, missing)
+				if large {
+					hit = c.label()
+					c.jump(hit)
+				}
+			} else {
+				n := this.group_lengths()?
+				this.emit_lengths(c, 0, n)?
+				if !large {
+					return
+				}
+			}
+		}
+		if this.wide.count {
+			if large {
+				c.mark(large)
+			}
+			this.wide.lookup(c, missing)?
+			if hit {
+				c.mark(hit)
+			}
+		}
+		this.finish(c)
+	}
+}
