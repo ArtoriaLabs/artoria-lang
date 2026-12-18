@@ -7,7 +7,9 @@ from compiler.ir.steps import Operation, Step
 from compiler.ir.lanes import Lane
 from compiler.ir.values.blocks import copy
 from compiler.ir.values.bytes import compare_mask
-from compiler.ir.values.machine import load, address, store
+from compiler.ir.values.machine import load, address, store, invoke_runtime
+from compiler.ir.values.collections import data, element
+from compiler.frontend.analysis.loans import reserve
 from compiler.ir.values.values import snapshot, indirect
 from compiler.backend.foreign import callback_stub
 from compiler.frontend.analysis.bindings import Value, shape
@@ -19,21 +21,21 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.ownership import consume
 from compiler.target.platform import System
 from compiler.frontend.types.model import Model, Mode, Form
-from compiler.frontend.syntax.intrinsics import Raw
+from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.scope import resolve_name
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.resolve import resolve_type
 
 // The binder resolved the std.raw declaration and checked lexical access.
-func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, types, args int64) Result<Value, Error> {
-	// SDK accessors operate on the storage lent by their caller. Raw
+func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, token, types, args int64) Result<Value, Error> {
+	// SDK accessors operate on the storage lent by their caller. Intrinsic
 	// runtime calls and callbacks retain their ordinary effect boundary.
-	if operation != Raw.size && (!m.tree.unit(c.file).native || operation == Raw.invoke ||
-		operation == Raw.invoke_result || operation == Raw.callback) {
+	if operation != Intrinsic.size && operation != Intrinsic.read_at && (!m.tree.unit(c.file).native || operation == Intrinsic.invoke ||
+		operation == Intrinsic.invoke_result || operation == Intrinsic.callback) {
 		c.effect = token
 	}
 	var target int64
-	if operation == Raw.attribute {
+	if operation == Intrinsic.attribute {
 		arity(m, token, args, 1)?
 		name := m.tree.node(types)
 		id := resolve_name(m.tree, c.file, m.tree.text(name.token))
@@ -46,7 +48,7 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 		result.readonly = true
 		return result
 	}
-	if operation == Raw.load || operation == Raw.borrow || operation == Raw.size {
+	if operation == Intrinsic.load || operation == Intrinsic.borrow || operation == Intrinsic.size || operation == Intrinsic.read_at {
 		if !types || m.tree.node(types).next {
 			return_err m.tree.error_at(token, "expected one type argument")
 		}
@@ -58,11 +60,11 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 		return_err m.tree.error_at(token, "unexpected type argument")
 	}
 	switch operation {
-		case Raw.pause:
+		case Intrinsic.pause:
 			arity(m, token, args, 0)?
 			c.emit(Step{op: Operation.pause})
 			return Value{}
-		case Raw.callback:
+		case Intrinsic.callback:
 			arity(m, token, args, 1)?
 			fn := callback(m, c, args, 0)?
 			check_callback(m, fn, token)?
@@ -73,21 +75,21 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 				return symbol_address(m, c, slot)?
 			}
 			return function_address(m, c, fn)?
-		case Raw.invoke_result, Raw.invoke:
+		case Intrinsic.invoke_result, Intrinsic.invoke:
 			arity(m, token, args, 3)?
 			// The target is an address, so no call graph can prove it allocation-free.
 			c.heap = true
-			return invoke_pair(m, c, args, operation == Raw.invoke_result)?
-		case Raw.size:
+			return invoke_pair(m, c, args, operation == Intrinsic.invoke_result)?
+		case Intrinsic.size:
 			arity(m, token, args, 0)?
 			size := m.typ(target).size
 			out := shape(m, Value{immediate: true, literal: true, bits: size}, m.i64)
 			out.bounds = singleton(uint64.wrap(size))
 			return out
-		case Raw.address, Raw.data:
+		case Intrinsic.address, Intrinsic.data:
 			arity(m, token, args, 1)?
 			out := c.temp(m, m.u64)
-			if operation == Raw.data {
+			if operation == Intrinsic.data {
 				arg := exact(m, c, args, m.text)?
 				copy(c, out, arg.part(0, 8))
 			} else {
@@ -104,12 +106,12 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 				store(c, out)
 			}
 			return out
-		case Raw.compare_mask:
+		case Intrinsic.compare_mask:
 			arity(m, token, args, 2)?
 			a := exact(m, c, args, m.u64)?
 			b := exact(m, c, m.tree.node(args).next, m.u64)?
 			return compare_mask(m, c, a, b)
-		case Raw.borrow:
+		case Intrinsic.borrow:
 			arity(m, token, args, 2)?
 			owner := eval(m, c, args, 0)?
 			ptr := exact(m, c, m.tree.node(args).next, m.u64)?
@@ -118,21 +120,47 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 			out.mode = Mode.read
 			out.readonly = true
 			return out
-		case Raw.load:
+		case Intrinsic.read_at:
+			arity(m, token, args, 2)?
+			if !m.typ(target).numeric() {
+				return_err m.tree.error_at(token, "raw.read_at requires an integer type")
+			}
+			text := exact(m, c, args, m.text)?
+			mark := c.flow.loans.len
+			reserve(m, c.flow, text, false, mark)?
+			index := exact(m, c, m.tree.node(args).next, m.i64)?
+			c.flow.loans.truncate(mark)?
+			out := c.temp(m, target)
+			source := element(m, c, data(text), index, m.u8)
+			copy(c, out, shape(m, source, target))
+			return out
+		case Intrinsic.move_bytes:
+			arity(m, token, args, 3)?
+			start := c.args.len
+			source := m.tree.node(args).next
+			dst := exact(m, c, args, m.u64)?
+			c.push(dst)?
+			ptr := exact(m, c, source, m.u64)?
+			c.push(ptr)?
+			size := exact(m, c, m.tree.node(source).next, m.i64)?
+			c.push(size)?
+			invoke_runtime(c, "atl_move", start, Value{})?
+			return Value{}
+		case Intrinsic.load:
 			arity(m, token, args, 1)?
 			ptr := exact(m, c, args, m.u64)?
 			out := c.temp(m, target)
 			source := shape(m, indirect(c, ptr), target)
 			copy(c, out, source)
 			return out
-		case Raw.lend, Raw.lend_mut:
+		case Intrinsic.lend, Intrinsic.lend_mut:
 			arity(m, token, args, 2)?
 			owner := eval(m, c, args, 0)?
 			v := eval(m, c, m.tree.node(args).next, 0)?
 			v.derive(owner)
-			v.mode = operation == Raw.lend_mut ? Mode.write : Mode.read
+			v.mode = operation == Intrinsic.lend_mut ? Mode.write : Mode.read
 			return v
-		case Raw.put_text:
+		case Intrinsic.put_text:
 			arity(m, token, args, 2)?
 			target_ptr := exact(m, c, args, m.u64)?
 			v := exact(m, c, m.tree.node(args).next, m.text)?
@@ -140,7 +168,7 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 			slot := indirect(c, target_ptr)
 			copy(c, shape(m, slot, m.text), v)
 			return Value{}
-		case Raw.take_text:
+		case Intrinsic.take_text:
 			arity(m, token, args, 1)?
 			source := exact(m, c, args, m.u64)?
 			text := c.temp(m, m.text)
@@ -148,11 +176,11 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Raw, token, typ
 			copy(c, text, shape(m, slot, m.text))
 			text.mode = Mode.owner
 			return text
-		case Raw.store, Raw.view:
+		case Intrinsic.store, Intrinsic.view:
 			arity(m, token, args, 2)?
 			ptr := exact(m, c, args, m.u64)?
 			next := m.tree.node(args).next
-			if operation == Raw.view {
+			if operation == Intrinsic.view {
 				out := c.temp(m, m.text)
 				copy(c, out.part(0, 8), ptr)
 				length := exact(m, c, next, m.i64)?

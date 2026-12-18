@@ -1,0 +1,77 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.intrinsics import Intrinsic
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Form, Mode, Model
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Operation, Step
+from compiler.ir.values.values import snapshot
+from compiler.lower.call.arguments import arity, exact
+
+@private
+func control(@borrow_mut m Model, @borrow_mut c Code, id int64, shift bool) Result<int64, Error> {
+	value := exact(m, c, id, m.u8)?
+	if !value.immediate {
+		return_err m.tree.error_at(m.tree.node(id).token, "expected a constant SIMD control byte")
+	}
+	if shift && value.bits >= 32 {
+		return_err m.tree.error_at(m.tree.node(id).token, "SIMD shift must be in 0..31")
+	}
+	return value.bits
+}
+
+func vector_call(@borrow_mut m Model, @borrow_mut c Code, op Intrinsic, token, args int64) Result<Value, Error> {
+	arity(m, token, args, op == Intrinsic.shuffle_u32x4 ? int32(3) : int32(2))?
+	typ := m.compound(Form.array, m.u32, 4, Mode.plain)?
+	a := exact(m, c, args, typ)?
+	second := m.tree.node(args).next
+	out := c.temp(m, typ)
+	if op == Intrinsic.rotate_right_u32x4 || op == Intrinsic.shift_left_u32x4 || op == Intrinsic.shift_right_u32x4 {
+		count := control(m, c, second, true)?
+		c.transfer(Action.read, a, Lane.fp0)
+		if count {
+			if op == Intrinsic.shift_left_u32x4 {
+				c.immediate(Operation.shift_vector_left, Lane.fp0, count, 4)
+			} else {
+				c.immediate(Operation.shift_vector, Lane.fp0, count, 4)
+				if op == Intrinsic.rotate_right_u32x4 {
+					c.transfer(Action.read, a, Lane.fp1)
+					c.immediate(Operation.shift_vector_left, Lane.fp1, int64(32).wrap_sub(count), 4)
+					c.pair(Operation.vector_or, Lane.fp0, Lane.fp1, 16)
+				}
+			}
+		}
+	} else {
+		// A nested call can mutate the storage of the first operand.
+		if m.tree.node(second).op != Op.name && (a.local || a.indirect || a.global_id) {
+			a = snapshot(m, c, a)
+		}
+		b := exact(m, c, second, typ)?
+		var mask int64
+		operation := switch op {
+			.add_u32x4 => Operation.vector_add,
+			.sub_u32x4 => Operation.vector_sub,
+			.and_u32x4 => Operation.vector_and,
+			.or_u32x4 => Operation.vector_or,
+			.xor_u32x4 => Operation.vector_xor,
+			_ => Operation.shuffle,
+		}
+		if operation == Operation.shuffle {
+			mask = control(m, c, m.tree.node(second).next, false)?
+		}
+		c.transfer(Action.read, a, Lane.fp0)
+		source := Lane.fp1
+		if operation == Operation.shuffle && a.slot && a.slot == b.slot && a.indirect == b.indirect && a.offset == b.offset {
+			source = Lane.fp0
+		} else {
+			c.transfer(Action.read, b, Lane.fp1)
+		}
+		c.emit(Step{op: operation, dst: Lane.fp0, src: source, value: mask, width: 16})
+	}
+	c.transfer(Action.write, out, Lane.fp0)
+	return out
+}
