@@ -1,0 +1,154 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// BLAKE3 tree hashing inspired by
+// https://github.com/BLAKE3-team/BLAKE3/blob/3d2992d47ca48a023da9f20dd458d1dadc3ab895/reference_impl/reference_impl.rs
+// Vector scheduling inspired by
+// https://github.com/BLAKE3-team/BLAKE3/blob/3d2992d47ca48a023da9f20dd458d1dadc3ab895/c/blake3_sse2.c
+
+import std.raw
+from std.internal.storage import offset
+from std.simd import (
+	U32x4, add_u32x4 as add, xor_u32x4 as xor,
+	shuffle_u32x4 as shuffle, rotate_right_u32x4 as rotate,
+)
+
+// Unkeyed BLAKE3-256. A leaf is at most 16 blocks of 64 bytes. Only the
+// final compression of the root sets ROOT, even for a single empty leaf.
+@private
+const (
+	chunk_start uint32 = 1
+	chunk_end uint32 = 2
+	parent uint32 = 4
+	root uint32 = 8
+)
+
+@private
+const iv = uint32[8]{
+	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+	0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+}
+
+@private
+struct Control {
+	var counter uint64
+	var length, flags uint32
+}
+
+@private @thread_safe
+func leaf(out, data uint64, size int64, counter uint64, flags uint32) {
+	var control Control = Control{counter: counter, length: 64, flags: chunk_start}
+	unsafe {
+		raw.store(out, iv)
+		for size > 64 {
+			compress(out, data, raw.address(control))
+			control.flags = 0
+			data = data.wrap_add(64)
+			size = size.wrap_sub(64)
+		}
+		control.length = uint32.wrap(size)
+		control.flags = control.flags | chunk_end | flags
+		if size == 64 {
+			compress(out, data, raw.address(control))
+		} else {
+			var tail uint8[64]
+			raw.move_bytes(raw.address(tail), data, size)
+			compress(out, raw.address(tail), raw.address(control))
+		}
+	}
+}
+
+// The largest power of two strictly below size is the left subtree.
+// Children write directly into the parent's block. Stack use is logarithmic.
+@private @thread_safe
+func node(out, data uint64, size int64, counter uint64, flags uint32) {
+	if size <= 1024 {
+		leaf(out, data, size, counter, flags)
+		return
+	}
+	power := int64(63).wrap_sub(size.wrap_sub(1).leading_zeros())
+	left := int64(1) << (power & 63)
+	var children uint8[64]
+	unsafe {
+		block := raw.address(children)
+		node(block, data, left, counter, 0)
+		next := counter.wrap_add(uint64.wrap(left) >> 10)
+		node(block.wrap_add(32), offset(data, left), size.wrap_sub(left), next, 0)
+		control := Control{length: 64, flags: parent | flags}
+		raw.store(out, iv)
+		compress(out, block, raw.address(control))
+	}
+}
+
+// Return a BLAKE3-256 digest without allocation.
+@no_heap @thread_safe
+func blake3_bytes(input string) byte[32] {
+	var digest byte[32]
+	unsafe {
+		node(raw.address(digest), raw.data(input), input.len, 0, root)
+	}
+	return digest
+}
+
+// Four columns per row. The first two message vectors hold the even and
+// odd words of the first half-block. The last two hold the second half.
+// https://github.com/BLAKE3-team/BLAKE3/blob/3d2992d47ca48a023da9f20dd458d1dadc3ab895/c/blake3_sse2.c
+@private @thread_safe
+func compress(chain, block, control uint64) {
+	unsafe {
+		a := raw.load<U32x4>(chain)
+		b := raw.load<U32x4>(chain.wrap_add(16))
+		c := raw.load<U32x4>(raw.address(iv))
+		d := raw.load<U32x4>(control)
+		first := raw.load<U32x4>(block)
+		second := raw.load<U32x4>(block.wrap_add(16))
+		third := raw.load<U32x4>(block.wrap_add(32))
+		fourth := raw.load<U32x4>(block.wrap_add(48))
+		x := shuffle(first, second, 0x88)
+		y := shuffle(first, second, 0xdd)
+		z := shuffle(third, fourth, 0x88)
+		w := shuffle(third, fourth, 0xdd)
+		for round in 0..7 {
+			if round {
+				// Keep the even/odd layout across message permutations.
+				p := shuffle(x, y, 0xd9)
+				q := shuffle(z, w, 0xa5)
+				r := shuffle(x, q, 0x83)
+				s := shuffle(y, z, 0xa0)
+				t := shuffle(w, y, 0xa5)
+				x = shuffle(p, p, 0x78)
+				y = shuffle(r, r, 0xd8)
+				next_z := shuffle(s, w, 0xc8)
+				w = shuffle(t, z, 0x38)
+				z = next_z
+			}
+
+			a = add(add(a, x), b)
+			d = rotate(xor(d, a), 16)
+			c = add(c, d)
+			b = rotate(xor(b, c), 12)
+			a = add(add(a, y), b)
+			d = rotate(xor(d, a), 8)
+			c = add(c, d)
+			b = rotate(xor(b, c), 7)
+
+			// Rotate the rows to mix diagonals, then restore column order.
+			b = shuffle(b, b, 0x39)
+			c = shuffle(c, c, 0x4e)
+			d = shuffle(d, d, 0x93)
+			a = add(add(a, z), b)
+			d = rotate(xor(d, a), 16)
+			c = add(c, d)
+			b = rotate(xor(b, c), 12)
+			a = add(add(a, w), b)
+			d = rotate(xor(d, a), 8)
+			c = add(c, d)
+			b = rotate(xor(b, c), 7)
+			b = shuffle(b, b, 0x93)
+			c = shuffle(c, c, 0x4e)
+			d = shuffle(d, d, 0x39)
+		}
+		raw.store(chain, xor(a, c))
+		raw.store(chain.wrap_add(16), xor(b, d))
+	}
+}
