@@ -1,0 +1,107 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.feedback import Feedback
+from compiler.frontend.syntax.directives import Profiling, Symbols
+from compiler.frontend.syntax.scope import lookup
+from compiler.frontend.syntax.tree import Op, Syntax
+from compiler.frontend.types.model import Model, Mode
+from std.hash.blake3 import blake3_bytes
+
+// A project can supply its own std module. Check the exact entry ABI
+// before emitting a call outside normal argument binding.
+func check_writer(m Model) Result<void, Error> {
+	id := m.feedback.writer
+	fn := m.tree.node(id)
+	method := m.info(id)
+	valid := fn.op == Op.function && fn.third != 0 && method.typ == m.i32 && method.mode == Mode.plain &&
+		method.receiver == 0 && method.requires_unsafe && !method.external
+	param := fn.left
+	for i in int64(0)..4 {
+		if param == 0 {
+			valid = false
+			break
+		}
+		arg := m.info(param)
+		expected := i < 2 ? m.text : (i == 2 ? m.u64 : m.i64)
+		if arg.typ != expected || arg.mode != (i < 2 ? Mode.read : Mode.plain) {
+			valid = false
+		}
+		param = m.tree.node(param).next
+	}
+	if !valid || param != 0 {
+		return_err m.tree.error_at(fn.token, "expected @unsafe func save_profile(path, header string, counters uint64, count int64) int32")
+	}
+}
+
+// Build the same table before any specialization or inlining. Hash file
+// contents in import order, without paths, compiler options that only affect
+// optimization, or sources pulled in exclusively by the training writer.
+func configure(@borrow_mut profile Feedback, tree Syntax, symbols Symbols, writer int64) Result<void, Error> {
+	generate := symbols.profiling == Profiling.generate
+	files := generate ? writer : tree.files.len
+	limit := generate ? tree.unit(writer).first : tree.tokens.len
+	profile.sites.resize(limit)?
+	scoped key := bytes.new()?
+	key.append(byte(symbols.target.system))?
+	key.append(byte(symbols.target.arch))?
+	key.append(symbols.release ? byte(1) : byte(0))?
+	key.append(symbols.heap_stats ? byte(1) : byte(0))?
+	key.append_le(symbols.definitions.len)?
+	for definition in symbols.definitions {
+		key.append_le(definition.len)?
+		key.extend(definition)?
+	}
+	for file in int64(0)..files {
+		hash := blake3_bytes(tree.source(file))
+		key.extend(hash.text())?
+	}
+	for node in tree.nodes {
+		var token, width int64
+		if node.op == Op.call {
+			token = tree.node(node.left).token
+			width = 1
+		} else if node.op == Op.conditional {
+			token = node.token
+			width = 2
+		} else {
+			continue
+		}
+		if token == 0 || token >= limit || profile.slot(token) != 0 {
+			continue
+		}
+		key.append_le(token)?
+		key.append(byte.wrap(width))?
+		profile.sites.set(token, uint32.try_from(profile.count.wrap_add(1))?)?
+		profile.count = profile.count.try_add(width)?
+	}
+	profile.header.extend("ATLPGO01")?
+	digest := blake3_bytes(key.text())
+	profile.header.extend(digest.text())?
+	if generate {
+		profile.storage = tree.unit(writer).root
+		profile.writer = lookup(tree, profile.storage, "save_profile")
+		if profile.writer == 0 {
+			return_err Error.literal("missing training profile writer in standard library")
+		}
+		profile.path.extend(symbols.profile)?
+		return
+	}
+	input := symbols.profile.text()
+	if input.len != checked(profile.header.len + profile.count * 8)? || !input.starts_with(profile.header.text()) {
+		return_err Error.literal("optimization profile does not match this program, target or build configuration")
+	}
+	profile.samples.reserve(profile.count.wrap_add(1))?
+	profile.samples.append(0)?
+	for i in int64(0)..profile.count {
+		profile.samples.append(input.read_le<uint64>(profile.header.len.wrap_add(i << 3))?)?
+	}
+	for node in tree.nodes {
+		if node.op == Op.call {
+			hits := profile.samples[profile.slot(tree.node(node.left).token)]?
+			if hits > profile.hottest {
+				profile.hottest = hits
+			}
+		}
+	}
+}

@@ -26,6 +26,26 @@ lists, dominance, joins and condition producers, then checks control flow
 and operands after legalization. Inspection or verification can construct
 SSA at a lower level without enabling the scalar passes.
 
+## Profile-guided builds
+
+```text
+atl run -profile-generate game.atlp app.atl -- training-scene
+atl build -O3 -profile-use game.atlp -timings app.atl
+```
+
+Use a hosted release program. For cross-compilation, `build` the training
+executable and run it on the target. The path is relative to the running
+program's working directory unless absolute. Each normal return from
+`main` replaces the profile atomically. A write failure makes a successful
+exit fail and preserves an existing nonzero status.
+
+Only the training executable contains counters and a writer. The profile
+combines worker threads, inline copies and specializations by source site.
+It can favor inlining at a frequent call and move an infrequent branch out
+of line. Explicit `likely`, `unlikely` and `@cold` still take precedence.
+Counts never establish correctness. Regenerate after changing sources,
+target, defines or heap accounting. Optimization levels can differ.
+
 ## Pass boundaries
 
 The function schedule holds typed operands, source ranges, arithmetic,
@@ -39,6 +59,9 @@ An unmodified exclusive input has its own memory version. A write through
 a different exclusive input cannot invalidate it. Unknown writes, raw
 accesses, atomics and calls with possible writes invalidate cached reads.
 A pointer stored in a borrowed record does not inherit exclusivity.
+Memory versions describe what a load sees. The schedule orders reads
+before overwrites. Moving either requires checking intervening accesses
+and barriers.
 The compiler keeps a pure call observable and accounts for writes through
 a hidden return buffer.
 

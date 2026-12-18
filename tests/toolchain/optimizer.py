@@ -5,9 +5,10 @@
 import filecmp
 from pathlib import Path
 import re
+import struct
 import sys
 
-from native import run
+from native import expect_status, run
 
 
 def fixture(count):
@@ -133,15 +134,105 @@ def check_memory(compiler, listing):
             raise AssertionError(f"expected one {kind} per distinct slice")
     if len(live(optimized, "invalidated", "bounds")) != 2:
         raise AssertionError("a resized collection or changed index needs another check")
-    writes = [row for _, row in optimized["overwrite"]
-              if row[0] == "assign" and any(x.startswith("*s") for x in row)]
-    if not any("dead" in row for row in writes):
-        raise AssertionError("no overwritten store was eliminated")
+    def removed_writes(function):
+        return sum(row[0] == "assign" and "dead" in row and any(x.startswith("*s") for x in row)
+                   for _, row in optimized[function])
+
+    if removed_writes("overwrite") != 1 or removed_writes("replace_on_both_paths") != 1:
+        raise AssertionError("a guaranteed overwrite left a redundant store")
+    if removed_writes("loop_with_final_store") != 2:
+        raise AssertionError("a loop with a guaranteed final overwrite retained a dead store")
+    if removed_writes("observe_on_one_path") or removed_writes("replace_after_loop"):
+        raise AssertionError("a conditional observation or zero-trip exit lost a store")
     calls = {value for value, row in optimized["overwrite"] if row[0] == "direct"}
     inputs = {x.split("=")[1] for row in live(optimized, "overwrite", "load")
               for x in row if x.startswith("memory=")}
     if len(calls & inputs) != 1:
         raise AssertionError("only the mutating call should supply a new memory version")
+
+
+def check_profile(compiler, directory, binary, source, listing):
+    """The same site is hit by both workers. Only one call to adjust is hot."""
+    profile = directory / "training run.atlp"
+    source.write_text("""// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.thread
+import std.os.arguments as os
+
+func adjust(x int64) int64 {
+	v := x.wrap_mul(5)
+	if x < 5 {
+		return v.wrap_add(17)
+	}
+	return v.wrap_sub(1)
+}
+
+func sample(limit int64) Result<int64> {
+	var total int64
+	for i in int64(0)..limit {
+		if i < 4094 {
+			total = total.wrap_add(adjust(i))
+		} else {
+			total = total.wrap_add(1)
+		}
+	}
+	return total
+}
+
+func exercise() Result {
+	pending first := thread.start(sample, int64(4096))?
+	pending next := thread.start(sample, int64(4096))?
+	assert(thread.join(move(first))? == 41887853)?
+	assert(thread.join(move(next))? == 41887853)?
+	// This call remains cold despite sharing a callee with both workers.
+	assert(adjust(4) == 37)?
+}
+
+func main() int32 {
+	if exercise() is Result.Err(err) {
+		return 1
+	}
+	if os.arg_count() > 0 {
+		return 12
+	}
+	return 0
+}
+""", encoding="utf-8", newline="\n")
+    generate = [compiler, "build", "-verify-ir", "-O1", "-profile-generate", profile]
+    run([*generate, "-o", binary, source])
+    expect_status([binary, "return-nonzero"], 12)
+    data = profile.read_bytes()
+    if not data.startswith(b"ATLPGO01"):
+        raise AssertionError("missing profile header on nonzero return")
+    hits = [value for (value,) in struct.iter_unpack("<Q", data[40:])]
+    if hits.count(4094 * 2) < 2 or 4089 * 2 not in hits or 5 * 2 + 1 not in hits:
+        raise AssertionError("lost counts across worker and main thread calls")
+
+    def calls(*options):
+        run([compiler, "ssa", "-O3", *options, "-o", listing, source])
+        text = listing.read_text(encoding="utf-8")
+        result = {}
+        for section in text.split("func ")[1:]:
+            name = re.sub(r"^atl_\d+_", "", section.splitlines()[0])
+            result[name] = section.count(" = direct ")
+        return result
+
+    use = ["-profile-use", profile]
+    before = calls()
+    after = calls(*use)
+    if before["sample"] != after["sample"] + 1 or before["exercise"] != after["exercise"]:
+        raise AssertionError("profile did not distinguish the hot and cold callers")
+    build = [compiler, "build", "-O3", "-verify-ir", *use, "-o", binary, source]
+    run(build)
+    run([binary])
+    # Replacing the file at the same path must invalidate the cached build.
+    profile.write_bytes(data[:-1])
+    expect_status(build, 1)
+    profile.write_bytes(data)
+    expect_status([compiler, "obj", "-O3", *use, "-D", "DIFFERENT", "-o", directory / "bad.o", source], 1)
+    source.write_text(source.read_text(encoding="utf-8").replace("4094", "4093"), encoding="utf-8", newline="\n")
+    expect_status(build, 1)
 
 
 def verify(compiler, work):
@@ -165,7 +256,8 @@ def verify(compiler, work):
                 raise AssertionError(f"{mode} {level} verification changed the object")
             run([compiler, "link", verified, compiler.parent / "runtime.o", binary])
             run([binary])
-    print("Verified SSA joins, verifier neutrality and execution at all optimization levels")
+    check_profile(compiler, directory, binary, source, listing)
+    print("Verified profile-guided inlining, SSA joins, verifier neutrality and execution at all optimization levels")
 
 
 if __name__ == "__main__":

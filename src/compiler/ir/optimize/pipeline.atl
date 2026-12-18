@@ -3,7 +3,8 @@
 
 from compiler.ir.policy import Level
 from compiler.ir.frame import Frame
-from compiler.frontend.analysis.ranges import Interval
+from compiler.ir.steps import Step, ColdRange
+from compiler.ir.optimize.plan import Pass, Plan
 from compiler.ir.optimize.proofs import Proofs
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph
@@ -11,7 +12,7 @@ from compiler.ir.ssa.build import construct
 from compiler.ir.ssa.verify import verify
 from compiler.ir.ssa.dump import dump
 from compiler.ir.optimize.dead import eliminate
-from compiler.ir.optimize.stores import overwritten
+from compiler.ir.optimize.stores import Stores
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.discover import Loops
 from compiler.ir.optimize.loops.motion import hoist
@@ -31,17 +32,20 @@ import std.os.clock as clock
 struct Pipeline {
 	var graph Graph
 	var solver Solver
+	var stores Stores
 	var proofs Proofs
 	var loops Loops
 	var layout Layout
 	var numbers Numbering
 	var listing bytes
-	var inspect, checking, measure bool
+	var plan Plan
+	@private var pack bool
 	var stats Statistics
 
 	func new() {
 		pending this.graph = Graph.new()?
 		pending this.solver = Solver.new()?
+		pending this.stores = Stores.new()?
 		pending this.proofs = Proofs.new()?
 		pending this.loops = Loops.new()?
 		pending this.layout = Layout.new()?
@@ -55,77 +59,100 @@ struct Pipeline {
 		this.layout.destroy()
 		this.loops.destroy()
 		this.proofs.destroy()
+		this.stores.destroy()
 		this.solver.destroy()
 		this.graph.destroy()
 	}
 
 	@private
-	func scalar(@borrow_mut s Schedule, ranges List<Interval>, output Output, level Level, name string) Result<void, Error> {
-		construct(this.graph, s, output)?
-		if this.checking || this.inspect {
-			verify(this.graph, s)?
-		}
-		if this.measure {
-			this.stats.functions = this.stats.functions.wrap_add(1)
-			this.stats.values = this.stats.values.wrap_add(this.graph.values.len.wrap_sub(1))
-			this.stats.candidates = this.stats.candidates.wrap_add(this.graph.joins.len)
-			for phi in this.graph.joins {
-				if (this.graph.values[phi]?).uses != 0 {
-					this.stats.phis = this.stats.phis.wrap_add(1)
-				}
+	func collect() Result {
+		this.stats.functions = this.stats.functions.wrap_add(1)
+		this.stats.values = this.stats.values.wrap_add(this.graph.values.len.wrap_sub(1))
+		this.stats.candidates = this.stats.candidates.wrap_add(this.graph.joins.len)
+		for phi in this.graph.joins {
+			if (this.graph.values[phi]?).uses != 0 {
+				this.stats.phis = this.stats.phis.wrap_add(1)
 			}
-		}
-		if level.scalar() {
-			this.stats.stores = this.stats.stores.wrap_add(overwritten(this.graph, s)?)
-			this.numbers.run(this.graph, s, this.stats)?
-			this.proofs.run(this.graph, s, ranges, this.numbers, this.stats)?
-			this.solver.solve(this.graph, s)?
-			rewrite(this.graph, s, this.solver, this.stats)?
-			removed := eliminate(this.graph, s, this.solver)?
-			this.stats.removed = this.stats.removed.wrap_add(removed)
-			this.layout.reset(s.origins.len)
-			this.loops.discover(this.graph, s)?
-			pack := level == Level.speed && s.origins.len >= 12
-			if this.loops.items.len != 0 || pack {
-				this.loops.lanes.analyze(this.graph, pack)?
-			}
-			if this.loops.items.len != 0 {
-				moved := hoist(this.graph, s, this.loops, this.layout)?
-				this.stats.hoisted = this.stats.hoisted.wrap_add(moved)
-				if level == Level.speed {
-					transform(this.graph, s, this.solver, this.loops, this.layout, this.stats)?
-				}
-			}
-			if pack {
-				packed := straight(this.graph, s, this.loops.lanes, this.layout)?
-				this.stats.packed = this.stats.packed.wrap_add(packed)
-			}
-		}
-		if this.inspect {
-			dump(this.listing, name, this.graph, s, this.layout, level.scalar())?
-		}
-		if level.scalar() {
-			this.layout.apply(s)?
 		}
 	}
 
-	func run(@borrow_mut s Schedule, @borrow_mut frame Frame, output Output, level Level, name string) Result<void, Error> {
-		if level == Level.off && !this.inspect && !this.checking {
-			return
+	@private
+	func execute(pass Pass, @borrow_mut s Schedule, @borrow_mut frame Frame, output Output, name string) Result<void, Error> {
+		switch pass {
+			case .storage:
+				this.graph.storage.analyze(frame.moves, frame.slots, this.plan.level != Level.off)?
+				if this.plan.measure {
+					this.stats.promoted = this.stats.promoted.wrap_add(this.graph.storage.promoted)
+					this.stats.splits = this.stats.splits.wrap_add(this.graph.storage.split)
+					this.stats.regions = this.stats.regions.wrap_add(this.graph.storage.loans)
+				}
+			case .construct:
+				construct(this.graph, s, output)?
+				if this.plan.measure {
+					this.collect()?
+				}
+			case .validate:
+				verify(this.graph, s)?
+			case .stores:
+				removed := this.stores.run(this.graph, s)?
+				this.stats.stores = this.stats.stores.wrap_add(removed)
+			case .numbering:
+				this.numbers.run(this.graph, s, this.stats)?
+			case .proofs:
+				this.proofs.run(this.graph, s, frame.facts, this.numbers, this.stats)?
+			case .propagate:
+				this.solver.solve(this.graph, s)?
+				rewrite(this.graph, s, this.solver, this.stats)?
+			case .eliminate:
+				removed := eliminate(this.graph, s, this.solver)?
+				this.stats.removed = this.stats.removed.wrap_add(removed)
+			case .loops:
+				this.layout.reset(s.origins.len)
+				this.loops.discover(this.graph, s)?
+				this.pack = this.plan.level == Level.speed && this.graph.storage.word_stores >= 4
+				if this.loops.items.len != 0 || this.pack {
+					this.loops.lanes.analyze(this.graph, this.pack)?
+				}
+			case .motion:
+				if this.loops.items.len != 0 {
+					moved := hoist(this.graph, s, this.loops, this.layout)?
+					this.stats.hoisted = this.stats.hoisted.wrap_add(moved)
+				}
+			case .transform:
+				transform(this.graph, s, this.solver, this.loops, this.layout, this.stats)?
+			case .pack:
+				if this.pack {
+					packed := straight(this.graph, s, this.loops.lanes, this.layout)?
+					this.stats.packed = this.stats.packed.wrap_add(packed)
+				}
+			case .inspect:
+				dump(this.listing, name, this.graph, s, this.layout, this.plan.level.scalar())?
+			case .publish:
+				this.layout.apply(s)?
 		}
-		var start int64
-		if this.measure {
-			start = clock.monotonic_ns()
+	}
+
+	func run(@borrow_mut s Schedule, @borrow_mut frame Frame, body List<Step>, cold List<ColdRange>,
+			labels int64, output Output, name string) Result<void, Error> {
+		var previous int64
+		if this.plan.measure {
+			previous = clock.monotonic_ns()
 		}
-		this.graph.storage.analyze(s, frame.slots, level != Level.off)?
-		if level.scalar() || this.inspect || this.checking {
-			this.scalar(s, frame.facts, output, level, name)?
-		}
-		if this.measure {
-			this.stats.promoted = this.stats.promoted.wrap_add(this.graph.storage.promoted)
-			this.stats.splits = this.stats.splits.wrap_add(this.graph.storage.split)
-			this.stats.regions = this.stats.regions.wrap_add(this.graph.storage.loans)
-			this.stats.elapsed = this.stats.elapsed.wrap_add(clock.monotonic_ns().wrap_sub(start))
+		for i in int64(0)..this.plan.count {
+			pass := (this.plan.stages[i]?).pass
+			if pass == Pass.schedule {
+				s.build(body, frame.moves, cold, labels)?
+			} else {
+				this.execute(pass, s, frame, output, name)?
+			}
+			if this.plan.measure {
+				now := clock.monotonic_ns()
+				delta := now.wrap_sub(previous)
+				previous = now
+				@borrow_mut stage := this.plan.stages[i]?
+				stage.elapsed = stage.elapsed.wrap_add(delta)
+				this.stats.elapsed = this.stats.elapsed.wrap_add(delta)
+			}
 		}
 	}
 }

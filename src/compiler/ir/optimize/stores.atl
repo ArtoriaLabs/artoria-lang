@@ -1,40 +1,195 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Bounded tracking of overwritten byte ranges inspired by Go's DSE.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/deadstore.go#L15-L66
 
 from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Transfer
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
 
-// An overwrite can bypass the previous store only when it is that
-// store's sole memory user. An intervening load, call, barrier or join
-// uses the old version and prevents this rewrite. Restrict the proof to
-// a stable exclusive input and an exact match of the byte interval.
-func overwritten(@borrow_mut g Graph, s Schedule) Result<int64> {
-	var removed int64
-	for id in int64(1)..g.values.len {
-		current := g.values[id]?
-		if current.kind != Kind.assign || !current.observable || current.origin == 0 {
-			continue
-		}
-		use := s.transfers[current.origin.wrap_sub(1)]?
-		if !use.indirect || use.slot == 0 || (g.storage.homes[use.slot]?).loan != Mode.write {
-			continue
-		}
-		last := g.input(id, Role.memory)?
-		before := g.values[last]?
-		if before.kind != Kind.assign || before.block != current.block || !before.observable ||
-			before.origin == 0 || (g.edges[before.uses]?).next_use != 0 {
-			continue
-		}
-		prev := s.transfers[before.origin.wrap_sub(1)]?
-		if !prev.indirect || prev.slot != use.slot || prev.offset != use.offset || prev.width != use.width ||
-			g.input(id, Role.address)? != g.input(last, Role.address)? {
-			continue
-		}
-		previous := g.input(last, Role.memory)?
-		g.replace(last, previous)?
-		(g.values[last]?).observable = false
-		removed = removed.wrap_add(1)
+// Each bit represents a specific interval of an unmodified exclusive
+// parameter. The same address expression cannot name different objects
+// on different paths. Reads block all overlapping ranges. A write only
+// covers an exact match.
+@private
+struct Field {
+	var slot, start, end int64
+}
+
+@private
+struct Block {
+	var overwritten, observed, outgoing uint64
+	var queued bool
+
+	@readonly
+	func incoming() uint64 {
+		return this.overwritten | (this.outgoing & ~this.observed)
 	}
-	return removed
+
+	func observe(mask uint64) {
+		this.observed = this.observed | mask
+		this.overwritten = this.overwritten & ~mask
+	}
+}
+
+@private
+struct Candidate {
+	var id int64
+	var needed uint64
+}
+
+@no_copy
+struct Stores {
+	@private var fields List<Field>
+	@private var blocks List<Block>
+	@private var candidates List<Candidate>
+
+	@private @readonly
+	func field(@borrow use Transfer) uint64 {
+		for i, field in this.fields {
+			if field.slot == use.slot && field.start == use.offset && field.end == use.offset.wrap_add(use.width) {
+				return uint64(1) << (uint64.wrap(i) & 63)
+			}
+		}
+		return 0
+	}
+
+	@private @readonly
+	func overlaps(@borrow use Transfer) uint64 {
+		var mask uint64
+		for i, field in this.fields {
+			if field.slot == use.slot && field.start < use.offset.wrap_add(use.width) && use.offset < field.end {
+				mask = mask | (uint64(1) << (uint64.wrap(i) & 63))
+			}
+		}
+		return mask
+	}
+
+	@private
+	func collect(g Graph, s Schedule) Result<bool> {
+		this.fields.clear()
+		var repeated bool
+		for value in g.values {
+			if !value.observable || value.origin == 0 {
+				continue
+			}
+			use := s.transfers[value.origin.wrap_sub(1)]?
+			if !use.indirect || use.slot == 0 || (g.storage.homes[use.slot]?).loan != Mode.write {
+				continue
+			}
+			if this.field(use) != 0 {
+				repeated = true
+			} else if this.fields.len < 64 {
+				this.fields.append(Field{slot: use.slot, start: use.offset, end: use.offset.wrap_add(use.width)})?
+			}
+		}
+		return repeated
+	}
+
+	// Definitions are created in schedule order within each block, with
+	// operand loads preceding the operation that consumes them. The
+	// memory use lists alone do not specify the order of reads and writes.
+	@private
+	func summarize(g Graph, s Schedule) Result<bool> {
+		this.blocks.clear()
+		this.blocks.resize(g.cfg.graph.blocks.len)?
+		this.candidates.clear()
+		var global bool
+		id := g.values.len
+		for id > 1 {
+			id = id.wrap_sub(1)
+			value := g.values[id]?
+			if value.at < 0 || g.input(id, Role.memory)? == 0 {
+				continue
+			}
+			if value.origin != 0 {
+				use := s.transfers[value.origin.wrap_sub(1)]?
+				if use.indirect && use.slot != 0 && (g.storage.homes[use.slot]?).loan == Mode.write {
+					if value.kind == Kind.load {
+						mask := this.overlaps(use)
+						(this.blocks[value.block]?).observe(mask)
+						continue
+					}
+					if value.observable {
+						bit := this.field(use)
+						@borrow_mut block := this.blocks[value.block]?
+						if (block.overwritten & bit) != 0 {
+							this.candidates.append(Candidate{id: id})?
+						} else if (bit & ~block.observed) != 0 {
+							this.candidates.append(Candidate{id: id, needed: bit})?
+							global = true
+						}
+						block.overwritten = block.overwritten | bit
+						continue
+					}
+				}
+			}
+			// Calls, unclassified accesses, atomics and return boundaries
+			// can expose all prior stores, including only part of a field.
+			(this.blocks[value.block]?).observe(~uint64(0))
+		}
+		return global
+	}
+
+	// Meet by intersection. Starting with no proven overwrite makes
+	// zero-trip loops, returns and cycles without a killing store safe.
+	@private
+	func propagate(@borrow_mut g Graph) Result {
+		g.work.clear()
+		for id in g.dom.preorder {
+			(this.blocks[id]?).queued = true
+			g.work.append(id)?
+		}
+		for g.work.len != 0 {
+			id := g.work.pop()?
+			range := g.cfg.graph.blocks[id]?
+			(this.blocks[id]?).queued = false
+			if range.edges == range.limit {
+				continue
+			}
+			mask := ~uint64(0)
+			for successor in g.cfg.graph.edges.slice(range.edges, range.limit)? {
+				mask = mask & (this.blocks[successor]?).incoming()
+			}
+			@borrow_mut block := this.blocks[id]?
+			before := block.incoming()
+			block.outgoing = mask
+			if block.incoming() == before {
+				continue
+			}
+			for pred in g.cfg.predecessors(id)? {
+				@borrow_mut prior := this.blocks[pred.block]?
+				if !prior.queued {
+					prior.queued = true
+					g.work.append(pred.block)?
+				}
+			}
+		}
+	}
+
+	func run(@borrow_mut g Graph, s Schedule) Result<int64> {
+		if g.storage.loans == 0 || !this.collect(g, s)? {
+			return 0
+		}
+		if this.summarize(g, s)? {
+			this.propagate(g)?
+		}
+		var removed int64
+		// Bypass older writes first, so even a long chain of overwritten
+		// stores redirects each use just once.
+		for this.candidates.len != 0 {
+			item := this.candidates.pop()?
+			value := g.values[item.id]?
+			if item.needed != 0 && ((this.blocks[value.block]?).outgoing & item.needed) == 0 {
+				continue
+			}
+			previous := g.input(item.id, Role.memory)?
+			g.replace(item.id, previous)?
+			(g.values[item.id]?).observable = false
+			removed = removed.wrap_add(1)
+		}
+		return removed
+	}
 }
