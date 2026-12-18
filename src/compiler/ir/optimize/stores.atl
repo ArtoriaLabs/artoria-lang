@@ -4,20 +4,12 @@
 // Bounded tracking of overwritten byte ranges inspired by Go's DSE.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/deadstore.go#L15-L66
 
-from compiler.frontend.types.model import Mode
-from compiler.ir.frame import Transfer
 from compiler.ir.schedule import Schedule
+from compiler.ir.frame import Transfer
 from compiler.ir.ssa.model import Graph, Kind, Role
 
-// Each bit represents a specific interval of an unmodified exclusive
-// parameter. The same address expression cannot name different objects
-// on different paths. Reads block all overlapping ranges. A write only
-// covers an exact match.
-@private
-struct Field {
-	var slot, start, end int64
-}
-
+// Each bit represents a disjoint interval of an unmodified exclusive
+// parameter, using the same partition as the memory versions.
 @private
 struct Block {
 	var overwritten, observed, outgoing uint64
@@ -42,51 +34,8 @@ struct Candidate {
 
 @no_copy
 struct Stores {
-	@private var fields List<Field>
 	@private var blocks List<Block>
 	@private var candidates List<Candidate>
-
-	@private @readonly
-	func field(@borrow use Transfer) uint64 {
-		for i, field in this.fields {
-			if field.slot == use.slot && field.start == use.offset && field.end == use.offset.wrap_add(use.width) {
-				return uint64(1) << (uint64.wrap(i) & 63)
-			}
-		}
-		return 0
-	}
-
-	@private @readonly
-	func overlaps(@borrow use Transfer) uint64 {
-		var mask uint64
-		for i, field in this.fields {
-			if field.slot == use.slot && field.start < use.offset.wrap_add(use.width) && use.offset < field.end {
-				mask = mask | (uint64(1) << (uint64.wrap(i) & 63))
-			}
-		}
-		return mask
-	}
-
-	@private
-	func collect(g Graph, s Schedule) Result<bool> {
-		this.fields.clear()
-		var repeated bool
-		for value in g.values {
-			if !value.observable || value.origin == 0 {
-				continue
-			}
-			use := s.transfers[value.origin.wrap_sub(1)]?
-			if !use.indirect || use.slot == 0 || (g.storage.homes[use.slot]?).loan != Mode.write {
-				continue
-			}
-			if this.field(use) != 0 {
-				repeated = true
-			} else if this.fields.len < 64 {
-				this.fields.append(Field{slot: use.slot, start: use.offset, end: use.offset.wrap_add(use.width)})?
-			}
-		}
-		return repeated
-	}
 
 	// Definitions are created in schedule order within each block, with
 	// operand loads preceding the operation that consumes them. The
@@ -106,14 +55,14 @@ struct Stores {
 			}
 			if value.origin != 0 {
 				use := s.transfers[value.origin.wrap_sub(1)]?
-				if use.indirect && use.slot != 0 && (g.storage.homes[use.slot]?).loan == Mode.write {
+				region := g.storage.region(use)?
+				if region != 0 {
+					bit := g.storage.regions.mask(region)?
 					if value.kind == Kind.load {
-						mask := this.overlaps(use)
-						(this.blocks[value.block]?).observe(mask)
+						(this.blocks[value.block]?).observe(bit)
 						continue
 					}
 					if value.observable {
-						bit := this.field(use)
 						@borrow_mut block := this.blocks[value.block]?
 						if (block.overwritten & bit) != 0 {
 							this.candidates.append(Candidate{id: id})?
@@ -170,7 +119,7 @@ struct Stores {
 	}
 
 	func run(@borrow_mut g Graph, s Schedule) Result<int64> {
-		if g.storage.loans == 0 || !this.collect(g, s)? {
+		if !g.storage.regions.repeated {
 			return 0
 		}
 		if this.summarize(g, s)? {
@@ -192,4 +141,35 @@ struct Stores {
 		}
 		return removed
 	}
+}
+
+// A region definition and an unknown-memory definition travel along
+// independent SSA chains. The exact write must be more recent than the
+// last unclassified clobber on *all* paths. A merge after the write (or
+// a loop-carried clobber) fails the dominance check.
+func forward(@borrow_mut g Graph, s Schedule, id int64, @borrow use Transfer) Result {
+	stored := g.input(id, Role.region)?
+	if stored == 0 {
+		return
+	}
+	def := g.values[stored]?
+	if (def.kind != Kind.assign && def.kind != Kind.clear) || !def.observable || def.origin == 0 {
+		return
+	}
+	@borrow dst := s.transfers[def.origin.wrap_sub(1)]?
+	if !dst.indirect || dst.slot != use.slot || dst.offset != use.offset || dst.width != use.width ||
+		g.input(stored, Role.address)? != g.input(id, Role.address)? {
+		return
+	}
+	clobber := g.values[g.input(id, Role.memory)?]?
+	if clobber.block == def.block {
+		if clobber.at >= def.at {
+			return
+		}
+	} else if !g.dom.dominates(clobber.block, def.block)? {
+		return
+	}
+	// Keep both memory inputs for the verifier. Numbering can reuse a
+	// stable home and SCCP can discover a constant even through a phi.
+	g.link(id, stored, Role.operand)?
 }

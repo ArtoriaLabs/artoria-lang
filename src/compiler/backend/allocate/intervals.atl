@@ -4,6 +4,7 @@
 // Live ranges follow incoming CFG edges. Related approach in Go's allocator
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/regalloc.go
 from compiler.ir.optimize.storage import Rewrite
+from compiler.ir.graph import Control
 from compiler.ir.lanes import vector, input_bit
 from std.codegen.program import Function, Program
 from std.codegen.steps import Step, Operation, Args
@@ -28,6 +29,60 @@ struct Mark {
 	var defined, visited, depth int64
 }
 
+@private @no_copy
+struct Liveness {
+	var uses List<Access>
+	var marks List<Mark>
+	var work List<int64>
+
+	// Sparse backwards liveness. Visit a (slot, block) pair at most once,
+	// stopping at full definitions. Partial stores never kill other fields.
+	func extend(control Control, @borrow_mut slot Span, stamp int64) Result {
+		cursor := slot.uses
+		var current int64 = -1
+		var reads bool
+		this.work.clear()
+		for cursor != 0 {
+			item := this.uses[cursor.wrap_sub(1)]?
+			if item.block != current {
+				if reads {
+					this.work.append(current)?
+				}
+				current = item.block
+			}
+			reads = !item.definition || slot.pinned
+			if !reads {
+				(this.marks[current]?).defined = stamp
+			}
+			cursor = item.prev
+		}
+		if reads {
+			this.work.append(current)?
+		}
+		for this.work.len != 0 {
+			id := this.work.pop()?
+			if (this.marks[id]?).visited == stamp {
+				continue
+			}
+			(this.marks[id]?).visited = stamp
+			first := (control.graph.blocks[id]?).first
+			if first < slot.first {
+				slot.first = first
+			}
+			for pred in control.predecessors(id)? {
+				block := control.graph.blocks[pred.block]?
+				if block.end > slot.past {
+					slot.past = block.end
+				}
+				mark := this.marks[pred.block]?
+				if mark.defined != stamp && mark.visited != stamp {
+					this.work.append(pred.block)?
+				}
+			}
+		}
+	}
+}
+
 @no_copy
 struct Intervals {
 	var rewrite Rewrite
@@ -36,25 +91,20 @@ struct Intervals {
 	var fixed int64
 	var needs_frame bool
 	@private var inputs_end int64
-	@private var uses List<Access>
-	@private var marks List<Mark>
-	@private var work, calls List<int64>
+	@private var calls List<int64>
+	@private var liveness Liveness
 
 	func new() {
 		pending this.rewrite = Rewrite.new()?
 		pending this.slots = List<Span>.new()?
 		pending this.starts = List<int64>.new()?
-		pending this.uses = List<Access>.new()?
-		pending this.marks = List<Mark>.new()?
-		pending this.work = List<int64>.new()?
+		pending this.liveness = Liveness.new()?
 		pending this.calls = List<int64>.new()?
 	}
 
 	func destroy() {
 		this.calls.destroy()
-		this.work.destroy()
-		this.marks.destroy()
-		this.uses.destroy()
+		this.liveness.destroy()
 		this.starts.destroy()
 		this.slots.destroy()
 		this.rewrite.destroy()
@@ -71,12 +121,12 @@ struct Intervals {
 			this.slots.append_reserved(Span{width: width})?
 		}
 		this.calls.clear()
-		this.uses.clear()
+		this.liveness.uses.clear()
 		if !this.rewrite.control.graph.backward {
 			return this.range(p, fn.first, fn.end, 0, 1)
 		}
-		this.marks.clear()
-		this.marks.resize(this.rewrite.control.graph.blocks.len)?
+		this.liveness.marks.clear()
+		this.liveness.marks.resize(this.rewrite.control.graph.blocks.len)?
 		// Weight a lexical loop once, irrespective of nesting depth.
 		for id in int64(0)..this.rewrite.control.graph.blocks.len {
 			block := this.rewrite.control.graph.blocks[id]?
@@ -84,9 +134,9 @@ struct Intervals {
 				if dest <= id && block.reachable {
 					start := (this.rewrite.control.graph.blocks[dest]?).first
 					if (p.steps[start]?).width != 0 {
-						@borrow_mut enter := this.marks[dest]?
+						@borrow_mut enter := this.liveness.marks[dest]?
 						enter.depth = enter.depth.wrap_add(1)
-						@borrow_mut leave := this.marks[id]?
+						@borrow_mut leave := this.liveness.marks[id]?
 						leave.depth = leave.depth.wrap_sub(1)
 					}
 				}
@@ -95,7 +145,7 @@ struct Intervals {
 		var depth int64
 		for id in int64(0)..this.rewrite.control.graph.blocks.len {
 			block := this.rewrite.control.graph.blocks[id]?
-			depth = depth.wrap_add((this.marks[id]?).depth)
+			depth = depth.wrap_add((this.liveness.marks[id]?).depth)
 			weight := depth > 0 ? int32(16) : int32(1)
 			this.range(p, block.first, block.end, id, weight)?
 		}
@@ -144,56 +194,8 @@ struct Intervals {
 			slot.used = true
 		}
 		if !slot.escaped && this.rewrite.control.graph.backward {
-			this.uses.append(Access{block: block, prev: slot.uses, definition: defines && !slot.pinned})?
-			slot.uses = this.uses.len
-		}
-	}
-
-	// Sparse backwards liveness. Visit a (slot, block) pair at most once,
-	// stopping at full definitions. Partial stores never kill other fields.
-	@private
-	func extend(@borrow_mut slot Span, stamp int64) Result {
-		cursor := slot.uses
-		var current int64 = -1
-		var reads bool
-		this.work.clear()
-		for cursor != 0 {
-			item := this.uses[cursor.wrap_sub(1)]?
-			if item.block != current {
-				if reads {
-					this.work.append(current)?
-				}
-				current = item.block
-			}
-			reads = !item.definition || slot.pinned
-			if !reads {
-				(this.marks[current]?).defined = stamp
-			}
-			cursor = item.prev
-		}
-		if reads {
-			this.work.append(current)?
-		}
-		for this.work.len != 0 {
-			id := this.work.pop()?
-			if (this.marks[id]?).visited == stamp {
-				continue
-			}
-			(this.marks[id]?).visited = stamp
-			first := (this.rewrite.control.graph.blocks[id]?).first
-			if first < slot.first {
-				slot.first = first
-			}
-			for pred in this.rewrite.control.predecessors(id)? {
-				block := this.rewrite.control.graph.blocks[pred.block]?
-				if block.end > slot.past {
-					slot.past = block.end
-				}
-				mark := this.marks[pred.block]?
-				if mark.defined != stamp && mark.visited != stamp {
-					this.work.append(pred.block)?
-				}
-			}
+			this.liveness.uses.append(Access{block: block, prev: slot.uses, definition: defines && !slot.pinned})?
+			slot.uses = this.liveness.uses.len
 		}
 	}
 
@@ -208,18 +210,17 @@ struct Intervals {
 		this.starts.resize(fn.end.wrap_sub(fn.first))?
 		var call int64
 		for index in int64(0)..this.slots.len {
-			slot := this.slots[index]?
+			@borrow_mut slot := this.slots[index]?
 			if slot.past == 0 {
 				continue
 			}
 			id := index.wrap_add(1)
 			if slot.used && !slot.escaped && this.rewrite.control.graph.backward {
-				this.extend(slot, id)?
+				this.liveness.extend(this.rewrite.control, slot, id)?
 			}
 			start := slot.first.wrap_sub(fn.first)
 			slot.next = this.starts[start]?
 			this.starts.set(start, id)?
-			this.slots.set(index, slot)?
 		}
 		for i, head in this.starts {
 			if head == 0 {

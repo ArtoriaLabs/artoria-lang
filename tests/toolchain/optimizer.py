@@ -134,6 +134,22 @@ def check_memory(compiler, listing):
             raise AssertionError(f"expected one {kind} per distinct slice")
     if len(live(optimized, "invalidated", "bounds")) != 2:
         raise AssertionError("a resized collection or changed index needs another check")
+
+    def indirect(graphs, function):
+        return [row for row in live(graphs, function, "load") if any(x.startswith("*s") for x in row)]
+
+    for function in ("independent_fields", "changed_field", "expanded_fields", "expanded_change"):
+        if len(indirect(optimized, function)) != 1:
+            raise AssertionError(f"{function} should read the incoming field just once")
+    if len(indirect(optimized, "conditional_update")) != 2:
+        raise AssertionError("a conditional whole-object write must invalidate the field")
+    for function in ("read_after_disjoint_store", "read_after_join"):
+        if not indirect(original, function) or indirect(optimized, function):
+            raise AssertionError(f"failed to forward the known store in {function}")
+    for function in ("read_after_replacement", "read_across_loop"):
+        if not indirect(optimized, function):
+            raise AssertionError(f"forwarded through a possible clobber in {function}")
+
     def removed_writes(function):
         return sum(row[0] == "assign" and "dead" in row and any(x.startswith("*s") for x in row)
                    for _, row in optimized[function])

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.types.model import Mode
-from compiler.ir.frame import Action, Slot, Transfer
+from compiler.ir.frame import Action, Frame, Slot, Transfer
+from compiler.ir.ssa.regions import Regions
 
 @private
 struct Field {
@@ -10,7 +11,9 @@ struct Field {
 }
 
 struct Home {
-	var first, count, writes int64
+	var first, writes, region int64
+	var count byte
+	var cleared bool
 	var exposed, whole, indirect bool
 	var loan Mode
 }
@@ -22,16 +25,23 @@ struct Home {
 @no_copy
 struct Storage {
 	var homes List<Home>
+	var regions Regions
 	@private var fields List<Field>
+	@private var expanded List<Transfer>
+	@private var expand bool
 	var promoted, split, loans, word_stores int64
 
 	func new() {
 		pending this.homes = List<Home>.new()?
+		pending this.regions = Regions.new()?
 		pending this.fields = List<Field>.new()?
+		pending this.expanded = List<Transfer>.new()?
 	}
 
 	func destroy() {
+		this.expanded.destroy()
 		this.fields.destroy()
+		this.regions.destroy()
 		this.homes.destroy()
 	}
 
@@ -49,7 +59,7 @@ struct Storage {
 			home.exposed = home.exposed || home.first != 0
 			return
 		}
-		if use.action == Action.write || use.action.stores_value() {
+		if use.action.writes() {
 			home.writes = home.writes.wrap_add(1)
 		}
 		if use.action == Action.address || use.action == Action.buffer || use.reference {
@@ -60,6 +70,10 @@ struct Storage {
 		}
 		size := (slots[use.slot.wrap_sub(1)]?).width
 		if use.offset == 0 && use.width == size {
+			if use.action == Action.clear {
+				home.cleared = true
+				return
+			}
 			home.whole = true
 			home.exposed = home.first != 0
 			return
@@ -116,10 +130,58 @@ struct Storage {
 				field.slot = slots.len
 				id = field.next
 			}
-			this.promoted = this.promoted.wrap_add(home.count)
+			this.expand = this.expand || home.cleared
+			this.promoted = this.promoted.wrap_add(int64(home.count))
 			this.split = this.split.wrap_add(1)
 		}
 		this.homes.resize(slots.len.wrap_add(1))?
+	}
+
+	// Expand only clears of a whole, non-escaping split slot. Bytes that
+	// no instruction can observe, including padding, need no definition.
+	@private
+	func expand_range(moves List<Transfer>, slots List<Slot>, first, end int64) Result {
+		start := first
+		for i in first..end {
+			@borrow use := moves[i]?
+			if use.action != Action.clear || use.slot == 0 || use.indirect || use.offset != 0 {
+				continue
+			}
+			home := this.homes[use.slot]?
+			if home.exposed || home.first == 0 || use.width != (slots[use.slot.wrap_sub(1)]?).width {
+				continue
+			}
+			this.expanded.extend(moves.slice(start, i)?)?
+			next := home.first
+			for next != 0 {
+				field := this.fields[next.wrap_sub(1)]?
+				this.expanded.append(Transfer{
+					at: use.at, action: Action.clear, slot: use.slot,
+					offset: field.offset, width: field.width,
+				})?
+				next = field.next
+			}
+			start = i.wrap_add(1)
+		}
+		this.expanded.extend(moves.slice(start, end)?)?
+	}
+
+	// Outlined failures refer to ranges of transfers. Rebase both ends
+	// while expanding, even if a cold block has no transfers of its own.
+	@private
+	func expand_clears(@borrow_mut frame Frame) Result {
+		this.expanded.clear()
+		var start int64
+		for @borrow_mut block in frame.cold {
+			this.expand_range(frame.moves, frame.slots, start, block.moves)?
+			begin := this.expanded.len
+			this.expand_range(frame.moves, frame.slots, block.moves, block.end)?
+			start = block.end
+			block.moves = begin
+			block.end = this.expanded.len
+		}
+		this.expand_range(frame.moves, frame.slots, start, frame.moves.len)?
+		this.expanded.swap(frame.moves)
 	}
 
 	@private
@@ -138,7 +200,7 @@ struct Storage {
 				if field.offset == use.offset {
 					use.slot = field.slot
 					use.offset = 0
-					if use.action.stores_value() || use.action == Action.write {
+					if use.action.writes() {
 						@borrow_mut target := this.homes[use.slot]?
 						target.writes = target.writes.wrap_add(1)
 					}
@@ -149,18 +211,45 @@ struct Storage {
 		}
 	}
 
+	// Regions include both reads and writes. Defer forming versions
+	// until aliases that cover a wider byte range have been accounted for.
+	func partition(moves List<Transfer>) Result {
+		this.regions.reset()
+		if this.loans == 0 {
+			return
+		}
+		for @borrow use in moves {
+			if !use.indirect || use.slot == 0 || use.reference || use.action == Action.address || use.action == Action.buffer {
+				continue
+			}
+			@borrow_mut home := this.homes[use.slot]?
+			if home.loan == Mode.write {
+				home.region = this.regions.include(home.region, use)?
+			}
+		}
+	}
+
+	@readonly
+	func region(@borrow use Transfer) Result<int64> {
+		if !use.indirect || use.slot == 0 {
+			return 0
+		}
+		return this.regions.find((this.homes[use.slot]?).region, use)
+	}
+
 	// Reassign the frame before projecting its operations into the schedule.
 	// The control graph and legalizer will see the same slots on first use.
-	func analyze(@borrow_mut moves List<Transfer>, @borrow_mut slots List<Slot>, split bool) Result {
+	func analyze(@borrow_mut frame Frame, split bool) Result {
+		this.expand = false
 		this.fields.clear()
 		this.homes.clear()
-		this.homes.resize(slots.len.wrap_add(1))?
+		this.homes.resize(frame.slots.len.wrap_add(1))?
 		this.loans = 0
 		this.word_stores = 0
 		this.promoted = 0
 		this.split = 0
-		for @borrow use in moves {
-			this.observe(slots, use)?
+		for @borrow use in frame.moves {
+			this.observe(frame.slots, use)?
 		}
 		if !split {
 			for @borrow_mut home in this.homes {
@@ -168,9 +257,12 @@ struct Storage {
 			}
 			return
 		}
-		this.classify(slots)?
+		this.classify(frame.slots)?
+		if this.expand {
+			this.expand_clears(frame)?
+		}
 		if this.split != 0 {
-			this.replace(moves)?
+			this.replace(frame.moves)?
 		}
 	}
 }

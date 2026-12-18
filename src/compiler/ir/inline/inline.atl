@@ -6,19 +6,19 @@ from compiler.ir.frame import Transfer, Action
 from compiler.ir.steps import Operation, Args, ColdRange
 from compiler.ir.lanes import Lane
 from compiler.ir.values.machine import load, store, store_float, receive
-from compiler.ir.inline.templates import Template
+from compiler.ir.inline.templates import Template, Inputs, InputUse
 from compiler.frontend.analysis.bindings import Value
-from compiler.frontend.types.model import Info, Form
+from compiler.frontend.types.model import Info, Form, Mode, InlineSite
 
 // Lexical cleanup code is part of the ordinary instruction template.
 func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
-	cost := source.body.len.wrap_add(source.frame.moves.len)
+	cost := source.frame.body.len.wrap_add(source.frame.moves.len)
 	if cost > 128 || source.unit.callbacks.len != 0 || source.unit.program.functions.len != 0 || source.unit.storage.len != 0 || source.constants.tables.len != 0 || source.constants.schemas.symbol != 0 {
 		return 0
 	}
 	local := true
 	var exits int64
-	for ins in source.body {
+	for ins in source.frame.body {
 		if (ins.op == Operation.jump || ins.op == Operation.branch) && ins.value == source.done {
 			exits = exits.wrap_add(1)
 		}
@@ -57,13 +57,13 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 	if item.result != 0 && source.last_check.slot == item.result && source.cleanup.actions.len == 0 {
 		item.check = source.last_check
 	}
-	item.alias_start = readonly_inputs(source)?
+	item.inputs = inputs(source, local)?
 	// A single final return falls through into the caller. Keeping its
 	// jump and label would split the producer from its first use.
-	limit := source.body.len
-	if exits == 1 && source.success_exit == 0 && source.cold.len == 0 && source.cleanup.actions.len == 0 && limit >= source.header.wrap_add(2) {
-		jump := source.body[limit.wrap_sub(2)]?
-		label := source.body[limit.wrap_sub(1)]?
+	limit := source.frame.body.len
+	if exits == 1 && source.success_exit == 0 && source.frame.cold.len == 0 && source.cleanup.actions.len == 0 && limit >= source.header.wrap_add(2) {
+		jump := source.frame.body[limit.wrap_sub(2)]?
+		label := source.frame.body[limit.wrap_sub(1)]?
 		if jump.op == Operation.jump && label.op == Operation.label && jump.value == source.done && label.value == source.done {
 			limit = limit.wrap_sub(2)
 		}
@@ -71,7 +71,7 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 	// A candidate has a private lowering context. Only symbol and literal
 	// references have to be interned in the surrounding compilation unit.
 	for i in source.header..limit {
-		ins := source.body[i]?
+		ins := source.frame.body[i]?
 		if ins.op == Operation.call || ins.op == Operation.import_call {
 			ins.value = c.unit.named(source.unit.name(ins.value)?)?
 		}
@@ -93,7 +93,7 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 		c.templates.moves.append(use)?
 	}
 	item.cold_start = c.templates.cold.len
-	c.templates.cold.extend(source.cold)?
+	c.templates.cold.extend(source.frame.cold)?
 	item.cold_end = c.templates.cold.len
 	c.templates.slots.extend(source.frame.slots)?
 	item.limit = c.templates.instructions.len
@@ -102,38 +102,82 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 	return c.templates.items.len
 }
 
-// With no calls or externally visible stores, a read-only scalar
-// parameter can read the caller's slot directly. Reject address-taking
-// and assignments even in a cold branch.
+// A scalar argument is a snapshot. An unmodified loan, on the other
+// hand, already denotes the caller's storage. An indirect field write
+// changes its contents but leaves the parameter pointer intact.
 @private
-func readonly_inputs(source Code) Result<int64> {
+func inputs(source Code, local bool) Result<Inputs> {
+	var result Inputs
 	if source.parameters == 0 || source.parameters > 4 {
-		return 0
+		return result
 	}
 	first := (source.frame.moves[0]?).slot
 	limit := first.wrap_add(source.parameters)
 	for i in int64(0)..source.parameters {
-		if (source.frame.moves[i]?).slot != first.wrap_add(i) {
-			return 0
-		}
-	}
-	for ins in source.body {
-		if ins.op == Operation.direct || ins.op == Operation.call || ins.op == Operation.dispatch || ins.op == Operation.import_call ||
-			ins.args == Args.store || ins.args == Args.memory_immediate {
-			return 0
-		}
-	}
-	for i in source.parameters..source.frame.moves.len {
 		use := source.frame.moves[i]?
-		if use.action != Action.read && use.action != Action.operand && (use.global_id != 0 || use.indirect || (use.slot >= first && use.slot < limit)) {
-			return 0
+		if use.slot != first.wrap_add(i) || use.slot == 0 || use.action != Action.write {
+			return Inputs{}
+		}
+		slot := source.frame.slots[use.slot.wrap_sub(1)]?
+		if slot.parameter && slot.width == 8 && (slot.mode == Mode.write || slot.mode == Mode.read) {
+			result.uses.set(i, InputUse.fields)?
+		} else if slot.parameter && slot.mode == Mode.plain {
+			result.uses.set(i, InputUse.scalar)?
 		}
 	}
-	return first
+	result.first = first
+	result.scalars = local
+	if local {
+		for @borrow ins in source.frame.body {
+			if ins.args == Args.store || ins.args == Args.memory_immediate {
+				result.scalars = false
+				break
+			}
+		}
+	}
+	for @borrow use in source.frame.moves.slice(source.parameters, source.frame.moves.len)? {
+		incoming := use.slot >= first && use.slot < limit
+		if (use.action != Action.read && use.action != Action.operand) || use.reference {
+			if use.global_id != 0 || use.indirect || incoming {
+				result.scalars = false
+			}
+			if incoming && !use.indirect {
+				result.uses.set(use.slot.wrap_sub(first), InputUse.none)?
+			}
+		} else if incoming && !use.indirect {
+			index := use.slot.wrap_sub(first)
+			if result.uses[index]? == InputUse.fields {
+				result.uses.set(index, InputUse.pointer)?
+			}
+		}
+	}
+	return result
+}
+
+// An indirect access to a field can use the caller's place, including a
+// nonzero byte offset. A use of the pointer itself requires the original
+// pointer slot and cannot be redirected to the bytes it points at.
+@private
+struct Alias {
+	var slot, offset int64
+	var direct bool
+}
+
+// A readonly projection of a mutable record, such as a collection's
+// length, can still change through another argument. Only a complete
+// readonly scalar binding is stable across writes by the callee.
+@private
+func stable(c Code, @borrow arg Value) Result<bool> {
+	if !arg.readonly || arg.local <= 0 || !arg.form.numeric() || arg.mode != Mode.plain {
+		return false
+	}
+	@borrow binding := c.flow.locals[arg.local.wrap_sub(1)]?
+	return binding.field == 0 && binding.value.readonly && binding.value.slot == arg.slot &&
+		binding.value.typ == arg.typ && !binding.value.indirect
 }
 
 @private
-func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases int64[4]) Result<void, Error> {
+func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases Alias[4]) Result<void, Error> {
 	if c.args.len.wrap_sub(first) != item.parameters {
 		return_err Error.literal("inline argument count mismatch")
 	}
@@ -141,10 +185,26 @@ func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @b
 		param := c.templates.moves[item.offset.wrap_add(i)]?
 		dst := Value{slot: slots.wrap_add(param.slot), size: param.width}
 		arg := c.args[first.wrap_add(i)]?
-		if item.alias_start != 0 && arg.slot != 0 && !arg.indirect && !arg.reference && !arg.immediate &&
-			arg.offset == 0 && arg.global_id == 0 && arg.size == param.width {
-			aliases.set(i, arg.slot)?
-			continue
+		if item.inputs.first != 0 && arg.slot != 0 && !arg.immediate && arg.global_id == 0 {
+			input := item.inputs.uses[i]?
+			if !arg.indirect && !arg.reference && arg.offset == 0 && arg.size == param.width &&
+				(item.inputs.scalars || (input == InputUse.scalar && stable(c, arg)?)) {
+				aliases.set(i, Alias{slot: arg.slot})?
+				continue
+			}
+			if (input == InputUse.pointer || input == InputUse.fields) && arg.reference && !arg.by_value {
+				if !arg.indirect && input == InputUse.fields {
+					aliases.set(i, Alias{slot: arg.slot, offset: arg.offset, direct: true})?
+					continue
+				}
+				if arg.indirect && (arg.offset == 0 || input == InputUse.fields) {
+					caller := c.frame.slots[arg.slot.wrap_sub(1)]?
+					if caller.parameter && (caller.mode == Mode.read || caller.mode == Mode.write) {
+						aliases.set(i, Alias{slot: arg.slot, offset: arg.offset})?
+						continue
+					}
+				}
+			}
 		}
 		if arg.form == Form.real && !arg.reference {
 			load(c, arg, Lane.fp0)
@@ -161,6 +221,9 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
 	item := c.templates.items[info.expansion.wrap_sub(1)]?
 	// Outlined failures rely on being moved out of the fall-through path.
 	// Keep the call when its caller is already emitting a cold block.
+	if info.inline_site == InlineSite.loop && (!item.local || item.cost > 48 || item.cold_start != item.cold_end) {
+		return false
+	}
 	if (c.collecting && !item.local) || item.cost > c.budget || (item.cold_start != item.cold_end && !c.can_outline()) {
 		return false
 	}
@@ -177,18 +240,18 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
 		c.frame.slots.append(copy)?
 	}
 	c.next_slot = c.next_slot.wrap_add(item.count)
-	var aliases int64[4]
+	var aliases Alias[4]
 	arguments(c, item, start, slots, aliases)?
 
 	// Every copied branch, slot and transfer is local to this invocation.
 	distance := c.serial.wrap_add(1).wrap_sub(item.label)
 	c.serial = c.serial.wrap_add(item.labels)
-	offset := c.body.len.wrap_sub(item.header)
+	offset := c.frame.body.len.wrap_sub(item.header)
 	moves := c.frame.moves.len.wrap_sub(item.parameters)
 	if item.cold_start != item.cold_end {
 		for i in item.cold_start..item.cold_end {
 			block := c.templates.cold[i]?
-			c.cold.append(ColdRange{
+			c.frame.cold.append(ColdRange{
 				first: offset.wrap_add(block.first), limit: offset.wrap_add(block.limit),
 				moves: moves.wrap_add(block.moves), end: moves.wrap_add(block.end),
 			})?
@@ -199,20 +262,26 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
 		if ins.op == Operation.branch || ins.op == Operation.jump || ins.op == Operation.label {
 			ins.value = ins.value.wrap_add(distance)
 		}
-		c.body.append(ins)?
+		c.frame.body.append(ins)?
 	}
 	for i in item.offset.wrap_add(item.parameters)..item.end {
 		use := c.templates.moves[i]?
 		use.at = use.at.wrap_add(offset)
 		if use.slot != 0 {
-			var alias int64
-			if item.alias_start != 0 && use.slot >= item.alias_start && use.slot < item.alias_start.wrap_add(item.parameters) {
-				alias = aliases[use.slot.wrap_sub(item.alias_start)]?
+			var alias Alias
+			if item.inputs.first != 0 && use.slot >= item.inputs.first && use.slot < item.inputs.first.wrap_add(item.parameters) {
+				alias = aliases[use.slot.wrap_sub(item.inputs.first)]?
 			}
 			if item.result == use.slot {
 				use.slot = dst.slot
+			} else if alias.slot != 0 {
+				use.slot = alias.slot
+				use.offset = use.offset.wrap_add(alias.offset)
+				if alias.direct {
+					use.indirect = false
+				}
 			} else {
-				use.slot = alias != 0 ? alias : use.slot.wrap_add(slots)
+				use.slot = use.slot.wrap_add(slots)
 			}
 		}
 		if use.global_id != 0 && !c.collecting {
@@ -246,13 +315,13 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
 		if tail.failure != 0 {
 			tail.failure = tail.failure.wrap_add(distance)
 		}
-		tail.length = c.body.len
+		tail.length = c.frame.body.len
 		tail.moves = c.frame.moves.len
 		c.last_check = tail
 	} else if item.separate_exits {
 		c.exits = InlineExits{
 			slot: dst.slot, failure: item.label.wrap_add(distance),
-			length: c.body.len, moves: c.frame.moves.len,
+			length: c.frame.body.len, moves: c.frame.moves.len,
 			tag_start: item.tag_start.wrap_add(offset), tag_moves: item.tag_moves.wrap_add(moves),
 		}
 	}

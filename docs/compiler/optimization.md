@@ -22,9 +22,11 @@ atl build -O3 -verify-ir -timings app.atl
 reused and rescheduled values marked. Each `v` has one definition. A phi
 selects its input by incoming edge. Block zero has no predecessors, even
 when a function starts with a loop. `-verify-ir` checks the graph's use
-lists, dominance, joins and condition producers, then checks control flow
+lists, dominance, replacement storage, joins and condition producers,
+then checks control flow
 and operands after legalization. Inspection or verification can construct
-SSA at a lower level without enabling the scalar passes.
+SSA at a lower level without enabling the scalar passes. `-timings`
+includes the individual passes within the middle-end total.
 
 ## Profile-guided builds
 
@@ -55,15 +57,18 @@ overlapping storage stays in memory. The optimizer records edits against
 stable program points and applies layout changes after the last consumer
 of the original graph.
 
-An unmodified exclusive input has its own memory version. A write through
-a different exclusive input cannot invalidate it. Unknown writes, raw
-accesses, atomics and calls with possible writes invalidate cached reads.
-A pointer stored in a borrowed record does not inherit exclusivity.
-Memory versions describe what a load sees. The schedule orders reads
-before overwrites. Moving either requires checking intervening accesses
-and barriers.
-The compiler keeps a pure call observable and accounts for writes through
-a hidden return buffer.
+An exclusive input with a stable address can have independent memory
+versions for disjoint fields and constant array indices. Inlining preserves
+these byte ranges when a helper accesses the borrowed storage directly.
+Overlaps or a large number of ranges fall back to one version per input.
+Pointers stored inside a record do not inherit exclusivity.
+
+A load can reuse an exact store only if that store follows the last
+possible clobber on every path. Unknown writes, atomics and calls that
+can write memory invalidate cached reads. Pure calls stay observable,
+including writes through hidden return buffers. The schedule still orders
+reads before overwrites. Moving either requires checking intervening
+accesses and barriers.
 
 After the passes, legalization chooses widths, scratch lanes, addressing
 and constant-division sequences. Checked arithmetic has distinct value
