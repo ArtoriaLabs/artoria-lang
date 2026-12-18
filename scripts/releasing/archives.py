@@ -5,6 +5,7 @@
 
 import gzip
 import hashlib
+import platform
 import shutil
 import subprocess
 import sys
@@ -15,12 +16,25 @@ from pathlib import Path
 
 from .version import SOURCE
 
-TARGETS = ("windows-amd64", "linux-amd64", "macos-amd64")
-HOST = {"win32": "windows-amd64", "linux": "linux-amd64", "darwin": "macos-amd64"}.get(sys.platform)
+TARGETS = (
+    "windows-amd64", "windows-arm64",
+    "linux-amd64", "linux-arm64", "linux-riscv64",
+    "macos-amd64", "macos-arm64",
+)
+
+
+def host_target():
+    system = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
+    machine = platform.machine().lower()
+    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+    return f"{system}-{arch}"
+
+
+HOST = host_target()
 
 
 def archive_name(target):
-    suffix = "zip" if target == "windows-amd64" else "tar.gz"
+    suffix = "zip" if target.startswith("windows-") else "tar.gz"
     return f"atl-{target}.{suffix}"
 
 
@@ -64,7 +78,7 @@ def archive_target(work, target):
             if included.read_bytes() != (work / other / name).read_bytes():
                 raise ValueError(f"{target} has a mismatched {name} for {other}")
     path = work / archive_name(target)
-    if target == "windows-amd64":
+    if target.startswith("windows-"):
         windows_zip(directory, path)
     else:
         unix_tar(directory, path)
@@ -99,16 +113,14 @@ def install_native(output, destination, version):
 
 
 def build(compiler, root, output, version):
-    if HOST is None:
-        raise RuntimeError(f"Unsupported release host {sys.platform}.")
+    if HOST not in TARGETS:
+        raise RuntimeError(f"Unsupported release host {sys.platform} on {platform.machine()}.")
     stamp = (root / SOURCE).read_bytes()
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
         work = Path(directory)
+        subprocess.run([compiler, "bootstrap", "-all", "-o", work, root], cwd=root, check=True)
         for target in TARGETS:
-            subprocess.run(
-                [compiler, "bootstrap", "-target", target, "-o", work / target, root], cwd=root, check=True
-            )
             shutil.copyfile(root / "LICENSE", work / target / "LICENSE")
             library = work / target / Path(SOURCE).relative_to("src")
             if library.read_bytes() != stamp:

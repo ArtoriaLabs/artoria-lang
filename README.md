@@ -32,8 +32,9 @@ The [compiler](src/compiler/), assembler, linker, [runtime](src/runtime/) and [s
 are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
 for your host can target Windows, Linux and macOS on AMD64 and ARM64, plus
 Linux on RISC-V (RV64G). We test Linux ARM64 and RISC-V with QEMU and
-macOS AMD64 with Darling. Windows and macOS ARM64 are experimental.
-Their native loaders and system libraries remain unverified.
+macOS AMD64 with Darling. Windows and macOS ARM64 image checks cover linking
+and file structure. Their native loaders and system libraries remain unverified.
+ATL also builds [freestanding firmware](docs/compiler/firmware.md) for all three architectures.
 
 You can find benchmarks and comparisons with different programming languages in [here](https://github.com/ArtoriaLabs/atl-benchmarks).
 
@@ -65,7 +66,7 @@ byte for byte, including both objects and the executable.
 
 Run `python scripts/release.py --dry-run` to preview the next tag and verify
 the builds. `python scripts/release.py` includes all nonignored changes on
-`master`, updates `std.version.VERSION`, and publishes the three
+`master`, updates `std.version.VERSION`, and publishes the seven host
 distributions and `SHA256SUMS`. It refreshes `.local-build/toolchain` after
 publication. The default bump is one patch. Use `--minor` or `--major` for a larger bump.
 
@@ -81,6 +82,7 @@ and leaves the release archives untouched.
 & $atl build -target linux-amd64 -o .local-build/numbers examples/numbers
 & $atl test -c -target linux -o .local-build/linux-tests tests
 & $atl bootstrap -target linux -o .local-build/linux
+& $atl bootstrap -all -o .local-build/distributions
 & $atl build -target macos -o .local-build/numbers-mac examples/numbers
 ```
 

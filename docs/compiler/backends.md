@@ -26,6 +26,7 @@ image directly. A dash in the runtime position links an independent ATL object.
 | Linux | AMD64, ARM64, RV64G | ELF |
 | Windows | AMD64, ARM64 | COFF, PE with unwind tables |
 | macOS | AMD64, ARM64 | Mach-O with ad hoc signing on ARM64 |
+| [Freestanding](firmware.md) | AMD64, ARM64, RV64G | Static ELF with an initial stack |
 
 The ARM64 desktop tests compare direct and separate links, walk Windows
 unwind tables and verify every signed macOS page. QEMU executes the
@@ -51,7 +52,11 @@ The executable receives four arguments in order, the input path, a temporary
 output path, the system and the architecture. Both paths are absolute.
 Write the artifact to the given path and exit zero to publish it. A failing
 process leaves the previous artifact intact. Custom names select source
-conditions and identify the target to the tool. The current data model
+conditions and identify the target to the tool. For example, `lab-spark`
+defines `LAB` and `SPARK` in source files and manifests. A nonzero
+`module.stack_size` provides the requested stack bytes and selects
+`module.image_base` as the load address. The emitter places the stack
+separately from the module's globals. The current data model
 uses 64-bit pointers and little-endian words.
 
 ## Reading a program

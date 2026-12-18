@@ -36,6 +36,9 @@ def verify(compiler, work):
     expect_status([build(source)], expected)
     run([*emit, source])
     expect_status([cpu, rom], expected)
+    # The backend receives manifest settings and enforces its own limits.
+    expect_status([*emit, "-D", "SMALL_STACK", source], 1)
+    expect_status([cpu, rom], expected)
 
     # The standalone IR reader and the subprocess protocol must agree.
     run([compiler, "ir", "-target", "lab-spark", "-o", ir, source])

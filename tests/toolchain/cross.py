@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import arm64_images
+import firmware
 import objects
 from native import expect_status, run
 
@@ -98,6 +99,7 @@ def verify(compiler, work):
         action = "linking and execution" if runner is not None else "linking only"
         print(f"Verified {target} standalone {action}")
     desktop_images(compiler, directory)
+    firmware.verify(compiler, directory, MACHINES, linked_program)
 
 
 def rebuild(compiler, root, directory, target, runner):

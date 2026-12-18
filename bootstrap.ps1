@@ -11,12 +11,18 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $binary = if ($IsWindows) { 'atl.exe' } else { 'atl' }
+$arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture) {
+    'X64' { 'amd64' }
+    'Arm64' { 'arm64' }
+    'RiscV64' { 'riscv64' }
+    default { throw "Unsupported bootstrap architecture $_" }
+}
 $archive = if ($IsWindows) {
-    'atl-windows-amd64.zip'
+    "atl-windows-$arch.zip"
 } elseif ($IsMacOS) {
-    'atl-macos-amd64.tar.gz'
+    "atl-macos-$arch.tar.gz"
 } else {
-    'atl-linux-amd64.tar.gz'
+    "atl-linux-$arch.tar.gz"
 }
 
 if (!$Seed) {

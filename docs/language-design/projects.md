@@ -69,3 +69,4 @@ in its own files. The compiler supplies process entry, stack probes and
 memory operations as needed. A hosted executable still starts at
 `func main() int32`. Code requiring runtime services needs its own
 implementation. Tests, benchmarks and heap statistics use the hosted runtime.
+For a machine without a host OS, select a [freestanding target](../compiler/firmware.md).
