@@ -3,8 +3,10 @@
 
 from std.hash.sha256 import sha256
 from compiler.target.abi.layout import aligned
+from compiler.target.platform import Arch
+from compiler.link.macho.signature import reserve, sign
 from compiler.link.layout import Layout
-from compiler.link.macho.dyld import dependencies, identify, image_base, imports, linkedit, page
+from compiler.link.macho.dyld import dependencies, identify, image_base, imports, linkedit
 from compiler.link.macho.format import Header, FileType, Command, segment_size, section_size, put32
 from compiler.link.names import Names
 from compiler.link.object import Object, Part
@@ -16,7 +18,7 @@ from compiler.link.tables import fixed, pad
 @private
 struct Image {
 	var layout Layout
-	var address, file, section int64
+	var address, file, section, page int64
 
 	func begin(@borrow_mut header Header, name string, permissions, flags uint32, count int64) Result<int64> {
 		segment := header.segment(name, permissions, flags, count)?
@@ -55,8 +57,8 @@ struct Image {
 	}
 
 	func finish(@borrow_mut header Header, @borrow_mut out bytes, segment, zeroed int64) Result {
-		memory := aligned(out.len.wrap_sub(this.file).wrap_add(zeroed), page)
-		pad(out, page)?
+		memory := aligned(out.len.wrap_sub(this.file).wrap_add(zeroed), this.page)
+		pad(out, this.page)?
 		stored := out.len.wrap_sub(this.file)
 		header.map(segment, image_base.wrap_add(this.address), memory, this.file, stored)?
 		this.address = this.address.wrap_add(memory)
@@ -69,12 +71,13 @@ func present(size int64) int64 {
 	return size ? int64(1) : int64(0)
 }
 
-func build_image(program, runtime Object) Result<@owned string, Error> {
-	scoped header := Header.new(FileType.executable, 0x200085)? // PIE, two-level namespace, dyld
+func build_image(program, runtime Object, arch Arch) Result<@owned string, Error> {
+	scoped header := Header.new(FileType.executable, 0x200085, arch)? // PIE, two-level namespace, dyld
 	scoped names := Names.new()?
-	pending out := bytes.new(program.code.len.wrap_add(runtime.code.len).wrap_add(16384))?
+	page := arch == Arch.arm64 ? int64(16384) : int64(4096)
+	pending out := bytes.new(program.code.len.wrap_add(runtime.code.len).wrap_add(page.wrap_mul(4)))?
 	out.resize(page)?
-	var image Image
+	image := Image{page: page}
 	low := header.segment("__PAGEZERO", 0, 0, 0)?
 	header.map(low, 0, image_base, 0, 0)?
 	text := image.begin(header, "__TEXT", 5, 0, 1)?
@@ -99,7 +102,7 @@ func build_image(program, runtime Object) Result<@owned string, Error> {
 	bss := image.append(header, out, program, runtime, Part.zeroed)?
 	image.finish(header, out, rw, bss)?
 	if image.address > 0x7fffffff {
-		return_err Error.literal("Mach-O image exceeds the AMD64 relative addressing range")
+		return_err Error.literal("Mach-O image exceeds the relative addressing range")
 	}
 	if program.info.len || runtime.info.len {
 		debug := image.begin(header, "__DWARF", 1, 0, 3)?
@@ -114,10 +117,14 @@ func build_image(program, runtime Object) Result<@owned string, Error> {
 	relocate(out, program, runtime, image.layout, names, uint64(image_base), locations, true)?
 	final := header.segment("__LINKEDIT", 1, 0, 0)?
 	linkedit(out, header, locations, slots, entry, constants, got, data)?
-	stored := out.len.wrap_sub(image.file)
-	header.map(final, image_base.wrap_add(image.address), aligned(stored, page), image.file, stored)?
 	dependencies(header, entry)?
 	uuid := header.command(Command.uuid, 24)?
+	var signature int64
+	if arch == Arch.arm64 {
+		signature = reserve(header, out)?
+	}
+	stored := out.len.wrap_sub(image.file).wrap_add(signature)
+	header.map(final, image_base.wrap_add(image.address), aligned(stored, page), image.file, stored)?
 	if header.bytes.len > page {
 		return_err Error.literal("Mach-O load commands exceed the reserved header")
 	}
@@ -125,5 +132,8 @@ func build_image(program, runtime Object) Result<@owned string, Error> {
 	scoped digest := sha256(out.text())?
 	identify(out, uuid.wrap_add(8), digest)?
 	image.layout.stamp(out, names, digest)?
+	if signature {
+		sign(out, signature, constants)?
+	}
 	return out.take_string()
 }

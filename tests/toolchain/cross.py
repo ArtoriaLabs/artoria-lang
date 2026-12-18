@@ -9,6 +9,7 @@ import shutil
 import sys
 from pathlib import Path
 
+import arm64_images
 import objects
 from native import expect_status, run
 
@@ -26,6 +27,40 @@ def executor(machine):
     return [emulator] if emulator else None
 
 
+def linked_program(compiler, directory, target, source, mode, runtime="-"):
+    options = ["-target", target, "-" + mode]
+    suffix = ".exe" if target.startswith("windows-") else ""
+    binary = directory / f"{target}-{source.name}-{mode}{suffix}"
+    obj = binary.with_suffix(".o")
+    linked = binary.with_suffix(".linked" + suffix)
+    run([compiler, "build", *options, "-o", binary, source])
+    run([compiler, "obj", *options, "-o", obj, source])
+    run([compiler, "link", obj, runtime, linked])
+    if not filecmp.cmp(binary, linked, shallow=False):
+        raise RuntimeError(f"Object link differs from direct build of {binary}")
+    return binary
+
+
+def desktop_images(compiler, directory):
+    root = SOURCE.parents[2]
+    runner = executor("aarch64")
+    for system, inspect in (("windows", arm64_images.pe), ("macos", arm64_images.macho)):
+        target = system + "-arm64"
+        for name, status in PROGRAMS.items():
+            if name == "kernel":
+                continue
+            for mode in ("release", "debug"):
+                binary = linked_program(compiler, directory, target, SOURCE / name, mode)
+                entry, regions = inspect(binary.read_bytes(), False)
+                if runner is not None:
+                    arm64_images.execute_fixture(runner, binary, entry, regions, status)
+        runtime = directory / f"{target}-runtime.o"
+        run([compiler, "obj", "-runtime", "-target", target, "-o", runtime, root / "src/runtime"])
+        app = linked_program(compiler, directory, target, root / "src/compiler", "release", runtime)
+        inspect(app.read_bytes(), True)
+        print(f"Verified {target} standalone and hosted images")
+
+
 def verify(compiler, work):
     directory = work / "cross"
     directory.mkdir(exist_ok=True)
@@ -34,21 +69,13 @@ def verify(compiler, work):
         runner = executor(machine)
         for name, status in PROGRAMS.items():
             for mode in ("release", "debug"):
-                source = SOURCE / name
-                options = ["-target", target, "-" + mode]
-                binary = directory / f"{target}-{name}-{mode}"
-                obj = binary.with_suffix(".o")
-                linked = binary.with_suffix(".linked")
-                run([compiler, "build", *options, "-o", binary, source])
-                run([compiler, "obj", *options, "-o", obj, source])
-                run([compiler, "link", obj, "-", linked])
-                if not filecmp.cmp(binary, linked, shallow=False):
-                    raise RuntimeError(f"Object link differs from direct build of {binary}")
+                binary = linked_program(compiler, directory, target, SOURCE / name, mode)
                 if runner is not None:
                     binary.chmod(0o755)
                     expect_status([*runner, binary], status)
         action = "linking and execution" if runner is not None else "linking only"
         print(f"Verified {target} standalone {action}")
+    desktop_images(compiler, directory)
 
 
 def rebuild(compiler, root, directory, target, runner):
