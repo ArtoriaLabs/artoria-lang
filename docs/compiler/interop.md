@@ -1,0 +1,46 @@
+# External calls and object libraries
+
+A binding declares the ABI that the author has checked against the
+provider. Calls require `unsafe`, including calls registered with `defer`.
+Use a normal ATL function to check errors and expose a safe interface.
+
+```atl
+#ifdef WINDOWS
+@private @thread_safe @extern(kernel32, "QueryPerformanceCounter")
+func counter(@borrow_mut value int64) int32
+#endif
+```
+
+Pass scalar values or explicit borrows of plain data. Return a scalar or
+void. The binding must keep borrowed storage valid and respect write access.
+The optional second argument names the imported symbol.
+
+- Windows accepts a DLL name without the extension. The example passes a
+  pointer to an eight-byte output slot.
+- macOS accepts `libSystem` with up to six integer or pointer arguments.
+- Linux `@extern(syscall)` takes a `uint64` call number followed by three
+  or six machine words or borrows and returns the raw `int64` kernel result.
+  Call numbers and memory layouts depend on the target.
+
+External calls may allocate and are excluded from workers by default.
+The author of an external declaration can guarantee `@no_heap` or
+`@thread_safe` independently. External functions cannot promise `@pure`.
+ATL bodies retain transitive effect checks. A `@thread_safe` body takes
+responsibility for synchronization and lifetimes inside its unsafe memory
+operations. This does not authorize unmarked external calls, unchecked
+callbacks, mutable globals or unsynchronized writes.
+
+## Separate ATL objects
+
+```text
+atl obj -lib -o rate.o rate.atl
+atl obj -lib -o account.o account.atl
+atl obj -o app.o main.atl
+atl link app.o account.o rate.o runtime.o app
+```
+
+A library roots its entry file's `@export` functions. Declare the same
+name and signature with bare `@extern` in each consumer. Both sides use
+ATL's calling convention. Build all objects for the same target. Libraries
+cannot require runtime initialization of globals. The linker checks missing
+and duplicate definitions. It does not infer parameter types from symbols.

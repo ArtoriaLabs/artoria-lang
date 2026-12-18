@@ -1,0 +1,105 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.errors import CommonError
+from std.net.ip import Ip
+from std.net.host import numeric, valid_name, loopback
+from std.net.transport.abi import Peer
+from std.internal.storage import Buffer, offset
+from std.net.transport.address import endpoint, local_addresses
+from std.net.transport.connect import connect
+from std.net.transport.channel import Channel, Deadline
+from std.net.transport.platform import start, finish, close_socket
+#ifdef LINUX
+from std.net.transport.resolver import resolve
+#else
+from std.net.transport.system_lookup import resolve
+#endif
+
+@private
+func dial(host string, port uint16, datagram bool, deadline Deadline) Result<Channel> {
+	var channel Channel
+	if numeric(host) {
+		peer := endpoint(Ip.parse(host)?, port)
+		if channel.connect(peer, datagram, deadline) {
+			return channel
+		}
+	} else {
+		if !valid_name(host) {
+			return_err CommonError.InvalidValue
+		}
+		scoped peers := List<Peer>.new()?
+		if loopback(host) {
+			local_addresses(port, peers)?
+		} else {
+			resolve(host, port, datagram, deadline, peers)?
+		}
+		if !peers.len {
+			return_err CommonError.IO
+		}
+		if connect(channel, peers, datagram, deadline)? {
+			return channel
+		}
+	}
+	if deadline.remaining() <= 0 {
+		return_err CommonError.TimedOut
+	}
+	return_err CommonError.IO
+}
+
+// A socket owns its connected handle and one platform initialization.
+// Construction transfers both together, including on the DNS fallback path.
+struct Socket {
+	@private var channel Channel
+
+	func new(host string, port uint16, timeout int64, datagram bool) {
+		if !port || timeout <= 0 {
+			return_err CommonError.InvalidValue
+		}
+		if !start() {
+			return_err CommonError.IO
+		}
+		@on_error defer finish()
+		this.channel = dial(host, port, datagram, Deadline.after(timeout))?
+	}
+
+	func destroy() {
+		close_socket(this.channel.handle)
+		finish()
+	}
+
+	@thread_safe
+	func send(data string, timeout int64) Result {
+		if this.channel.datagram && data.len > 65535 {
+			return_err CommonError.Bounds
+		}
+		unsafe {
+			return this.channel.send(raw.data(data), data.len, Deadline.after(timeout))
+		}
+	}
+
+	@thread_safe
+	func receive(@borrow_mut buffer bytes, limit, timeout int64) Result<int64> {
+		if limit <= 0 || limit > 0x40000000 {
+			return_err CommonError.Bounds
+		}
+		// One extra byte distinguishes a full datagram from a truncated one.
+		size := limit
+		if this.channel.datagram {
+			size = limit < 65535 ? limit.wrap_add(1) : int64(65535)
+		}
+		buffer.reserve(checked(buffer.len + size)?)?
+		unsafe {
+			view := raw.load<Buffer>(raw.address(buffer))
+			n := this.channel.receive(offset(view.data, view.len), size, Deadline.after(timeout))?
+			if n > limit {
+				return_err CommonError.CapacityExceeded
+			}
+			// Only publish the prefix written by a successful receive.
+			view.len = view.len.wrap_add(n)
+			raw.store(raw.address(buffer), view)
+			return n
+		}
+	}
+}
