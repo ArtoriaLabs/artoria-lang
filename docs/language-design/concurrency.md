@@ -23,6 +23,19 @@ value := job.join()?
   returns at least one.
   Thread pools, public mutexes and channels remain open.
 
+## Atomic words
+
+`from std.sync.atomic import Atomic` provides `Atomic<uint32>` and
+`Atomic<uint64>`. Keep each word in place and access it through its methods.
+`load` acquires and `store` releases. `swap`, `fetch_add` and
+`compare_exchange` return the previous word with acquire-release ordering on
+updates. Compare the returned word with the expected value to detect success.
+Addition wraps.
+
+An `@thread_safe` foreign declaration promises its implementation is safe
+to call from a worker. On an ATL function the author vouches for the raw
+storage accesses. The compiler still checks the rest of its call graph.
+
 ## Embedded targets
 
 TinyGo's [original rationale](https://tinygo.org/docs/concepts/faq/why-a-new-compiler/)

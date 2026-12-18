@@ -103,10 +103,12 @@ slot. Store handles for cyclic links, and keep direct borrows short.
 
 A fixed-capacity `Arena` allocates one buffer. Each object starts at an 8-byte
 boundary. Construction failure restores the cursor. Destruction runs the class
-cleanup, and `reset()` reclaims all bytes once no objects remain. `used` and
+cleanup, and `reset()` reclaims all bytes once no objects remain. `used()` and
 `capacity` report byte counts. Exhaustion returns `CommonError.OutOfMemory`.
 
 ```atl
+from std.memory.arena import Arena
+
 func run_scene() Result {
 	scoped pool := Arena.new(4096)?
 	@allocator(pool)
@@ -117,7 +119,20 @@ func run_scene() Result {
 - Apply `@allocator(pool)` to a direct class initializer. A factory can return
   that owner by declaring the same attribute and taking `@borrow_mut pool Arena`.
   The compiler tracks the allocator alongside the other dependencies.
-- User-defined allocators and replacing the process default remain open.
+
+Any local mutable struct or class can supply the two public, nonvirtual
+methods below. `@allocator` binds the owner to that instance at compile time.
+Keep every successful reservation stable, exclusive and suitably aligned.
+
+```atl
+@unsafe func allocate(size, alignment int64) uint64
+@unsafe func deallocate(address uint64, failed bool)
+```
+
+Zero means allocation failed and no reservation exists. On success ATL zeros
+the storage and initializes the object. It returns the same address exactly
+once, with `failed` true after constructor failure or false after destruction.
+Both calls count toward the caller's effects, including `@no_heap`.
 
 ### Initialization and failure cleanup
 
