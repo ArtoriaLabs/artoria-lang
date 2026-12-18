@@ -1,0 +1,138 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.errors import CommonError
+
+// Two fixed slots in caller-owned storage. No process heap or compiler
+// knowledge of this layout. A returned slot can be reused out of order.
+@no_copy
+struct Slots {
+	@private var cells uint64[8]
+	@private var occupied uint32
+	var cancelled, released, invalid int32
+
+	@unsafe @no_heap
+	func allocate(size, alignment int64) uint64 {
+		if size > 32 || alignment > 8 {
+			return 0
+		}
+		unsafe {
+			start := raw.address(this.cells)
+			if !(this.occupied & 1) {
+				this.occupied = this.occupied | 1
+				return start
+			}
+			if !(this.occupied & 2) {
+				this.occupied = this.occupied | 2
+				return start.wrap_add(32)
+			}
+			return 0
+		}
+	}
+
+	@unsafe @no_heap
+	func deallocate(address uint64, failed bool) {
+		unsafe {
+			start := raw.address(this.cells)
+			bit := address == start ? uint32(1) : uint32(2)
+			if (address != start && address != start.wrap_add(32)) || !(this.occupied & bit) {
+				this.invalid = this.invalid.wrap_add(1)
+				return
+			}
+			this.occupied = this.occupied ^ bit
+			// Leave deliberately dirty memory for the next construction.
+			raw.store(address, uint64(0xffffffffffffffff))
+			raw.store(address.wrap_add(8), uint64(0xffffffffffffffff))
+		}
+		if failed {
+			this.cancelled = this.cancelled.wrap_add(1)
+		} else {
+			this.released = this.released.wrap_add(1)
+		}
+	}
+}
+
+@private var dropped int32
+
+class Device {
+	var previous int64
+
+	func new() {
+		if this.previous {
+			return_err CommonError.InvalidValue
+		}
+		this.previous = 1
+	}
+
+	func destroy() {
+		dropped = dropped.wrap_add(1)
+	}
+}
+
+class Radio: Device {
+	var frequency int64
+
+	func new(frequency int64): base.new()? {
+		if !frequency {
+			return_err CommonError.InvalidArgument
+		}
+		this.frequency = frequency
+	}
+
+	func destroy() {
+		dropped = dropped.wrap_add(10)
+		base.destroy()
+	}
+}
+
+@allocator(pool) @no_heap
+func create(@borrow_mut pool Slots, frequency int64) Result<Device> {
+	@allocator(pool)
+	unit := Radio.new(frequency)?
+	return move(unit)
+}
+
+@no_heap
+func try_open(@borrow_mut pool Slots) Result {
+	@allocator(pool)
+	scoped first := Radio.new(89)?
+	@allocator(pool)
+	scoped second := Radio.new(91)?
+	@allocator(pool)
+	scoped third := Radio.new(100)?
+}
+
+@test
+func custom_allocator() Result {
+	var pool, other Slots
+	dropped = 0
+	switch create(pool, 0) {
+		case .Success(unexpected):
+			unexpected.destroy()
+			return_err CommonError.InvalidValue
+		case .Err(reason):
+			assert(reason is CommonError.InvalidArgument)?
+	}
+	assert(dropped == 1 && pool.cancelled == 1 && !pool.released)?
+	{
+		pending first := create(pool, 88)?
+		@allocator(pool)
+		scoped second := Radio.new(94)?
+		scoped different := create(other, 95)?
+		moved := move(first)
+		moved.destroy()
+		@allocator(pool)
+		scoped reused := Radio.new(97)?
+		assert(second.frequency == 94 && reused.frequency == 97)?
+	}
+	assert(pool.released == 3 && other.released == 1 && dropped == 45)?
+	switch try_open(pool) {
+		case .Success:
+			return_err CommonError.InvalidValue
+		case .Err(reason):
+			assert(reason is CommonError.OutOfMemory)?
+	}
+	assert(pool.released == 5 && pool.cancelled == 1 && dropped == 67)?
+	assert(!pool.invalid && !other.invalid)?
+}

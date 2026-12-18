@@ -8,22 +8,21 @@ from compiler.ir.lanes import Lane
 from compiler.ir.values.blocks import zero, copy
 from compiler.ir.values.casts import set_identity
 from compiler.ir.values.machine import (
-	address,
 	load,
 	store,
 	constant,
 	branch_zero,
 	branch_nonzero,
-	word,
 )
-from compiler.ir.values.values import indirect, flag, payload, begin_result, allocating_result
+from compiler.ir.values.values import indirect, flag, payload
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.flow import local_id
 from compiler.frontend.analysis.dependencies import Constraint
 from compiler.frontend.analysis.loans import reserve, check_access
 from compiler.lower.call.binding import Arguments
 from compiler.lower.ownership import destroy
-from compiler.lower.call.arguments import arity, prepare_call, invoke_prepared, index_arg
+from compiler.lower.call.arguments import prepare_call, invoke_prepared
+from compiler.lower.call.allocator import remember, allocate_storage, deallocate
 from compiler.lower.value.names import lookup
 from compiler.lower.value.defaults import initialize_fields
 from compiler.lower.value.results import propagate
@@ -34,27 +33,17 @@ from compiler.lower.value.tracing import trace
 from compiler.frontend.types.model import Form, Mode, Model
 from compiler.frontend.types.resolve import named_type, resolve_type
 
-func new_arena(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value, Error> {
-	arity(m, token, args, 1)?
-	size := index_arg(m, c, args)?
-	start := c.args.len
-	result := begin_result(m, c, m.arena, Mode.owner)?
-	c.push(size)?
-	c.push(word(1))?
-	return allocating_result(m, c, result, "atl_list_new", start)?
-}
-
-// Select storage for exactly one direct constructor. Keep its arena live and
+// Select storage for exactly one direct constructor. Keep its allocator live and
 // immovable while arguments are evaluated. A nested constructor is independent.
 func allocate(@borrow_mut m Model, @borrow_mut c Code, id, attr int64) Result<Value, Error> {
 	selection := m.tree.node(attr)
 	name := m.tree.node(selection.left)
 	if !selection.left || name.next || !local_id(m, c.flow, m.tree.text(name.token)) {
-		return_err m.tree.error_at(selection.token, "@allocator must name one local Arena")
+		return_err m.tree.error_at(selection.token, "@allocator must name one local allocator")
 	}
-	pool := lookup(m, c, name.token, m.arena)?
-	if pool.typ != m.arena || pool.mode == Mode.read || pool.immutable || pool.readonly {
-		return_err m.tree.error_at(selection.token, "@allocator requires a mutable Arena")
+	pool := lookup(m, c, name.token, 0)?
+	if !pool.form.record_like() || pool.mode == Mode.read || pool.immutable || pool.readonly {
+		return_err m.tree.error_at(selection.token, "@allocator requires a mutable allocator")
 	}
 	check_access(m, c.flow, pool, true, true)?
 	call := m.tree.node(id)
@@ -121,27 +110,19 @@ func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64, @borrow
 	} else if args {
 		return_err m.tree.error_at(c.flow.step, "default constructor takes no arguments")
 	}
-	var checkpoint Value
 	end := c.label()
 	if object {
 		size := m.info(m.typ(typ).decl).size
 		if pool.typ {
 			allocation := c.flow.sets.single(pool.origin(), Constraint.allocation)?
 			result.depends = c.flow.sets.combine(allocation, returned.depends)?
-			result.pooled = true
-			if returned.form == Form.result {
-				checkpoint = c.allocate(8)
-				load(c, pool.part(8, 8), Lane.result)
-				store(c, checkpoint)
-			}
-			address(c, pool, Lane.arg0)
-			c.immediate(Operation.copy, Lane.arg1, size, 8)
-			c.call("atl_arena_alloc")
+			result.pool = remember(m, c, pool)?
+			allocate_storage(m, c, pool, size, storage)?
 		} else {
 			c.immediate(Operation.copy, Lane.arg0, size, 8)
 			c.allocating("atl_alloc_object")
+			store(c, storage)
 		}
-		store(c, storage)
 		ok := c.label()
 		branch_nonzero(c, storage, ok)
 		if ctor {
@@ -150,6 +131,12 @@ func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64, @borrow
 		failure(m, c, result, Fault.memory)?
 		c.jump(end)
 		c.mark(ok)
+		if pool.typ {
+			// An allocator supplies storage. Only the compiler knows the
+			// complete object image, including inherited and hidden fields.
+			memory := indirect(c, storage)
+			zero(c, memory.part(0, size))
+		}
 		if m.typ(typ).custom_default {
 			fields := indirect(c, storage)
 			initialize_fields(m, c, typ, fields)?
@@ -192,7 +179,7 @@ func construct(@borrow_mut m Model, @borrow_mut c Code, typ, args int64, @borrow
 			ready := c.label()
 			branch_zero(c, flag(m, returned), ready)
 			if pool.typ {
-				copy(c, pool.part(8, 8), checkpoint)
+				deallocate(m, c, result.pool, storage, true)?
 			} else if object {
 				load(c, storage, Lane.arg0)
 				c.call("atl_free")

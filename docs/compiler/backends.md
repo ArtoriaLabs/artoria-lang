@@ -75,6 +75,11 @@ operand forms and external services it cannot implement.
   `set_if` consume the latest comparison, bit test or arithmetic condition.
   Moves and slot transfers preserve the condition. Comparisons use the
   operation's width in bytes. Signed and unsigned conditions are distinct.
+* Atomic operations accept a naturally aligned 4- or 8-byte location in
+  `src`. Load acquires and store releases. Swap, wrapping add and successful
+  compare-exchange acquire and release. Compare-exchange takes the expected
+  word in `dst` and replacement in `index`. It acquires on mismatch. All
+  except store return the original word in `dst`.
 * A hosted program can reference external runtime functions. Use `no_std`
   for independent targets. Large aggregate operations may need memory
   copy and zero implementations in the backend.

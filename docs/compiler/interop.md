@@ -29,6 +29,18 @@ The optional second argument names the imported symbol.
   or six machine words or borrows and returns the raw `int64` kernel result.
   Call numbers and memory layouts depend on the target.
 
+`@extern(indirect)` takes a function address as its first argument. The
+remaining arguments use the target's native ABI. On AMD64 Unix the adapter
+supports up to six integer or pointer arguments. Use explicit borrows for
+floating-point inputs outside Windows. The address must be live and its
+signature must match the declaration. For example, Linux can call a clock
+function in the kernel-provided vDSO without a C library.
+
+```atl
+@private @thread_safe @no_heap @extern(indirect)
+func vdso(address, id uint64, @borrow_mut time Timespec) int32
+```
+
 External calls may allocate and are excluded from workers by default.
 The author of an external declaration can guarantee `@no_heap` or
 `@thread_safe` independently. External functions cannot promise `@pure`.

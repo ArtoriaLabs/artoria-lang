@@ -19,7 +19,8 @@ value := job.join()?
   becomes inactive after a normal join. Join within a loop iteration.
 - Worker checks follow callees, including interface methods. Reading files
   is supported. Mutable globals and direct console output are excluded.
-- `os.parallelism()` estimates available CPUs and returns at least one.
+- Import `std.os` for `os.parallelism()`. It estimates available CPUs and
+  returns at least one.
   Thread pools, public mutexes and channels remain open.
 
 ## Embedded targets
