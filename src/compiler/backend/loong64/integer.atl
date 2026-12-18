@@ -1,0 +1,210 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.risc.conditions import Check
+from compiler.backend.risc.text import Text
+from compiler.backend.loong64.branches import Predicate, branch_word, jump
+from compiler.backend.loong64.encoding import (
+	reg, imm, rr, shift, constant, copy, extend, zero, result, arg1, operand, work, extra, left, right,
+)
+from std.codegen.steps import Step, Operation, Args
+
+@private
+func arithmetic(@borrow_mut t Text, dst, src uint32, width byte, subtract bool, check Check) {
+	op := subtract ? uint32(0x23) : uint32(0x21)
+	if check == Check.unused || check == Check.result {
+		t.emit(reg(op, dst, dst, src))
+		extend(t, dst, dst, width, false)
+		return
+	}
+	signed := check == Check.overflow
+	extend(t, left, dst, width, signed)
+	extend(t, right, src, width, signed)
+	t.emit(reg(op, dst, left, right))
+	if width < 8 {
+		// The full-width result fits. A change when narrowed means
+		// the original sum or difference was out of range.
+		extend(t, work, dst, width, signed)
+		t.emit(reg(0x2b, extra, dst, work))
+		t.emit(reg(0x25, left, zero, extra))
+		copy(t, dst, work)
+	} else if signed {
+		t.emit(reg(0x2b, work, left, dst))
+		t.emit(reg(0x2b, extra, right, subtract ? left : dst))
+		t.emit(reg(0x29, work, work, extra))
+		t.emit(shift(0x45, left, work, 63))
+	} else if subtract {
+		t.emit(reg(0x25, left, left, right))
+	} else {
+		t.emit(reg(0x25, left, dst, left))
+	}
+}
+
+@private
+func product(@borrow_mut t Text, step Step, dst, src uint32, check Check) {
+	wide := step.args == Args.single
+	signed := step.op == Operation.multiply
+	a := wide ? result : dst
+	b := wide ? dst : src
+	test := check == Check.overflow || check == Check.carry
+	if !wide && !test {
+		t.emit(reg(0x3b, a, a, b))
+		extend(t, a, a, step.width, false)
+		return
+	}
+	if step.width < 8 {
+		extend(t, work, a, step.width, signed)
+		extend(t, extra, b, step.width, signed)
+		t.emit(reg(0x3b, work, work, extra))
+		extend(t, a, work, step.width, signed)
+		t.emit(reg(0x2b, work, work, a))
+		t.emit(reg(0x25, left, zero, work))
+		return
+	}
+	t.emit(reg(signed ? uint32(0x3c) : uint32(0x3d), work, a, b))
+	t.emit(reg(0x3b, a, a, b))
+	if wide {
+		copy(t, arg1, work)
+	}
+	if test {
+		if signed {
+			t.emit(shift(0x49, extra, a, 63))
+			t.emit(reg(0x2b, work, work, extra))
+		}
+		t.emit(reg(0x25, left, zero, work))
+	}
+}
+
+// Bring down the next bit of the low word, reducing the high
+// remainder by the divisor whenever the shift carries.
+@private
+func remainder(@borrow_mut t Text, divisor uint32) Result {
+	again := t.label()?
+	constant(t, work, 64)
+	t.mark(again)?
+	t.emit(shift(0x45, extra, arg1, 63))
+	t.emit(shift(0x45, right, result, 63))
+	t.emit(shift(0x41, arg1, arg1, 1))
+	t.emit(reg(0x2a, arg1, arg1, right))
+	t.emit(shift(0x41, result, result, 1))
+	t.emit(branch_word(0x17, extra, zero, 8))
+	t.emit(branch_word(0x1a, arg1, divisor, 8))
+	t.emit(reg(0x23, arg1, arg1, divisor))
+	t.emit(imm(0xb, work, work, -1))
+	t.emit(branch_word(0x16, work, zero, 8))
+	jump(t, again)?
+}
+
+@private
+func rotate(@borrow_mut t Text, dst, src uint32, width byte, forward bool) {
+	if forward {
+		t.emit(reg(0x23, work, zero, src))
+	} else {
+		copy(t, work, src)
+	}
+	if width >= 4 {
+		t.emit(reg(width == 8 ? uint32(0x37) : uint32(0x36), dst, dst, work))
+	} else {
+		bits := int64(width).wrap_mul(8)
+		t.emit(imm(0xd, work, work, bits.wrap_sub(1)))
+		extend(t, dst, dst, width, false)
+		t.emit(shift(0x41, extra, dst, bits))
+		t.emit(reg(0x2a, dst, dst, extra))
+		t.emit(reg(0x32, dst, dst, work))
+	}
+	extend(t, dst, dst, width, false)
+}
+
+func integer(@borrow_mut t Text, step Step, dst, rhs uint32, check Check,
+		@borrow_mut mode Predicate) Result<void, Error> {
+	src := rhs
+	if step.args == Args.immediate {
+		if step.op == Operation.copy {
+			constant(t, dst, step.width == 4 ? int64(uint32.wrap(step.value)) : step.value)
+			return
+		}
+		constant(t, operand, step.value)
+		src = operand
+	}
+	switch step.op {
+		case .copy, .sign_extend, .zero_extend:
+			extend(t, dst, src, step.width, step.op == Operation.sign_extend)
+		case .compare, .compare_values:
+			extend(t, left, dst, step.width, true)
+			extend(t, right, src, step.width, true)
+			mode = Predicate.compare
+		case .test:
+			t.emit(reg(0x29, left, dst, src))
+			extend(t, left, left, step.width, true)
+			copy(t, right, zero)
+			mode = Predicate.compare
+		case .test_bit, .toggle_bit:
+			t.emit(reg(0x32, left, dst, src))
+			t.emit(imm(0xd, left, left, 1))
+			if step.op == Operation.toggle_bit {
+				constant(t, work, 1)
+				t.emit(reg(0x31, work, work, src))
+				t.emit(reg(0x2b, dst, dst, work))
+			}
+			mode = Predicate.bit
+		case .add, .sub:
+			arithmetic(t, dst, src, step.width, step.op == Operation.sub, check)
+			mode = Predicate.bit
+		case .inc, .dec:
+			t.emit(imm(0xb, dst, dst, step.op == Operation.inc ? int64(1) : int64(-1)))
+			extend(t, dst, dst, step.width, false)
+		case .multiply, .wide_product:
+			product(t, step, dst, src, check)
+			mode = Predicate.bit
+		case .extend_dividend:
+			t.emit(shift(0x49, arg1, result, 63))
+		case .signed_divide, .unsigned_divide:
+			op := step.op == Operation.signed_divide ? uint32(0x44) : uint32(0x46)
+			t.emit(reg(op | 1, arg1, result, dst))
+			t.emit(reg(op, result, result, dst))
+		case .wide_remainder:
+			remainder(t, dst)?
+		case .bit_and:
+			t.emit(reg(0x29, dst, dst, src))
+		case .bit_or:
+			t.emit(reg(0x2a, dst, dst, src))
+		case .bit_xor:
+			t.emit(reg(0x2b, dst, dst, src))
+		case .invert:
+			t.emit(reg(0x28, dst, dst, zero))
+		case .neg:
+			t.emit(reg(0x23, dst, zero, dst))
+		case .shl:
+			t.emit(reg(0x31, dst, dst, src))
+			extend(t, dst, dst, step.width, false)
+		case .shr, .sar:
+			signed := step.op == Operation.sar
+			extend(t, dst, dst, step.width, signed)
+			t.emit(reg(signed ? uint32(0x33) : uint32(0x32), dst, dst, src))
+		case .rol, .ror:
+			rotate(t, dst, src, step.width, step.op == Operation.rol)
+		case .swap_bytes:
+			t.emit(rr(0xf, dst, dst))
+			if step.width < 8 {
+				t.emit(shift(0x45, dst, dst, int64(8).wrap_sub(int64(step.width)).wrap_mul(8)))
+			}
+		case .scan_reverse, .scan_forward:
+			extend(t, left, src, step.width, false)
+			copy(t, right, zero)
+			if step.op == Operation.scan_reverse {
+				t.emit(rr(0x9, work, left))
+				constant(t, dst, 63)
+				t.emit(reg(0x23, dst, dst, work))
+			} else {
+				t.emit(rr(0xb, dst, left))
+			}
+			mode = Predicate.compare
+		default:
+			return_err Error.box(f"unsupported LoongArch integer operation {byte(step.op)}"?)?
+	}
+	if check == Check.result {
+		extend(t, left, dst, step.width, true)
+		copy(t, right, zero)
+		mode = Predicate.compare
+	}
+}

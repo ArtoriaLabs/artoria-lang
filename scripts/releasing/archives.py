@@ -18,7 +18,7 @@ from .version import SOURCE
 
 TARGETS = (
     "windows-amd64", "windows-arm64",
-    "linux-amd64", "linux-arm64", "linux-riscv64",
+    "linux-amd64", "linux-arm64", "linux-riscv64", "linux-loong64",
     "macos-amd64", "macos-arm64",
 )
 CROSS_ONLY = ("android-amd64", "android-arm64")
@@ -27,7 +27,7 @@ CROSS_ONLY = ("android-amd64", "android-arm64")
 def host_target():
     system = {"win32": "windows", "linux": "linux", "darwin": "macos"}.get(sys.platform)
     machine = platform.machine().lower()
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "loongarch64": "loong64"}.get(machine, machine)
     return f"{system}-{arch}"
 
 

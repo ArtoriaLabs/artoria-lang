@@ -15,6 +15,7 @@ from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures/firmware"
 MESSAGE = b"ATL boot OK\n"
+BOARDS = {"amd64": "x86_64", "arm64": "aarch64", "riscv64": "riscv64"}
 
 
 def pc_rom(folder, entry):
@@ -89,12 +90,12 @@ def reject_invalid_settings(compiler, folder):
     expect_status([compiler, "check", "-target", "linux-riscv64", entry], 1)
 
 
-def verify(compiler, directory, machines, linked_program):
+def verify(compiler, directory, linked_program):
     folder = directory / "firmware"
     folder.mkdir(exist_ok=True)
     tool = folder / compiler.name
     shutil.copy2(compiler, tool)
-    for arch, machine in machines.items():
+    for arch, machine in BOARDS.items():
         target = "freestanding-" + arch
         for mode in ("release", "debug"):
             image = linked_program(tool, folder, target, SOURCE, mode)

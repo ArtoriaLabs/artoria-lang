@@ -16,7 +16,7 @@ import objects
 from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
-MACHINES = {"amd64": "x86_64", "arm64": "aarch64", "riscv64": "riscv64"}
+MACHINES = {"amd64": "x86_64", "arm64": "aarch64", "riscv64": "riscv64", "loong64": "loongarch64"}
 PROGRAMS = {"controller": 37, "standalone": 0, "numeric": 0, "motion": 0, "kernel": 0}
 
 
@@ -108,7 +108,7 @@ def verify(compiler, work):
         foreign = directory / f"linux-{arch}-numbers.o"
         expect_status([compiler, "link", binary.with_suffix(".o"), foreign, "-", binary], 1)
     desktop_images(compiler, directory)
-    firmware.verify(compiler, directory, MACHINES, linked_program)
+    firmware.verify(compiler, directory, linked_program)
 
 
 def rebuild(compiler, root, directory, target, runner):

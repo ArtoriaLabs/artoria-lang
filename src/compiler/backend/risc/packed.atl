@@ -1,0 +1,121 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.risc.text import Text
+from std.codegen.steps import Operation, Step
+
+// Each backend supplies the same four scratch roles and its own
+// instruction encodings. Only this fallback knows how to split a block.
+struct Registers {
+	var work, extra, pointer, operand uint32
+}
+
+@private
+func lanes_equal<C>(@borrow_mut t Text, bank Registers, stride int64) Result {
+	C.bit_xor(t, bank.operand, bank.operand, bank.work)
+	C.constant(t, bank.work, 0)
+	mask := stride == 8 ? int64(255) : int64(0xffffffff)
+	C.constant(t, bank.pointer, mask)
+	for i in int64(0)..checked(64 / stride)? {
+		C.bit_and(t, bank.extra, bank.operand, bank.pointer)
+		C.zero_mask(t, bank.extra)
+		C.bit_and(t, bank.extra, bank.extra, bank.pointer)
+		C.shift(t, bank.extra, bank.extra, i.wrap_mul(stride), true)
+		C.bit_or(t, bank.work, bank.work, bank.extra)
+		C.shift(t, bank.operand, bank.operand, stride, false)
+	}
+}
+
+// Read two selected words into an integer register. Finish both halves
+// before changing dst because a shuffle can read the same vector twice.
+@private
+func pair<C>(@borrow_mut t Text, bank Registers, out, source, mask uint32) {
+	first := (mask & 2) ? C.upper(source) : source
+	second := (mask & 8) ? C.upper(source) : source
+	C.bits(t, out, first)
+	C.bits(t, bank.operand, second)
+	if !(mask & 1) {
+		C.shift(t, out, out, 32, true)
+	}
+	C.shift(t, out, out, 32, false)
+	if mask & 4 {
+		C.shift(t, bank.operand, bank.operand, 32, false)
+	}
+	C.shift(t, bank.operand, bank.operand, 32, true)
+	C.bit_or(t, out, out, bank.operand)
+}
+
+// Each 16-byte block uses a pair of FP registers. Operations that need
+// individual bytes can use the base integer set on targets without native SIMD.
+func block<C>(@borrow_mut t Text, bank Registers, step Step, dst, src uint32) Result<void, Error> {
+	if step.op == Operation.shuffle {
+		mask := uint32.wrap(step.value)
+		pair<C>(t, bank, bank.work, dst, mask)
+		pair<C>(t, bank, bank.extra, src, mask >> 4)
+		C.pack(t, dst, bank.work)
+		C.pack(t, C.upper(dst), bank.extra)
+		return
+	}
+	if step.op == Operation.high_bits {
+		C.constant(t, dst, 0)
+	}
+	for half in 0..2 {
+		d := half ? C.upper(dst) : dst
+		s := half ? C.upper(src) : src
+		if step.op != Operation.high_bits {
+			C.bits(t, bank.work, d)
+		}
+		if step.op != Operation.shift_vector && step.op != Operation.shift_vector_left {
+			C.bits(t, bank.operand, s)
+		}
+		switch step.op {
+			case .vector_add, .vector_sub:
+				// Discard the carry or borrow at the 32-bit lane boundary.
+				subtract := step.op == Operation.vector_sub
+				C.shift(t, bank.extra, bank.work, 32, false)
+				C.shift(t, bank.pointer, bank.operand, 32, false)
+				C.sum(t, bank.extra, bank.extra, bank.pointer, subtract)
+				C.shift(t, bank.extra, bank.extra, 32, true)
+				C.sum(t, bank.work, bank.work, bank.operand, subtract)
+				C.shift(t, bank.work, bank.work, 32, true)
+				C.shift(t, bank.work, bank.work, 32, false)
+				C.bit_or(t, bank.work, bank.work, bank.extra)
+			case .vector_or:
+				C.bit_or(t, bank.work, bank.work, bank.operand)
+			case .vector_xor:
+				C.bit_xor(t, bank.work, bank.work, bank.operand)
+			case .vector_and:
+				C.bit_and(t, bank.work, bank.work, bank.operand)
+			case .equal_words, .equal_bytes:
+				if d == s {
+					C.constant(t, bank.work, -1)
+				} else {
+					lanes_equal<C>(t, bank, step.op == Operation.equal_words ? int64(32) : int64(8))?
+				}
+			case .shift_vector, .shift_vector_left:
+				shl := step.op == Operation.shift_vector_left
+				C.shift(t, bank.work, bank.work, step.value, shl)
+				if step.width == 4 {
+					amount := uint64.wrap(step.value) & 31
+					mask := shl ? (uint64(0xffffffff) << amount) & 0xffffffff : uint64(0xffffffff) >> amount
+					C.constant(t, bank.extra, int64.wrap(mask | (mask << 32)))
+					C.bit_and(t, bank.work, bank.work, bank.extra)
+				}
+			case .high_bits:
+				C.constant(t, bank.work, int64.wrap(uint64(0x8080808080808080)))
+				C.bit_and(t, bank.work, bank.work, bank.operand)
+				C.shift(t, bank.work, bank.work, 7, false)
+				C.constant(t, bank.extra, 0x0102040810204080)
+				C.multiply(t, bank.work, bank.work, bank.extra)
+				C.shift(t, bank.work, bank.work, 56, false)
+				if half {
+					C.shift(t, bank.work, bank.work, 8, true)
+				}
+				C.bit_or(t, dst, dst, bank.work)
+				continue
+			default:
+				return_err Error.literal("unsupported paired block operation")
+		}
+		C.pack(t, d, bank.work)
+	}
+}

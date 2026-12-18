@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.loong64.branches import Predicate, conditional, table, patch, jump
+from compiler.backend.loong64.atomics import atomic
+from compiler.backend.loong64.encoding import (
+	register, offset, copy, call, imm, result, ra, sp, arg0, pointer, symbol_address, leave, indirect_call,
+)
+from compiler.backend.loong64.integer import integer
+from compiler.backend.loong64.memory import slot, indirect, memory
+from compiler.backend.loong64.primitives import entry, memory_helpers
+from compiler.backend.loong64.linux import process_start, runtime_helpers, kernel_calls
+from compiler.backend.loong64.floating import floating
+from compiler.backend.loong64.packed import block
+from compiler.backend.risc.conditions import Check, observe
+from compiler.backend.risc.frame import Registers, stack_argument
+from compiler.target.abi.layout import aligned
+from compiler.target.platform import System
+from compiler.backend.risc.text import Text
+from compiler.backend.unit import Unit
+from std.codegen.program import Function, Output
+from std.codegen.steps import Args, Step, Operation
+
+@private @inline
+func header(saved int64) int64 {
+	return aligned(saved.wrap_add(1).wrap_mul(8), 16)
+}
+
+@private
+func parameter(@borrow_mut t Text, step Step, dst uint32) Result<void, Error> {
+	input := step.op == Operation.parameter
+	if step.value < 8 {
+		reg := arg0.wrap_add(uint32.try_from(step.value)?)
+		if input {
+			copy(t, dst, reg)
+		} else {
+			copy(t, reg, dst)
+		}
+	} else {
+		at := stack_argument(step.value)
+		if input {
+			memory(t, dst, sp, at.wrap_add(t.frame.size).wrap_add(header(t.frame.saved)), 8, false, false, false)?
+		} else {
+			memory(t, dst, sp, at, 8, true, false, false)?
+		}
+	}
+}
+
+@private
+func instruction(@borrow_mut t Text, step Step, check Check, output Output, @borrow_mut mode Predicate) Result<void, Error> {
+	dst := register(step.dst)
+	src := register(step.src)
+	if step.args == Args.load || step.args == Args.store || step.args == Args.memory_immediate {
+		indirect(t, step)?
+		if step.op == Operation.dispatch {
+			copy(t, result, arg0)
+		} else if step.op == Operation.compare || step.op == Operation.compare_values {
+			mode = Predicate.compare
+		}
+		return
+	}
+	switch step.op {
+		case .location, .omit:
+			return
+		case .parameter, .argument:
+			parameter(t, step, dst)?
+		case .read, .read_signed, .write, .reference:
+			slot(t, step)?
+		case .label:
+			t.mark(step.value)?
+		case .jump:
+			jump(t, step.value)?
+		case .jump_table:
+			table(t, step.value, step.target)?
+		case .branch, .set_if, .move_if:
+			conditional(t, mode, step, dst, src)?
+		case .call:
+			call(t, step.value)?
+			copy(t, result, arg0)
+		case .import_call:
+			symbol_address(t, pointer, step.value)?
+			t.emit(imm(0xa3, pointer, pointer, 0))
+			indirect_call(t, pointer)
+			copy(t, result, arg0)
+		case .dispatch:
+			indirect_call(t, src)
+			copy(t, result, arg0)
+		case .ret:
+			if output == Output.integer || output == Output.pair {
+				copy(t, arg0, result)
+			}
+			offset(t, sp, sp, t.frame.size)
+			for i in int64(0)..t.frame.saved {
+				t.emit(imm(0xa3, uint32(23).wrap_add(uint32.wrap(i)), sp, i.wrap_mul(8).wrap_add(8)))
+			}
+			t.emit(imm(0xa3, ra, sp, 0))
+			offset(t, sp, sp, header(t.frame.saved))
+			leave(t)
+		case .volatile_load, .volatile_store:
+			memory(t, dst, src, 0, step.width, step.op == Operation.volatile_store, false, false)?
+		case .atomic_load, .atomic_store, .atomic_swap, .atomic_add, .atomic_compare_exchange:
+			atomic(t, step, dst, src)
+		case .pause:
+			t.emit(0x03400000) // NOP
+		case .vector_xor, .equal_bytes, .equal_words, .high_bits, .shuffle, .shift_vector,
+				.shift_vector_left, .vector_add, .vector_sub, .vector_or, .vector_and:
+			block(t, step, dst, src)?
+		case .bit_cast, .fadd, .fsub, .fmul, .fdiv, .fsqrt,
+				.compare_float, .convert_float, .int_to_float, .float_to_int:
+			floating(t, step, dst, src)?
+			if step.op == Operation.compare_float {
+				mode = Predicate.floating
+			}
+		default:
+			integer(t, step, dst, src, check, mode)?
+	}
+}
+
+@private
+func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function) Result<void, Error> {
+	t.bind(u.obj, fn.symbol)?
+	// RA has a stack home before any temporary can reuse it. Calls
+	// end its live interval. S0..S7 retain frequently used values.
+	bank := Registers{first: 23, saved: 8}
+	bank.add(ra)?
+	bank.arguments(fn, arg0)?
+	t.frame.layout(u.program, fn, bank)?
+	offset(t, sp, sp, int64(0).wrap_sub(header(t.frame.saved)))
+	t.emit(imm(0xa7, ra, sp, 0))
+	for i in int64(0)..t.frame.saved {
+		t.emit(imm(0xa7, uint32(23).wrap_add(uint32.wrap(i)), sp, i.wrap_mul(8).wrap_add(8)))
+	}
+	offset(t, sp, sp, int64(0).wrap_sub(t.frame.size))
+	var mode Predicate
+	for i in fn.first..fn.end {
+		step := u.program.steps[i]?
+		check := observe(u.program, step.op, i, fn.end)?
+		instruction(t, step, check, fn.output, mode)?
+	}
+}
+
+func encode(@borrow_mut u Unit, system System, runtime, standalone, library bool) Result<void, Error> {
+	scoped t := Text.new(u.program)?
+	if runtime {
+		u.data_fragments()?
+		t.split = true
+		runtime_helpers(t, u)?
+	} else if !library {
+		if standalone {
+			entry(t, u)?
+		} else {
+			process_start(t, u)?
+		}
+	}
+	if standalone && system.linux_kernel() {
+		kernel_calls(t, u, false)?
+	}
+	for i in int64(0)..u.program.functions.len {
+		fn := u.program.functions[i]?
+		procedure(t, u, fn)?
+	}
+	if standalone || runtime {
+		memory_helpers(t, u)?
+	}
+	patch(t)?
+	t.finish(u.obj)?
+}

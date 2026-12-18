@@ -31,8 +31,8 @@ You can also find a list of reference ecosystems/languages that we've been inspi
 The [compiler](src/compiler/), assembler, linker, [runtime](src/runtime/) and [standard library](src/stdlib)
 are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
 for your host can target Windows, Linux, macOS and Android on AMD64 and ARM64,
-plus Linux on RISC-V (RV64G). We test Android command-line programs with
-Bionic under QEMU, Linux ARM64 and RISC-V with QEMU and
+plus Linux on RISC-V (RV64G) and LoongArch64. We test Android command-line
+programs with Bionic under QEMU, Linux ARM64, RISC-V and LoongArch64 with QEMU and
 macOS AMD64 with Darling. Windows and macOS ARM64 image checks cover linking
 and file structure. Their native loaders and system libraries remain unverified.
 ATL also builds [freestanding firmware](docs/compiler/firmware.md) for all three architectures.

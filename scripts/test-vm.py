@@ -15,6 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 CONNECTION = ROOT / ".local-private/linux-vm/nl-vm.md"
 RUNNER = ROOT / "tests/toolchain/vm.py"
+LINUX_GUESTS = ("arm64", "riscv64", "loong64")
 
 
 def ssh_command(host):
@@ -69,7 +70,7 @@ def main():
     parser.add_argument("--compiler", type=Path, default=ROOT / ".local-build/toolchain/atl")
     parser.add_argument("--host", help="OpenSSH destination instead of the private VM configuration")
     parser.add_argument("--target", default="both",
-                        choices=["linux", "macos", "both", "arm64", "riscv64", "cross",
+                        choices=["linux", "macos", "both", *LINUX_GUESTS, "cross",
                                  "android", "android-amd64", "android-arm64"],
                         help="both selects the AMD64 hosts, cross the Linux guests, android both Android guests")
     parser.add_argument("--fetch-android", action="store_true",
@@ -86,8 +87,9 @@ def main():
         paths.append(path.relative_to(ROOT).as_posix())
 
     cross = []
-    if args.target in ("arm64", "riscv64", "cross"):
-        cross = ["linux-arm64", "linux-riscv64"] if args.target == "cross" else ["linux-" + args.target]
+    if args.target == "cross" or args.target in LINUX_GUESTS:
+        guests = LINUX_GUESTS if args.target == "cross" else [args.target]
+        cross = ["linux-" + arch for arch in guests]
         targets = ["linux"]
     elif args.target.startswith("android"):
         cross = ["android-amd64", "android-arm64"] if args.target == "android" else [args.target]

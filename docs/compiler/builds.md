@@ -57,7 +57,7 @@ Comments, blank lines, `#define` and `#undef` may come first. Code, conditional
 blocks and global macros end the header.
 Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
 manifests. Target symbols include `WINDOWS`, `LINUX`, `ANDROID`, `MACOS`, `UNIX`,
-`AMD64`, `ARM64`, `RISCV64` and `FREESTANDING`. Use `LINUX_KERNEL` to share
+`AMD64`, `ARM64`, `RISCV64`, `LOONG64` and `FREESTANDING`. Use `LINUX_KERNEL` to share
 system calls between Linux and Android. Build symbols include `TEST`, `DEBUG` and
 `RELEASE`. Use `-D NAME` for project symbols. Source analysis accepts custom
 OS and architecture names.

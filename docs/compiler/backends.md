@@ -23,7 +23,7 @@ image directly. A dash in the runtime position links an independent ATL object.
 
 | System | Architectures | Objects and images |
 | --- | --- | --- |
-| Linux | AMD64, ARM64, RV64G | ELF |
+| Linux | AMD64, ARM64, RV64G, LoongArch64 (`loong64`) | ELF |
 | Android | AMD64, ARM64 | Position-independent ELF executables for Bionic |
 | Windows | AMD64, ARM64 | COFF, PE with unwind tables |
 | macOS | AMD64, ARM64 | Mach-O with ad hoc signing on ARM64 |
@@ -97,6 +97,8 @@ operand forms and external services it cannot implement.
   `set_if` consume the latest comparison, bit test or arithmetic condition.
   Moves and slot transfers preserve the condition. Comparisons use the
   operation's width in bytes. Signed and unsigned conditions are distinct.
+  A `jump_table` consumes a one-based index in `result`. The first label is
+  `value` and `target` is the number of consecutive labels.
 * Atomic operations accept a naturally aligned 4- or 8-byte location in
   `src`. Load acquires and store releases. Swap, wrapping add and successful
   compare-exchange acquire and release. Compare-exchange takes the expected

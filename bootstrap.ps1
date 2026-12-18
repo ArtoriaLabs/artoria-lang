@@ -15,6 +15,7 @@ $arch = switch ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitect
     'X64' { 'amd64' }
     'Arm64' { 'arm64' }
     'RiscV64' { 'riscv64' }
+    'LoongArch64' { 'loong64' }
     default { throw "Unsupported bootstrap architecture $_" }
 }
 $archive = if ($IsWindows) {

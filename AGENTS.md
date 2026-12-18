@@ -135,7 +135,8 @@ Use `python -B scripts/test-vm.py tests/ownership` for focused checks. Select a 
 
 The runner reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. A replacement Linux AMD64 VM needs Python 3.12+, Darling for macOS checks and protoc for protobuf interoperability. All runner code lives in this repository.
 
-Use `--target cross` for Linux ARM64 and RISC-V under qemu-user with libc6-arm64-cross and libc6-riscv64-cross. Use `--target android` for Android AMD64 and ARM64. On a fresh VM add `--fetch-android` once to verify and extract pinned Bionic runtimes with debugfs. The VM keeps only the required loader and libraries.
+Use `--target cross` for the Linux guests under qemu-user. A single `--target arm64`, `--target riscv64` or `--target loong64` needs its matching `libc6-<arch>-cross` package on the VM.
+Use `--target android` for Android AMD64 and ARM64. On a fresh VM add `--fetch-android` once to verify and extract pinned Bionic runtimes with debugfs. The VM keeps only the required loader and libraries.
 
 For machine-code changes, `python -B scripts/test-vm.py --target cross` uses Linux qemu-user to rebuild the compiler on ARM64 and RISC-V, compare objects and executables, then execute both test modes. Select `--target arm64` or `--target riscv64` and a test path for a focused run.
 On Ubuntu, install `libc6-arm64-cross` and `libc6-riscv64-cross` for the QEMU C binding tests. The runner selects the matching loader with `-L`.
