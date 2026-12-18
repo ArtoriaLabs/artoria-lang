@@ -161,4 +161,29 @@ Assert-TestRun $false $false
 Set-Dependency "$project/counts.atl" 'func current() int32 { return 42 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
+
+# The permitted import reaches the directory entry first. A shared file ID
+# does not grant the next importer access, even for a matching path prefix.
+$null = New-Item -ItemType Directory -Path "$project/render/internal", "$project/rendering"
+Set-Content "$project/render/internal/export.atl" 'func count() int32 { return 21 }'
+Set-Content "$project/render/export.atl" 'from project.render.internal export count'
+Set-Content "$project/rendering/export.atl" 'from project.render export count'
+Set-Content "$project/lib.atl" @'
+import project.render
+import project.rendering
+func read() int32 {
+	return render.count().wrap_add(rendering.count())
+}
+'@
+Assert-TestRun $true $false
+Assert-TestRun $true $true
+Set-Dependency "$project/rendering/export.atl" 'from project.render.internal export count'
+Assert-Diagnostic "$project/lib.atl" 'E3217'
+
+# An alias gives no extra rights, even when the other module is physically
+# nested inside the directory containing the internal implementation.
+$null = New-Item -ItemType Directory -Path "$project/internal"
+Set-Content "$project/internal/data.atl" 'func number() int32 { return 42 }'
+Set-Content "$project/v1/data.atl" 'from app.internal.data export number'
+Assert-Diagnostic "$project/v1/data.atl" 'E3217'
 Write-Output 'Verified test caching and dependency changes'

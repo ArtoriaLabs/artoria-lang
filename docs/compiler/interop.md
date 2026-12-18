@@ -60,6 +60,7 @@ atl link app.o account.o rate.o runtime.o app
 
 A library roots its entry file's `@export` functions. Declare the same
 name and signature with bare `@extern` in each consumer. Both sides use
-ATL's calling convention. Build all objects for the same target. Libraries
+ATL's calling convention, which also accepts plain aggregates and borrowed
+strings as arguments. Build all objects for the same target. Libraries
 cannot require runtime initialization of globals. The linker checks missing
 and duplicate definitions. It does not infer parameter types from symbols.

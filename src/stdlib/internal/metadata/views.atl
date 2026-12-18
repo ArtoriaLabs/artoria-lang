@@ -1,0 +1,386 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.attributes.layout import Shape, Kind, Option, Record
+from std.errors import CommonError
+from std.internal.metadata.mutable import MutableFieldView
+from std.internal.metadata.field_type import FieldType, field_type
+from std.internal.memory import Buffer, Text, offset, atl_allocate, atl_zero, atl_free
+from std.internal.metadata.records import Field, Schema, element, text_at
+from std.internal.metadata.integers import bits, signed_value
+
+// The compiler constructs these handles and binds their lifetimes to the
+// source. The private fields are never part of the application's records.
+struct DynamicView {
+	@internal var address, descriptor uint64
+}
+
+struct MutableDynamicView {
+	@internal var address, descriptor uint64
+}
+
+struct FieldView {
+	@private var address, descriptor, row uint64
+
+	@readonly @inline
+	func type_info() FieldType {
+		return field_type(this.row)
+	}
+
+	@readonly @inline @thread_safe
+	func kind() Kind {
+		unsafe {
+			return raw.borrow<Shape>(this, this.row).kind
+		}
+	}
+
+	@readonly
+	func is_present() bool {
+		schema := Schema{ptr: this.descriptor}
+		return schema.active(this.address, field_at(this.row))
+	}
+
+	@readonly
+	func is_empty() bool {
+		@borrow field := field_at(this.row)
+		schema := Schema{ptr: this.descriptor}
+		return empty(this.address, schema, field)
+	}
+
+	@readonly @thread_safe
+	func value() @borrow(this) ValueView {
+		ptr := this.is_present() ? this.address : uint64(0)
+		unsafe {
+			return raw.lend(this, ValueView{address: ptr, descriptor: this.descriptor, row: this.row})
+		}
+	}
+}
+
+struct ValueView {
+	@internal var address, descriptor, row uint64
+	@private var item bool
+
+	@readonly @inline @thread_safe
+	func kind() Kind {
+		unsafe {
+			return raw.borrow<Shape>(this, this.row).kind
+		}
+	}
+
+	@readonly
+	func is_present() bool {
+		return this.address != 0
+	}
+
+	@readonly @thread_safe
+	func is_list() bool {
+		unsafe {
+			return !this.item && raw.borrow<Shape>(this, this.row).options.has(Option.repeated)
+		}
+	}
+
+	@readonly @thread_safe
+	func count() int64 {
+		if !this.address {
+			return 0
+		}
+		if !this.is_list() {
+			return 1
+		}
+		unsafe {
+			return raw.load<Buffer>(this.address).len
+		}
+	}
+
+	@readonly @thread_safe
+	func at(index int64) Result<@borrow(this) ValueView> {
+		if !this.address || !this.is_list() {
+			return_err CommonError.InvalidArgument
+		}
+		unsafe {
+			list := raw.load<Buffer>(this.address)
+			if index < 0 || index >= list.len {
+				return_err CommonError.Bounds
+			}
+			@borrow field := field_at(this.row)
+			ptr := element(list, field, index)
+			if field.shape.kind == Kind.record {
+				child := Schema{ptr: this.descriptor}.child(field)
+				if child.header().value {
+					@borrow inner := child.field(0)
+					addr := child.active(ptr, inner) ? ptr : uint64(0)
+					return raw.lend(this, ValueView{address: addr, descriptor: child.ptr, row: raw.address(inner)})
+				}
+			}
+			return raw.lend(this, ValueView{address: ptr, descriptor: this.descriptor, row: this.row, item: true})
+		}
+	}
+
+	@private @readonly @inline
+	func require(kind Kind) Result {
+		if !this.address {
+			return_err CommonError.NotFound
+		}
+		if this.kind() != kind || this.is_list() {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	@readonly @thread_safe
+	func as_int64() Result<int64> {
+		this.require(Kind.signed)?
+		unsafe {
+			return signed_value(this.address, raw.borrow<Shape>(this, this.row).width)
+		}
+	}
+
+	@readonly @thread_safe
+	func as_uint64() Result<uint64> {
+		this.require(Kind.unsigned)?
+		unsafe {
+			return bits(this.address, raw.borrow<Shape>(this, this.row).width)
+		}
+	}
+
+	@readonly @thread_safe
+	func as_float64() Result<float64> {
+		this.require(Kind.real)?
+		unsafe {
+			if raw.borrow<Shape>(this, this.row).width == 4 {
+				return float64(raw.load<float32>(this.address))
+			}
+			return raw.load<float64>(this.address)
+		}
+	}
+
+	@readonly @thread_safe
+	func as_decimal() Result<Decimal> {
+		this.require(Kind.decimal)?
+		unsafe {
+			return raw.load<Decimal>(this.address)
+		}
+	}
+
+	@readonly @thread_safe
+	func as_bool() Result<bool> {
+		this.require(Kind.boolean)?
+		unsafe {
+			return raw.load<bool>(this.address)
+		}
+	}
+
+	@readonly @thread_safe
+	func as_string() Result<@borrow(this) string> {
+		this.require(Kind.text)?
+		unsafe {
+			return raw.lend(this, text_at(this.address))
+		}
+	}
+
+	@readonly @thread_safe
+	func as_bytes() Result<@borrow(this) string> {
+		this.require(Kind.bytes)?
+		unsafe {
+			return raw.lend(this, text_at(this.address))
+		}
+	}
+
+	// Borrow contiguous little-endian numeric list elements as bytes.
+	// The supported targets all store these scalars in little-endian order.
+	@readonly @thread_safe
+	func as_packed_le() Result<@borrow(this) string> {
+		if !this.address {
+			return_err CommonError.NotFound
+		}
+		unsafe {
+			@borrow shape := raw.borrow<Shape>(this, this.row)
+			if this.item || !shape.packed_numbers() {
+				return_err CommonError.InvalidArgument
+			}
+			list := raw.load<Buffer>(this.address)
+			size := list.len.wrap_mul(int64(shape.width))
+			return raw.lend(this, raw.view(list.data, size))
+		}
+	}
+
+	@readonly @thread_safe
+	func as_record() Result<@borrow(this) DynamicView> {
+		this.require(Kind.record)?
+		schema := Schema{ptr: this.descriptor}
+		child := schema.child(field_at(this.row))
+		unsafe {
+			return raw.lend(this, DynamicView{address: this.address, descriptor: child.ptr})
+		}
+	}
+}
+
+@inline @thread_safe
+func field_at(@borrow row uint64) @borrow(row) Field {
+	unsafe {
+		return raw.borrow<Field>(row, row)
+	}
+}
+
+@thread_safe
+func empty(ptr uint64, schema Schema, @borrow field Field) bool {
+	if field.shape.options.has(Option.nullable) || field.shape.group {
+		return !schema.active(ptr, field)
+	}
+	unsafe {
+		if field.shape.dynamic() {
+			return !raw.load<Text>(ptr).len
+		}
+		if field.shape.kind == Kind.real {
+			return field.shape.width == 4 ? raw.load<float32>(ptr) == 0.0 : raw.load<float64>(ptr) == 0.0
+		}
+		if field.shape.kind == Kind.decimal {
+			return !raw.load<uint64>(ptr) && !raw.load<uint64>(ptr.wrap_add(8))
+		}
+	}
+	return field.shape.scalar() && !bits(ptr, field.shape.width)
+}
+
+@inline @thread_safe
+func value_view(field MutableFieldView, ptr, table, row uint64) @borrow(field) ValueView {
+	unsafe {
+		return raw.lend(field, ValueView{address: ptr, descriptor: table, row: row})
+	}
+}
+
+@inline @thread_safe
+func mutable_view(@borrow_mut field MutableFieldView, ptr, table uint64) @borrow_mut(field) MutableDynamicView {
+	unsafe {
+		return raw.lend_mut(field, MutableDynamicView{address: ptr, descriptor: table})
+	}
+}
+
+@inline
+func address(view DynamicView) uint64 {
+	return view.address
+}
+
+@inline
+func descriptor(view DynamicView) uint64 {
+	return view.descriptor
+}
+
+@inline
+func destination(@borrow_mut view MutableDynamicView) uint64 {
+	return view.address
+}
+
+@inline
+func layout(@borrow_mut view MutableDynamicView) uint64 {
+	return view.descriptor
+}
+
+struct RecordType {
+	@internal var descriptor uint64
+
+	@readonly @thread_safe
+	func size() int64 {
+		unsafe {
+			return int64(raw.load<Record>(this.descriptor).size)
+		}
+	}
+
+	@readonly @thread_safe
+	func alignment() int64 {
+		unsafe {
+			return int64(raw.load<Record>(this.descriptor).alignment)
+		}
+	}
+
+	@readonly @thread_safe
+	func has_projection() bool {
+		unsafe {
+			return raw.load<Record>(this.descriptor).projection != 0
+		}
+	}
+}
+
+// Selected only for dynamic dispatch. Typed calls initialize their
+// destination directly and do not allocate an extra record.
+struct DynamicRecord {
+	@private var data, table uint64
+
+	@thread_safe
+	func new(layout RecordType) {
+		unsafe {
+			relative := raw.load<Record>(layout.descriptor).projection
+			if !relative {
+				return_err CommonError.InvalidArgument
+			}
+			this.table = offset(layout.descriptor, int64(relative))
+			this.data = atl_allocate(layout.size())
+			if !this.data {
+				return_err CommonError.OutOfMemory
+			}
+			atl_zero(this.data, layout.size())
+			schema := Schema{ptr: this.table}
+			schema.apply_defaults(this.data)
+		}
+	}
+
+	func destroy() {
+		schema := Schema{ptr: this.table}
+		schema.drop(this.data)
+		unsafe {
+			atl_free(this.data)
+		}
+	}
+
+	@readonly @thread_safe
+	func view() @borrow(this) DynamicView {
+		unsafe {
+			return raw.lend(this, DynamicView{address: this.data, descriptor: this.table})
+		}
+	}
+
+	@thread_safe
+	func view_mut() @borrow_mut(this) MutableDynamicView {
+		unsafe {
+			return raw.lend_mut(this, MutableDynamicView{address: this.data, descriptor: this.table})
+		}
+	}
+}
+
+type Reader = func(@borrow_mut output MutableDynamicView, bytes string) Result
+
+func decode_record(layout RecordType, bytes string, reader Reader) Result<DynamicRecord> {
+	pending record := DynamicRecord.new(layout)?
+	view := record.view_mut()
+	reader(view, bytes)?
+	return record
+}
+
+// The scratch buffer owns just the projected fields. Parse errors leave
+// the original instance unchanged, including its hidden state.
+func begin_replace(@borrow_mut scratch MutableDynamicView) Result {
+	schema := Schema{ptr: scratch.descriptor}
+	if !schema.header().replaceable {
+		return_err CommonError.Unsupported
+	}
+	unsafe {
+		data := atl_allocate(schema.size())
+		if !data {
+			return_err CommonError.OutOfMemory
+		}
+		atl_zero(data, schema.size())
+		schema.apply_defaults(data)
+		scratch.address = data
+	}
+}
+
+func finish_replace(@borrow_mut view MutableDynamicView, @borrow_mut scratch MutableDynamicView, failed uint8) {
+	schema := Schema{ptr: view.descriptor}
+	if failed {
+		schema.drop_selected(scratch.address)
+	} else {
+		schema.commit(view.address, scratch.address)
+	}
+	unsafe {
+		atl_free(scratch.address)
+	}
+}

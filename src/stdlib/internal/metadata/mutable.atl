@@ -1,0 +1,385 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.attributes.layout import Shape, Kind, Option
+from std.errors import CommonError
+from std.internal.metadata.field_type import FieldType, field_type
+from std.internal.metadata.integers import store_signed, store_unsigned
+from std.internal.memory import (
+	Buffer, atl_free, atl_zero, atl_move, atl_reserve, atl_next_capacity, atl_text_drop, offset,
+)
+from std.internal.metadata.records import Field, Schema, present, mark, element, text_at
+from std.internal.metadata.views import MutableDynamicView, ValueView, field_at, mutable_view, value_view
+
+// Only after validation and any fallible preparation succeed can a write
+// change a tag, activate an optional, publish an element or release an owner.
+@private
+struct Slot {
+	var ptr uint64
+	var fresh bool
+}
+
+@private @thread_safe
+func append(ptr uint64, width int64) Result<Slot> {
+	unsafe {
+		list := raw.load<Buffer>(ptr)
+		required := list.len.try_add(1)?
+		if required > list.capacity {
+			capacity := atl_next_capacity(list.capacity, required, width)
+			if atl_reserve(0, list, capacity, width) {
+				return_err CommonError.OutOfMemory
+			}
+		}
+		dst := offset(list.data, list.len.wrap_mul(width))
+		atl_zero(dst, width)
+		list.len = required
+		raw.store(ptr, list)
+		return Slot{ptr: dst, fresh: true}
+	}
+}
+
+struct MutableFieldView {
+	@private var address, descriptor, row uint64
+
+	@readonly @inline @thread_safe
+	func kind() Kind {
+		unsafe {
+			return raw.borrow<Shape>(this, this.row).kind
+		}
+	}
+
+	@readonly @inline
+	func type_info() FieldType {
+		return field_type(this.row)
+	}
+
+	@readonly
+	func is_present() bool {
+		schema := Schema{ptr: this.descriptor}
+		return schema.active(this.address, field_at(this.row))
+	}
+
+	@readonly
+	func value() @borrow(this) ValueView {
+		ptr := this.is_present() ? this.address : uint64(0)
+		return value_view(this, ptr, this.descriptor, this.row)
+	}
+
+	// Overwriting an existing slot has no path to list allocation. Keep
+	// list growth separate so fixed-size codecs can be checked @no_heap.
+	@private @readonly @thread_safe
+	func grow(@borrow field Field, kind Kind) Result<Slot> {
+		if field.shape.options.has(Option.restricted) {
+			return_err CommonError.PermissionDenied
+		}
+		if field.shape.kind != kind || !field.shape.options.has(Option.repeated) {
+			return_err CommonError.InvalidArgument
+		}
+		unsafe {
+			if !present(this.address, field) {
+				raw.store(this.address, Buffer{})
+			}
+		}
+		item := append(this.address, int64(field.shape.width))?
+		mark(this.address, field)
+		return item
+	}
+
+	@private @readonly @thread_safe
+	func slot(@borrow field Field, kind Kind, index int64) Result<Slot> {
+		if field.shape.options.has(Option.restricted) {
+			return_err CommonError.PermissionDenied
+		}
+		if field.shape.kind != kind {
+			return_err CommonError.InvalidArgument
+		}
+		unsafe {
+			if field.shape.options.has(Option.repeated) {
+				if !present(this.address, field) {
+					return_err CommonError.NotFound
+				}
+				list := raw.load<Buffer>(this.address)
+				if index < 0 || index >= list.len {
+					return_err CommonError.Bounds
+				}
+				return Slot{ptr: element(list, field, index)}
+			}
+		}
+		if index != -1 {
+			return_err CommonError.InvalidArgument
+		}
+		var fresh bool
+		if field.shape.group {
+			schema := Schema{ptr: this.descriptor}
+			fresh = schema.select_member(this.address, field)
+		} else if !present(this.address, field) {
+			mark(this.address, field)
+			fresh = true
+		}
+		unsafe {
+			if fresh {
+				atl_zero(this.address, int64(field.shape.width))
+			}
+		}
+		return Slot{ptr: this.address, fresh: fresh}
+	}
+
+	@private @readonly @thread_safe
+	func integer(@borrow field Field, value uint64, kind Kind) Result<uint64> {
+		if field.shape.kind != kind {
+			return_err CommonError.InvalidArgument
+		}
+		if field.shape.options.has(Option.enumeration) {
+			schema := Schema{ptr: this.descriptor}
+			schema.validate_code(field, value)?
+		}
+		var data uint64
+		unsafe {
+			if kind == Kind.unsigned {
+				store_unsigned(raw.address(data), field.shape.width, value)?
+			} else {
+				store_signed(raw.address(data), field.shape.width, int64.wrap(value))?
+			}
+		}
+		return data
+	}
+
+	@private @thread_safe
+	func set_integer(value uint64, kind Kind, index int64) Result {
+		@borrow field := field_at(this.row)
+		data := this.integer(field, value, kind)?
+		dst := this.slot(field, kind, index)?
+		unsafe {
+			atl_move(dst.ptr, raw.address(data), int64(field.shape.width))
+		}
+	}
+
+	@private @thread_safe
+	func append_integer(value uint64, kind Kind) Result {
+		@borrow field := field_at(this.row)
+		data := this.integer(field, value, kind)?
+		dst := this.grow(field, kind)?
+		unsafe {
+			atl_move(dst.ptr, raw.address(data), int64(field.shape.width))
+		}
+	}
+
+	func set_int64(value int64, index int64 = -1) Result {
+		this.set_integer(uint64.wrap(value), Kind.signed, index)?
+	}
+
+	func set_uint64(value uint64, index int64 = -1) Result {
+		this.set_integer(value, Kind.unsigned, index)?
+	}
+
+	func append_int64(value int64) Result {
+		this.append_integer(uint64.wrap(value), Kind.signed)?
+	}
+
+	func append_uint64(value uint64) Result {
+		this.append_integer(value, Kind.unsigned)?
+	}
+
+	@private @readonly
+	func real(@borrow field Field, value float64) Result<uint64> {
+		if field.shape.kind != Kind.real {
+			return_err CommonError.InvalidArgument
+		}
+		if field.shape.width == 4 {
+			small := float32(value)
+			if small.bits() & 0x7fffffff == 0x7f800000 && value.bits() & 0x7fffffffffffffff != 0x7ff0000000000000 {
+				return_err CommonError.Overflow
+			}
+			return uint64(small.bits())
+		}
+		return value.bits()
+	}
+
+	@thread_safe
+	func set_float64(value float64, index int64 = -1) Result {
+		@borrow field := field_at(this.row)
+		data := this.real(field, value)?
+		dst := this.slot(field, Kind.real, index)?
+		unsafe {
+			atl_move(dst.ptr, raw.address(data), int64(field.shape.width))
+		}
+	}
+
+	@thread_safe
+	func append_float64(value float64) Result {
+		@borrow field := field_at(this.row)
+		data := this.real(field, value)?
+		dst := this.grow(field, Kind.real)?
+		unsafe {
+			atl_move(dst.ptr, raw.address(data), int64(field.shape.width))
+		}
+	}
+
+	@thread_safe
+	func set_bool(value bool, index int64 = -1) Result {
+		dst := this.slot(field_at(this.row), Kind.boolean, index)?
+		unsafe {
+			raw.store(dst.ptr, value)
+		}
+	}
+
+	@thread_safe
+	func append_bool(value bool) Result {
+		dst := this.grow(field_at(this.row), Kind.boolean)?
+		unsafe {
+			raw.store(dst.ptr, value)
+		}
+	}
+
+	@thread_safe
+	func set_decimal(value Decimal, index int64 = -1) Result {
+		dst := this.slot(field_at(this.row), Kind.decimal, index)?
+		unsafe {
+			raw.store(dst.ptr, value)
+		}
+	}
+
+	@thread_safe
+	func append_decimal(value Decimal) Result {
+		dst := this.grow(field_at(this.row), Kind.decimal)?
+		unsafe {
+			raw.store(dst.ptr, value)
+		}
+	}
+
+	@private @thread_safe
+	func text(@owned value string, index int64, grow bool) Result {
+		var dst Slot
+		{
+			@on_error defer value.destroy()
+			@borrow field := field_at(this.row)
+			dst = grow ? this.grow(field, Kind.text)? : this.slot(field, Kind.text, index)?
+		}
+		unsafe {
+			atl_text_drop(text_at(dst.ptr))
+			raw.put<string>(dst.ptr, value)
+		}
+	}
+
+	func set_string(value string, index int64 = -1) Result {
+		this.text(value.clone()?, index, false)?
+	}
+
+	func take_string(@owned value string, index int64 = -1) Result {
+		this.text(move(value), index, false)?
+	}
+
+	func append_string(value string) Result {
+		this.text(value.clone()?, -1, true)?
+	}
+
+	@private @thread_safe
+	func bytes(value string, index int64, grow bool) Result {
+		pending copy := value.clone()?
+		@borrow field := field_at(this.row)
+		dst := grow ? this.grow(field, Kind.bytes)? : this.slot(field, Kind.bytes, index)?
+		unsafe {
+			atl_free(raw.load<Buffer>(dst.ptr).data)
+			raw.store(dst.ptr.wrap_add(16), copy.len)
+			raw.put<string>(dst.ptr, copy)
+		}
+	}
+
+	func set_bytes(value string, index int64 = -1) Result {
+		return this.bytes(value, index, false)
+	}
+
+	func append_bytes(value string) Result {
+		return this.bytes(value, -1, true)
+	}
+
+	// Replace a numeric list from whole little-endian elements. A failed
+	// validation or reservation leaves the old value and presence intact.
+	@thread_safe
+	func set_packed_le(bytes string) Result {
+		@borrow field := field_at(this.row)
+		if field.shape.options.has(Option.restricted) {
+			return_err CommonError.PermissionDenied
+		}
+		if !field.shape.packed_numbers() {
+			return_err CommonError.InvalidArgument
+		}
+		width := int64(field.shape.width)
+		if bytes.len & width.wrap_sub(1) != 0 {
+			return_err CommonError.InvalidValue
+		}
+		count := checked(bytes.len / width)?
+		var list Buffer
+		unsafe {
+			if present(this.address, field) {
+				list = raw.load<Buffer>(this.address)
+			}
+			if count > list.capacity && atl_reserve(0, list, count, width) {
+				return_err CommonError.OutOfMemory
+			}
+			if bytes.len {
+				atl_move(list.data, raw.data(bytes), bytes.len)
+			}
+			list.len = count
+			raw.store(this.address, list)
+		}
+		mark(this.address, field)
+	}
+
+	@private @readonly
+	func record(@borrow field Field) Result<Schema> {
+		if field.shape.kind != Kind.record {
+			return_err CommonError.InvalidArgument
+		}
+		schema := Schema{ptr: this.descriptor}
+		child := schema.child(field)
+		if child.header().value {
+			return_err CommonError.Unsupported
+		}
+		return child
+	}
+
+	func edit_record(index int64 = -1) Result<@borrow_mut(this) MutableDynamicView> {
+		@borrow field := field_at(this.row)
+		child := this.record(field)?
+		dst := this.slot(field, Kind.record, index)?
+		if dst.fresh {
+			child.apply_defaults(dst.ptr)
+		}
+		return mutable_view(this, dst.ptr, child.ptr)
+	}
+
+	func append_record() Result<@borrow_mut(this) MutableDynamicView> {
+		@borrow field := field_at(this.row)
+		child := this.record(field)?
+		dst := this.grow(field, Kind.record)?
+		child.apply_defaults(dst.ptr)
+		return mutable_view(this, dst.ptr, child.ptr)
+	}
+
+	@thread_safe
+	func clear() Result {
+		@borrow field := field_at(this.row)
+		if field.shape.options.has(Option.restricted) {
+			return_err CommonError.PermissionDenied
+		}
+		schema := Schema{ptr: this.descriptor}
+		unsafe {
+			if field.shape.group {
+				if schema.active(this.address, field) {
+					group := schema.selection(field)
+					schema.drop_item(this.address, field)
+					atl_zero(this.address, int64(group.offset).wrap_add(int64(group.width)))
+					if group.presence {
+						raw.store(this.address.wrap_add(uint64(group.presence)), uint8(0))
+					}
+				}
+			} else if field.shape.options.has_any(Option.nullable | Option.repeated) || field.shape.kind == Kind.bytes {
+				schema.clear_field(this.address, field)
+			} else {
+				return_err CommonError.InvalidArgument
+			}
+		}
+	}
+}

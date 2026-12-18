@@ -1,0 +1,203 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.errors import CommonError
+from std.internal.memory import Writer, Buffer, offset, atl_write_bytes as write, atl_write_text
+from std.encoding.internal.input import Input
+from std.encoding.internal.output import byte
+from std.text.ascii import lower
+from std.text.utf8 import validate, encode
+
+@private
+func hex4(@borrow_mut src Input) Result<uint32> {
+	var value uint32
+	for i in 0..4 {
+		c := lower(src.byte()?)
+		value = value << 4
+		if c >= '0' && c <= '9' {
+			value = value | uint32(c).wrap_sub(48)
+		} else if c >= 'a' && c <= 'f' {
+			value = value | uint32(c).wrap_sub(87)
+		} else {
+			return_err CommonError.InvalidValue
+		}
+	}
+	return value
+}
+
+@private
+func escape(@borrow_mut src Input) Result<uint32> {
+	c := src.byte()?
+	switch c {
+		case '"', '\\', '/':
+			return uint32(c)
+		case 'b':
+			return 8
+		case 'f':
+			return 12
+		case 'n':
+			return 10
+		case 'r':
+			return 13
+		case 't':
+			return 9
+		case 'u':
+			point := hex4(src)?
+			if point >= 0xd800 && point < 0xdc00 {
+				if !src.accept('\\') || !src.accept('u') {
+					return_err CommonError.InvalidValue
+				}
+				low := hex4(src)?
+				if low < 0xdc00 || low > 0xdfff {
+					return_err CommonError.InvalidValue
+				}
+				point = uint32(0x10000).wrap_add((point & 1023) << 10).wrap_add(low & 1023)
+			} else if point >= 0xdc00 && point < 0xe000 {
+				return_err CommonError.InvalidValue
+			}
+			return point
+		default:
+			return_err CommonError.InvalidValue
+	}
+}
+
+// Both skipping and decoding validate the same boundaries and escapes.
+// A skipped string never materializes unescaped bytes.
+@private
+func chunk(@borrow_mut src Input) Result {
+	start := src.pos
+	var unicode bool
+	for src.pos < src.end {
+		c := src.peek()
+		if c == '"' || c == '\\' {
+			if unicode {
+				validate(src.span(start))?
+			}
+			return
+		}
+		if c < 32 {
+			return_err CommonError.InvalidValue
+		}
+		if c >= 128 {
+			unicode = true
+		}
+		src.pos = src.pos.wrap_add(1)
+	}
+	return_err CommonError.InvalidValue
+}
+
+func skip_quoted(@borrow_mut src Input) Result {
+	if !src.accept('"') {
+		return_err CommonError.InvalidValue
+	}
+	for {
+		chunk(src)?
+		if src.byte()? == '"' {
+			return
+		}
+		_ = escape(src)?
+	}
+}
+
+// Borrow the original span for ordinary keys. Only an escape needs the
+// shared scratch buffer, whose contents live until the next quoted token.
+func quoted(@borrow_mut src Input, @borrow_mut scratch bytes) Result<@borrow(scratch) string> {
+	if !src.accept('"') {
+		return_err CommonError.InvalidValue
+	}
+	var escaped bool
+	for {
+		start := src.pos
+		chunk(src)?
+		text := src.span(start)
+		if src.byte()? == '"' {
+			if !escaped {
+				return text
+			}
+			scratch.extend(text)?
+			return scratch.text()
+		}
+		if !escaped {
+			escaped = true
+			scratch.clear()
+		}
+		scratch.extend(text)?
+		encode(escape(src)?, scratch)?
+	}
+}
+
+@private
+func special(@borrow_mut writer Writer, c uint8) {
+	unsafe {
+		switch c {
+			case '"', '\\':
+				byte(writer, '\\')
+				byte(writer, c)
+			case '\n':
+				atl_write_text(writer, "\\n")
+			case '\r':
+				atl_write_text(writer, "\\r")
+			case '\t':
+				atl_write_text(writer, "\\t")
+			case 8:
+				atl_write_text(writer, "\\b")
+			case 12:
+				atl_write_text(writer, "\\f")
+			default:
+				digits := "0123456789abcdef"
+				atl_write_text(writer, "\\u00")
+				byte(writer, digits.get(int64(c >> 4)) ?? 0)
+				byte(writer, digits.get(int64(c & 15)) ?? 0)
+		}
+	}
+}
+
+@thread_safe
+func quote(@borrow_mut writer Writer, text string) Result {
+	byte(writer, '"')
+	var start int64
+	var unicode bool
+	unsafe {
+		data := raw.data(text)
+		for i, c in text {
+			if c < 32 || c == '"' || c == '\\' {
+				write(writer, offset(data, start), i.wrap_sub(start))
+				special(writer, c)
+				start = i.wrap_add(1)
+			} else if c >= 128 {
+				unicode = true
+			}
+		}
+		if unicode {
+			validate(text)?
+		}
+		write(writer, offset(data, start), text.len.wrap_sub(start))
+		byte(writer, '"')
+	}
+}
+
+// A list and the text writer share a data/length prefix. Publish its
+// capacity even on failure since an earlier span might have grown it.
+@thread_safe
+func append_string(@borrow_mut out bytes, value string) Result {
+	unsafe {
+		ptr := raw.address(out)
+		buffer := raw.load<Buffer>(ptr)
+		writer := Writer{out: ptr, capacity: buffer.capacity}
+		status := quote(writer, value)
+		raw.store(ptr.wrap_add(16), writer.capacity)
+		@on_error defer restore_length(ptr, buffer.len)
+		status?
+		if writer.code {
+			return_err CommonError.OutOfMemory
+		}
+	}
+}
+
+@private @inline @thread_safe
+func restore_length(ptr uint64, length int64) {
+	unsafe {
+		raw.store(ptr.wrap_add(8), length)
+	}
+}

@@ -1,0 +1,192 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.errors import CommonError
+from std.internal.metadata.views import DynamicView, address, descriptor, empty
+from std.internal.memory import Writer, Text, Buffer, atl_move, atl_write_text, atl_write_bytes, atl_claim as claim
+from std.internal.metadata.integers import bits, signed_value
+from std.text.digits import decimal_start
+from std.encoding.internal.base64 import base64_write
+from std.encoding.internal.input import depth_limit
+from std.encoding.internal.json.tokens import initial_depth
+from std.encoding.internal.json.fragment import write_fragment
+from std.encoding.internal.numbers import write_number
+from std.encoding.internal.output import begin, byte, encoded
+from std.encoding.internal.json.keys import plain_key
+from std.encoding.internal.quoted import quote
+from std.internal.metadata.records import Schema, location, element, present, text_at, Field
+from std.encoding.json.attributes import json_field, json_serializable
+from std.attributes.layout import Kind, Option
+
+@private @thread_safe
+func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+	unsafe {
+		switch field.shape.kind {
+			case Kind.record:
+				write_record(writer, schema.child(field), ptr, depth)?
+			case Kind.text:
+				if raw.attribute<json_field>(field.args()).raw {
+					return write_fragment(writer, text_at(ptr), depth)
+				}
+				quote(writer, text_at(ptr))?
+			case Kind.bytes:
+				byte(writer, '"')
+				base64_write(writer, text_at(ptr))
+				byte(writer, '"')
+			default:
+				if raw.attribute<json_field>(field.args()).quoted {
+					byte(writer, '"')
+					write_number(writer, ptr, field)?
+					byte(writer, '"')
+				} else {
+					write_number(writer, ptr, field)?
+				}
+		}
+	}
+}
+
+// Emit a plain quoted key and its delimiter in one reservation.
+@private @thread_safe
+func write_key(@borrow_mut writer Writer, name string, comma, escape bool) Result {
+	if escape {
+		if comma {
+			byte(writer, ',')
+		}
+		quote(writer, name)?
+		byte(writer, ':')
+		return
+	}
+	count := name.len.wrap_add(comma ? 4 : 3)
+	unsafe {
+		ptr := claim(writer, count)
+		if unlikely(!ptr) {
+			return_err CommonError.OutOfMemory
+		}
+		if comma {
+			raw.store(ptr, uint8(44))
+			ptr = ptr.wrap_add(1)
+		}
+		raw.store(ptr, uint8(34))
+		ptr = ptr.wrap_add(1)
+		atl_move(ptr, raw.data(name), name.len)
+		raw.store(ptr.wrap_add(uint64.wrap(name.len)), uint16(0x3a22))
+	}
+}
+
+// Each integer takes at most 20 digits including its sign, plus a
+// separator. Fill a bounded batch backwards and publish it in one write.
+@private @thread_safe
+func write_integers(@borrow_mut writer Writer, @borrow list Buffer, @borrow field Field) {
+	unsafe {
+		if !list.len {
+			atl_write_text(writer, "[]")
+			return
+		}
+	}
+	var bytes uint8[337]
+	unsafe {
+		end := raw.address(bytes).wrap_add(337)
+		signed := field.shape.kind == Kind.signed
+		width := field.shape.width
+		var first int64
+		for first < list.len {
+			limit := list.len.wrap_sub(first) > 16 ? first.wrap_add(16) : list.len
+			head := end
+			if limit == list.len {
+				head = head.wrap_sub(1)
+				raw.store(head, uint8(93))
+			}
+			item := element(list, field, limit)
+			i := limit
+			for i > first {
+				i = i.wrap_sub(1)
+				item = item.wrap_sub(uint64(width))
+				n := signed ? uint64.wrap(signed_value(item, width)) : bits(item, width)
+				negative := signed && int64.wrap(n) < 0
+				head = decimal_start(head, negative ? uint64(0).wrap_sub(n) : n, negative)
+				head = head.wrap_sub(1)
+				raw.store(head, i ? uint8(44) : uint8(91))
+			}
+			atl_write_bytes(writer, head, int64.wrap(end.wrap_sub(head)))
+			if writer.code {
+				return
+			}
+			first = limit
+		}
+	}
+}
+
+@private @thread_safe
+func write_field(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+	unsafe {
+		if !present(ptr, field) {
+			atl_write_text(writer, "null")
+		} else if field.shape.options.has(Option.repeated) {
+			if depth >= depth_limit {
+				return_err CommonError.CapacityExceeded
+			}
+			list := raw.load<Buffer>(ptr)
+			if field.shape.integer() && !raw.attribute<json_field>(field.args()).quoted {
+				write_integers(writer, list, field)
+				return
+			}
+			byte(writer, '[')
+			for j in int64(0)..list.len {
+				if j {
+					byte(writer, ',')
+				}
+				write_item(writer, schema, element(list, field, j), field, depth.wrap_add(1))?
+			}
+			byte(writer, ']')
+		} else {
+			write_item(writer, schema, ptr, field, depth)?
+		}
+	}
+}
+
+@private @thread_safe
+func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth int64) Result {
+	@borrow header := schema.header()
+	if header.value {
+		return write_field(writer, schema, source, schema.field(0), depth)
+	}
+	if depth >= depth_limit {
+		return_err CommonError.CapacityExceeded
+	}
+	inside := depth.wrap_add(1)
+	unsafe {
+		positional := raw.attribute<json_serializable>(schema.options()).array
+		byte(writer, positional ? '[' : '{')
+		var comma bool
+		for i in int64(0)..schema.count() {
+			@borrow field := schema.field(i)
+			ptr := location(source, field)
+			if (raw.attribute<json_field>(field.args()).omit_empty && empty(ptr, schema, field)) {
+				continue
+			}
+			if positional {
+				if comma {
+					byte(writer, ',')
+				}
+			} else {
+				name := raw.attribute<json_field>(field.args()).name
+				write_key(writer, name, comma, !plain_key(name))?
+			}
+			comma = true
+			write_field(writer, schema, ptr, field, inside)?
+		}
+		byte(writer, positional ? ']' : '}')
+	}
+}
+
+func write_json(view DynamicView, max_depth int64) Result<@owned string> {
+	depth := initial_depth(max_depth)?
+	source := address(view)
+	table := descriptor(view)
+	var text Text
+	schema := Schema{ptr: table}
+	writer := begin(text, schema)
+	status := write_record(writer, schema, source, depth)
+	return encoded(writer, move(status))
+}

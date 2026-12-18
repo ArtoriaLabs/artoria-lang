@@ -28,6 +28,11 @@ from root_proj.another_module import (
   The same rule applies to `from app.net import Client`.
 - An optional `export.atl` can define names directly or publish them with
   `from app.net.client export Client`. Normal imports stay local.
+- A directory named `internal` is private to its parent directory within
+  the same module. Code under `game/render/` can import
+  `game.render.internal.tiles`. Code under `game/physics/` can use names
+  explicitly re-exported by `game.render`. Aliases follow the same rule.
+  A file named `internal.atl` is an ordinary file.
 - Every imported name or module alias must be used in the active source,
   except in `export.atl`. An explicit re-export already publishes the name.
 

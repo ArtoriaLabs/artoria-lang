@@ -1,0 +1,222 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Protocol wire format inspired by
+// https://github.com/protocolbuffers/protocolbuffers.github.io/blob/7ebe57b81235ff57a7eff85c1938666c0f319be2/content/programming-guides/encoding.md
+
+import std.raw
+from std.errors import CommonError
+from std.encoding.protobuf.wire import unzigzag
+from std.internal.metadata.views import MutableDynamicView, destination, layout
+from std.internal.memory import atl_move, offset
+from std.encoding.internal.input import Input, input, store_bytes, depth_limit
+from std.internal.metadata.integers import store_signed, store_unsigned
+from std.encoding.internal.protobuf.maps import normalize
+from std.encoding.internal.protobuf.wire import varint, delimited, wire_type, read_tag, read_varint, length, skip
+from std.internal.metadata.records import Schema, location, mark, present, Field
+from std.encoding.protobuf.attributes import protobuf_field, Wire
+from std.attributes.layout import Kind, Option
+from std.text.utf8 import validate
+
+@private @thread_safe
+func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field, wire uint32) Result {
+	unsafe {
+		if wire != varint {
+			size := int64(field.shape.width)
+			data := src.take(size)?
+			atl_move(ptr, data, size)
+			return
+		}
+	}
+	value := read_varint(src)?
+	if field.shape.options.has(Option.enumeration) {
+		// Validate the original varint before any narrowing can alias a
+		// valid member. Negative enum values have a sign-extended varint.
+		schema.validate_code(field, value)?
+	}
+	unsafe {
+		if field.shape.kind == Kind.boolean {
+			raw.store(ptr, value != 0)
+		} else if field.shape.kind == Kind.signed {
+			if raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag {
+				value = uint64.wrap(unzigzag(value))
+			}
+			// int32 accepts the sign-extended ten-byte representation as
+			// well as the low 32 bits of a varint, like other protobuf readers.
+			if field.shape.width == 4 {
+				raw.store(ptr, int32.wrap(value))
+			} else {
+				store_signed(ptr, field.shape.width, int64.wrap(value))?
+			}
+		} else if field.shape.width == 4 {
+			raw.store(ptr, uint32.wrap(value))
+		} else {
+			store_unsigned(ptr, field.shape.width, value)?
+		}
+	}
+}
+
+// Each complete varint has one terminal byte. Count the continuation
+// bits eight bytes at a time to reserve exactly once, including mixed
+// widths. The scalar reader still validates lengths and overflow.
+@private @thread_safe
+func count_values(data uint64, size int64) Result<int64> {
+	unsafe {
+		if raw.load<uint8>(offset(data, size.wrap_sub(1))) >= 128 {
+			return_err CommonError.InvalidValue
+		}
+		var i, extra int64
+		for size.wrap_sub(i) >= 8 {
+			mask := (raw.load<uint64>(offset(data, i)) >> 7) & 0x0101010101010101
+			extra = extra.wrap_add(int64.wrap(mask.wrap_mul(0x0101010101010101) >> 56))
+			i = i.wrap_add(8)
+		}
+		for i < size {
+			extra = extra.wrap_add(int64(raw.load<uint8>(offset(data, i)) >> 7))
+			i = i.wrap_add(1)
+		}
+		return size.wrap_sub(extra)
+	}
+}
+
+@private @thread_safe
+func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field) Result {
+	size := length(src)?
+	wire := wire_type(field)
+	width := int64(field.shape.width)
+	if wire != varint {
+		if size & width.wrap_sub(1) {
+			return_err CommonError.InvalidValue
+		}
+		return src.fixed(ptr, size.try_div(width)?, width)
+	}
+	if !size {
+		return
+	}
+	data := offset(src.data, src.pos)
+	count := count_values(data, size)?
+	item := src.append_scalars(ptr, count, width)?
+	unsafe {
+		if count == size && (width == 4 || width == 8) &&
+			!field.shape.options.has(Option.enumeration) && raw.attribute<protobuf_field>(field.args()).wire == Wire.standard {
+			for i in int64(0)..size {
+				value := raw.load<uint8>(offset(data, i))
+				if width == 4 {
+					raw.store(item, uint32(value))
+				} else {
+					raw.store(item, uint64(value))
+				}
+				item = offset(item, width)
+			}
+			src.pos = src.pos.wrap_add(size)
+			return
+		}
+	}
+	end := src.end
+	src.end = src.pos.wrap_add(size)
+	for i in int64(0)..count {
+		read_scalar(src, schema, item, field, wire)?
+		item = offset(item, width)
+	}
+	src.end = end
+}
+
+@private @thread_safe
+func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field Field, tag uint32, depth int64) Result {
+	wire := tag & 7
+	ptr := location(dst, field)
+	if field.shape.options.has(Option.repeated) && field.shape.scalar() && wire == delimited {
+		return packed(src, schema, ptr, field)
+	}
+	if wire != wire_type(field) {
+		return skip(src, tag, depth)
+	}
+	var fresh bool
+	if field.shape.group {
+		fresh = schema.select_member(ptr, field)
+	} else if field.shape.options.has(Option.repeated) {
+		ptr = src.append(ptr, int64(field.shape.width), wire == delimited)?
+		fresh = true
+	} else if field.shape.options.has(Option.nullable) {
+		fresh = !present(ptr, field)
+		mark(ptr, field)
+	}
+	if wire != delimited {
+		return read_scalar(src, schema, ptr, field, wire)
+	}
+	size := length(src)?
+	unsafe {
+		if field.shape.kind == Kind.record {
+			// Repeated occurrences of a singular message merge into its
+			// current contents, while a fresh list element starts zeroed.
+			end := src.end
+			src.end = src.pos.wrap_add(size)
+			child := schema.child(field)
+			if fresh {
+				child.apply_defaults(ptr)
+			}
+			read_record(src, child, ptr, depth.wrap_add(1))?
+			src.end = end
+		} else {
+			text := raw.view(src.take(size)?, size)
+			if field.shape.kind == Kind.text {
+				validate(text)?
+			}
+			store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
+		}
+	}
+}
+
+@private @thread_safe
+func find(schema Schema, number uint32) int64 {
+	// Dense schemas conventionally start with tag 1. Sparse and reordered
+	// declarations still match solely by field number.
+	likely_index := int64(number).wrap_sub(1)
+	unsafe {
+		if likely_index < schema.count() && raw.attribute<protobuf_field>(schema.field(likely_index).args()).number == number {
+			return likely_index
+		}
+		for i in int64(0)..schema.count() {
+			if raw.attribute<protobuf_field>(schema.field(i).args()).number == number {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+@private @thread_safe
+func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+	if depth >= depth_limit {
+		return_err CommonError.CapacityExceeded
+	}
+	var maps bool
+	unsafe {
+		for src.remaining() {
+			tag := read_tag(src)?
+			at := find(schema, tag >> 3)
+			if at < 0 {
+				skip(src, tag, depth)?
+			} else {
+				@borrow field := schema.field(at)
+				read_field(src, schema, dst, field, tag, depth)?
+				maps = maps || raw.attribute<protobuf_field>(field.args()).map_entries
+			}
+		}
+		if maps {
+			for i in int64(0)..schema.count() {
+				@borrow field := schema.field(i)
+				if raw.attribute<protobuf_field>(field.args()).map_entries {
+					normalize(location(dst, field), schema.child(field))?
+				}
+			}
+		}
+	}
+}
+
+func read_protobuf(@borrow_mut view MutableDynamicView, bytes string) Result {
+	out := destination(view)
+	schema := Schema{ptr: layout(view)}
+	src := input(bytes)
+	return read_record(src, schema, out, 0)
+}
