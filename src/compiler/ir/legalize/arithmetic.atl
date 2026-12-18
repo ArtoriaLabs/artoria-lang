@@ -1,135 +1,149 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.ir.code import Code
-from compiler.ir.steps import fits_imm32, Step, Operation, Args, Cond
+from compiler.ir.steps import fits_imm32, Step, Operation, Args, Cond, pair, unary, immediate
 from compiler.ir.lanes import Lane
 from compiler.ir.frame import Action, Transfer
-from compiler.ir.values.machine import store_float, load, store, compare_words
-from compiler.ir.values.comparisons import load_floats
-from compiler.ir.values.arithmetic import divide
-from compiler.ir.values.reciprocal import divide_constant
-from compiler.ir.values.strength import power_of_two
-from compiler.frontend.analysis.bindings import Value
+from compiler.ir.legalize.operands import load, store
+from compiler.ir.legalize.reciprocal import divide_constant
+from compiler.ir.legalize.strength import power_of_two
 from compiler.frontend.analysis.ranges import Interval
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Form
 
 @private
-func operand(c Code, @borrow use Transfer) Result<Value> {
-	out := Value{
-		slot: use.slot, global_id: use.global_id, offset: use.offset, size: use.width,
-		typ: use.typ, mode: use.mode, form: use.form, signed_enum: use.signed,
-		indirect: use.indirect, reference: use.reference,
+func compare(@borrow_mut out List<Step>, @borrow x, y Transfer, optimizing bool) Result {
+	op := optimizing ? Operation.compare_values : Operation.compare
+	width := x.typ == y.typ ? x.width : int64(8)
+	if y.literal() && fits_imm32(y.offset) {
+		load(out, x, Lane.result)?
+		out.append(immediate(op, Lane.result, y.offset, width < 4 ? int64(8) : width))?
+	} else {
+		load(out, y, Lane.arg0)?
+		load(out, x, Lane.result)?
+		out.append(pair(op, Lane.result, Lane.arg0, width))?
 	}
-	if use.literal() {
-		out.immediate = true
-		out.bits = use.offset
-		out.offset = 0
-		n := uint64.wrap(use.offset)
-		out.bounds = Interval{lo: n, hi: n, known: true, nonzero: n != 0}
-	} else if use.fact != 0 {
-		out.bounds = c.frame.facts[use.fact.wrap_sub(1)]?
+}
+
+@private
+func divide(@borrow_mut out List<Step>, signed, remainder bool) Result {
+	if signed {
+		out.append(Step{op: Operation.extend_dividend})?
+		out.append(unary(Operation.signed_divide, Lane.arg0, 8))?
+	} else {
+		out.append(pair(Operation.bit_xor, Lane.arg1, Lane.arg1, 4))?
+		out.append(unary(Operation.unsigned_divide, Lane.arg0, 8))?
 	}
-	return out
+	if remainder {
+		out.append(pair(Operation.copy, Lane.result, Lane.arg1, 8))?
+	}
+}
+
+@private
+func recent_result(out List<Step>, @borrow y Transfer) Result<bool> {
+	if y.slot == 0 || y.indirect || y.reference || out.len == 0 {
+		return false
+	}
+	last := out[out.len.wrap_sub(1)]?
+	return last.op == Operation.write && last.dst == Lane.result && last.args == Args.local &&
+		last.target == y.slot && last.value == y.offset && int64(last.width) == y.width
 }
 
 // Choose accumulator lanes, immediate widths and division sequences only
 // after the target-independent optimizer has finished with typed values.
-func legalize(@borrow_mut c Code, @borrow left, right, result Transfer) Result<void, Error> {
-	x := operand(c, left)?
-	y := operand(c, right)?
+func legalize(@borrow_mut out List<Step>, @borrow x, y, result Transfer,
+		facts List<Interval>, optimizing bool) Result<void, Error> {
 	op := result.op
-	if result.action == Action.predicate {
-		compare_words(c, x, y)
+	if result.action == Action.predicate || result.action == Action.bounds {
+		compare(out, x, y, optimizing)?
 		return
 	}
 	if result.action == Action.guarded {
-		return checked_value(c, x, y, op)
+		return checked_value(out, x, y, op)
 	}
-	out := operand(c, result)?
 	if x.form == Form.real {
-		load_floats(c, x, y)
+		load(out, y, Lane.fp1)?
+		load(out, x, Lane.fp0)?
 		switch op {
 			case Operator.add:
-				c.pair(Operation.fadd, Lane.fp0, Lane.fp1, x.size)
+				out.append(pair(Operation.fadd, Lane.fp0, Lane.fp1, x.width))?
 			case Operator.sub:
-				c.pair(Operation.fsub, Lane.fp0, Lane.fp1, x.size)
+				out.append(pair(Operation.fsub, Lane.fp0, Lane.fp1, x.width))?
 			case Operator.mul:
-				c.pair(Operation.fmul, Lane.fp0, Lane.fp1, x.size)
+				out.append(pair(Operation.fmul, Lane.fp0, Lane.fp1, x.width))?
 			case Operator.div:
-				c.pair(Operation.fdiv, Lane.fp0, Lane.fp1, x.size)
+				out.append(pair(Operation.fdiv, Lane.fp0, Lane.fp1, x.width))?
 			default:
 				return_err Error.literal("invalid floating-point operator")
 		}
-		store_float(c, out, Lane.fp0)
+		store(out, result, Lane.fp0)?
 		return
 	}
-	if c.optimizing && y.immediate && power_of_two(c, x, y, op) {
-		store(c, out)
+	if optimizing && y.literal() && power_of_two(out, x, y, facts, op)? {
+		store(out, result, Lane.result)?
 		return
 	}
 	if op == Operator.div || op == Operator.mod {
-		if c.optimizing && y.immediate && y.bits != 0 {
-			divide_constant(c, x, y, op == Operator.mod)
+		if optimizing && y.literal() && y.offset != 0 {
+			divide_constant(out, x, y, facts, op == Operator.mod)?
 		} else {
-			load(c, y, Lane.arg0)
-			load(c, x, Lane.result)
-			divide(c, x.form == Form.signed_number, op == Operator.mod)
+			load(out, y, Lane.arg0)?
+			load(out, x, Lane.result)?
+			divide(out, x.form == Form.signed_number, op == Operator.mod)?
 		}
 	} else {
 		operation := integer_op(op, x.form == Form.signed_number)?
 		// A 32-bit operation discards the high half of the result.
 		// Narrower inputs still need a full register for products and shifts.
-		width := x.size == 4 ? int64(4) : int64(8)
-		if y.immediate && fits_imm32(y.bits) {
-			load(c, x, Lane.result)
-			c.immediate(operation, Lane.result, y.bits, width)
-		} else if c.optimizing && commutes(operation) {
+		width := x.width == 4 ? int64(4) : int64(8)
+		if y.literal() && fits_imm32(y.offset) {
+			load(out, x, Lane.result)?
+			out.append(immediate(operation, Lane.result, y.offset, width))?
+		} else if optimizing && commutes(operation) {
 			// Both operands have already been evaluated. Keep a recent
 			// result in result and let register allocation fold the other read.
-			if x.immediate && fits_imm32(x.bits) {
-				load(c, y, Lane.result)
-				c.immediate(operation, Lane.result, x.bits, width)
+			if x.literal() && fits_imm32(x.offset) {
+				load(out, y, Lane.result)?
+				out.append(immediate(operation, Lane.result, x.offset, width))?
 			} else {
-				if y.slot != 0 && c.frame.returned_directly(y.slot, c.body.len)? {
-					load(c, y, Lane.result)
-					load(c, x, Lane.arg0)
+				if recent_result(out, y)? {
+					load(out, y, Lane.result)?
+					load(out, x, Lane.arg0)?
 				} else {
-					load(c, y, Lane.arg0)
-					load(c, x, Lane.result)
+					load(out, y, Lane.arg0)?
+					load(out, x, Lane.result)?
 				}
-				c.emit(Step{op: operation, args: Args.commutative, dst: Lane.result, src: Lane.arg0, width: uint8.wrap(width)})
+				out.append(Step{op: operation, args: Args.commutative, dst: Lane.result, src: Lane.arg0, width: uint8.wrap(width)})?
 			}
 		} else {
-			load(c, y, Lane.arg0)
-			load(c, x, Lane.result)
-			c.pair(operation, Lane.result, Lane.arg0, width)
+			load(out, y, Lane.arg0)?
+			load(out, x, Lane.result)?
+			out.append(pair(operation, Lane.result, Lane.arg0, width))?
 		}
 	}
-	store(c, out)
+	store(out, result, Lane.result)?
 }
 
 @private
-func checked_value(@borrow_mut c Code, @borrow x, y Value, op Operator) Result<void, Error> {
+func checked_value(@borrow_mut out List<Step>, @borrow x, y Transfer, op Operator) Result<void, Error> {
 	signed := x.form == Form.signed_number
-	if signed && op == Operator.mul && y.immediate && y.bits == 2 {
-		load(c, x, Lane.result)
-		c.pair(Operation.add, Lane.result, Lane.result, x.size, Cond.overflow)
+	if signed && op == Operator.mul && y.literal() && y.offset == 2 {
+		load(out, x, Lane.result)?
+		out.append(pair(Operation.add, Lane.result, Lane.result, x.width, Cond.overflow))?
 		return
 	}
-	load(c, y, Lane.arg0)
-	load(c, x, Lane.result)
+	load(out, y, Lane.arg0)?
+	load(out, x, Lane.result)?
 	switch op {
 		case Operator.add, Operator.sub:
 			operation := op == Operator.add ? Operation.add : Operation.sub
-			c.pair(operation, Lane.result, Lane.arg0, x.size, signed ? Cond.overflow : Cond.below)
+			out.append(pair(operation, Lane.result, Lane.arg0, x.width, signed ? Cond.overflow : Cond.below))?
 		case Operator.mul:
-			if signed && x.size != 1 {
-				c.pair(Operation.multiply, Lane.result, Lane.arg0, x.size, Cond.overflow)
+			if signed && x.width != 1 {
+				out.append(pair(Operation.multiply, Lane.result, Lane.arg0, x.width, Cond.overflow))?
 			} else {
 				operation := signed ? Operation.multiply : Operation.wide_product
-				c.unary(operation, Lane.arg0, x.size, Cond.overflow)
+				out.append(unary(operation, Lane.arg0, x.width, Cond.overflow))?
 			}
 		default:
 			return_err Error.literal("invalid checked arithmetic")

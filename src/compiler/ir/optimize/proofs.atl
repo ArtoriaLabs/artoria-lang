@@ -1,0 +1,175 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Dominating branch facts, inspired by the Go compiler's prove pass.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go
+from compiler.frontend.analysis.ranges import Interval, singleton
+from compiler.frontend.analysis.proofs import prove
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Type
+from compiler.ir.ssa.model import Graph, Kind, Role, Value
+from compiler.ir.steps import Operation
+from compiler.ir.schedule import Schedule
+from compiler.ir.optimize.constants.domain import narrow
+from compiler.ir.optimize.numbering import Numbering
+from compiler.ir.optimize.stats import Statistics
+
+@private
+struct Fact {
+	var bounds Interval
+	var branch int64
+}
+
+// An explicitly wrapping operation still has a useful interval if every
+// endpoint fits. Otherwise discard the fact, including across loop phis.
+@private
+func arithmetic(@borrow node Value, left, right Interval) Interval {
+	if !left.known && !right.known {
+		return Interval{}
+	}
+	op := switch node.op {
+		.wrap_add => Operator.add,
+		.wrap_sub => Operator.sub,
+		.wrap_mul => Operator.mul,
+		_ => node.op,
+	}
+	if op == Operator.add || op == Operator.sub || op == Operator.mul || op == Operator.bit_and {
+		numeric := Type{form: node.form, size: int64(node.width)}
+		if result := prove(numeric, left, right, op) {
+			return result
+		}
+	}
+	return Interval{}
+}
+
+@private
+func outcome(left, right Interval, inclusive bool) bool? {
+	// A signed interval spanning zero has two pieces in unsigned order.
+	if !left.known || !right.known || left.lo > left.hi || right.lo > right.hi {
+		return null
+	}
+	if left.hi < right.lo || (inclusive && left.hi == right.lo) {
+		return false
+	}
+	if left.lo > right.hi || (!inclusive && left.lo == right.hi) {
+		return true
+	}
+	return null
+}
+
+// Require the specific edge, not just the block containing its test, to
+// dominate the use. A second path into the successor cancels the proof.
+@private
+func implied(g Graph, s Schedule, branch, current int64) Result<bool?> {
+	before := g.values[branch]?
+	after := g.values[current]?
+	condition := (s.control.steps[before.at]?).cc
+	required := (s.control.steps[after.at]?).cc
+	if required != condition && required != condition.inverse() {
+		return null
+	}
+	block := g.cfg.graph.blocks[before.block]?
+	for edge in block.edges..block.limit {
+		target := g.cfg.graph.edges[edge]?
+		if (g.cfg.predecessors(target)?).len == 1 && g.dom.dominates(target, after.block)? {
+			return (edge == block.edges) == (condition == required)
+		}
+	}
+	return null
+}
+
+@no_copy
+struct Proofs {
+	@private var facts List<Fact>
+
+	func new() {
+		pending this.facts = List<Fact>.new()?
+	}
+
+	func destroy() {
+		this.facts.destroy()
+	}
+
+	@private @readonly
+	func interval(g Graph, s Schedule, ranges List<Interval>, id int64, @borrow node Value) Result<Interval> {
+		if node.kind == Kind.literal {
+			return singleton(narrow(uint64.wrap(node.bits), node.width, node.signed))
+		}
+		if node.origin == 0 || !node.form.numeric() || node.width == 0 || node.width > 8 {
+			return Interval{}
+		}
+		use := s.transfers[node.origin.wrap_sub(1)]?
+		if use.fact != 0 {
+			return ranges[use.fact.wrap_sub(1)]?
+		}
+		if node.kind == Kind.assign || node.kind == Kind.load {
+			input := g.input(id, Role.operand)?
+			source := g.values[input]?
+			if source.width == node.width && source.signed == node.signed && source.typ == node.typ {
+				return (this.facts[input]?).bounds
+			}
+		}
+		if node.kind == Kind.binary || node.kind == Kind.guarded {
+			left := (this.facts[g.input(id, Role.left)?]?).bounds
+			right := (this.facts[g.input(id, Role.right)?]?).bounds
+			return arithmetic(node, left, right)
+		}
+		return Interval{}
+	}
+
+	@private
+	func branch(g Graph, s Schedule, numbers Numbering, id int64) Result<bool?> {
+		p := g.input(id, Role.condition)?
+		predicate := g.values[p]?
+		if predicate.kind != Kind.bounds && predicate.kind != Kind.predicate {
+			return null
+		}
+		if predicate.kind == Kind.bounds {
+			x := (this.facts[g.input(p, Role.left)?]?).bounds
+			y := (this.facts[g.input(p, Role.right)?]?).bounds
+			if failed := outcome(x, y, predicate.op == Operator.greater) {
+				return failed
+			}
+		}
+		key := numbers.number(p)?
+		previous := (this.facts[key]?).branch
+		if previous != 0 {
+			if proved := implied(g, s, previous, id)? {
+				return proved
+			}
+		}
+		(this.facts[key]?).branch = id
+		return null
+	}
+
+	// One dominator-preorder walk. Never iterate an interval through a
+	// back edge. Let SCCP handle constant phis and newly unreachable blocks.
+	func run(@borrow_mut g Graph, s Schedule, ranges List<Interval>, numbers Numbering,
+			@borrow_mut stats Statistics) Result {
+		this.facts.clear()
+		this.facts.resize(g.values.len)?
+		for id in int64(1)..g.values.len {
+			node := g.values[id]?
+			if node.kind == Kind.control {
+				if (s.control.steps[node.at]?).op == Operation.branch {
+					if result := this.branch(g, s, numbers, id)? {
+						(g.values[id]?).folded = true
+						(g.values[id]?).bits = result ? int64(1) : int64(0)
+						if (g.values[g.input(id, Role.condition)?]?).kind == Kind.bounds {
+							stats.checks = stats.checks.wrap_add(1)
+						}
+					}
+				}
+			} else if node.origin != 0 {
+				bounds := this.interval(g, s, ranges, id, node)?
+				(this.facts[id]?).bounds = bounds
+				if node.kind == Kind.guarded && bounds.known {
+					// A checked operation projects only its failure bit.
+					status := (g.sites[node.at]?).predicate
+					(g.values[status]?).folded = true
+					stats.safe = stats.safe.wrap_add(1)
+				}
+			}
+		}
+	}
+}
