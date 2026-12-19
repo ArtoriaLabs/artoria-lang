@@ -1,0 +1,93 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Eliminate a partial redundancy by placing one evaluation before a
+// branch. See the availability and anticipation checks for scalar PRE in
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/GVN.cpp#L4025-L4213
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.ssa.liveness import Lanes
+from compiler.ir.schedule import Schedule
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.motion import movable, source
+
+// Accept two siblings, or an arm and its join. On the path without a
+// prior calculation we must reach the join unconditionally.
+@private
+func anticipated(g Graph, block, left, right int64) Result<bool> {
+	if block == left || block == right {
+		return true
+	}
+	@borrow arm := g.cfg.graph.blocks[block]?
+	if arm.limit != unchecked(arm.edges + 1) {
+		return false
+	}
+	next := g.cfg.graph.edges[arm.edges]?
+	return next == left || next == right
+}
+
+// Earliest safe point in the common dominator, or -1 for an unavailable
+// input. This also rejects values defined by phis local to an arm.
+@private
+func ready(g Graph, s Schedule, id, common, first int64) Result<int64> {
+	@borrow value := g.values[id]?
+	if value.kind == Kind.literal || value.folded {
+		return first
+	}
+	def := source(g, s, id)?
+	if def == 0 {
+		return -1
+	}
+	@borrow input := g.values[def]?
+	if input.block == common {
+		if input.at >= first {
+			return unchecked(input.at + 1)
+		}
+		return first
+	}
+	return g.dom.dominates(input.block, common)? ? first : int64(-1)
+}
+
+func place(g Graph, s Schedule, lanes Lanes, @borrow_mut layout Layout, id, duplicate int64) Result<bool> {
+	@borrow node := g.values[id]?
+	@borrow other := g.values[duplicate]?
+	if !movable(node.op) || !node.form.numeric() || node.op != other.op || node.width != other.width ||
+		node.folded || node.known || node.origin == 0 || layout.changed(node.at)? || layout.changed(other.at)? {
+		return false
+	}
+	@borrow home := g.storage.homes[unchecked(node.name - all_memory)]?
+	if home.exposed || home.indirect || home.merged || home.writes != 1 {
+		return false
+	}
+	common := (g.dom.tree[node.block]?).parent
+	@borrow fork := g.cfg.graph.blocks[common]?
+	if fork.first == fork.end || fork.limit != unchecked(fork.edges + 2) ||
+		(s.control.steps[unchecked(fork.end - 1)]?).op != Operation.branch {
+		return false
+	}
+	for edge in fork.edges..fork.limit {
+		if !anticipated(g, g.cfg.graph.edges[edge]?, node.block, other.block)? {
+			return false
+		}
+	}
+	first := fork.first
+	if fork.label != 0 {
+		unchecked(first++)
+	}
+	first = ready(g, s, g.input(id, Role.left)?, common, first)?
+	if first < 0 {
+		return false
+	}
+	first = ready(g, s, g.input(id, Role.right)?, common, first)?
+	if first < 0 {
+		return false
+	}
+	// Do not disturb a comparison or any argument already in flight.
+	at := lanes.insertion_point(common)?
+	if at < first {
+		return false
+	}
+	layout.before(at, s.control.steps[node.at]?, node.origin)?
+	layout.erase(node.at, unchecked(node.at + 1))?
+	return true
+}

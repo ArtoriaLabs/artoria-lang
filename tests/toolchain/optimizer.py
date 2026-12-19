@@ -527,6 +527,11 @@ def check_induction(compiler, listing):
 def check_algebra(compiler, listing):
     initial = inspect(compiler, listing, "algebra_test.atl", stage="initial")
     final = inspect(compiler, listing, "algebra_test.atl")
+    for name in ("with_bonus", "mirror", "changed_operand"):
+        before = [row for row in live(initial, name, "binary") if row[1] == "wrap_mul"]
+        after = [row for row in live(final, name, "binary") if row[1] == "wrap_mul"]
+        if len(before) != 2 or len(after) != (2 if name == "changed_operand" else 1):
+            raise AssertionError(f"incorrect product sharing across branches in {name}")
     for name in ("neutral", "cancel", "all_bits"):
         if not live(initial, name, "binary") or live(final, name, "binary"):
             raise AssertionError(f"{name} did not simplify to a value")
