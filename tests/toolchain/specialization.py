@@ -5,7 +5,7 @@
 import sys
 from pathlib import Path
 
-from native import run
+from native import expect_status, run
 
 
 def program(count):
@@ -23,20 +23,40 @@ func matches<Source>() int32 {
 	var total int32
 """
     for index in range(count):
-        yield f"\ttotal = total.wrap_add(pair<Source, Item{index}>())\n"
+        yield f"\ttotal = unchecked(total + pair<Source, Item{index}>())\n"
     yield "\treturn total\n}\n\n"
     for index in range(count):
         yield f"struct Item{index} {{\n\tvar id int32\n}}\n"
     yield "\nfunc main() int32 {\n\tvar total int32\n"
     for index in range(count):
-        yield f"\ttotal = total.wrap_add(matches<Item{index}>())\n"
+        yield f"\ttotal = unchecked(total + matches<Item{index}>())\n"
     yield f"\treturn total == {count} ? 0 : 1\n}}\n"
 
 
 def verify(compiler, work):
     source = work / "cartesian.atl"
     source.write_text("".join(program(100)), encoding="utf-8")
+    run([compiler, "check", source])
     run([compiler, "run", "-release", "-cache", work / "matrix-cache", source])
+
+    # Both specializations return in the conditional. Its successor
+    # must still be diagnosed even though the condition depends on T.
+    closed = work / "unreachable.atl"
+    closed.write_text(
+        """func choose<T>() int32 {
+	if T is int32 {
+		return 1
+	} else {
+		return 2
+	}
+	return 0
+}
+
+func main() int32 {
+	return choose<int32>()
+}
+""", encoding="utf-8")
+    expect_status([compiler, "check", closed], 1)
 
 
 if __name__ == "__main__":

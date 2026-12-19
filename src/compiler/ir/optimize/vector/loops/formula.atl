@@ -1,50 +1,38 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Build a vector expression by following typed SSA operands backwards
-// from a single result. Preserve association and operand order. Use the
-// low vector lanes as a stack and keep loop invariants in the high lanes.
-from compiler.ir.lanes import Lane, float_arg
+// Discover a typed expression without binding a stream, invariant or
+// temporary to a transfer lane. Only the single output may escape.
 from compiler.ir.frame import Action
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
-from compiler.ir.steps import Step, Args, Operation, pair
-from compiler.ir.optimize.vector.operations import broadcast, operation, packed_step, shift_step
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.vector.operations import operation, shift_step
 from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.vector.loops.stream import Stream, stream
-from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.vector.plan.expression import Expression, Part
 from compiler.ir.optimize.vector.shape import Shape
 from compiler.ir.optimize.vector.report import Decision
-
-// arg1 is the end address. The remaining argument lanes hold streams.
-func pointer(i int64) Lane {
-	return switch i {
-		0 => Lane.arg0,
-		1 => Lane.arg2,
-		_ => Lane.arg3,
-	}
-}
+from compiler.ir.lanes import Lane
 
 struct Formula {
 	var shape Shape
 	var reason Decision
-	var streams, high, budget int64
+	var streams, budget int64
 	var disjoint byte
 	var arrays Stream[3]
-	@private var factors int64[6]
-	var constants int64
 
-	// Destination streams are registered first. Two read-only
-	// streams can alias, including partially overlapping slices.
-	func register(@borrow array Stream) Result<Lane> {
+	// The destination precedes read streams. Two read-only streams
+	// can alias, including partially overlapping slices.
+	func register(@borrow array Stream) Result<int64> {
 		for i in int64(0)..this.streams {
 			if (this.arrays[i]?).same(array) {
-				return pointer(i)
+				return i
 			}
 		}
 		if this.streams == this.arrays.len || (array.writes && this.streams != 0) {
 			this.reason = Decision.pressure
-			return Lane.none
+			return -1
 		}
 		if this.streams != 0 {
 			first := this.arrays[0]?
@@ -54,87 +42,51 @@ struct Formula {
 		}
 		this.arrays.set(this.streams, array)?
 		unchecked(this.streams++)
-		return pointer(unchecked(this.streams - 1))
+		return unchecked(this.streams - 1)
 	}
 
-	@private
-	func invariant(s Schedule, origin, depth int64) Result<Lane> {
-		use := s.transfers[unchecked(origin - 1)]?
-		for i in int64(0)..this.constants {
-			factor := this.factors[i]?
-			other := s.transfers[unchecked(factor - 1)]?
-			if use.slot == other.slot && use.offset == other.offset {
-				return float_arg(unchecked(this.high - i - 1))
-			}
-		}
-		if depth >= unchecked(this.high - this.constants - 1) {
+	// One arithmetic definition per site. A shared value is discovered
+	// and priced once, even when reached through different local copies.
+	func collect(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+				id int64, nesting int64 = 0) Result<int64> {
+		if nesting >= 64 {
 			this.reason = Decision.pressure
-			return Lane.none
+			return 0
 		}
-		this.factors.set(this.constants, origin)?
-		unchecked(this.constants++)
-		return float_arg(unchecked(this.high - this.constants))
-	}
-
-	@readonly
-	func setup(s Schedule, @borrow_mut plan Layout, first int64) Result {
-		for i in int64(0)..this.constants {
-			factor := this.factors[i]?
-			use := s.transfers[unchecked(factor - 1)]?
-			broadcast(plan, first, use, float_arg(unchecked(this.high - i - 1)))?
-		}
-		for i in int64(0)..this.streams {
-			plan.before(first, (this.arrays[i]?).load(pointer(i)))?
-		}
-	}
-
-	// Restrict duplicate evaluation of DAG nodes to the size of the
-	// original body. A loop-carried input, checked edge, narrowing cast,
-	// address escape or extra memory operation cancels this candidate.
-	func expression(g Graph, s Schedule, @borrow range Counted, @borrow_mut body List<Step>,
-					id, depth int64, nesting int64 = 0) Result<Lane> {
-		// Left-deep expressions need little register space but consume
-		// stack in this tree walk. Decline pathological source chains.
-		if nesting >= 64 || depth >= unchecked(this.high - this.constants) {
-			this.reason = Decision.pressure
-			return Lane.none
-		}
-		dst := float_arg(depth)
 		for id != 0 && this.budget > 0 {
 			unchecked(this.budget--)
 			node := g.values[id]?
 			if !node.live || node.folded || node.replacement != 0 || node.observable ||
 				node.at < range.first || node.at >= range.end || int64(node.width) != this.shape.width || node.origin == 0 {
-				return Lane.none
+				return 0
 			}
 			use := s.transfers[unchecked(node.origin - 1)]?
 			switch node.kind {
 				case .assign:
 					if use.indirect || use.action != Action.write {
-						return Lane.none
+						return 0
 					}
 					id = g.input(id, Role.operand)?
 				case .literal:
 					if !use.literal() {
-						return Lane.none
+						return 0
 					}
-					return this.invariant(s, node.origin, depth)
+					return expr.input(Part{op: Operation.splat, origin: node.origin, offset: use.offset})
 				case .load:
 					if use.slot == 0 || use.global_id != 0 || use.offset != 0 || use.reference {
-						return Lane.none
+						return 0
 					}
 					if use.indirect {
 						address := g.input(id, Role.address)?
 						if array := stream(g, s, range, address, this.shape.width, false)? {
-							src := this.register(array)?
-							if src != Lane.none {
-								body.append(Step{op: Operation.copy_vector, args: Args.load, dst: dst, src: src, width: byte.wrap(this.shape.span())})?
-								return dst
+							index := this.register(array)?
+							if index >= 0 {
+								return expr.input(Part{op: Operation.copy_vector, slot: index})
 							}
 						} else {
 							this.reason = Decision.memory
 						}
-						return Lane.none
+						return 0
 					}
 					id = g.input(id, Role.operand)?
 					parent := g.values[id]?
@@ -142,41 +94,49 @@ struct Formula {
 						home := g.storage.homes[use.slot]?
 						if parent.kind == Kind.phi || id == 0 || home.writes != 1 || home.indirect || home.exposed ||
 							!g.dom.dominates(parent.block, range.loop.entry)? {
-							return Lane.none
+							return 0
 						}
-						return this.invariant(s, node.origin, depth)
+						return expr.input(Part{op: Operation.splat, origin: node.origin, slot: use.slot})
 					}
 				case .binary:
+					key := unchecked(node.at - range.first)
+					known := expr.memo[key]?
+					if known != 0 {
+						return known
+					}
+					if use.action != Action.binary {
+						return 0
+					}
 					op := operation(node.op, node.form, node.width)
-					var shift Step?
+					var bits int64
 					if op == Operation.omit {
-						shift = shift_step(g, id, dst)?
+						if move_bits := shift_step(g, id, Lane.none)? {
+							op = move_bits.op
+							bits = move_bits.value
+						} else {
+							this.reason = Decision.operation
+							return 0
+						}
 					}
-					if use.action != Action.binary || (op == Operation.omit && shift == null) {
-						this.reason = Decision.operation
-						return Lane.none
+					level := unchecked(nesting + 1)
+					left := this.collect(g, s, range, expr, g.input(id, Role.left)?, level)?
+					if left == 0 {
+						return 0
 					}
-					left := this.expression(g, s, range, body, g.input(id, Role.left)?, depth, unchecked(nesting + 1))?
-					if left == Lane.none {
-						return Lane.none
+					var right int64
+					if bits == 0 {
+						right = this.collect(g, s, range, expr, g.input(id, Role.right)?, level)?
+						if right == 0 {
+							return 0
+						}
 					}
-					if left != dst {
-						body.append(pair(Operation.copy_vector, dst, left, this.shape.span()))?
-					}
-					if move_bits := shift {
-						body.append(move_bits)?
-						return dst
-					}
-					right := this.expression(g, s, range, body, g.input(id, Role.right)?, unchecked(depth + 1), unchecked(nesting + 1))?
-					if right == Lane.none {
-						return Lane.none
-					}
-					body.append(packed_step(op, dst, right, this.shape.width))?
-					return dst
+					result := expr.compute(op, left, right, bits)?
+					expr.memo.set(key, result)?
+					return result
 				default:
-					return Lane.none
+					return 0
 			}
 		}
-		return Lane.none
+		return 0
 	}
 }

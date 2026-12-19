@@ -4,66 +4,23 @@
 // Vectorize independent recurrence phis after scalar replacement has
 // erased the original record. Keep each component's evaluation order.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp#L38980-L39005
-from compiler.frontend.types.model import Form
-from compiler.ir.frame import Action
 from compiler.ir.lanes import Lane
 from compiler.ir.schedule import Schedule
-from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
-from compiler.ir.steps import Step, Operation, Args
+from compiler.ir.steps import Step, Operation, Args, immediate, pair
 from compiler.ir.optimize.layout import Layout
-from compiler.ir.optimize.loops.counted import Counted, accumulator
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.accumulators import Accumulators, Source
 from compiler.ir.optimize.vector.operations import operation, packed_step
-from compiler.ir.optimize.vector.shape import preferred
 from compiler.target.vector.capabilities import Simd
+from compiler.target.vector.costs import arithmetic
 
 @private
-func stable(g Graph, s Schedule, id int64) Result<bool> {
-	node := g.values[id]?
-	if node.kind == Kind.literal {
-		return true
+func load(item Source, @borrow_mut plan Layout, at int64, dst Lane, width byte) Result {
+	if item.slot == 0 {
+		plan.before(at, immediate(Operation.copy, Lane.result, item.bits, int64(width)))?
+		return plan.before(at, pair(Operation.bit_cast, dst, Lane.result, int64(width)))
 	}
-	if node.kind != Kind.load || node.origin == 0 || node.observable || node.indirect || node.replacement != 0 {
-		return false
-	}
-	use := s.transfers[unchecked(node.origin - 1)]?
-	if use.slot == 0 || use.reference || use.offset != 0 || use.global_id != 0 {
-		return false
-	}
-	home := g.storage.homes[use.slot]?
-	producer := g.values[g.input(id, Role.operand)?]?
-	return home.writes == 1 && !home.exposed && !home.indirect && producer.kind != Kind.phi &&
-		(producer.block != node.block || producer.at < node.at)
-}
-
-// An induction argument, a second accumulator, a faulting operation or
-// a memory read would make it unsafe to execute the setup only once.
-// All earlier steps are invariant or private to an accepted recurrence.
-@private
-func invariant(g Graph, s Schedule, id, first int64) Result<bool> {
-	node := g.values[id]?
-	if node.observable || node.indirect || node.replacement != 0 {
-		return false
-	}
-	switch node.kind {
-		case .literal, .load:
-			return stable(g, s, id)
-		case .binary:
-			return operation(node.op, node.form, node.width) != Operation.omit &&
-				stable(g, s, g.input(id, Role.left)?)? && stable(g, s, g.input(id, Role.right)?)?
-		case .instruction, .assign:
-			if node.kind == Kind.instruction && (s.control.steps[node.at]?).op != Operation.bit_cast {
-				return false
-			}
-			source := g.values[g.input(id, Role.operand)?]?
-			return source.block == node.block && source.at >= first && source.at < node.at
-		default:
-			return false
-	}
-}
-
-@private
-func load(slot int64, dst Lane, width byte) Step {
-	return Step{op: Operation.read, args: Args.local, target: slot, width: width, dst: dst}
+	plan.before(at, Step{op: Operation.read, args: Args.local, target: item.slot, width: width, dst: dst})?
 }
 
 @private
@@ -72,123 +29,73 @@ func shuffle(dst, src Lane, mask int64) Step {
 }
 
 // Shuffle two scalar pairs only on entry. On the back edge a single
-// vector operation carries two doubles or four single-precision values.
+// operation carries two 64-bit or four 32-bit values. Shuffles move bits
+// unchanged for floating-point and integer inputs alike.
 @private
-func gather(@borrow_mut plan Layout, at int64, slots int64[4], dst Lane, width byte) Result {
-	plan.before(at, load(slots[0]?, dst, width))?
-	plan.before(at, load(slots[1]?, Lane.fp2, width))?
+func gather(@borrow_mut plan Layout, at int64, slots Source[4], count int64, dst Lane, width byte) Result {
+	load(slots[0]?, plan, at, dst, width)?
+	load(slots[1]?, plan, at, Lane.fp2, width)?
 	if width == 8 {
 		return plan.before(at, shuffle(dst, Lane.fp2, 0x44))
 	}
+	// Two floats occupy [a,a,b,b]. A third input uses [a,b,c,c].
+	// Duplicating valid lanes keeps division and infinities well defined.
 	plan.before(at, shuffle(dst, Lane.fp2, 0))?
-	plan.before(at, load(slots[2]?, Lane.fp2, width))?
-	plan.before(at, load(slots[3]?, Lane.fp3, width))?
-	plan.before(at, shuffle(Lane.fp2, Lane.fp3, 0))?
+	if count == 2 {
+		return
+	}
+	load(slots[2]?, plan, at, Lane.fp2, width)?
+	if count == 3 {
+		plan.before(at, shuffle(Lane.fp2, Lane.fp2, 0))?
+	} else {
+		load(slots[3]?, plan, at, Lane.fp3, width)?
+		plan.before(at, shuffle(Lane.fp2, Lane.fp3, 0))?
+	}
 	plan.before(at, shuffle(dst, Lane.fp2, 0x88))?
 }
 
-struct Accumulators {
-	@private var op Operation
-	@private var width byte
-	@private var count int64
-	@private var starts, slots, inputs int64[4]
-
-	@private
-	func accept(g Graph, s Schedule, @borrow range Counted, at int64) Result<bool> {
-		if this.count == this.slots.len || unchecked(at + 3) > range.end {
-			return false
-		}
-		id := (g.sites[at]?).value
-		node := g.values[id]?
-		op := operation(node.op, node.form, node.width)
-		if node.form != Form.real || op == Operation.omit || (node.width != 4 && node.width != 8) ||
-			node.observable || node.replacement != 0 || node.folded || node.origin == 0 ||
-			(s.transfers[unchecked(node.origin - 1)]?).action != Action.binary ||
-			(this.count != 0 && (this.width != node.width || this.op != op)) {
-			return false
-		}
-		read := (g.sites[unchecked(at + 1)]?).value
-		write := (g.sites[unchecked(at + 2)]?).value
-		value := g.values[read]?
-		dst := g.values[write]?
-		if dst.kind != Kind.assign || dst.name <= all_memory || dst.observable || dst.indirect ||
-			dst.width != node.width || value.kind != Kind.load || value.width != node.width ||
-			value.replacement != 0 || value.folded || value.indirect ||
-			g.input(write, Role.operand)? != read || g.input(read, Role.operand)? != id ||
-			!g.single_user(id, read)? || !g.single_user(read, write)? {
-			return false
-		}
-		slot := unchecked(dst.name - all_memory)
-		phi := accumulator(g, range, write, slot)?
-		left := g.input(id, Role.left)?
-		right := g.input(id, Role.right)?
-		lhs := g.values[left]?
-		rhs := g.values[right]?
-		if phi == 0 || !g.single_user(left, id)? || !g.single_user(right, id)? ||
-			lhs.kind != Kind.load || lhs.indirect || lhs.replacement != 0 ||
-			g.input(left, Role.operand)? != phi || lhs.width != node.width || rhs.width != node.width ||
-			rhs.kind != Kind.load || !stable(g, s, right)? {
-			return false
-		}
-		this.slots.set(this.count, slot)?
-		this.inputs.set(this.count, (s.transfers[unchecked(rhs.origin - 1)]?).slot)?
-		this.starts.set(this.count, at)?
-		unchecked(this.count++)
-		this.width = node.width
-		this.op = op
-		return true
+func worthwhile(@borrow group Accumulators, @borrow range Counted, simd Simd) bool {
+	if group.count < 2 || (range.index.constant && range.index.trips < 8) {
+		return false
 	}
+	// Compare the issued instructions after target legalization.
+	width := int64(group.width)
+	op := operation(group.op, group.form, group.width)
+	return op != Operation.omit && unchecked(group.count * width) <= simd.capacity() &&
+		arithmetic(simd, op, width) < group.count
+}
 
-	func match(g Graph, s Schedule, @borrow range Counted, simd Simd) Result<bool> {
-		if (range.index.constant && range.index.trips < 8) ||
-			(!range.index.known_stop && range.index.limit_slot == 0) {
-			return false
+// The caller has rotated the loop. The entry guard skips both
+// setup and extraction, and the taken back edge skips both as well.
+func pack(s Schedule, @borrow_mut plan Layout, @borrow range Counted, @borrow group Accumulators) Result {
+	first := range.loop.first
+	at := range.first
+	var lane int64
+	for at < range.end {
+		if lane < group.count && at == group.starts[lane]? {
+			unchecked(lane++)
+			at = unchecked(at + 3)
+			continue
 		}
-		at := range.first
-		for at < range.end {
-			id := (g.sites[at]?).value
-			node := g.values[id]?
-			if node.live && !invariant(g, s, id, range.first)? {
-				if node.kind != Kind.binary || !this.accept(g, s, range, at)? {
-					return false
-				}
-				at = unchecked(at + 3)
-			} else {
-				unchecked(at++)
-			}
-		}
-		return this.count != 0 && this.count == preferred(simd, Form.real, int64(this.width)).lanes
+		plan.before(first, s.control.steps[at]?, s.origins[at]?)?
+		unchecked(at++)
 	}
-
-	// The caller has rotated the loop. The entry guard skips both
-	// setup and extraction, and the taken back edge skips both as well.
-	@readonly
-	func emit(s Schedule, @borrow_mut plan Layout, @borrow range Counted) Result {
-		first := range.loop.first
-		at := range.first
-		var lane int64
-		for at < range.end {
-			if lane < this.count && at == this.starts[lane]? {
-				unchecked(lane++)
-				at = unchecked(at + 3)
-				continue
-			}
-			plan.before(first, s.control.steps[at]?, s.origins[at]?)?
-			unchecked(at++)
+	var initial Source[4]
+	for i in int64(0)..group.count {
+		initial.set(i, Source{slot: group.slots[i]?})?
+	}
+	gather(plan, first, initial, group.count, Lane.fp0, group.width)?
+	gather(plan, first, group.inputs, group.count, Lane.fp1, group.width)?
+	plan.before(range.first, packed_step(operation(group.op, group.form, group.width), Lane.fp0, Lane.fp1, int64(group.width)))?
+	plan.erase(range.first, range.end)?
+	exit := unchecked(range.loop.end - 1)
+	for i in int64(0)..group.count {
+		if i != 0 {
+			mask := group.count > 2 ? int64(0x39) : int64(0x4e)
+			plan.before(exit, shuffle(Lane.fp0, Lane.fp0, mask))?
 		}
-		gather(plan, first, this.slots, Lane.fp0, this.width)?
-		gather(plan, first, this.inputs, Lane.fp1, this.width)?
-		plan.before(range.first, packed_step(this.op, Lane.fp0, Lane.fp1, int64(this.width)))?
-		plan.erase(range.first, range.end)?
-		exit := unchecked(range.loop.end - 1)
-		for i in int64(0)..this.count {
-			if i != 0 {
-				mask := this.width == 4 ? int64(0x39) : int64(0x4e)
-				plan.before(exit, shuffle(Lane.fp0, Lane.fp0, mask))?
-			}
-			plan.before(exit, Step{
-				op: Operation.write, args: Args.local, target: this.slots[i]?, width: this.width, dst: Lane.fp0,
-			})?
-		}
+		plan.before(exit, Step{
+			op: Operation.write, args: Args.local, target: group.slots[i]?, width: group.width, dst: Lane.fp0,
+		})?
 	}
 }

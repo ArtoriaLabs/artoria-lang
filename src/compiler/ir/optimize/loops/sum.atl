@@ -1,0 +1,75 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Once the entry test succeeds, an exclusive range with a unit step
+// has an exact length. Widen both endpoints before the subtraction so
+// even a signed range spanning zero has the right unsigned distance.
+// The last update reaches the limit without wrapping.
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Step, Args, Operation, immediate, pair
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.accumulators import Accumulators
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.induction import Induction
+from compiler.ir.optimize.loops.recurrence import binary
+
+@private
+func endpoint(@borrow index Induction, start bool, dst Lane) Step {
+	if start ? index.known_start : index.known_stop {
+		value := start ? index.start : index.stop
+		return immediate(Operation.copy, dst, int64.wrap(value), 8)
+	}
+	return Step{
+		op: index.signed && index.width < 8 ? Operation.read_signed : Operation.read,
+		args: Args.local, target: start ? index.slot : index.limit_slot, dst: dst, width: index.width,
+	}
+}
+
+@private
+func count(@borrow_mut s Schedule, @borrow_mut plan Layout, at int64, @borrow index Induction, out Transfer) Result {
+	if index.constant {
+		plan.before(at, immediate(Operation.copy, Lane.result, int64.wrap(index.trips), 8))?
+	} else {
+		plan.before(at, endpoint(index, index.descending, Lane.result))?
+		zero := index.descending ? index.known_stop && index.stop == 0 : index.known_start && index.start == 0
+		if !zero {
+			plan.before(at, endpoint(index, !index.descending, Lane.arg0))?
+			plan.before(at, pair(Operation.sub, Lane.result, Lane.arg0, 8))?
+		}
+	}
+	out.lane = Lane.result
+	out.action = Action.write
+	s.transfers.append(out)?
+	plan.before(at, access(out), s.transfers.len)?
+}
+
+// Independent integer chains use arithmetic modulo the element width.
+// Scale each invariant delta once and keep the original zero-trip guard.
+// The last product's private temporary holds the count up to its last use.
+func summarize(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted, @borrow group Accumulators) Result<bool> {
+	index := range.index
+	if !index.constant && (index.stride != 1 || index.inclusive || (!index.known_stop && index.limit_slot == 0)) {
+		return false
+	}
+	if group.op != Operator.wrap_add && group.op != Operator.wrap_sub {
+		return false
+	}
+	last := group.starts[unchecked(group.count - 1)]?
+	counter := group.temporary(s, last)?
+	count(s, plan, range.first, index, counter)?
+	for i in int64(0)..group.count {
+		at := group.starts[i]?
+		factor := group.inputs[i]?
+		tmp := group.temporary(s, at)?
+		binary(s, plan, at, tmp, Operator.wrap_mul, counter.slot, factor.slot, uint64.wrap(factor.bits))?
+		out := tmp
+		out.slot = group.slots[i]?
+		binary(s, plan, at, out, group.op, out.slot, tmp.slot)?
+		plan.erase(at, unchecked(at + 3))?
+	}
+	plan.erase(range.end, range.loop.end)?
+	return true
+}

@@ -519,6 +519,11 @@ def check_vector_shapes(compiler, listing):
                         raise AssertionError(f"{target} widened a partial {kind} in {name}")
         if len(live(groups, "adjust_rotation", "vector_fsub")) != 1 or remarks["adjust_rotation"]["narrow-packs"]:
             raise AssertionError(f"{target} missed the full permutation")
+        if len(live(groups, "combine_axes", "vector_fsub")) != 6:
+            raise AssertionError(f"{target} misestimated register demand for a right-nested expression")
+        squares = live(groups, "square_axes", "vector_fmul")
+        if len(squares) != 1 or len(live(groups, "square_axes", "load")) != 1:
+            raise AssertionError(f"{target} reloaded a repeated field group")
         for name in ("advance_pair", "double_three"):
             if remarks[name]["packs-after-unroll"] != 1 or not live(groups, name, "vector_fadd"):
                 raise AssertionError(f"{target} did not revisit the small unrolled array in {name}")

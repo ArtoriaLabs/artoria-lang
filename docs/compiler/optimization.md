@@ -44,7 +44,8 @@ Vectorization reports include `length-checks` and `alias-checks` for
 generated guards. A remaining scalar loop gets one principal `miss-`
 reason, such as `miss-induction` for an unsupported counter or
 `miss-access` for an unproven memory access. A legal candidate may still
-report `miss-cost`. The estimate includes temporary setup, target-specific
+report `miss-cost`. Straight-line groups use separate `pack-miss-` counters.
+The estimate includes temporary setup, target-specific
 expansions, guards and reduction work. A variable-length loop can use
 its short-input branch to skip packing below the estimated break-even
 length.
@@ -144,9 +145,12 @@ a loop-invariant `bias` can collapse into one expression for a fixed count
 or one per group for a dynamic count. Checked failures and additional
 observable writes prevent this.
 
-AMD64 and ARM64 can pack independent updates into 128-bit vectors.
-Adjacent field assignments can combine when their expression trees
-agree and no observer or shifted read depends on an earlier store.
+AMD64 and ARM64 can pack independent updates covering 8 or 16 bytes.
+Stores may appear in any order if their reads follow the same
+permutation and no observer or shifted read depends on an earlier store.
+A three-float update can use an eight-byte pair and a scalar tail without
+touching neighboring storage. Full unrolling can expose more groups
+by turning array indices into constant offsets.
 Loops over independent local accumulators can carry a single vector,
 packing once on entry and unpacking on exit. Empty loops skip both.
 A packed prefix can start at a nonzero index. For slices, the optimizer
