@@ -1,0 +1,204 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Edge-local inequalities, inspired by Go's comparison facts and induction proofs.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go
+
+from compiler.frontend.analysis.ranges import Interval, size_range
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.optimize.numbering import Numbering
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.steps import Cond
+
+struct Fact {
+	var bounds Interval
+	var branch, missing, relation int64
+}
+
+// At and below block, 0 <= index <= limit - gap, in mathematical
+// integers. A zero index denotes the constant zero.
+struct Relation {
+	var block, limit, gap, previous int64
+}
+
+@private
+struct Offset {
+	var id, delta int64
+}
+
+@private @pure
+func form(g Graph, numbers Numbering, id int64) Result<Offset> {
+	n := numbers.number(id)?
+	@borrow node := g.values[n]?
+	if node.kind == Kind.literal && node.width == 8 {
+		return Offset{delta: node.bits}
+	}
+	if node.kind == Kind.binary && node.width == 8 {
+		add := node.op == Operator.add || node.op == Operator.wrap_add
+		if add || node.op == Operator.sub || node.op == Operator.wrap_sub {
+			x := g.input(n, Role.left)?
+			y := g.input(n, Role.right)?
+			@borrow offset := g.values[y]?
+			if offset.kind == Kind.literal && offset.width == 8 && (g.values[x]?).width == 8 {
+				delta := add ? offset.bits : unchecked(-offset.bits)
+				return Offset{id: numbers.number(x)?, delta: delta}
+			}
+		}
+	}
+	return Offset{id: n}
+}
+
+@private @pure
+func positive(bounds Interval) bool {
+	return bounds.known && int64.wrap(bounds.lo) >= 0 && int64.wrap(bounds.hi) >= 0
+}
+
+// A loop-carried index starts nonnegative and can only increase. The
+// test must dominate every update and leave enough room for its stride.
+// This fact is valid for the header, including its final failed test.
+@private @no_heap
+func nonnegative(g Graph, numbers Numbering, @borrow_mut facts List<Fact>,
+				id, block, room int64) Result<bool> {
+	if positive((facts[id]?).bounds) {
+		return true
+	}
+	phi := numbers.number(id)?
+	@borrow node := g.values[phi]?
+	if node.kind != Kind.phi || node.width != 8 {
+		return false
+	}
+	if positive((facts[phi]?).bounds) {
+		return true
+	}
+	var initial bool
+	next := node.inputs
+	for next != 0 {
+		edge := g.edges[next]?
+		next = edge.next_input
+		if positive((facts[edge.value]?).bounds) {
+			initial = true
+			continue
+		}
+		update := form(g, numbers, edge.value)?
+		if update.id != phi || update.delta < 0 || update.delta > room ||
+			!g.dom.dominates(block, (g.values[edge.value]?).block)? {
+			return false
+		}
+	}
+	if initial {
+		(facts[phi]?).bounds = size_range()
+	}
+	return initial
+}
+
+@private
+const maximum int64 = 0x7fff_ffff_ffff_ffff
+
+// Signed comparisons against a constant establish a minimum length.
+// A signed loop bound of length - k is usable only if subtraction is
+// exact. The operand interval belongs to this use, never a sibling.
+@private
+func remember(g Graph, numbers Numbering, @borrow_mut facts List<Fact>, @borrow_mut relations List<Relation>,
+			left, right, block int64, condition Cond) Result {
+	var index, limit, gap int64
+	switch condition {
+		case .greater, .greater_equal:
+			@borrow literal := g.values[right]?
+			if literal.kind != Kind.literal || literal.bits < 0 || literal.bits == maximum {
+				return
+			}
+			gap = condition == Cond.greater ? unchecked(literal.bits + 1) : literal.bits
+			limit = numbers.number(left)?
+		case .less, .less_equal:
+			bound := form(g, numbers, right)?
+			if bound.id == 0 || bound.delta > 0 || bound.delta <= -maximum {
+				return
+			}
+			bounds := (facts[right]?).bounds
+			strict := condition == Cond.less
+			gap = unchecked(-bound.delta + (strict ? int64(1) : int64(0)))
+			if !positive(bounds) || int64.wrap(bounds.hi) > unchecked(maximum + bound.delta) {
+				return
+			}
+			if !nonnegative(g, numbers, facts, left, block, gap)? {
+				return
+			}
+			index = numbers.number(left)?
+			limit = bound.id
+		default:
+			return
+	}
+	if limit != 0 {
+		@borrow_mut head := (facts[index]?).relation
+		relations.append(Relation{block: block, limit: limit, gap: gap, previous: head})?
+		head = relations.len
+	}
+}
+
+func observe(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact>,
+			@borrow_mut relations List<Relation>, id, predicate int64) Result {
+	@borrow test := g.values[predicate]?
+	if test.kind != Kind.predicate || test.width != 8 || !test.form.numeric() {
+		return
+	}
+	left := g.input(predicate, Role.left)?
+	right := g.input(predicate, Role.right)?
+	if (g.values[left]?).width != 8 || (g.values[right]?).width != 8 {
+		return
+	}
+	@borrow node := g.values[id]?
+	condition := (s.control.steps[node.at]?).cc
+	block := g.cfg.graph.blocks[node.block]?
+	for edge in block.edges..block.limit {
+		child := g.cfg.graph.edges[edge]?
+		if (g.cfg.predecessors(child)?).len == 1 {
+			cc := edge == block.edges ? condition : condition.inverse()
+			remember(g, numbers, facts, relations, left, right, child, cc)?
+		}
+	}
+}
+
+// The offsets are modular until a dominating relation proves the entire
+// access lies between zero and the nonnegative length. Do not add offsets
+// in machine arithmetic, where they might wrap.
+@pure
+func covers(g Graph, numbers Numbering, facts List<Fact>, relations List<Relation>,
+			test, block int64) Result<bool> {
+	a := g.input(test, Role.left)?
+	b := g.input(test, Role.right)?
+	if (g.values[a]?).width != 8 || (g.values[b]?).width != 8 {
+		return false
+	}
+	x := form(g, numbers, a)?
+	y := form(g, numbers, b)?
+	if y.id == 0 || y.delta > 0 || y.delta <= -maximum {
+		return false
+	}
+	strict := (g.values[test]?).op == Operator.greater_equal
+	width := unchecked(-y.delta + (strict ? int64(1) : int64(0)))
+	var need int64
+	var index int64
+	if x.id == y.id {
+		if x.delta > unchecked(-width) || x.delta <= -maximum {
+			return false
+		}
+		need = unchecked(-x.delta)
+	} else {
+		if x.delta < 0 || x.delta > unchecked(maximum - width) {
+			return false
+		}
+		index = x.id
+		need = unchecked(width + x.delta)
+	}
+	next := (facts[index]?).relation
+	for next != 0 {
+		@borrow link := relations[unchecked(next - 1)]?
+		if link.limit == y.id && link.gap >= need && g.dom.dominates(link.block, block)? {
+			return true
+		}
+		next = link.previous
+	}
+	return false
+}
