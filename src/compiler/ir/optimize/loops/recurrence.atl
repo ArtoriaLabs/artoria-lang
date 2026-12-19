@@ -14,19 +14,20 @@ from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.constants.domain import narrow, width_mask
 from compiler.ir.optimize.loops.counted import Counted, closed, accumulator
 
-// (value, index) -> (a*value + b*index + c, index + stride).
+// Update value by a*value + b*index + c + d*invariant, then advance index.
 // Truncation to the operand width commutes with all three operations.
 @private
 struct Affine {
-	var a, b, c, stride uint64
+	var a, b, c, d, stride uint64
 
 	@readonly
 	func after(before Affine) Affine {
 		return Affine{
-			a: this.a.wrap_mul(before.a),
-			b: this.a.wrap_mul(before.b).wrap_add(this.b),
-			c: this.a.wrap_mul(before.c).wrap_add(this.b.wrap_mul(before.stride)).wrap_add(this.c),
-			stride: this.stride.wrap_add(before.stride),
+			a: unchecked(this.a * before.a),
+			b: unchecked(this.a * before.b + this.b),
+			c: unchecked(this.a * before.c + this.b * before.stride + this.c),
+			d: unchecked(this.a * before.d + this.d),
+			stride: unchecked(this.stride + before.stride),
 		}
 	}
 
@@ -46,23 +47,56 @@ struct Affine {
 
 	@readonly
 	func scale(k uint64) Affine {
-		return Affine{a: this.a.wrap_mul(k), b: this.b.wrap_mul(k), c: this.c.wrap_mul(k)}
+		return Affine{
+			a: unchecked(this.a * k),
+			b: unchecked(this.b * k),
+			c: unchecked(this.c * k),
+			d: unchecked(this.d * k),
+		}
 	}
 
 	@readonly
 	func plus(other Affine) Affine {
-		return Affine{a: this.a.wrap_add(other.a), b: this.b.wrap_add(other.b), c: this.c.wrap_add(other.c)}
+		return Affine{
+			a: unchecked(this.a + other.a),
+			b: unchecked(this.b + other.b),
+			c: unchecked(this.c + other.c),
+			d: unchecked(this.d + other.d),
+		}
 	}
 }
 
 @private
 struct Analysis {
-	var carried, counter, first, end, remaining int64
+	var carried, counter, first, end, remaining, entry, invariant int64
 	var width byte
 
-	// Follow only the two header phis, local copies, literals and
-	// wrapping operations. Bound both DAG revisits and stack depth.
-	func expression(g Graph, id, depth int64) Result<Affine?> {
+	// A stable scalar can contribute a separate additive term. Its
+	// exact storage must still be available on the entry edge and after
+	// each group of iterations.
+	@private
+	func stable(g Graph, s Schedule, id int64) Result<bool> {
+		@borrow def := g.values[id]?
+		if (def.kind != Kind.assign && def.kind != Kind.binary) || def.origin == 0 ||
+			def.name <= all_memory || def.name >= g.memory_base || !def.form.numeric() ||
+			!g.dom.dominates(def.block, this.entry)? {
+			return false
+		}
+		@borrow use := s.transfers[unchecked(def.origin - 1)]?
+		if use.slot != unchecked(def.name - all_memory) || use.offset != 0 ||
+			(this.invariant != 0 && this.invariant != use.slot) {
+			return false
+		}
+		@borrow home := g.storage.homes[use.slot]?
+		if home.exposed || home.indirect || home.writes != 1 {
+			return false
+		}
+		this.invariant = use.slot
+		return true
+	}
+
+	// Bound both DAG revisits and stack depth.
+	func expression(g Graph, s Schedule, id, depth int64) Result<Affine?> {
 		if id == this.carried {
 			return Affine{a: 1}
 		}
@@ -71,27 +105,33 @@ struct Analysis {
 		}
 		node := g.values[id]?
 		if this.remaining == 0 || depth >= 48 || node.width != this.width ||
-			node.at < this.first || node.at >= this.end || node.observable || node.indirect {
+			node.at >= this.end || node.observable || node.indirect {
 			return null
 		}
-		this.remaining = this.remaining.wrap_sub(1)
+		unchecked(this.remaining--)
+		if node.at < this.first {
+			if this.stable(g, s, id)? {
+				return Affine{d: 1}
+			}
+			return null
+		}
 		if node.kind == Kind.literal || node.folded {
 			return Affine{c: uint64.wrap(node.bits)}
 		}
 		if node.replacement != 0 {
-			return this.expression(g, node.replacement, depth.wrap_add(1))
+			return this.expression(g, s, node.replacement, unchecked(depth + 1))
 		}
 		if node.kind == Kind.load || node.kind == Kind.assign {
-			return this.expression(g, g.input(id, Role.operand)?, depth.wrap_add(1))
+			return this.expression(g, s, g.input(id, Role.operand)?, unchecked(depth + 1))
 		}
 		if node.kind != Kind.binary || !node.form.numeric() {
 			return null
 		}
-		left := this.expression(g, g.input(id, Role.left)?, depth.wrap_add(1))?
+		left := this.expression(g, s, g.input(id, Role.left)?, unchecked(depth + 1))?
 		if left == null {
 			return null
 		}
-		right := this.expression(g, g.input(id, Role.right)?, depth.wrap_add(1))?
+		right := this.expression(g, s, g.input(id, Role.right)?, unchecked(depth + 1))?
 		if right == null {
 			return null
 		}
@@ -101,10 +141,10 @@ struct Analysis {
 			case .wrap_sub:
 				return left.plus(right.scale(0xffffffffffffffff))
 			case .wrap_mul:
-				if right.a == 0 && right.b == 0 {
+				if right.a == 0 && right.b == 0 && right.d == 0 {
 					return left.scale(right.c)
 				}
-				if left.a == 0 && left.b == 0 {
+				if left.a == 0 && left.b == 0 && left.d == 0 {
 					return right.scale(left.c)
 				}
 		}
@@ -135,7 +175,22 @@ func binary(@borrow_mut s Schedule, @borrow_mut plan Layout, at int64, result Tr
 struct Recurrence {
 	@internal var update Affine
 	@internal var output, index Transfer
-	@internal var scratch int64
+	@internal var scratch, invariant int64
+
+	@private @readonly
+	func add_term(@borrow_mut s Schedule, @borrow_mut plan Layout, at, slot int64, coefficient uint64) Result {
+		if coefficient == 0 {
+			return
+		}
+		term := slot
+		if coefficient != 1 {
+			term = this.scratch
+			tmp := this.output
+			tmp.slot = term
+			binary(s, plan, at, tmp, Operator.wrap_mul, slot, 0, coefficient)?
+		}
+		binary(s, plan, at, this.output, Operator.wrap_add, this.output.slot, term)?
+	}
 
 	// A fixed loop needs only its final value. A runtime-sized loop
 	// still has a group test and an ordinary scalar remainder.
@@ -147,22 +202,14 @@ struct Recurrence {
 		mask := width_mask(loop.index.width)
 		f := this.update.repeat(count)
 		if whole {
-			f.c = f.c.wrap_add(f.b.wrap_mul(loop.index.start))
+			f.c = unchecked(f.c + f.b * loop.index.start)
 			f.b = 0
 		}
 		if (f.a & mask) != 1 {
 			binary(s, plan, at, this.output, Operator.wrap_mul, value, 0, f.a)?
 		}
-		if (f.b & mask) != 0 {
-			term := index
-			if (f.b & mask) != 1 {
-				term = this.scratch
-				tmp := this.output
-				tmp.slot = term
-				binary(s, plan, at, tmp, Operator.wrap_mul, index, 0, f.b)?
-			}
-			binary(s, plan, at, this.output, Operator.wrap_add, value, term)?
-		}
+		this.add_term(s, plan, at, index, f.b & mask)?
+		this.add_term(s, plan, at, this.invariant, f.d & mask)?
 		if (f.c & mask) != 0 {
 			binary(s, plan, at, this.output, Operator.wrap_add, value, 0, f.c)?
 		}
@@ -178,13 +225,13 @@ func recurrence(g Graph, s Schedule, @borrow loop Counted) Result<Recurrence?> {
 	if loop.first >= loop.end {
 		return null
 	}
-	output := (g.sites[loop.end.wrap_sub(1)]?).value
+	output := (g.sites[unchecked(loop.end - 1)]?).value
 	node := g.values[output]?
 	if node.kind != Kind.assign || !node.live || node.observable || node.indirect ||
 		node.origin == 0 || node.width != loop.index.width || !node.form.numeric() || !closed(g, loop, output)? {
 		return null
 	}
-	dst := s.transfers[node.origin.wrap_sub(1)]?
+	dst := s.transfers[unchecked(node.origin - 1)]?
 	if dst.slot == 0 || dst.offset != 0 {
 		return null
 	}
@@ -197,21 +244,21 @@ func recurrence(g Graph, s Schedule, @borrow loop Counted) Result<Recurrence?> {
 	if def.kind != Kind.binary || def.name <= all_memory || def.name >= g.memory_base {
 		return null
 	}
-	scratch := def.name.wrap_sub(all_memory)
+	scratch := unchecked(def.name - all_memory)
 	home := g.storage.homes[scratch]?
 	if home.exposed || home.indirect || home.writes != 1 {
 		return null
 	}
 	analysis := Analysis{
-		carried: phi, counter: loop.index.value, first: loop.first, end: loop.end,
-		width: node.width, remaining: loop.end.wrap_sub(loop.first).wrap_mul(4),
+		entry: loop.loop.entry, carried: phi, counter: loop.index.value, first: loop.first, end: loop.end,
+		width: node.width, remaining: unchecked((loop.end - loop.first) * 4),
 	}
-	if formula := analysis.expression(g, read, 0)? {
-		formula.stride = loop.index.descending ? uint64(0).wrap_sub(loop.index.stride) : loop.index.stride
+	if formula := analysis.expression(g, s, read, 0)? {
+		formula.stride = loop.index.descending ? unchecked(-loop.index.stride) : loop.index.stride
 		update := g.values[loop.index.update]?
-		index := s.transfers[update.origin.wrap_sub(1)]?
+		index := s.transfers[unchecked(update.origin - 1)]?
 		return Recurrence{
-			update: formula, scratch: scratch,
+			update: formula, scratch: scratch, invariant: analysis.invariant,
 			output: Transfer{slot: dst.slot, typ: dst.typ, form: dst.form, width: dst.width, signed: dst.signed},
 			index: Transfer{slot: loop.index.slot, typ: index.typ, form: index.form, width: index.width, signed: index.signed},
 		}

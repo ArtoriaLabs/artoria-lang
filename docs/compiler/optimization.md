@@ -11,7 +11,7 @@ release ABI. The level is part of the build and test cache keys.
 | `-O0` | Debug default. Lower directly from the typed schedule. |
 | `-O1` | Release default. Bounded inlining, scalar replacement of disjoint fields, storage forwarding, reachability and target peepholes. |
 | `-O2` | Add SSA, value numbering, range and bounds proofs, sparse conditional constant propagation, dead code and store elimination, and loop-invariant code motion. |
-| `-O3` | Increase the inline budget. Consider rotation, unrolling, recurrence simplification, fusion and vectorization. |
+| `-O3` | Increase the inline budget. Consider cross-function propagation, rotation, unrolling, recurrence simplification, fusion and vectorization. |
 | `-Os` | Scalar passes with a smaller inline budget and no loop padding. |
 
 ```text
@@ -40,6 +40,18 @@ verification at lower levels never enable extra optimizations.
 `-timings` includes pass costs and aggregate counts. For `obj`, `asm`,
 `ssa`, `ir` and `emit`, `-opt-report` prints nonzero counts per function
 to stderr. Source names in the report do not change release symbols.
+
+## Calls
+
+At `-O3` in release builds, the compiler can delay small private functions
+until their direct callers have been simplified. An argument that is
+constant at every call seeds the callee's SSA entry. Callbacks, exported
+functions and recursive cycles keep a general entry.
+
+When only some calls agree, the compiler can test a repeated argument
+on the same graph. If enough control flow disappears, it can emit one
+additional body within a compilation-wide budget. Only direct calls
+with the matching value use it. Both versions keep the original ABI.
 
 ## Profile-guided builds
 
@@ -109,9 +121,10 @@ Trip counts include the **final counter update**. For example, adding
 three to a byte starting at 250 while it is less than 255 takes 87
 iterations. The counter wraps before it can reach the exit. A closed
 form requires a proven trip count. A single wrapping integer update
-of the form `x = a*x + b*i + c` with constant coefficients can collapse
-into one expression for a fixed count or one per group for a dynamic
-count. Checked failures and additional observable writes prevent this.
+of the form `x = a*x + b*i + c + d*bias` with constant coefficients and
+a loop-invariant `bias` can collapse into one expression for a fixed count
+or one per group for a dynamic count. Checked failures and additional
+observable writes prevent this.
 
 AMD64 and ARM64 can pack independent updates into 128-bit vectors.
 Adjacent field assignments can combine when their expression trees

@@ -30,6 +30,8 @@ from root.something import (
 )
 ```
 
+For intentional wrapping arithmetic, prefer `unchecked(x * scale + offset)` over chains of `wrap_mul` and `wrap_add`. Keep fallible inputs outside the expression. Use ordinary arithmetic when the bounds are proven.
+
 ## Source headers and attribution
 Start project source files with the Artoria (ATL) copyright and license header. Keep mandatory interpreter or build directives in their required position.
 For ports and direct inspiration, identify the upstream source in the header with a permanent URL pinned to a commit. Preserve original copyright notices and applicable licenses, including for tests.

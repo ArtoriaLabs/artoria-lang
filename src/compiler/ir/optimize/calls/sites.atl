@@ -5,14 +5,23 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/SCCP.cpp#L43-L57
 from compiler.backend.unit import Unit
 from compiler.ir.lanes import Lane, input_bit
-from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.steps import Operation, Args, Step, symbolic
 from compiler.ir.values.arguments import Arguments
 from compiler.ir.optimize.calls.bodies import Bodies
+from compiler.ir.optimize.calls.profit import Choice
+from std.codegen.program import Function
 
 struct Summary {
 	var facts Arguments
-	var calls int64
+	var calls, constants, first int64
 	var escapes bool
+	var waiting, edges, end int64
+}
+
+@private
+struct Call {
+	var facts Arguments
+	var at, next int64
 }
 
 // Local SCCP has already changed constant arguments into immediates.
@@ -21,8 +30,11 @@ struct Summary {
 @private
 func arguments(steps List<Step>, first, at, mask int64) Result<Arguments> {
 	var result Arguments
+	if first < unchecked(at - 4) {
+		first = unchecked(at - 4)
+	}
 	for mask != 0 && at > first {
-		at = at.wrap_sub(1)
+		unchecked(at--)
 		@borrow step := steps[at]?
 		if step.op != Operation.read && step.op != Operation.read_signed && step.op != Operation.reference &&
 			(step.op != Operation.copy || step.args != Args.immediate) {
@@ -34,8 +46,7 @@ func arguments(steps List<Step>, first, at, mask int64) Result<Arguments> {
 		}
 		mask = mask & ~bit
 		if step.op == Operation.copy && step.width == 8 {
-			result.mask = result.mask | bit
-			result.words.set(int64(step.dst).wrap_sub(int64(Lane.arg0)), step.value)?
+			result.record(int64(step.dst), step.value)?
 		}
 	}
 	return result
@@ -44,13 +55,19 @@ func arguments(steps List<Step>, first, at, mask int64) Result<Arguments> {
 @no_copy
 struct Sites {
 	var summaries List<Summary>
+	var order List<int64>
 	@private var index List<int64>
+	@private var calls List<Call>
 
 	@private
 	func expose(symbol int64) Result {
+		// Legalization can append helper symbols after this index is built.
+		if symbol >= this.index.len {
+			return
+		}
 		item := this.index[symbol]?
 		if item != 0 {
-			(this.summaries[item.wrap_sub(1)]?).escapes = true
+			(this.summaries[unchecked(item - 1)]?).escapes = true
 		}
 	}
 
@@ -60,7 +77,7 @@ struct Sites {
 		this.index.resize(u.obj.symbols.len)?
 		this.summaries.resize(bodies.items.len)?
 		for i, item in bodies.items {
-			this.index.set(item.symbol, i.wrap_add(1))?
+			this.index.set(item.symbol, unchecked(i + 1))?
 		}
 		this.expose(u.program.main)?
 		this.expose(u.program.startup)?
@@ -71,29 +88,157 @@ struct Sites {
 			this.expose(u.symbols.symbol(callback.target)?)?
 		}
 		for @borrow fn in u.program.functions {
-			for at in fn.first..fn.end {
-				@borrow step := u.program.steps[at]?
+			this.observe(u, bodies, fn)?
+		}
+		this.sequence(u, bodies)?
+	}
+
+	// Include addresses in unpublished bodies before making any closed
+	// world assumption. Direct edges instead constrain processing order.
+	// Only surviving direct calls contribute facts after optimization.
+	@private
+	func sequence(u Unit, bodies Bodies) Result<void, Error> {
+		scoped edges := List<int64>.new()?
+		for i, body in bodies.items {
+			(this.summaries[i]?).edges = edges.len
+			for @borrow step in bodies.instructions(body)? {
 				if step.op == Operation.direct {
-					item := this.index[u.symbols.symbol(step.value)?]?
-					if item == 0 {
-						continue
+					id := this.index[u.symbols.symbol(step.value)?]?
+					if id != 0 {
+						target := unchecked(id - 1)
+						edges.append(target)?
+						@borrow_mut dest := this.summaries[target]?
+						unchecked(dest.waiting++)
 					}
-					i := item.wrap_sub(1)
-					mask := step.target & (bodies.items[i]?).mask
-					site := arguments(u.program.steps, fn.first, at, mask)?
-					@borrow_mut summary := this.summaries[i]?
-					if summary.calls == 0 {
-						summary.facts = site
-					} else {
-						summary.facts.intersect(site)?
-					}
-					summary.calls = summary.calls.wrap_add(1)
 				} else if step.op == Operation.call {
 					this.expose(step.value)?
-				} else if step.args == Args.symbol || ((step.args == Args.load || step.args == Args.store) && step.target != 0) {
+				} else if symbolic(step) && step.target > 0 {
 					this.expose(u.symbols.symbol(step.target)?)?
 				}
 			}
+			for @borrow use in bodies.transfers(body)? {
+				if use.global_id > 0 {
+					this.expose(u.symbols.symbol(use.global_id)?)?
+				}
+			}
+			(this.summaries[i]?).end = edges.len
+		}
+		for @borrow i, item in this.summaries {
+			if item.waiting == 0 {
+				this.order.append(i)?
+			}
+		}
+		var cursor int64
+		for cursor < this.order.len {
+			source := this.summaries[this.order[cursor]?]?
+			for j in source.edges..source.end {
+				target := edges[j]?
+				@borrow_mut dest := this.summaries[target]?
+				unchecked(dest.waiting--)
+				if dest.waiting == 0 {
+					this.order.append(target)?
+				}
+			}
+			unchecked(cursor++)
+		}
+		// Cycles can supply different arguments on each iteration. Keep
+		// general entries for them and any callers they still block.
+		if this.order.len != bodies.items.len {
+			for @borrow_mut i, item in this.summaries {
+				if item.waiting != 0 {
+					item.escapes = true
+					this.order.append(i)?
+				}
+			}
+		}
+	}
+
+	func observe(u Unit, bodies Bodies, @borrow fn Function) Result<void, Error> {
+		for at in fn.first..fn.end {
+			@borrow step := u.program.steps[at]?
+			if step.op == Operation.direct {
+				item := this.index[u.symbols.symbol(step.value)?]?
+				if item == 0 {
+					continue
+				}
+				i := unchecked(item - 1)
+				mask := step.target & (bodies.items[i]?).mask
+				site := arguments(u.program.steps, fn.first, at, mask)?
+				@borrow_mut summary := this.summaries[i]?
+				if summary.calls == 0 {
+					summary.facts = site
+				} else {
+					summary.facts.intersect(site)?
+				}
+				unchecked(summary.calls++)
+				if site.mask != 0 {
+					this.calls.append(Call{at: at, next: summary.first, facts: site})?
+					summary.first = this.calls.len
+					unchecked(summary.constants++)
+				}
+			} else if step.op == Operation.call {
+				this.expose(step.value)?
+			} else if symbolic(step) {
+				this.expose(u.symbols.symbol(step.target)?)?
+			}
+		}
+	}
+
+	// Keep a single majority candidate per argument. Verify its actual
+	// frequency before estimating. A tie can also be worth considering.
+	@readonly
+	func repeated(@borrow summary Summary, eligible int64) Result<Choice> {
+		var choice Choice
+		if summary.constants < 2 {
+			return choice
+		}
+		mask := uint64.wrap(eligible)
+		for mask != 0 {
+			lane := int64(mask.trailing_zeros())
+			index := unchecked(lane - int64(Lane.arg0))
+			var candidate, balance int64
+			cursor := summary.first
+			for cursor != 0 {
+				@borrow site := this.calls[unchecked(cursor - 1)]?
+				if site.facts.known(lane) {
+					word := site.facts.words[index]?
+					if balance == 0 {
+						candidate = word
+					}
+					balance = unchecked(balance + (candidate == word ? 1 : -1))
+				}
+				cursor = site.next
+			}
+			var count int64
+			cursor = summary.first
+			for cursor != 0 {
+				@borrow site := this.calls[unchecked(cursor - 1)]?
+				if site.facts.known(lane) && site.facts.words[index]? == candidate {
+					unchecked(count++)
+				}
+				cursor = site.next
+			}
+			if count >= 2 && unchecked(count * 2) >= summary.calls {
+				choice.repeated.record(lane, candidate)?
+				choice.frequency.set(index, count)?
+			}
+			mask = mask & unchecked(mask - 1)
+		}
+		return choice
+	}
+
+	@readonly
+	func redirect(@borrow_mut u Unit, @borrow summary Summary, @borrow choice Choice, symbol int64) Result {
+		cursor := summary.first
+		index := unchecked(choice.lane - int64(Lane.arg0))
+		for cursor != 0 {
+			@borrow site := this.calls[unchecked(cursor - 1)]?
+			if site.facts.known(choice.lane) && site.facts.words[index]? == choice.bits {
+				@borrow_mut step := u.program.steps[site.at]?
+				step.op = Operation.call
+				step.value = symbol
+			}
+			cursor = site.next
 		}
 	}
 }

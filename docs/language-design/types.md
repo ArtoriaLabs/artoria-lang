@@ -122,7 +122,9 @@ something := int64(my_uint8)
   Apply `?` once to propagate, or match the result locally.
 - `unchecked(expr)` requests wrapping integer arithmetic with a plain result.
   Addition, subtraction, multiplication and explicit integer casts wrap at
-  the destination width. Reject calls returning `Result`, even with `?`.
+  each operation's width. A postfix update writes the new value and yields
+  the old one when used in an expression. Evaluate fallible inputs first.
+  Reject calls returning `Result`, even with `?`.
   Other operations require the usual proof of safety. For `/` and `%`,
   exclude zero divisors and signed minimum with `-1`. Reject unproven
   operations at compile time.
@@ -143,7 +145,10 @@ value := checked(a / b * c + d * f)?
 dot := checked(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])?
 size := checked(uint32(width * height * channels))?
 checked(all_tries++)?
-counter = unchecked(counter + 1) // uint8: 255 becomes 0
+delta := offsets[index]?
+position = unchecked(position * stride + delta)
+old := unchecked(counter++) // for a byte at 255, old is 255 and counter becomes 0
+unchecked(counter--)
 
 func add_wide(a, b int32) int64 {
     return int64(a) + int64(b) // every possible sum fits int64

@@ -6,6 +6,8 @@ from compiler.backend.debug.sources import coordinates, Position
 from compiler.ir.code import Code
 from compiler.ir.policy import Level
 from compiler.ir.optimize.calls.sites import Sites
+from compiler.ir.optimize.calls.profit import Choice
+from compiler.ir.optimize.calls.bodies import relabel
 from compiler.ir.values.arguments import Arguments
 from compiler.ir.legalize.emit import emit
 from compiler.ir.optimize.stats import Statistics
@@ -91,7 +93,7 @@ func publish(m Model, @borrow_mut c Code, symbol, source int64, cold bool, outpu
 	}
 	emit(c.unit, c.schedule, c.frame.facts, c.level)?
 	if c.pipeline.plan.measure {
-		c.pipeline.stats.legalized = c.pipeline.stats.legalized.wrap_add(clock.monotonic_ns().wrap_sub(start))
+		c.pipeline.stats.legalized = unchecked(c.pipeline.stats.legalized + (clock.monotonic_ns() - start))
 	}
 	@borrow_mut sym := c.unit.obj.symbols[symbol]?
 	if sym.part != Part.absent {
@@ -120,15 +122,23 @@ func finish_leaf(m Model, @borrow_mut c Code, symbol int64) Result<void, Error> 
 	return capture(m, c, symbol, 0, false)
 }
 
-// All targets now have symbols. No new direct call or address reference
-// to a deferred body can be introduced by another deferred body.
+// Record surviving call sites from both versions of each caller
+// before analyzing a deferred callee. Acyclic chains need one pass.
 func complete_calls(m Model, @borrow_mut c Code) Result<void, Error> {
 	if c.bodies.items.len == 0 {
 		return
 	}
 	scoped sites := Sites.new()?
 	sites.collect(c.unit, c.bodies)?
-	for i in int64(0)..c.bodies.items.len {
+	// Charge the full pre-optimization cost of each copy. Limit the
+	// extra work to one small body or about 3% of the caller stream.
+	budget := c.unit.program.steps.len >> 5
+	if budget < 96 {
+		budget = 96
+	}
+	for position in int64(0)..sites.order.len {
+		i := sites.order[position]?
+		first := c.unit.program.functions.len
 		item := c.bodies.items[i]?
 		summary := sites.summaries[i]?
 		c.bodies.restore(item, c.frame)?
@@ -136,7 +146,31 @@ func complete_calls(m Model, @borrow_mut c Code) Result<void, Error> {
 		if !summary.escapes {
 			c.pipeline.graph.parameters = summary.facts
 		}
+		cost := item.cost()
+		if cost <= budget && summary.constants >= 2 {
+			eligible := item.mask & ~c.pipeline.graph.parameters.mask
+			c.pipeline.choice = sites.repeated(summary, eligible)?
+		}
 		publish(m, c, item.symbol, item.source, false, item.output)?
+		if c.pipeline.choice.lane != 0 {
+			choice := c.pipeline.choice
+			c.bodies.restore(item, c.frame)?
+			c.serial = relabel(c.frame, c.serial)?
+			c.pipeline.graph.parameters.record(choice.lane, choice.bits)?
+			scoped name := f"{c.unit.name(item.symbol)?}_const"?
+			symbol := c.unit.function_symbol(0, name, false)?
+			c.pipeline.variant = true
+			publish(m, c, symbol, item.source, false, item.output)?
+			c.pipeline.variant = false
+			sites.redirect(c.unit, summary, choice, symbol)?
+			budget = unchecked(budget - cost)
+		}
+		if summary.edges != summary.end {
+			for f in first..c.unit.program.functions.len {
+				sites.observe(c.unit, c.bodies, c.unit.program.functions[f]?)?
+			}
+		}
+		c.pipeline.choice = Choice{}
 		c.pipeline.graph.parameters = Arguments{}
 	}
 }

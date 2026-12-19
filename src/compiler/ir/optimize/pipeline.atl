@@ -23,6 +23,7 @@ from compiler.ir.optimize.numbering import Numbering
 from compiler.ir.optimize.constants.solver import Solver
 from compiler.ir.optimize.constants.rewrite import rewrite
 from compiler.ir.optimize.stats import Statistics
+from compiler.ir.optimize.calls.profit import Choice
 from std.codegen.program import Output
 import std.os.clock as clock
 
@@ -43,6 +44,8 @@ struct Pipeline {
 	var plan Plan
 	@private var pack, changed, moved, unrolled bool
 	var stats Statistics
+	var choice Choice
+	var variant bool
 
 	func new() {
 		pending this.plan = Plan.new()?
@@ -72,14 +75,14 @@ struct Pipeline {
 
 	@private
 	func collect() Result {
-		this.stats.regions = this.stats.regions.wrap_add(this.graph.storage.regions.items.len)
-		this.stats.overlaps = this.stats.overlaps.wrap_add(this.graph.storage.regions.overlaps)
-		this.stats.functions = this.stats.functions.wrap_add(1)
-		this.stats.values = this.stats.values.wrap_add(this.graph.values.len.wrap_sub(1))
-		this.stats.candidates = this.stats.candidates.wrap_add(this.graph.joins.len)
+		this.stats.regions = unchecked(this.stats.regions + this.graph.storage.regions.items.len)
+		this.stats.overlaps = unchecked(this.stats.overlaps + this.graph.storage.regions.overlaps)
+		unchecked(this.stats.functions++)
+		this.stats.values = unchecked(this.stats.values + (this.graph.values.len - 1))
+		this.stats.candidates = unchecked(this.stats.candidates + this.graph.joins.len)
 		for phi in this.graph.joins {
 			if (this.graph.values[phi]?).uses != 0 {
-				this.stats.phis = this.stats.phis.wrap_add(1)
+				unchecked(this.stats.phis++)
 			}
 		}
 	}
@@ -90,9 +93,9 @@ struct Pipeline {
 			case .storage:
 				this.graph.storage.analyze(frame, this.plan.level != Level.off, this.plan.level.scalar())?
 				if this.plan.measure || this.plan.report {
-					this.stats.promoted = this.stats.promoted.wrap_add(this.graph.storage.promoted)
-					this.stats.splits = this.stats.splits.wrap_add(this.graph.storage.split)
-					this.stats.loans = this.stats.loans.wrap_add(this.graph.storage.loans)
+					this.stats.promoted = unchecked(this.stats.promoted + this.graph.storage.promoted)
+					this.stats.splits = unchecked(this.stats.splits + this.graph.storage.split)
+					this.stats.loans = unchecked(this.stats.loans + this.graph.storage.loans)
 				}
 			case .schedule:
 				s.build(frame.body, frame.moves, frame.cold, labels)?
@@ -110,26 +113,31 @@ struct Pipeline {
 				}
 			case .stores:
 				removed := this.stores.run(this.graph, s)?
-				this.stats.stores = this.stats.stores.wrap_add(removed)
+				this.stats.stores = unchecked(this.stats.stores + removed)
 			case .numbering:
 				this.numbers.run(this.graph, s, this.stats)?
 			case .proofs:
 				this.proofs.run(this.graph, s, frame.facts, this.numbers, this.stats)?
 			case .propagate:
-				this.solver.solve(this.graph, s)?
+				if this.choice.repeated.mask != 0 {
+					this.choice.select(this.graph, s, this.solver)?
+				} else {
+					this.solver.solve(this.graph, s)?
+				}
 				rewrite(this.graph, s, this.solver, this.stats)?
 			case .eliminate:
 				this.layout.reset(s.origins.len)
 				changes := eliminate(this.graph, s, this.solver)?
 				this.changed = changes.simplify
-				this.stats.removed = this.stats.removed.wrap_add(changes.removed)
+				this.stats.blocks = unchecked(this.stats.blocks + changes.blocks)
+				this.stats.removed = unchecked(this.stats.removed + changes.removed)
 			case .materialize:
 				if this.numbers.requests.len != 0 {
 					count := materialize(this.graph, s, frame, this.numbers.requests, this.loops.lanes, this.layout)?
 					if count != 0 {
 						this.layout.apply(s)?
 						this.changed = true
-						this.stats.preserved = this.stats.preserved.wrap_add(count)
+						this.stats.preserved = unchecked(this.stats.preserved + count)
 					}
 				}
 			case .loops:
@@ -143,7 +151,7 @@ struct Pipeline {
 				if this.loops.items.len != 0 {
 					moved := hoist(this.graph, s, this.loops, this.layout)?
 					this.moved = moved != 0
-					this.stats.hoisted = this.stats.hoisted.wrap_add(moved)
+					this.stats.hoisted = unchecked(this.stats.hoisted + moved)
 				}
 			case .transform:
 				before := this.stats.unrolled
@@ -153,7 +161,7 @@ struct Pipeline {
 			case .pack:
 				if this.pack {
 					packed := straight(this.graph, s, this.loops.lanes, this.layout, this.tree)?
-					this.stats.packed = this.stats.packed.wrap_add(packed)
+					this.stats.packed = unchecked(this.stats.packed + packed)
 				}
 			case .inspect:
 				edits := this.plan.snapshot == Snapshot.scalar || this.plan.snapshot == Snapshot.loops
@@ -172,17 +180,17 @@ struct Pipeline {
 		switch trigger {
 			case .scalar:
 				if this.changed {
-					this.stats.revisited = this.stats.revisited.wrap_add(1)
+					unchecked(this.stats.revisited++)
 					return true
 				}
 			case .motion:
 				if this.moved {
-					this.stats.remapped = this.stats.remapped.wrap_add(1)
+					unchecked(this.stats.remapped++)
 					return true
 				}
 			case .unroll:
 				if this.unrolled {
-					this.stats.specialized = this.stats.specialized.wrap_add(1)
+					unchecked(this.stats.specialized++)
 					return true
 				}
 		}
@@ -190,6 +198,16 @@ struct Pipeline {
 	}
 
 	func run(@borrow_mut s Schedule, @borrow_mut frame Frame, labels int64, output Output, name string) Result<void, Error> {
+		if this.plan.measure || this.plan.report {
+			mask := this.graph.parameters.mask
+			for mask != 0 {
+				unchecked(this.stats.arguments++)
+				mask = mask & unchecked(mask - 1)
+			}
+			if this.variant {
+				unchecked(this.stats.variants++)
+			}
+		}
 		var previous int64
 		if this.plan.measure {
 			previous = clock.monotonic_ns()
@@ -204,12 +222,12 @@ struct Pipeline {
 			this.execute(stage.pass, s, frame, labels, output, name)?
 			if this.plan.measure {
 				now := clock.monotonic_ns()
-				delta := now.wrap_sub(previous)
+				delta := unchecked(now - previous)
 				previous = now
-				(this.plan.stages[i]?).elapsed = stage.elapsed.wrap_add(delta)
-				this.stats.elapsed = this.stats.elapsed.wrap_add(delta)
+				(this.plan.stages[i]?).elapsed = unchecked(stage.elapsed + delta)
+				this.stats.elapsed = unchecked(this.stats.elapsed + delta)
 			}
-			i = i.wrap_add(1)
+			unchecked(i++)
 		}
 	}
 }

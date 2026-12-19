@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """Cross-check optimization levels, SSA structure and verifier neutrality."""
+from collections import Counter
 import filecmp
 from pathlib import Path
 import re
@@ -399,6 +400,37 @@ def live(graphs, function, kind):
     return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
 
 
+def check_arguments(compiler, listing):
+    initial = inspect(compiler, listing, "calls_test.atl", stage="initial")
+
+    def fixed(function):
+        return {row[1]: token for row in live(initial, function, "entry")
+                for token in row if token.startswith("known(")}
+
+    if fixed("interpret") != {"arg1": "known(1)", "arg2": "known(7)"}:
+        raise AssertionError("lost a fixed mode or iteration count across direct calls")
+    if fixed("downstream") != {"arg1": "known(1)", "arg2": "known(4)"}:
+        raise AssertionError("lost constant arguments passed through a second function")
+    if fixed("even_turn") or fixed("odd_turn"):
+        raise AssertionError("a recursive cycle can change its own inputs")
+    if fixed("adjust") != {"arg2": "known(4)"} or fixed("adjust_const") != {
+            "arg1": "known(1)", "arg2": "known(4)"}:
+        raise AssertionError("a function variant must preserve the original's fixed arguments")
+    caller = "callback_keeps_its_full_contract"
+    if not live(initial, caller, "direct") or not live(initial, caller, "dispatch") or fixed("calculate"):
+        raise AssertionError("direct calls cannot constrain the inputs of an escaped function")
+
+    final = inspect(compiler, listing, "calls_test.atl")
+    if live(final, "interpret", "branch") or live(final, "adjust_const", "branch"):
+        raise AssertionError("the fixed mode and trip count should eliminate control flow")
+    if not live(final, "adjust", "branch"):
+        raise AssertionError("lost the fallback for a runtime mode")
+    if live(final, "downstream", "branch") or live(final, "downstream", "phi"):
+        raise AssertionError("a constant inside a loop should enable recurrence simplification")
+    if any(name.endswith("_const") for name in inspect(compiler, listing, "calls_test.atl", "-O2")):
+        raise AssertionError("unexpected function duplication below -O3")
+
+
 def check_packing(compiler, listing):
     for target in ("linux-amd64", "linux-arm64"):
         graphs = inspect(compiler, listing, "loops_test.atl", stage="loops", target=target)
@@ -406,8 +438,14 @@ def check_packing(compiler, listing):
             raise AssertionError(f"{target} should still pack independent updates")
         for name in ("adjust_head", "adjust_and_read", "adjust_and_replace", "observe_adjustments"):
             moved = {v for v, row in graphs[name] if "rescheduled" in row}
-            uses = {m[1] for _, row in graphs[name] if "dead" not in row
-                    for token in row if (m := re.fullmatch(r"reuse\((v\d+)\)", token))}
+            # Reconstructing SSA can turn a forwarded load into an ordinary
+            # second use of the same definition.
+            updates = {v for v, row in graphs[name] if row[:2] == ["binary", "wrap_add"] and "dead" not in row}
+            loads = live(graphs, name, "load")
+            uses = {m[1] for row in loads for token in row if (m := re.fullmatch(r"reuse\((v\d+)\)", token))}
+            operands = Counter(token[8:] for row in loads for token in row if token.startswith("operand="))
+            uses.update(v for v in updates if operands[v] > 1)
+            uses.intersection_update(updates)
             if not uses or moved.intersection(uses):
                 raise AssertionError(f"{target} lost a forwarded value in {name}")
 
@@ -470,10 +508,10 @@ def check_vector_shapes(compiler, listing):
 def check_induction(compiler, listing):
     initial = inspect(compiler, listing, "induction_test.atl", stage="initial")
     final = inspect(compiler, listing, "induction_test.atl")
-    for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step", "fixed_partial"):
+    for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step", "fixed_partial", "add_bias"):
         if not live(initial, name, "phi") or live(final, name, "phi"):
             raise AssertionError(f"failed to specialize all iterations of {name}")
-    for name in ("cross_high", "cross_low", "cross_signed", "live_counter"):
+    for name in ("cross_high", "cross_low", "cross_signed", "live_counter", "multiply_bias", "windowed"):
         if not live(final, name, "phi"):
             raise AssertionError(f"lost a wrapping or observable loop counter in {name}")
     if len(live(final, "guarded", "phi")) >= len(live(initial, "guarded", "phi")):
@@ -510,7 +548,12 @@ def check_composition(compiler, listing):
     for name in ("weighted", "unrolled_sum"):
         if not live(initial, name, "phi") or live(final, name, "phi"):
             raise AssertionError(f"expected full unrolling of {name}")
-    if products(final, "weighted") != 1:
+    # Replacing the sum by seed + 4*(x*y) + 6 adds a scale by a
+    # literal. Only the product of the two variable inputs must be shared.
+    constants = {v for v, row in final["weighted"] if row[0] == "literal"}
+    dynamic = [row for row in live(final, "weighted", "binary") if row[1] == "wrap_mul"
+               and not any(part.partition("=")[2] in constants for part in row)]
+    if len(dynamic) != 1:
         raise AssertionError("unrolling duplicated an invariant product")
     if products(final, "unrolled_sum"):
         raise AssertionError("constant products survived unrolling")
@@ -719,6 +762,7 @@ def verify(compiler, work):
     check_typed_joins(compiler, listing)
     check_memory(compiler, listing)
     check_packing(compiler, listing)
+    check_arguments(compiler, listing)
     run([compiler, "ssa", "-O3", "-stage", "scalar", "-verify-ir", "-o", listing, source])
     graphs = {re.sub(r"^atl_\d+_", "", s.splitlines()[0]): s
               for s in listing.read_text(encoding="utf-8").split("func ")[1:]}
