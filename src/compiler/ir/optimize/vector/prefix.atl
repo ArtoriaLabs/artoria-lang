@@ -4,7 +4,13 @@
 // Lane equality and mask reduction inspired by Go's byte comparison.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/bytealg/equal_amd64.s#L42-L78
 
+// Broadcasting one byte and selecting the first matching lane:
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/bytealg/indexbyte_amd64.s#L31-L71
+
 from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.flow import local_id
+from compiler.frontend.types.integers import integer_bits
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model
@@ -14,19 +20,76 @@ from compiler.ir.lanes import Lane
 from compiler.ir.steps import Args, Operation, Cond, Step
 from compiler.ir.values.machine import load, store
 
-// for x, y in zip_shortest(a, b) { if x != y { ... } }
-// All effects are confined to unequal elements. Once a block differs,
-// resume the original loop, including arbitrary control flow and writes.
 @private @pure
-func skips_equal(m Model, @borrow loop, item Node) bool {
+func enabled(c Code) bool {
+	return c.optimizing && !c.checking && c.level != Level.size && c.pipeline.plan.costs.vectors.automatic()
+}
+
+// A skipped iteration must have no effect beyond advancing the loop.
+// Only the comparison is evaluated before the branch.
+@private @pure
+func comparison(m Model, @borrow loop Node, op Operator) Node {
 	guard := m.tree.node(m.tree.node(loop.right).left)
 	if guard.op != Op.conditional || guard.next != 0 || guard.third != 0 {
-		return false
+		return Node{}
 	}
 	test := m.tree.node(guard.left)
-	if test.op != Op.binary || m.tree.token(test.token).operator != Operator.unequal {
-		return false
+	if test.op != Op.binary || m.tree.token(test.token).operator != op {
+		return Node{}
 	}
+	return test
+}
+
+// for c in data { if c == value { ... } }
+// Read only an existing scalar home or a literal. Calls, projections,
+// index-dependent tests and mutable aliases stay on the scalar path.
+func search_value(m Model, c Code, @borrow loop, item Node, typ int64) Value {
+	if typ != m.u8 || !enabled(c) || m.feedback.writer != 0 {
+		return Value{}
+	}
+	test := comparison(m, loop, Operator.equal)
+	if test.op == Op.absent {
+		return Value{}
+	}
+	left := m.tree.node(test.left)
+	right := m.tree.node(test.right)
+	name := m.tree.text(item.token)
+	var needle Node
+	if left.op == Op.name && m.tree.text(left.token) == name {
+		needle = right
+	} else if right.op == Op.name && m.tree.text(right.token) == name {
+		needle = left
+	} else {
+		return Value{}
+	}
+	if needle.op == Op.literal {
+		bits := integer_bits(m.tree, needle.token, m.typ(typ), false)
+		if bits is Result.Success {
+			return integer_constant(m, typ, bits.value)
+		}
+		bits.ignore_error()
+	} else if needle.op == Op.name {
+		other := m.tree.text(needle.token)
+		if other == name || (item.third != 0 && other == m.tree.text(item.third)) {
+			return Value{}
+		}
+		id := local_id(m, c.flow, other)
+		if id != 0 {
+			local := c.flow.locals.get(unchecked(id - 1))
+			if binding := local {
+				v := binding.value
+				if !binding.dead && v.typ == typ && !v.indirect && !v.reference && v.global_id == 0 {
+					return v
+				}
+			}
+		}
+	}
+	return Value{}
+}
+
+@private @pure
+func skips_equal(m Model, @borrow loop, item Node) bool {
+	test := comparison(m, loop, Operator.unequal)
 	left := m.tree.node(test.left)
 	right := m.tree.node(test.right)
 	if left.op != Op.name || right.op != Op.name {
@@ -43,8 +106,7 @@ func skips_equal(m Model, @borrow loop, item Node) bool {
 // as the scalar loop and never issue a load beyond either input.
 func skip_prefix(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow a, b, size, index Value,
 				typ, end int64) {
-	if !c.optimizing || c.checking || c.level == Level.size || m.feedback.writer != 0 ||
-		!c.pipeline.plan.costs.vectors.automatic() || !m.typ(typ).numeric() || !skips_equal(m, loop, item) {
+	if !enabled(c) || m.feedback.writer != 0 || !m.typ(typ).numeric() || !skips_equal(m, loop, item) {
 		return
 	}
 	stride := m.typ(typ).size
@@ -61,7 +123,22 @@ func skip_prefix(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow a
 	load(c, b, Lane.arg1)
 	c.pair(Operation.compare, Lane.arg0, Lane.arg1, 8)
 	c.branch(Cond.equal, end)
+	skip_blocks(c, a, b, size, index, stride, lanes, false)
+}
+
+func skip_unmatched(@borrow_mut c Code, @borrow data, needle, size, index Value) {
+	load(c, needle, Lane.result)
+	c.pair(Operation.splat, Lane.fp1, Lane.result, 1)
+	skip_blocks(c, data, Value{}, size, index, 1, 16, true)
+}
+
+// A complete block can advance directly to the first element whose
+// guard passes. The existing scalar loop handles that element, any
+// effects in the body, and the final short block.
+@private
+func skip_blocks(@borrow_mut c Code, @borrow a, b, size, index Value, stride, lanes int64, search bool) {
 	scalar := c.label()
+	found := c.label()
 	again := c.label()
 	c.begin_cycle(again)
 	load(c, index, Lane.result)
@@ -70,22 +147,34 @@ func skip_prefix(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow a
 	c.immediate(Operation.compare, Lane.aux, lanes, 8)
 	c.branch(Cond.below, scalar)
 	load(c, a, Lane.arg0)
-	load(c, b, Lane.arg1)
 	block := Step{
 		op: Operation.copy_vector, args: Args.load, dst: Lane.fp0, src: Lane.arg0,
 		index: Lane.result, scale: byte.wrap(stride), width: 16,
 	}
 	c.emit(block)
-	block.dst = Lane.fp1
-	block.src = Lane.arg1
-	c.emit(block)
+	if !search {
+		load(c, b, Lane.arg1)
+		block.dst = Lane.fp1
+		block.src = Lane.arg1
+		c.emit(block)
+	}
 	c.pair(Operation.equal_bytes, Lane.fp0, Lane.fp1, 16)
 	c.pair(Operation.high_bits, Lane.aux, Lane.fp0, 4)
-	c.immediate(Operation.compare, Lane.aux, 65535, 4)
-	c.branch(Cond.unequal, scalar)
+	if !search {
+		c.immediate(Operation.bit_xor, Lane.aux, 65535, 4)
+	}
+	c.pair(Operation.test, Lane.aux, Lane.aux, 4)
+	c.branch(Cond.unequal, found)
 	c.immediate(Operation.add, Lane.result, lanes, 8)
 	store(c, index)
 	c.jump(again)
 	c.end_cycle()
+	c.mark(found)
+	c.pair(Operation.scan_forward, Lane.aux, Lane.aux, 4)
+	if stride > 1 {
+		c.immediate(Operation.shr, Lane.aux, stride.trailing_zeros(), 4)
+	}
+	c.pair(Operation.add, Lane.result, Lane.aux, 8)
+	store(c, index)
 	c.mark(scalar)
 }

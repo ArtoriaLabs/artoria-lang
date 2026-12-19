@@ -98,9 +98,113 @@ func score() int32 {
         compile_copy(9)
 
 
+def reference(compiler, source, root, flags):
+    # The object command bypasses all layers of the application cache.
+    obj = root / "reference.o"
+    image = root / "reference.exe"
+    run([compiler, "obj", *flags, "-o", obj, source])
+    run([compiler, "link", obj, image])
+    return image.read_bytes()
+
+
+def revisions(compiler, root, *flags):
+    source = root / "world"
+    cache = root / ("revisions" + flags[0])
+    out = root / "world.exe"
+    write(source / "atl.mod", "module world\n")
+    write(source / "scale.atl", """@pure @inline
+func scale(x int64) int64 {
+	return unchecked(x * 3)
+}
+""")
+    write(source / "grid.atl", """import world.scale
+struct Tile {
+	struct Value {
+		var count int64
+	}
+}
+
+@pure
+func tile<T>(value T) T {
+	return value
+}
+
+@pure
+func step(x int64) int64 {
+	item := tile<Tile.Value>(Tile.Value{count: x})
+	return scale . scale(item.count)
+}
+""")
+    # Enough independent functions to exercise a large module. Calls span
+    # files, with one generic specialization and an inlined dependency.
+    lines = ["from world.grid import step"]
+    calls = []
+    for i in range(160):
+        lines.extend(["@pure", f"func work{i}(x int64) int64 {{",
+                      f"\treturn step(unchecked(x + {i})) ^ {17 * i}", "}"])
+        calls.append(f"\tx = work{i}(x)")
+    lines.extend(["@pure", "func update(x int64) int64 {", *calls, "\treturn x", "}"])
+    write(source / "simulation.atl", "\n".join(lines) + "\n")
+    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 5\n}\n")
+    imports = ["from world.simulation import update", "from world.offset import offset"]
+    main = """func main() int32 {
+	println(update(offset()))
+	return 0
+}
+"""
+
+    def compare():
+        image = build(compiler, source, cache, out, *flags, hit=False)
+        if image != reference(compiler, source, root, flags):
+            raise AssertionError(f"Incremental build differs from direct link for {flags}")
+        return run([out], capture=True).stdout
+
+    write(source / "main.atl", "\n".join(imports) + "\n" + main)
+    value = compare()
+    write(source / "main.atl", "\n".join(reversed(imports)) + "\n" + main)
+    if compare() != value:
+        raise AssertionError("Changing the file order changed the computation")
+    scale = source / "scale.atl"
+    write(scale, scale.read_text().replace("x * 3", "x * 3 + 1"))
+    if compare() == value:
+        raise AssertionError("An inlined dependency edit had no effect")
+    write(source / "offset.atl", """@pure
+func base_value() int64 {
+	return 12
+}
+
+@pure
+func offset() int64 {
+	return base_value()
+}
+""")
+    compare()
+    # A complete misplaced pack can have a valid checksum. Try both that
+    # case and damage to data inside otherwise valid files.
+    for extension in ("syntax", "ir", "native", "delta"):
+        files = list(cache.glob(f"*.{extension}"))
+        if files:
+            largest = max(files, key=lambda file: file.stat().st_size)
+            data = bytearray(largest.read_bytes())
+            data[len(data) // 2] ^= 128
+            largest.write_bytes(data)
+    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 7\n}\n")
+    compare()
+    packs = [max(cache.glob(f"*.{kind}"), key=lambda file: file.stat().st_size)
+             for kind in ("native", "syntax")]
+    a, b = (path.read_bytes() for path in packs)
+    packs[0].write_bytes(b)
+    packs[1].write_bytes(a)
+    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 9\n}\n")
+    compare()
+
+
 def verify(compiler, work):
     with TemporaryDirectory(dir=work) as directory:
-        exercise(compiler, Path(directory))
+        root = Path(directory)
+        exercise(compiler, root)
+        for level in ("-debug", "-O2", "-O3"):
+            revisions(compiler, root, level, "-verify-ir")
     print("Verified relocated checkouts, cache recovery and incremental output")
 
 
