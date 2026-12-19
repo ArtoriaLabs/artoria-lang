@@ -11,7 +11,7 @@ release ABI. The level is part of the build and test cache keys.
 | `-O0` | Debug default. Lower directly from the typed schedule. |
 | `-O1` | Release default. Bounded inlining, scalar replacement of disjoint fields, storage forwarding, reachability and target peepholes. |
 | `-O2` | Add SSA, value numbering, range and bounds proofs, sparse conditional constant propagation, dead code and store elimination, and loop-invariant code motion. |
-| `-O3` | Increase the inline budget and consider bounded loop unrolling, loop fusion and vectorization. |
+| `-O3` | Increase the inline budget. Consider rotation, unrolling, recurrence simplification, fusion and vectorization. |
 | `-Os` | Scalar passes with a smaller inline budget and no loop padding. |
 
 ```text
@@ -81,7 +81,8 @@ An exclusive input with a stable address can have independent memory
 versions for disjoint fields and constant array indices. Inlining preserves
 these byte ranges when a helper accesses the borrowed storage directly.
 Overlapping byte ranges share one version. Dead-store analysis tracks
-repeated writes to disjoint ranges in batches of 64.
+repeated writes to disjoint ranges in batches of 64. A private by-value
+copy also supplies independent storage for its own fields.
 Pointers stored inside a record do not inherit exclusivity.
 
 A load can reuse an exact store only if that store follows the last
@@ -95,3 +96,27 @@ After the passes, legalization chooses widths, scratch lanes, addressing
 and constant-division sequences. Checked arithmetic has distinct value
 and failure uses. A dead value alone never removes an observable failure.
 The same low-level program feeds all encoders and `atl ir`.
+
+## Loops and arithmetic
+
+The incoming edge is the insertion point for loop invariants. On a
+conditional entry, the bypass path skips them. Rotation keeps the first
+test outside the body and evaluates subsequent tests at the back edge.
+Unrolling uses a target-specific expansion budget. Runtime-sized groups
+check the last iteration before starting and retain a scalar remainder.
+
+Trip counts include the **final counter update**. For example, adding
+three to a byte starting at 250 while it is less than 255 takes 87
+iterations. The counter wraps before it can reach the exit. A closed
+form requires a proven trip count. A single wrapping integer update
+of the form `x = a*x + b*i + c` with constant coefficients can collapse
+into one expression for a fixed count or one per group for a dynamic
+count. Checked failures and additional observable writes prevent this.
+
+AMD64 and ARM64 can pack independent updates into 128-bit vectors.
+Element widths depend on the operation. Multi-array kernels require a
+proof of independence for distinct streams involving writes. Access to
+a descriptor alone provides no such proof. Integer reductions can regroup
+wrapping sums and bitwise operations. Floating-point reductions keep the
+seed and source order, including signed zero and NaN behavior. There is
+no implicit reassociation or multiply-add contraction.

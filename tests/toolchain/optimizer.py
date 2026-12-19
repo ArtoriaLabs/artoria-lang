@@ -41,6 +41,21 @@ func mix_{name}(a, b, c {name}, limit int64) {name} {{
 	return a ^ b ^ c
 }}
 
+func step_{name}(x, i, end {name}) {name} {{
+	for i < end {{
+		x = x.wrap_mul(6).wrap_add(i.wrap_mul(11)).wrap_sub(7)
+		i = i.wrap_add(3)
+	}}
+	return x
+}}
+
+func fixed_{name}(x {name}) {name} {{
+	for i in {name}(2)..99 {{
+		x = i.wrap_sub(x.wrap_mul(31)).wrap_add(17)
+	}}
+	return x
+}}
+
 func divide_{name}(a, b, quotient, remainder {name}) Result {{
 	assert(checked(a / b)? == quotient)?
 	assert(checked(a % b)? == remainder)?
@@ -76,6 +91,23 @@ def arithmetic_checks():
                     b = narrow(b + c - a)
             arguments = ", ".join(str(x) for x in inputs)
             yield f"\tassert(mix_{name}({arguments}, {limit}) == {a ^ b ^ c})?\n"
+
+        # Large and even multipliers, narrow truncation, short prefixes
+        # and both ends of the representable range. Use a scalar oracle.
+        minimum = -sign
+        maximum = mask - sign
+        for span in (0, 1, 6, 9, 12, 69):
+            start = (minimum if span % 2 else maximum - span)
+            seed = narrow(0x9e3779b97f4a7c15 - span)
+            expected = seed
+            end = start + span
+            for i in range(start, end, 3):
+                expected = narrow(expected * 6 + i * 11 - 7)
+            yield f"\tassert(step_{name}({seed}, {start}, {end}) == {expected})?\n"
+        expected = minimum
+        for i in range(2, 99):
+            expected = narrow(i - expected * 31 + 17)
+        yield f"\tassert(fixed_{name}({minimum}) == {expected})?\n"
 
         # ATL truncates towards zero. Python's // rounds towards -infinity.
         for a, b in ((-1, 7), (mask >> 1, -3), (1 << (width - 1), -8),
@@ -398,6 +430,8 @@ def check_vector_shapes(compiler, listing):
         "divide_wave": ("vector_fdiv", "f64x2"),
         "translate_wave": ("vector_fadd", "f64x2"),
         "subtract_both": ("vector_sub", "u64x2"),
+        "move_coordinate": ("vector_fadd", "f32x4"),
+        "interpolate_coordinate": ("vector_fsub", "f32x4"),
         "blend_arrays": ("vector_fmul", "f32x4"),
         "advance_positions": ("vector_fadd", "f64x2"),
         "subtract_from": ("vector_sub", "u16x8"),
@@ -408,7 +442,8 @@ def check_vector_shapes(compiler, listing):
         for name, (operation, shape) in cases.items():
             if not any(shape in row for row in live(final, name, operation)):
                 raise AssertionError(f"{target} failed to pack {name} as {operation} {shape}")
-        for name in ("subtract_and_read", "prefix_sum", "overwrite_from_neighbor"):
+        for name in ("subtract_and_read", "prefix_sum", "overwrite_from_neighbor",
+                     "stagger_coordinate", "update_and_sample"):
             if any(row[0].startswith("vector_") for _, row in final[name]):
                 raise AssertionError(f"unsafe packing of a dependent operation in {name}")
 
@@ -428,13 +463,15 @@ def check_vector_shapes(compiler, listing):
 def check_induction(compiler, listing):
     initial = inspect(compiler, listing, "induction_test.atl", stage="initial")
     final = inspect(compiler, listing, "induction_test.atl")
-    for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step"):
+    for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step", "fixed_partial"):
         if not live(initial, name, "phi") or live(final, name, "phi"):
             raise AssertionError(f"failed to specialize all iterations of {name}")
     for name in ("cross_high", "cross_low", "cross_signed", "live_counter"):
         if not live(final, name, "phi"):
             raise AssertionError(f"lost a wrapping or observable loop counter in {name}")
-    for name in ("decimate", "count_back", "fixed_partial"):
+    if len(live(final, "guarded", "phi")) >= len(live(initial, "guarded", "phi")):
+        raise AssertionError("guarded loop did not specialize on its incoming edge")
+    for name in ("decimate", "count_back", "mixed_bits", "descend_from", "endpoints", "reverse_range", "coupled"):
         def products(graphs):
             return sum(row[1] == "wrap_mul" for row in live(graphs, name, "binary"))
 
@@ -664,6 +701,8 @@ def verify(compiler, work):
     for args in (("ssa", "-stage", "unknown"), ("ssa", "-stage", "initial", "-stage", "final"),
                  ("obj", "-stage", "final")):
         expect_status([compiler, *args, "-o", listing, source], 1)
+    checks = Path(__file__).parent / "fixtures" / "verify" / "checks.atl"
+    run([compiler, "test", "-force", "-O3", "-verify-ir", checks])
     check_composition(compiler, listing)
     check_mutable_reuse(compiler, listing)
     check_floating(compiler, listing)

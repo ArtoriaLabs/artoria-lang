@@ -1,67 +1,101 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Pack adjacent field updates only when their SSA inputs prove
-// there is one base, one broadcast source and no intervening observation.
-from compiler.ir.lanes import Lane
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Action
 from compiler.ir.schedule import Schedule
-from compiler.ir.ssa.model import Graph, Kind
+from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.ssa.liveness import Lanes
 from compiler.ir.optimize.layout import Layout
-from compiler.ir.optimize.vector.pack import Update, update, broadcast, emit, lane_count
+from compiler.ir.optimize.vector.pack import lane_count
+from compiler.ir.optimize.vector.tree import Tree
 
+// A candidate starts at the first store. Walk the following stores
+// forward and each expression backward. Never cross a control edge,
+// a live observer, or a change already made by another transformation.
 @private
-func group(g Graph, s Schedule, plan Layout, at, block, end int64) Result<Update?> {
-	var first Update
-	if start := update(g, s, at, block)? {
-		first = start
-	} else {
-		return null
-	}
-	width := first.scalar.width
-	lanes := lane_count(width)
-	limit := at.wrap_add(lanes.wrap_mul(3))
-	if limit > end {
-		return null
-	}
-	for lane in int64(1)..lanes {
-		position := at.wrap_add(lane.wrap_mul(3))
-		if item := update(g, s, position, block)? {
-			if item.op != first.op || item.source != first.source || item.pointer != first.pointer ||
-				item.offset != first.offset.wrap_add(lane.wrap_mul(width)) || !first.same_scalar(item) {
-				return null
+func group(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mut tree Tree, floor, at, end int64) Result<int64> {
+	var first, previous, lane, count int64
+	for at < end {
+		write := (g.sites[at]?).value
+		store := g.values[write]?
+		if store.kind != Kind.assign || !store.indirect || !store.observable || !store.live || store.origin == 0 {
+			return 0
+		}
+		dst := s.transfers[store.origin.wrap_sub(1)]?
+		if dst.slot == 0 || dst.action != Action.write || dst.global_id != 0 || dst.reference ||
+			(dst.width != 1 && dst.width != 2 && dst.width != 4 && dst.width != 8) {
+			return 0
+		}
+		pointer_value := g.input(write, Role.address)?
+		if lane == 0 {
+			home := g.storage.homes[dst.slot]?
+			if pointer_value == 0 || home.exposed || (home.loan != Mode.write && dst.mode != Mode.write) {
+				return 0
 			}
-		} else {
-			return null
+			address := g.values[pointer_value]?
+			if address.block == store.block && address.at >= floor {
+				floor = address.at.wrap_add(1)
+			}
+			tree.reset(dst, pointer_value, floor)
+			count = lane_count(dst.width)
+		} else if dst.slot != tree.pointer || pointer_value != tree.pointer_value || dst.width != tree.width ||
+			dst.offset != tree.offset.wrap_add(lane.wrap_mul(tree.width)) {
+			return 0
+		}
+		tree.cursor = at
+		tree.delta = lane.wrap_mul(tree.width)
+		tree.position = 0
+		if !tree.expression(g, s, g.input(write, Role.operand)?, write, 0)? || !tree.complete() {
+			return 0
+		}
+		if lane == 0 {
+			first = tree.cursor
+		} else if first < tree.floor || !tree.skip(g, previous)? {
+			return 0
+		}
+		lane = lane.wrap_add(1)
+		if lane == count {
+			if !lanes.free_after(at)? {
+				return 0
+			}
+			limit := at.wrap_add(1)
+			for i in first..limit {
+				if plan.changed(i)? {
+					return 0
+				}
+			}
+			tree.emit(s, plan, first)?
+			plan.erase(first, limit)?
+			return limit
+		}
+		at = at.wrap_add(1)
+		previous = at
+		for at < end {
+			next := g.values[(g.sites[at]?).value]?
+			if next.live && next.observable {
+				break
+			}
+			at = at.wrap_add(1)
 		}
 	}
-	for i in at..limit {
-		if plan.changed(i)? {
-			return null
-		}
-	}
-	return first
+	return 0
 }
 
-func straight(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout) Result<int64> {
+func straight(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mut tree Tree) Result<int64> {
 	var count int64
 	for id in g.cfg.graph.order {
 		block := g.cfg.graph.blocks[id]?
-		at := block.first
-		for at.wrap_add(6) <= block.end {
+		floor := block.first
+		at := floor
+		for at < block.end {
 			node := g.values[(g.sites[at]?).value]?
-			if node.kind == Kind.binary && node.live {
-				if item := group(g, s, plan, at, id, block.end)? {
-					end := at.wrap_add(lane_count(item.scalar.width).wrap_mul(3))
-					if !lanes.free_after(end.wrap_sub(1))? {
-						at = at.wrap_add(1)
-						continue
-					}
-					broadcast(plan, at, item.scalar, Lane.fp1)?
-					emit(plan, at, item)?
-					plan.erase(at, end)?
+			if node.kind == Kind.assign && node.live && node.indirect {
+				end := group(g, s, lanes, plan, tree, floor, at, block.end)?
+				if end != 0 {
 					count = count.wrap_add(1)
 					at = end
+					floor = end
 					continue
 				}
 			}

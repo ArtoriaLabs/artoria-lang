@@ -1,0 +1,220 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Analyze a loop's value as a function of its iteration, related to
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L857-L900
+// Here we compose modular affine maps directly. This works for even
+// multipliers too, with no division or assumption about overflow.
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.steps import Step
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.constants.domain import narrow, width_mask
+from compiler.ir.optimize.loops.counted import Counted, closed, accumulator
+
+// (value, index) -> (a*value + b*index + c, index + stride).
+// Truncation to the operand width commutes with all three operations.
+@private
+struct Affine {
+	var a, b, c, stride uint64
+
+	@readonly
+	func after(before Affine) Affine {
+		return Affine{
+			a: this.a.wrap_mul(before.a),
+			b: this.a.wrap_mul(before.b).wrap_add(this.b),
+			c: this.a.wrap_mul(before.c).wrap_add(this.b.wrap_mul(before.stride)).wrap_add(this.c),
+			stride: this.stride.wrap_add(before.stride),
+		}
+	}
+
+	@readonly
+	func repeat(count uint64) Affine {
+		var result Affine = Affine{a: 1}
+		var step Affine = this
+		for count != 0 {
+			if (count & 1) != 0 {
+				result = step.after(result)
+			}
+			count = count >> 1
+			step = step.after(step)
+		}
+		return result
+	}
+
+	@readonly
+	func scale(k uint64) Affine {
+		return Affine{a: this.a.wrap_mul(k), b: this.b.wrap_mul(k), c: this.c.wrap_mul(k)}
+	}
+
+	@readonly
+	func plus(other Affine) Affine {
+		return Affine{a: this.a.wrap_add(other.a), b: this.b.wrap_add(other.b), c: this.c.wrap_add(other.c)}
+	}
+}
+
+@private
+struct Analysis {
+	var carried, counter, first, end, remaining int64
+	var width byte
+
+	// Follow only the two header phis, local copies, literals and
+	// wrapping operations. Bound both DAG revisits and stack depth.
+	func expression(g Graph, id, depth int64) Result<Affine?> {
+		if id == this.carried {
+			return Affine{a: 1}
+		}
+		if id == this.counter {
+			return Affine{b: 1}
+		}
+		node := g.values[id]?
+		if this.remaining == 0 || depth >= 48 || node.width != this.width ||
+			node.at < this.first || node.at >= this.end || node.observable || node.indirect {
+			return null
+		}
+		this.remaining = this.remaining.wrap_sub(1)
+		if node.kind == Kind.literal || node.folded {
+			return Affine{c: uint64.wrap(node.bits)}
+		}
+		if node.replacement != 0 {
+			return this.expression(g, node.replacement, depth.wrap_add(1))
+		}
+		if node.kind == Kind.load || node.kind == Kind.assign {
+			return this.expression(g, g.input(id, Role.operand)?, depth.wrap_add(1))
+		}
+		if node.kind != Kind.binary || !node.form.numeric() {
+			return null
+		}
+		left := this.expression(g, g.input(id, Role.left)?, depth.wrap_add(1))?
+		if left == null {
+			return null
+		}
+		right := this.expression(g, g.input(id, Role.right)?, depth.wrap_add(1))?
+		if right == null {
+			return null
+		}
+		switch node.op {
+			case .wrap_add:
+				return left.plus(right)
+			case .wrap_sub:
+				return left.plus(right.scale(0xffffffffffffffff))
+			case .wrap_mul:
+				if right.a == 0 && right.b == 0 {
+					return left.scale(right.c)
+				}
+				if left.a == 0 && left.b == 0 {
+					return right.scale(left.c)
+				}
+		}
+		return null
+	}
+}
+
+@private
+func binary(@borrow_mut s Schedule, @borrow_mut plan Layout, at int64, result Transfer, op Operator,
+		left, right int64, bits uint64 = 0) Result {
+	target := result.slot
+	result.action = Action.operand
+	result.slot = left
+	s.transfers.append(result)?
+	result.slot = right
+	if right == 0 {
+		result.offset = int64.wrap(narrow(bits, byte.wrap(result.width), result.signed))
+	}
+	s.transfers.append(result)?
+	result.action = Action.binary
+	result.slot = target
+	result.offset = 0
+	result.op = op
+	s.transfers.append(result)?
+	plan.before(at, Step{}, s.transfers.len)?
+}
+
+struct Recurrence {
+	@internal var update Affine
+	@internal var output, index Transfer
+	@internal var scratch int64
+
+	// A fixed loop needs only its final value. A runtime-sized loop
+	// still has a group test and an ordinary scalar remainder.
+	@readonly
+	func emit(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted, count uint64, whole bool) Result {
+		at := loop.loop.first
+		value := this.output.slot
+		index := this.index.slot
+		mask := width_mask(loop.index.width)
+		f := this.update.repeat(count)
+		if whole {
+			f.c = f.c.wrap_add(f.b.wrap_mul(loop.index.start))
+			f.b = 0
+		}
+		if (f.a & mask) != 1 {
+			binary(s, plan, at, this.output, Operator.wrap_mul, value, 0, f.a)?
+		}
+		if (f.b & mask) != 0 {
+			term := index
+			if (f.b & mask) != 1 {
+				term = this.scratch
+				tmp := this.output
+				tmp.slot = term
+				binary(s, plan, at, tmp, Operator.wrap_mul, index, 0, f.b)?
+			}
+			binary(s, plan, at, this.output, Operator.wrap_add, value, term)?
+		}
+		if (f.c & mask) != 0 {
+			binary(s, plan, at, this.output, Operator.wrap_add, value, 0, f.c)?
+		}
+		if whole {
+			plan.erase(at, loop.loop.end)?
+		} else {
+			binary(s, plan, at, this.index, Operator.wrap_add, index, 0, f.stride)?
+		}
+	}
+}
+
+func recurrence(g Graph, s Schedule, @borrow loop Counted) Result<Recurrence?> {
+	if loop.first >= loop.end {
+		return null
+	}
+	output := (g.sites[loop.end.wrap_sub(1)]?).value
+	node := g.values[output]?
+	if node.kind != Kind.assign || !node.live || node.observable || node.indirect ||
+		node.origin == 0 || node.width != loop.index.width || !node.form.numeric() || !closed(g, loop, output)? {
+		return null
+	}
+	dst := s.transfers[node.origin.wrap_sub(1)]?
+	if dst.slot == 0 || dst.offset != 0 {
+		return null
+	}
+	phi := accumulator(g, loop, output, dst.slot)?
+	if phi == 0 {
+		return null
+	}
+	read := g.input(output, Role.operand)?
+	def := g.values[g.input(read, Role.operand)?]?
+	if def.kind != Kind.binary || def.name <= all_memory || def.name >= g.memory_base {
+		return null
+	}
+	scratch := def.name.wrap_sub(all_memory)
+	home := g.storage.homes[scratch]?
+	if home.exposed || home.indirect || home.writes != 1 {
+		return null
+	}
+	analysis := Analysis{
+		carried: phi, counter: loop.index.value, first: loop.first, end: loop.end,
+		width: node.width, remaining: loop.end.wrap_sub(loop.first).wrap_mul(4),
+	}
+	if formula := analysis.expression(g, read, 0)? {
+		formula.stride = loop.index.descending ? uint64(0).wrap_sub(loop.index.stride) : loop.index.stride
+		update := g.values[loop.index.update]?
+		index := s.transfers[update.origin.wrap_sub(1)]?
+		return Recurrence{
+			update: formula, scratch: scratch,
+			output: Transfer{slot: dst.slot, typ: dst.typ, form: dst.form, width: dst.width, signed: dst.signed},
+			index: Transfer{slot: loop.index.slot, typ: index.typ, form: index.form, width: index.width, signed: index.signed},
+		}
+	}
+	return null
+}

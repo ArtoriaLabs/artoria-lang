@@ -7,15 +7,15 @@
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
 from compiler.frontend.syntax.operators import Operator
-from compiler.ir.steps import Operation, Cond
+from compiler.ir.steps import Cond
 from compiler.ir.optimize.constants.domain import State, narrow, width_mask
 from compiler.ir.optimize.constants.solver import Solver
 from compiler.ir.optimize.loops.discover import Loop
 
 struct Induction {
 	var slot, value, initial, increment, update, limit_slot int64
-	var start, trips, stride uint64
-	var constant, descending, inclusive bool
+	var start, stop, trips, stride uint64
+	var constant, descending, inclusive, signed, known_start, known_stop bool
 	var width byte
 
 	@readonly
@@ -27,11 +27,11 @@ struct Induction {
 	// Rank values from zero (the smallest representable value) to
 	// mask. This also handles a signed range crossing zero without
 	// computing an overflowing signed difference or negating MIN.
-	func bound(stop uint64, signed bool) Result {
+	func bound() Result {
 		mask := width_mask(this.width)
-		bias := signed ? mask ^ (mask >> 1) : uint64(0)
+		bias := this.signed ? mask ^ (mask >> 1) : uint64(0)
 		lo := (this.start & mask) ^ bias
-		hi := (stop & mask) ^ bias
+		hi := (this.stop & mask) ^ bias
 		if this.descending {
 			lo = mask.wrap_sub(lo)
 			hi = mask.wrap_sub(hi)
@@ -103,12 +103,10 @@ func update_value(g Graph, next int64, width byte) Result<int64> {
 
 func induction(g Graph, s Schedule, solver Solver, loop Loop) Result<Induction> {
 	var result Induction
-	header := g.cfg.graph.blocks[loop.header]?
-	end := header.end.wrap_sub(1)
-	branch := s.control.steps[end]?
-	if branch.op != Operation.branch {
+	if loop.test == 0 {
 		return result
 	}
+	branch := s.control.steps[loop.test.wrap_add(1)]?
 	var signed bool
 	switch branch.cc {
 		case .greater_equal, .greater, .less_equal, .less:
@@ -118,12 +116,8 @@ func induction(g Graph, s Schedule, solver Solver, loop Loop) Result<Induction> 
 		default:
 			return result
 	}
-	comparison := g.input((g.sites[end]?).value, Role.condition)?
+	comparison := (g.sites[loop.test]?).value
 	test := g.values[comparison]?
-	if test.at < 0 || test.block != loop.header || test.kind != Kind.predicate || test.folded ||
-		test.replacement != 0 {
-		return result
-	}
 	left := g.input(comparison, Role.left)?
 	load := g.values[left]?
 	if load.kind != Kind.load || !load.form.numeric() || load.signed != signed || load.indirect ||
@@ -175,7 +169,7 @@ func induction(g Graph, s Schedule, solver Solver, loop Loop) Result<Induction> 
 		subtract = !subtract
 	}
 	first := (solver.facts[begin]?).value
-	if magnitude == 0 || subtract != descending || first.state != State.single {
+	if magnitude == 0 || subtract != descending {
 		return result
 	}
 	result.width = load.width
@@ -187,15 +181,22 @@ func induction(g Graph, s Schedule, solver Solver, loop Loop) Result<Induction> 
 	result.descending = descending
 	result.stride = magnitude
 	result.inclusive = branch.cc == Cond.greater || branch.cc == Cond.above || branch.cc == Cond.less || branch.cc == Cond.below
+	result.signed = signed
+	result.known_start = first.state == State.single
 	result.start = narrow(first.bits, result.width, signed)
 	right := g.input(comparison, Role.right)?
 	limit := (solver.facts[right]?).value
 	if limit.state == State.single {
-		result.bound(narrow(limit.bits, result.width, signed), signed)?
-	} else if signed && result.width == 8 && !result.inclusive {
+		result.known_stop = true
+		result.stop = narrow(limit.bits, result.width, signed)
+		if result.known_start {
+			result.bound()?
+		}
+	} else {
 		bound := g.values[right]?
 		source := g.input(right, Role.operand)?
-		if bound.kind == Kind.load && bound.width == 8 && bound.origin != 0 && source != 0 &&
+		if bound.kind == Kind.load && bound.width == load.width && bound.origin != 0 &&
+			bound.signed == signed && source != 0 &&
 			g.dom.dominates((g.values[source]?).block, loop.entry)? {
 			use := s.transfers[bound.origin.wrap_sub(1)]?
 			if use.slot != 0 && !use.indirect && use.offset == 0 && use.global_id == 0 {

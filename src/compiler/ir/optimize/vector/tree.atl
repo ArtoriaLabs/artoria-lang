@@ -1,0 +1,197 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Start from consecutive stores, as in LLVM's bottom-up SLP vectorizer.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp#L9-L20
+// Record one expression in reverse execution order. Every other lane
+// must cover the same operations, addresses and broadcast operands.
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Transfer, Action
+from compiler.ir.lanes import Lane, float_arg
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Role
+from compiler.ir.steps import Step, Operation, Args
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.vector.pack import broadcast, operation, packed_step
+
+@private
+struct Term {
+	var op Operation
+	var dst, src Lane
+	var slot, offset, pointer_value, origin int64
+}
+
+@no_copy
+struct Tree {
+	var pointer, pointer_value, offset, width int64
+	var cursor, floor, delta, position int64
+	@private var terms List<Term>
+
+	func reset(@borrow dst Transfer, pointer_value, floor int64) {
+		this.pointer = dst.slot
+		this.pointer_value = pointer_value
+		this.offset = dst.offset
+		this.width = dst.width
+		this.floor = floor
+		this.terms.clear()
+	}
+
+	@readonly
+	func complete() bool {
+		return this.cursor >= this.floor && this.position == this.terms.len
+	}
+
+	// Only omit dead sites between the consumed scalar instructions.
+	// In particular no memory observer can interleave with the stores.
+	func skip(g Graph, to int64) Result<bool> {
+		if to > this.cursor || to < this.floor {
+			return false
+		}
+		for this.cursor > to {
+			this.cursor = this.cursor.wrap_sub(1)
+			if (g.values[(g.sites[this.cursor]?).value]?).live {
+				return false
+			}
+		}
+		return true
+	}
+
+	@private
+	func match(term Term) Result<bool> {
+		if this.delta == 0 {
+			this.terms.append(term)?
+		} else {
+			if this.position == this.terms.len {
+				return false
+			}
+			@borrow first := this.terms[this.position]?
+			stride := term.op == Operation.read ? this.delta : int64(0)
+			if term.op != first.op || term.dst != first.dst || term.src != first.src ||
+				term.slot != first.slot || term.pointer_value != first.pointer_value || term.offset != first.offset.wrap_add(stride) {
+				return false
+			}
+		}
+		this.position = this.position.wrap_add(1)
+		return true
+	}
+
+	@private
+	func memory(g Graph, id int64, @borrow use Transfer, dst Lane) Result<bool> {
+		pointer_value := g.input(id, Role.address)?
+		if pointer_value == 0 {
+			return false
+		}
+		address := g.values[pointer_value]?
+		if address.block == (g.values[id]?).block && address.at >= this.floor {
+			this.floor = address.at.wrap_add(1)
+		}
+		if use.slot == this.pointer {
+			if pointer_value != this.pointer_value {
+				return false
+			}
+			// A shifted overlap could read a previous lane's store.
+			first := use.offset.wrap_sub(this.delta)
+			gap := first.wrap_sub(this.offset)
+			if gap != 0 && gap > -16 && gap < 16 {
+				return false
+			}
+		} else if (g.storage.homes[this.pointer]?).loan != Mode.write || (g.storage.homes[use.slot]?).loan == Mode.plain {
+			return false
+		}
+		return this.match(Term{op: Operation.read, dst: dst, slot: use.slot, offset: use.offset, pointer_value: pointer_value})
+	}
+
+	// Explicit loads occupy a site. Typed operands embedded in a
+	// computation do not. No consumed value may escape the tree, even
+	// through a forwarding dependency introduced by value numbering.
+	func expression(g Graph, s Schedule, id, parent, depth int64, nesting int64 = 0) Result<bool> {
+		if depth >= 6 || nesting >= 48 || id == 0 {
+			return false
+		}
+		node := g.values[id]?
+		if !node.live || node.observable || node.folded || node.replacement != 0 || node.origin == 0 ||
+			node.at < this.floor || int64(node.width) != this.width || !g.single_user(id, parent)? {
+			return false
+		}
+		if (g.sites[node.at]?).value == id {
+			if !this.skip(g, node.at.wrap_add(1))? {
+				return false
+			}
+			this.cursor = node.at
+		}
+		use := s.transfers[node.origin.wrap_sub(1)]?
+		dst := float_arg(depth)
+		level := nesting.wrap_add(1)
+		switch node.kind {
+			case .binary:
+				op := operation(node.op, node.form)
+				if op == Operation.omit || use.action != Action.binary {
+					return false
+				}
+				right := depth.wrap_add(1)
+				if !this.match(Term{op: op, dst: dst, src: float_arg(right)})? ||
+					!this.expression(g, s, g.input(id, Role.right)?, id, right, level)? {
+					return false
+				}
+				return this.expression(g, s, g.input(id, Role.left)?, id, depth, level)
+			case .assign:
+				if use.action != Action.write || use.indirect {
+					return false
+				}
+				return this.expression(g, s, g.input(id, Role.operand)?, id, depth, level)
+			case .literal:
+				if !use.literal() {
+					return false
+				}
+				return this.match(Term{op: Operation.splat, dst: dst, origin: node.origin, offset: use.offset})
+			case .load:
+				if use.slot == 0 || use.global_id != 0 || use.reference {
+					return false
+				}
+				if use.indirect {
+					return this.memory(g, id, use, dst)
+				}
+				source := g.input(id, Role.operand)?
+				producer := g.values[source]?
+				if source == 0 || use.offset != 0 {
+					return false
+				}
+				if producer.block == node.block && producer.at >= this.floor && g.single_user(source, id)? {
+					return this.expression(g, s, source, id, depth, level)
+				}
+				home := g.storage.homes[use.slot]?
+				if home.exposed || home.indirect || home.writes != 1 {
+					return false
+				}
+				if producer.block == node.block && producer.at >= this.floor {
+					this.floor = producer.at.wrap_add(1)
+				}
+				return this.match(Term{op: Operation.splat, dst: dst, origin: node.origin, slot: use.slot, pointer_value: source})
+			default:
+				return false
+		}
+	}
+
+	@readonly
+	func emit(s Schedule, @borrow_mut plan Layout, at int64) Result {
+		i := this.terms.len
+		for i > 0 {
+			i = i.wrap_sub(1)
+			@borrow term := this.terms[i]?
+			if term.op == Operation.read {
+				plan.before(at, Step{
+					op: Operation.read, args: Args.indirect, target: term.slot,
+					value: term.offset, dst: term.dst, width: 16,
+				})?
+			} else if term.op == Operation.splat {
+				broadcast(plan, at, s.transfers[term.origin.wrap_sub(1)]?, term.dst)?
+			} else {
+				plan.before(at, packed_step(term.op, term.dst, term.src, this.width))?
+			}
+		}
+		plan.before(at, Step{
+			op: Operation.write, args: Args.indirect, target: this.pointer,
+			value: this.offset, dst: Lane.fp0, width: 16,
+		})?
+	}
+}

@@ -6,10 +6,13 @@ from compiler.ir.lanes import Lane, vector
 from compiler.target.optimization import Costs
 from compiler.ir.optimize.stats import Statistics
 from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph
+from compiler.ir.optimize.loops.recurrence import recurrence, Recurrence
 from compiler.ir.steps import Operation, Args, Step, Cond, fits_imm32, immediate, pair
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
-from compiler.ir.optimize.constants.domain import narrow
+from compiler.ir.optimize.loops.induction import Induction
+from compiler.ir.optimize.constants.domain import narrow, width_mask
 
 @private
 func specialize(@borrow_mut use Transfer, slot int64, value uint64) {
@@ -113,53 +116,127 @@ func fixed(s Schedule, @borrow_mut plan Layout, @borrow loop Counted, factor, re
 	plan.erase(first, loop.loop.end)?
 }
 
-// A group can start when its last iteration passes the original test.
-// The entry comparison proves the adjusted bound is representable.
-// After each group test the real (possibly wrapped) counter again.
-// A short input or remainder continues in the untouched scalar loop.
 @private
-func dynamic(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted, factor int64) Result<bool> {
+func read_counter(@borrow index Induction, slot int64, lane Lane) Step {
+	return Step{
+		op: index.signed && index.width < 8 ? Operation.read_signed : Operation.read,
+		args: Args.local, target: slot, dst: lane, width: index.width,
+	}
+}
+
+@private
+func compare(@borrow_mut plan Layout, at int64, lane Lane, bits uint64) Result {
+	value := int64.wrap(bits)
+	if fits_imm32(value) {
+		plan.before(at, immediate(Operation.compare, lane, value, 8))?
+	} else {
+		scratch := lane == Lane.result ? Lane.arg0 : Lane.result
+		plan.before(at, immediate(Operation.copy, scratch, value, 8))?
+		plan.before(at, pair(Operation.compare, lane, scratch, 8))?
+	}
+}
+
+// A group can start when its last iteration passes the original test.
+// Move that many steps from the limit toward the start. If this would
+// cross the minimum or maximum, only the scalar loop can run. The
+// comparison always sees the actual counter after any wrapping update.
+@private
+func group_test(@borrow_mut plan Layout, first int64, @borrow index Induction, offset int64) Result {
+	if !index.known_stop {
+		plan.before(first, read_counter(index, index.limit_slot, Lane.result))?
+		plan.before(first, immediate(Operation.sub, Lane.result, offset, 8))?
+	}
+	plan.before(first, read_counter(index, index.slot, Lane.arg0))?
+	if index.known_stop {
+		compare(plan, first, Lane.arg0, index.stop.wrap_sub(uint64.wrap(offset)))?
+	} else {
+		plan.before(first, pair(Operation.compare, Lane.arg0, Lane.result, 8))?
+	}
+}
+
+@private
+func dynamic(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted, factor int64,
+			@borrow compressed Recurrence?) Result<bool> {
 	index := loop.index
-	if index.limit_slot == 0 || index.stride > 0x1fffffff || !fits_imm32(int64.wrap(index.start)) {
+	if index.stride > 0x1fffffff {
 		return false
 	}
-	distance := factor.wrap_sub(1).wrap_mul(int64.wrap(index.stride))
-	offset := index.descending ? int64(0).wrap_sub(distance) : distance
-	threshold := int64.wrap(index.start).wrap_add(offset)
-	if !fits_imm32(threshold) {
+	distance := uint64.wrap(factor.wrap_sub(1)).wrap_mul(index.stride)
+	mask := width_mask(index.width)
+	if distance > mask {
 		return false
 	}
+	offset := index.descending ? int64(0).wrap_sub(int64.wrap(distance)) : int64.wrap(distance)
 	first := loop.loop.first
 	header := s.control.steps[first]?
-	bound := Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.result, width: 8}
-	plan.before(first, bound)?
-	plan.before(first, immediate(Operation.compare, Lane.result, threshold, 8))?
-	plan.before(first, Step{
-		op: Operation.branch, cc: index.descending ? Cond.greater_equal : Cond.less_equal, value: header.value,
-	})?
+	exit := s.control.steps[loop.loop.test.wrap_add(1)]?
+	exit.value = header.value
+	bias := index.signed ? mask ^ (mask >> 1) : uint64(0)
+	edge := index.descending ? mask.wrap_sub(distance) : distance
+	if index.known_stop {
+		rank := (index.stop & mask) ^ bias
+		if index.descending ? rank > edge : rank < edge {
+			return false
+		}
+	}
+	if index.known_start {
+		// For a known start, one comparison proves both a full group
+		// and representability of the adjusted bound.
+		rank := (index.start & mask) ^ bias
+		if index.descending ? rank < distance : rank > mask.wrap_sub(distance) {
+			return false
+		}
+		plan.before(first, read_counter(index, index.limit_slot, Lane.arg0))?
+		compare(plan, first, Lane.arg0, index.start.wrap_add(uint64.wrap(offset)))?
+		var fail Cond
+		if index.descending {
+			fail = index.inclusive ? (index.signed ? Cond.greater : Cond.above) :
+				(index.signed ? Cond.greater_equal : Cond.above_equal)
+		} else {
+			fail = index.inclusive ? (index.signed ? Cond.less : Cond.below) :
+				(index.signed ? Cond.less_equal : Cond.below_equal)
+		}
+		plan.before(first, Step{op: Operation.branch, cc: fail, value: header.value})?
+	} else {
+		if !index.known_stop {
+			plan.before(first, read_counter(index, index.limit_slot, Lane.arg0))?
+			compare(plan, first, Lane.arg0, narrow(edge ^ bias, index.width, index.signed))?
+			fail := index.descending ? (index.signed ? Cond.greater : Cond.above) : (index.signed ? Cond.less : Cond.below)
+			plan.before(first, Step{op: Operation.branch, cc: fail, value: header.value})?
+		}
+		group_test(plan, first, index, offset)?
+		plan.before(first, exit)?
+	}
 	s.control.labels = s.control.labels.try_add(1)?
 	header.value = s.control.labels
 	plan.before(first, header)?
-	copies(s, plan, loop, factor)?
-	plan.before(first, bound)?
-	plan.before(first, immediate(Operation.sub, Lane.result, offset, 8))?
-	plan.before(first, Step{op: Operation.read, args: Args.local, target: index.slot, dst: Lane.arg0, width: 8})?
-	plan.before(first, pair(Operation.compare, Lane.arg0, Lane.result, 8))?
-	plan.before(first, Step{
-		op: Operation.branch, cc: index.descending ? Cond.greater : Cond.less, value: header.value,
-	})?
+	if group := compressed {
+		group.emit(s, plan, loop, uint64.wrap(factor), false)?
+	} else {
+		copies(s, plan, loop, factor)?
+	}
+	group_test(plan, first, index, offset)?
+	plan.before(first, Step{op: Operation.branch, cc: exit.cc.inverse(), value: header.value})?
 	return true
 }
 
-func unroll(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted,
+func unroll(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted,
 			@borrow costs Costs, @borrow_mut stats Statistics) Result {
 	index := loop.index
-	if !index.constant && index.limit_slot == 0 {
+	if !index.constant && index.limit_slot == 0 && (index.known_start || !index.known_stop) {
 		return
 	}
 	cost := estimate(s, loop, costs)?
 	if cost == 0 || cost > costs.expansion {
 		return
+	}
+	compressed := recurrence(g, s, loop)?
+	if index.constant {
+		if whole := compressed {
+			whole.emit(s, plan, loop, index.trips, true)?
+			stats.summarized = stats.summarized.wrap_add(1)
+			return
+		}
 	}
 	if index.constant && index.trips <= 8 && cost.wrap_mul(int64.wrap(index.trips)) <= costs.expansion {
 		for i in int64(0)..int64.wrap(index.trips) {
@@ -181,8 +258,10 @@ func unroll(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counte
 		if size <= costs.expansion {
 			if index.constant && index.trips >= uint64.wrap(factor.wrap_mul(2)) {
 				fixed(s, plan, loop, factor, remainder)?
-			} else if index.constant || !dynamic(s, plan, loop, factor)? {
+			} else if index.constant || !dynamic(s, plan, loop, factor, compressed)? {
 				return
+			} else if compressed != null {
+				stats.summarized = stats.summarized.wrap_add(1)
 			}
 			stats.unrolled = stats.unrolled.wrap_add(1)
 			stats.partial = stats.partial.wrap_add(1)
