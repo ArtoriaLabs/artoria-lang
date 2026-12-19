@@ -2,4 +2,3 @@
 // SPDX-License-Identifier: MIT
 
 module std
-no_std

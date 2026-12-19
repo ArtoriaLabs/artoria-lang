@@ -1,0 +1,257 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.internal.format.sinks import to_output, to_error
+from std.abi.status import Fault as Code
+from std.abi.storage import Writer, Text, offset
+from std.internal.format.format import write_signed
+from std.internal.format.writer import write_bytes, write_text
+from std.platform.heap import alloc, free
+from std.errors import CommonError
+
+// All supported ABIs align both heap allocations and static text descriptors
+// to at least four bytes. Only the compiler and this module create handles.
+// 00 node, 01 common code, 10 static text descriptor, 11 native int32.
+// The inline payload follows this header. A zero dispatcher identifies
+// an operation label backed by static text. All other nodes own a value.
+@private
+struct Diagnostic {
+	var next, dispatch uint64
+}
+
+@private @inline
+func data(ptr uint64) uint64 {
+	unsafe {
+		return offset(ptr, raw.size<Diagnostic>())
+	}
+}
+
+@private
+func is_node(handle uint64) bool {
+	return handle != 0 && (handle & 3) == 0
+}
+
+@private
+func exhausted(handle uint64) bool {
+	return handle == uint64(Code.memory).wrap_mul(4).wrap_add(1)
+}
+
+func box_value(out, source uint64, size int64, dispatch, cause uint64) uint8 {
+	var ptr uint64
+	unsafe {
+		if !exhausted(cause) {
+			ptr = alloc(raw.size<Diagnostic>().wrap_add(size))
+		}
+		if unlikely(ptr == 0) {
+			// Ownership was transferred into the operation. A secondary
+			// failure must neither leak the payload nor replace its cause.
+			raw.invoke(dispatch, source, uint64(0))
+			if cause != 0 {
+				raw.store(out, cause)
+				return 0
+			}
+			return uint8(Code.memory)
+		}
+		raw.store(ptr, Diagnostic{next: cause, dispatch: dispatch})
+		raw.move_bytes(data(ptr), source, size)
+		raw.store(out, ptr)
+	}
+	return 0
+}
+
+// A CommonError only needs a node when it has an explicit cause.
+// Reporting OOM must work even if allocating a diagnostic is impossible.
+func box_common(out uint64, code uint8, dispatch, cause uint64) uint8 {
+	unsafe {
+		if unlikely(code == uint8(Code.memory)) {
+			drop_error(cause)
+			raw.store(out, uint64(code).wrap_mul(4).wrap_add(1))
+			return 0
+		}
+		return box_value(out, raw.address(code), 1, dispatch, cause)
+	}
+}
+
+func wrap(root uint64, message string) uint8 {
+	unsafe {
+		old := raw.load<uint64>(root)
+		if exhausted(old) {
+			return uint8(Code.memory)
+		}
+		ptr := alloc(raw.size<Diagnostic>().wrap_add(raw.size<Text>()))
+		if unlikely(ptr == 0) {
+			return uint8(Code.memory)
+		}
+		text := Text{data: raw.data(message), len: message.len}
+		raw.store(ptr, Diagnostic{next: old})
+		raw.store(data(ptr), text)
+		raw.store(root, ptr)
+		return 0
+	}
+}
+
+// Context adds to the display only. It never changes the public identity.
+func identity(root uint64) uint64 {
+	current := root
+	unsafe {
+		for is_node(current) {
+			item := raw.load<Diagnostic>(current)
+			if item.dispatch != 0 {
+				break
+			}
+			current = item.next
+		}
+	}
+	return current
+}
+
+func error_value(root, dispatch uint64) uint64 {
+	current := identity(root)
+	unsafe {
+		if is_node(current) && raw.load<Diagnostic>(current).dispatch == dispatch {
+			return data(current)
+		}
+	}
+	return 0
+}
+
+// Zero is the absent tag in CommonError?. Both representations expose
+// the same public code, even when wrapped in display-only context.
+@no_heap
+func error_common(root, dispatch uint64) uint8 {
+	current := identity(root)
+	if current & 3 == 1 {
+		return uint8.wrap(current >> 2)
+	}
+	unsafe {
+		if is_node(current) && raw.load<Diagnostic>(current).dispatch == dispatch {
+			return raw.load<uint8>(data(current))
+		}
+	}
+	return 0
+}
+
+func has_cause(root, target uint64) bool {
+	current := identity(root)
+	wanted := identity(target)
+	unsafe {
+		for is_node(current) {
+			next := raw.load<Diagnostic>(current).next
+			if next == 0 {
+				break
+			}
+			current = identity(next)
+			if current == wanted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func drop_error(root uint64) {
+	current := root
+	unsafe {
+		for is_node(current) {
+			item := raw.load<Diagnostic>(current)
+			if item.dispatch != 0 {
+				raw.invoke(item.dispatch, data(current), uint64(0))
+			}
+			free(current)
+			current = item.next
+		}
+	}
+}
+
+func write_common(@borrow_mut writer Writer, code uint8) {
+	unsafe {
+		value := raw.load<CommonError>(raw.address(code))
+		write_text(writer, value.message())
+	}
+}
+
+func write_error(@borrow_mut writer Writer, root uint64) {
+	ptr := root
+	unsafe {
+		for is_node(ptr) {
+			item := raw.load<Diagnostic>(ptr)
+			if item.dispatch != 0 {
+				raw.invoke(item.dispatch, data(ptr), raw.address(writer))
+				if writer.code != 0 {
+					return
+				}
+			} else {
+				message := raw.load<Text>(data(ptr))
+				write_bytes(writer, message.data, message.len)
+			}
+			ptr = item.next
+			if ptr != 0 {
+				write_text(writer, ": ")
+			}
+		}
+		switch ptr & 3 {
+			case 1:
+				write_common(writer, uint8.wrap(ptr >> 2))
+			case 2:
+				text := raw.load<Text>(ptr.wrap_sub(2))
+				write_bytes(writer, text.data, text.len)
+			case 3:
+				write_text(writer, "native error ")
+				write_signed(writer, int64(int32.wrap(ptr >> 2)))
+		}
+	}
+}
+
+// Sources are static text descriptors in the debug application. The
+// caller supplies the capacity of its result trailer. No TLS or heap.
+func add_trace(out, source, site uint64, limit int64) {
+	var count int64
+	unsafe {
+		if source != 0 {
+			count = raw.load<int64>(source)
+			if out != source {
+				raw.move_bytes(offset(out, 8), offset(source, 8), count.wrap_mul(8))
+			}
+		}
+		if count < limit && site != 0 {
+			count = count.wrap_add(1)
+			raw.store(offset(out, count.wrap_mul(8)), site)
+		}
+		raw.store(out, count)
+	}
+}
+
+func print_trace(trace uint64) {
+	writer := Writer{sink: to_error}
+	unsafe {
+		count := raw.load<int64>(trace)
+		for i in int64(0)..count {
+			address := raw.load<uint64>(offset(trace, i.wrap_add(1).wrap_mul(8)))
+			text := raw.load<Text>(address)
+			write_text(writer, "    at ")
+			write_bytes(writer, text.data, text.len)
+			write_text(writer, "\n")
+		}
+	}
+}
+
+func report_common(code uint8) {
+	writer := Writer{sink: to_error}
+	write_common(writer, code)
+	write_text(writer, "\n")
+}
+
+func report(root uint64) {
+	writer := Writer{sink: to_error}
+	write_error(writer, root)
+	write_text(writer, "\n")
+	drop_error(root)
+}
+
+func announce(name string) {
+	writer := Writer{sink: to_output}
+	write_text(writer, "test ")
+	write_text(writer, name)
+	write_text(writer, "\n")
+}

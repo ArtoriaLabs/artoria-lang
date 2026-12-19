@@ -2,4 +2,3 @@
 // SPDX-License-Identifier: MIT
 
 module motion
-no_std

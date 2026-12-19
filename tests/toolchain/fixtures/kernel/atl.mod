@@ -2,4 +2,3 @@
 // SPDX-License-Identifier: MIT
 
 module kernel
-no_std

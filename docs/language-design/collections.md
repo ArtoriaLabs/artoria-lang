@@ -57,7 +57,8 @@ Iteration:
 - `for element in collection` iterates fixed arrays, slices, and lists;
   `for index, element in collection` also supplies the index. Evaluate the
   collection expression once. Support ordinary `break` and `continue`.
-- `for a, b in zip(left, right)` walks two collections up to the shorter length.
+- `for a, b in zip_shortest(left, right)` stops when either input ends.
+- `for a, b in zip_equal(left, right)?` propagates `CommonError.LengthMismatch` before the first iteration if the lengths differ. For sparse views this counts occupied slots, so checking can require an extra pass over the masks.
   Both inputs are evaluated once. `@borrow_mut` requires disjoint writable inputs.
 - Elements are readonly borrows by default, following shallow access rules.
   Iteration does not copy whole structs, move owners, or retain shared references.

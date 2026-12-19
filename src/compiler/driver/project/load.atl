@@ -5,7 +5,8 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/go/internal/load/pkg.go#L1513-L1568
 
 from compiler.driver.project.bench import add_driver
-from compiler.driver.project.modules import Project
+from compiler.driver.project.modules import Project, Query
+from compiler.driver.project.manifest import qualified as qualified_name
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.declarations import parse_file
 from compiler.frontend.syntax.directives import Profiling, Symbols, Suite
@@ -21,9 +22,9 @@ from std.fs.path import Path
 from std.collections.string_table import StringTable
 
 // Token spans are byte offsets, so the source arena can grow between files.
-func read_source(@borrow_mut s Syntax, path Path, symbols Symbols,
-				optional bool = false, documentation bool = false) Result<bool, Error> {
-	if s.files.len == 0 && symbols.definitions.len != 0 {
+func read_source(@borrow_mut s Syntax, path Path, symbols Symbols, @borrow_mut project Project,
+				standard Path, owner int64 = 0, optional bool = false, documentation bool = false) Result<bool, Error> {
+	if !s.probing && s.files.len == 0 && symbols.definitions.len != 0 {
 		s.preprocessor.seed(symbols, s.source_data)?
 	}
 	start := s.source_data.len
@@ -40,13 +41,28 @@ func read_source(@borrow_mut s Syntax, path Path, symbols Symbols,
 		result.ignore_error()
 		return_err diagnostic(move(message))
 	}
-	parsed := s.feed(start, stop, symbols, documentation)
+	parsed := tokenize(s, start, stop, symbols, documentation, project, standard, owner)
 	if parsed is Result.Err {
 		message := f"{path}:{parsed.error}"
 		parsed.ignore_error()
 		return_err diagnostic(move(message))
 	}
 	return true
+}
+
+@private
+func tokenize(@borrow_mut s Syntax, start, stop int64, symbols Symbols, documentation bool,
+			@borrow_mut project Project, standard Path, owner int64) Result<void, Error> {
+	file := s.begin_file(stop, documentation)?
+	for {
+		name := s.preprocessor.tokenize(s.source_data.text(), s.tokens, file, symbols)?
+		if name.len == 0 {
+			break
+		}
+		available := provided(s, project, standard, symbols, owner, name)?
+		file.resume(available)?
+	}
+	s.finish_file(start, stop, file.excluded)?
 }
 
 @private
@@ -99,7 +115,7 @@ struct Sources {
 	}
 
 	func load(@borrow_mut s Syntax, path Path, owner int64, symbols Symbols,
-				project Project, standard Path, optional bool = false) Result<int64, Error> {
+				@borrow_mut project Project, standard Path, optional bool = false) Result<int64, Error> {
 #ifdef OS_WINDOWS
 		this.key.clear()
 		this.key.extend(path)?
@@ -132,7 +148,7 @@ struct Sources {
 			}
 			documentation = sdk && folder && parent.name() == "attributes"
 		}
-		if !read_source(s, path, symbols, optional, documentation)? {
+		if !read_source(s, path, symbols, project, standard, owner, optional, documentation)? {
 			folder := Path(path.prefix(unchecked(path.len - 4)))
 			scoped entry := folder.join("export.atl")?
 			resolved := this.load(s, entry, owner, symbols, project, standard)?
@@ -214,13 +230,12 @@ func qualified_source(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow
 }
 
 @private
-func select_provider(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
-					standard Path, symbols Symbols, index int64) Result<int64, Error> {
-	name := s.module_path(index)
+func supplier(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
+			standard Path, symbols Symbols, service_owner int64, name string) Result<int64, Error> {
 	var owner int64
 	binding := (project.modules[owner]?).provider(name)
 	if binding < 0 {
-		owner = s.unit(index).owner
+		owner = service_owner
 		binding = (project.modules[owner]?).provider(name)
 	}
 	if binding < 0 {
@@ -229,6 +244,46 @@ func select_provider(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_
 	scoped source := ((project.modules[owner]?).providers[binding]?).source.clone()?
 	unit := qualified_source(s, sources, project, standard, symbols, owner, source)?
 	return s.unit(unit).root
+}
+
+// The caller can still be in the middle of its imports. Inspect only the
+// chosen supplier's declarations in an independent token stream. Normal
+// loading below checks the signature and records both files as build inputs.
+@private
+func provided(s Syntax, @borrow_mut project Project, standard Path, symbols Symbols,
+			owner int64, name string) Result<bool, Error> {
+	for query in project.queries {
+		if query.owner == owner && query.path == name {
+			if !query.resolved {
+				return_err Error.box(f"circular provided query for {name}"?)?
+			}
+			return query.available
+		}
+	}
+	last := name.len
+	for last > 0 && (name.get(unchecked(last - 1)) ?? 0) != '.' {
+		unchecked(last--)
+	}
+	if last == 0 || !qualified_name(name) || !qualified_name(name.prefix(unchecked(last - 1))) {
+		return_err Error.literal("expected provided(module.service.operation)")
+	}
+	split := unchecked(last - 1)
+	index := project.queries.len
+	project.queries.append(Query.new(owner, name, split)?)?
+	service := name.prefix(split)
+	dot := service.index_byte('.') ?? service.len
+	target := project.resolve(owner, service.prefix(dot), symbols, standard)?
+	scoped canonical := f"{(project.modules[target]?).name}{service.drop(dot)}"?
+	scoped probe := Syntax.new()?
+	probe.probing = true
+	probe.preprocessor.inherit(s.preprocessor, probe.source_data, s.source_data.text())?
+	scoped sources := Sources.new()?
+	root := supplier(probe, sources, project, standard, symbols, target, canonical)?
+	item := probe.node(probe.find(probe.node(root).left, name.drop(last)))
+	available := item.op == Op.function && item.third != 0 && !probe.restricted(item.attrs)
+	(project.queries[index]?).available = available
+	(project.queries[index]?).resolved = true
+	return available
 }
 
 @private
@@ -245,8 +300,9 @@ func load_imports(@borrow_mut s Syntax, @borrow_mut sources Sources, index int64
 			(s.files[index]?).name_end = s.qualified.len
 		}
 		if file.service {
-			supplier := select_provider(s, sources, project, standard, symbols, index)?
-			(s.files[index]?).supplier = supplier
+			scoped service := s.module_path(index).clone()?
+			root := supplier(s, sources, project, standard, symbols, owner, service)?
+			(s.files[index]?).supplier = root
 		}
 		id := s.node(file.root).left
 		for id != 0 {
@@ -280,22 +336,72 @@ func load_imports(@borrow_mut s Syntax, @borrow_mut sources Sources, index int64
 	}
 }
 
+@private
+func definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
+				standard Path, symbols Symbols, name string) Result<int64, Error> {
+	owner := project.resolve(0, "std", symbols, standard)?
+	root := qualified_source(s, sources, project, standard, symbols, owner, name)?
+	return s.node(s.unit(root).root).left
+}
+
+// Load declarations using the same path, import and cache rules as any
+// other source. Only a reference from a live body requests machine code.
+@private
+func load_definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
+					standard Path, symbols Symbols) Result<void, Error> {
+	for {
+		first := s.files.len
+		if s.formatting && s.writing == 0 {
+			s.writing = definitions(s, sources, project, standard, symbols, "std.internal.format.writer")?
+			s.numbers = definitions(s, sources, project, standard, symbols, "std.internal.format.format")?
+			s.console = definitions(s, sources, project, standard, symbols, "std.internal.format.sinks")?
+			s.real_text = definitions(s, sources, project, standard, symbols, "std.internal.format.float")?
+		}
+		if s.decimal_used && s.decimals == 0 {
+			s.decimals = definitions(s, sources, project, standard, symbols, "std.internal.numeric.decimal")?
+			s.decimal_text = definitions(s, sources, project, standard, symbols, "std.internal.format.decimal")?
+		}
+		if s.parsing && s.integers == 0 {
+			s.integers = definitions(s, sources, project, standard, symbols, "std.text.integer")?
+			s.floating = definitions(s, sources, project, standard, symbols, "std.text.parse")?
+		}
+		if s.frozen_used && s.frozen == 0 {
+			s.frozen = definitions(s, sources, project, standard, symbols, "std.collections.frozen.lookup")?
+		}
+		if s.scanning && s.scans == 0 {
+			s.scans = definitions(s, sources, project, standard, symbols, "std.text.split")?
+		}
+		if s.errors == 0 && (s.errors_used || symbols.suite == Suite.test || !symbols.release || s.formatting) {
+			s.errors = definitions(s, sources, project, standard, symbols, "std.errors.values")?
+		}
+		if s.text_used && s.text_decl == 0 {
+			items := definitions(s, sources, project, standard, symbols, "std.string")?
+			s.text_decl = s.find(items, "string")
+			if s.node(s.text_decl).op != Op.record {
+				return_err Error.literal("expected the standard library definition of string")
+			}
+		}
+		if s.records_used && s.interfaces == 0 {
+			s.interfaces = definitions(s, sources, project, standard, symbols, "std.abi.interfaces")?
+			s.locks = definitions(s, sources, project, standard, symbols, "std.platform.sync")?
+		}
+		if (s.buffers_used || s.records_used || s.text_used) && s.buffers == 0 {
+			s.buffers = definitions(s, sources, project, standard, symbols, "std.memory.dynamic")?
+			s.lifetime = definitions(s, sources, project, standard, symbols, "std.memory.lifetime")?
+			s.heap = definitions(s, sources, project, standard, symbols, "std.platform.heap")?
+		}
+		if first == s.files.len {
+			break
+		}
+		load_imports(s, sources, first, standard, project, symbols)?
+	}
+}
+
 func load_project(@borrow_mut s Syntax, entry, standard Path, @borrow_mut project Project, symbols Symbols) Result<void, Error> {
 	scoped sources := Sources.new()?
 	s.manual = (project.modules[0]?).manual
 	index := sources.load(s, entry, 0, symbols, project, standard)?
 	load_imports(s, sources, index, standard, project, symbols)?
-	if s.text_used && !s.unit(0).excluded {
-		owner := project.resolve(0, "std", symbols, standard)?
-		scoped file := (project.modules[owner]?).root.join("string.atl")?
-		next := s.files.len
-		id := sources.load(s, file, owner, symbols, project, standard)?
-		s.text_decl = s.find(s.node(s.unit(id).root).left, "string")
-		if s.node(s.text_decl).op != Op.record {
-			return_err Error.literal("expected the standard library definition of string")
-		}
-		load_imports(s, sources, next, standard, project, symbols)?
-	}
 	if symbols.profiling == Profiling.generate && !s.unit(0).excluded {
 		// Append the writer after the application so it cannot change
 		// token numbers, import order or the set of measured sites.
@@ -311,6 +417,27 @@ func load_project(@borrow_mut s Syntax, entry, standard Path, @borrow_mut projec
 	}
 	if symbols.suite == Suite.bench && !s.unit(0).excluded {
 		add_driver(s)?
+	}
+	if !s.unit(0).excluded {
+		var i int64
+		for {
+			load_definitions(s, sources, project, standard, symbols)?
+			if i == project.queries.len {
+				break
+			}
+			owner := (project.queries[i]?).owner
+			split := (project.queries[i]?).split
+			scoped path := (project.queries[i]?).path.clone()?
+			first := s.files.len
+			file := qualified_source(s, sources, project, standard, symbols, owner, path.prefix(split))?
+			load_imports(s, sources, first, standard, project, symbols)?
+			operation := path.drop(unchecked(split + 1))
+			declaration := s.find(s.node(s.unit(file).root).left, operation)
+			if !s.has(s.node(declaration).attrs, "provided") {
+				return_err Error.box(f"{path} is not a provided operation"?)?
+			}
+			unchecked(i++)
+		}
 	}
 	return bind_imports(s)
 }

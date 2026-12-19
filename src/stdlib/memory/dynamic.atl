@@ -1,0 +1,252 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.raw
+from std.abi.status import Fault as Code
+from std.abi.storage import Buffer, offset
+from std.platform.heap import resize, free
+
+func reserve_buffer(@borrow_mut list Buffer, capacity, stride int64) uint8 {
+	if unlikely(capacity < 0 || stride < 0) {
+		return uint8(Code.bounds)
+	}
+	if capacity <= list.capacity {
+		return 0
+	}
+	if stride == 0 {
+		// Unit elements only consume logical capacity.
+		list.capacity = capacity
+		return 0
+	}
+	byte_count := capacity.try_mul(stride)
+	if unlikely(byte_count is Result.Err) {
+		byte_count.ignore_error()
+		return uint8(Code.bounds)
+	}
+	data := resize(list.data, byte_count.value)
+	if unlikely(data == 0) {
+		return uint8(Code.memory)
+	}
+	list.data = data
+	list.capacity = capacity
+	return 0
+}
+
+func new_buffer(@borrow_mut list Buffer, capacity, stride int64) uint8 {
+	list = Buffer{}
+	return reserve_buffer(list, capacity, stride)
+}
+
+// Zero-sized elements have logical positions and capacity only. Their
+// storage operations never refer to the heap, even on allocation failure.
+@no_heap
+func reserve_units(@borrow_mut list Buffer, capacity int64) uint8 {
+	if capacity < 0 {
+		return uint8(Code.bounds)
+	}
+	if capacity > list.capacity {
+		list.capacity = capacity
+	}
+	return 0
+}
+
+@no_heap
+func grow_units(@borrow_mut list Buffer, required int64) uint8 {
+	if required < 0 {
+		return uint8(Code.memory)
+	}
+	if required > list.capacity {
+		list.capacity = next_capacity(list.capacity, required, 0)
+	}
+	return 0
+}
+
+@no_heap
+func grow_unit(@borrow_mut list Buffer) uint8 {
+	return grow_units(list, unchecked(list.len + 1))
+}
+
+@no_heap
+func resize_units(@borrow_mut list Buffer, length int64) uint8 {
+	if length < 0 {
+		return uint8(Code.bounds)
+	}
+	_ = grow_units(list, length)
+	list.len = length
+	return 0
+}
+
+@no_heap
+func extend_units(@borrow_mut list Buffer, count int64) uint8 {
+	size := unchecked(list.len + count)
+	status := grow_units(list, size)
+	if status == 0 {
+		list.len = size
+	}
+	return status
+}
+
+@no_heap
+func insert_unit(@borrow_mut list Buffer, index int64) uint8 {
+	if index < 0 || index > list.len {
+		return uint8(Code.bounds)
+	}
+	return extend_units(list, 1)
+}
+
+func next_capacity(capacity, required, stride int64) int64 {
+	// Double small buffers to avoid repeated resizes within the same
+	// size class. Larger buffers leave less slack after growth.
+	step := capacity.wrap_mul(stride) < 4096 ? capacity : capacity / 2
+	next := capacity.wrap_add(step)
+	if next < 8 {
+		next = 8
+	}
+	return next < required ? required : next
+}
+
+func grow(@borrow_mut list Buffer, required, stride int64) uint8 {
+	if unlikely(required < 0) {
+		return uint8(Code.memory)
+	}
+	return reserve_buffer(list, next_capacity(list.capacity, required, stride), stride)
+}
+
+func grow_one(@borrow_mut list Buffer, stride int64) uint8 {
+	return grow(list, list.len.wrap_add(1), stride)
+}
+
+@thread_safe
+func append(@borrow_mut list Buffer, item uint64, stride int64) uint8 {
+	required := list.len.wrap_add(1)
+	if list.len == list.capacity {
+		failure := grow(list, required, stride)
+		if failure != 0 {
+			return failure
+		}
+	}
+	unsafe {
+		raw.move_bytes(offset(list.data, list.len.wrap_mul(stride)), item, stride)
+	}
+	list.len = required
+	return 0
+}
+
+@thread_safe
+func insert(@borrow_mut list Buffer, index int64, item uint64, stride int64) uint8 {
+	if unlikely(index < 0 || index > list.len) {
+		return uint8(Code.bounds)
+	}
+	if list.len == list.capacity {
+		failure := grow_one(list, stride)
+		if failure != 0 {
+			return failure
+		}
+	}
+	at := offset(list.data, index.wrap_mul(stride))
+	remaining := list.len.wrap_sub(index)
+	unsafe {
+		if remaining != 0 {
+			raw.move_bytes(offset(at, stride), at, remaining.wrap_mul(stride))
+		}
+		raw.move_bytes(at, item, stride)
+	}
+	list.len = list.len.wrap_add(1)
+	return 0
+}
+
+// The removed slot moves to the caller. Only the surviving prefix owns
+// elements, so neither a shift nor a swap runs an element destructor.
+@thread_safe
+func take(out uint64, @borrow_mut list Buffer, index, stride int64, swap bool) uint8 {
+	if unlikely(index < 0 || index >= list.len) {
+		return uint8(Code.bounds)
+	}
+	at := offset(list.data, index.wrap_mul(stride))
+	unsafe {
+		raw.move_bytes(out, at, stride)
+		list.len = list.len.wrap_sub(1)
+		if index < list.len {
+			if swap {
+				raw.move_bytes(at, offset(list.data, list.len.wrap_mul(stride)), stride)
+			} else {
+				raw.move_bytes(at, offset(at, stride), list.len.wrap_sub(index).wrap_mul(stride))
+			}
+		}
+	}
+	return 0
+}
+
+@thread_safe
+func extend_buffer(@borrow_mut list Buffer, data uint64, count, stride int64) uint8 {
+	if count == 0 {
+		return 0
+	}
+	required := list.len.wrap_add(count)
+	if unlikely(required > list.capacity || required < 0) {
+		failure := grow(list, required, stride)
+		if failure != 0 {
+			return failure
+		}
+	}
+	unsafe {
+		raw.move_bytes(offset(list.data, list.len.wrap_mul(stride)), data, count.wrap_mul(stride))
+	}
+	list.len = required
+	return 0
+}
+
+// Only plain elements can be resized. Newly visible bytes are always zero,
+// including storage exposed again after shrinking the list.
+func resize_buffer(@borrow_mut list Buffer, length, stride int64) uint8 {
+	return resize_fill(list, length, stride, 0)
+}
+
+@thread_safe
+func resize_strings(@borrow_mut list Buffer, length, stride int64) uint8 {
+	unsafe {
+		if length >= 0 && length < list.len {
+			for i in length..list.len {
+				free(raw.load<uint64>(offset(list.data, i.wrap_mul(stride))))
+			}
+		}
+	}
+	return resize_buffer(list, length, stride)
+}
+
+@thread_safe
+func resize_fill(@borrow_mut list Buffer, length, stride int64, image uint64) uint8 {
+	if unlikely(length < 0) {
+		return uint8(Code.bounds)
+	}
+	if length > list.capacity {
+		failure := grow(list, length, stride)
+		if failure != 0 {
+			return failure
+		}
+	}
+	unsafe {
+		if length > list.len && stride != 0 {
+			first := offset(list.data, list.len.wrap_mul(stride))
+			byte_count := length.wrap_sub(list.len).wrap_mul(stride)
+			if image == 0 {
+				raw.zero_bytes(first, byte_count)
+			} else {
+				raw.move_bytes(first, image, stride)
+				filled := stride
+				for filled < byte_count {
+					remaining := byte_count.wrap_sub(filled)
+					chunk := remaining < filled ? remaining : filled
+					raw.move_bytes(offset(first, filled), first, chunk)
+					filled = filled.wrap_add(chunk)
+				}
+			}
+		}
+	}
+	list.len = length
+	return 0
+}
+
+func drop_buffer(list Buffer) {
+	free(list.data)
+}

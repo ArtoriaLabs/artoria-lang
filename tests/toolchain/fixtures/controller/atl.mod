@@ -1,5 +1,4 @@
 module controller
-no_std
 
 #ifdef OS_LAB
 #ifdef ARCH_SPARK

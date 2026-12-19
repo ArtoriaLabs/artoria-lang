@@ -74,18 +74,17 @@ def reject_invalid_settings(compiler, folder):
     origin = "image_base 0x80200000\n"
     stack = "stack_size 65536\n"
     for config in (
-        origin + stack,
-        "no_std\n" + origin,
-        "no_std\n" + stack,
-        "no_std\n" + stack + "image_base 0x80200001\n",
-        "no_std\n" + origin + "stack_size 23\n",
-        "no_std\n" + origin + stack + origin,
-        "no_std\n" + origin + stack + stack,
-        "no_std\n" + origin + "stack_size 0x10000000000000000\n",
+        origin,
+        stack,
+        stack + "image_base 0x80200001\n",
+        origin + "stack_size 23\n",
+        origin + stack + origin,
+        origin + stack + stack,
+        origin + "stack_size 0x10000000000000000\n",
     ):
         manifest.write_text("module invalid\n" + config, encoding="utf-8")
         expect_status([compiler, "check", "-target", "freestanding-riscv64", entry], 1)
-    manifest.write_text("module valid\nno_std\nimage_base 0\n" + stack, encoding="utf-8")
+    manifest.write_text("module valid\nimage_base 0\n" + stack, encoding="utf-8")
     run([compiler, "build", "-target", "freestanding-riscv64", "-o", folder / "zero", entry])
     expect_status([compiler, "check", "-target", "linux-riscv64", entry], 1)
 
@@ -93,13 +92,11 @@ def reject_invalid_settings(compiler, folder):
 def verify(compiler, directory, linked_program):
     folder = directory / "firmware"
     folder.mkdir(exist_ok=True)
-    tool = folder / compiler.name
-    shutil.copy2(compiler, tool)
     for arch, machine in BOARDS.items():
         target = "freestanding-" + arch
         for mode in ("release", "debug"):
-            image = linked_program(tool, folder, target, SOURCE, mode)
+            image = linked_program(compiler, folder, target, SOURCE, mode)
             executed = boot(machine, image)
         action = "link and boot" if executed else "link only"
-        print(f"Verified {target} {action} without an SDK")
-    reject_invalid_settings(tool, folder)
+        print(f"Verified {target} {action} with standard library source")
+    reject_invalid_settings(compiler, folder)

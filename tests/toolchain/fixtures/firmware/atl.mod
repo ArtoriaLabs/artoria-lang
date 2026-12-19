@@ -2,9 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 module firmware
-no_std
 require ../chip
-require ../device_std
 stack_size 65536
 
 #ifdef ARCH_ARM64

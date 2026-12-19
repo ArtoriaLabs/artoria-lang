@@ -21,7 +21,6 @@ TARGETS = (
     "linux-amd64", "linux-arm64", "linux-riscv64", "linux-loong64",
     "macos-amd64", "macos-arm64",
 )
-CROSS_ONLY = ("android-amd64", "android-arm64")
 
 
 def host_target():
@@ -71,14 +70,6 @@ def unix_tar(directory, path):
 
 def archive_target(work, target):
     directory = work / target
-    for other in TARGETS + CROSS_ONLY:
-        if other == target:
-            continue
-        for name in ("runtime.o", "runtime-mem.o"):
-            included = directory / "targets" / other / name
-            reference = work / HOST / "targets" / other if other in CROSS_ONLY else work / other
-            if included.read_bytes() != (reference / name).read_bytes():
-                raise ValueError(f"{target} has a mismatched {name} for {other}")
     path = work / archive_name(target)
     if target.startswith("windows-"):
         windows_zip(directory, path)
