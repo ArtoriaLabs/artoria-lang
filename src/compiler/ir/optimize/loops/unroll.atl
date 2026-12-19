@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.ir.frame import Action, Transfer
-from compiler.ir.lanes import vector
+from compiler.ir.lanes import Lane, vector
+from compiler.target.optimization import Costs
+from compiler.ir.optimize.stats import Statistics
 from compiler.ir.schedule import Schedule
-from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.steps import Operation, Args, Step, Cond, fits_imm32, immediate, pair
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.constants.domain import narrow
@@ -47,34 +49,145 @@ func copy(@borrow_mut s Schedule, @borrow_mut plan Layout, at, first, slot int64
 	plan.before(first, step, origin)?
 }
 
-func unroll(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted) Result<bool> {
-	if !loop.index.constant || loop.index.trips > 8 {
-		return false
-	}
-	count := int64.wrap(loop.index.trips)
-	if loop.end.wrap_sub(loop.first).wrap_mul(count) > 96 {
-		return false
-	}
+// Estimate a single copy. Scalar loads from a home usually become
+// register moves. Address computations can expand differently by target.
+@private
+func estimate(s Schedule, @borrow loop Counted, @borrow costs Costs) Result<int64> {
+	var count int64
 	for at in loop.first..loop.end {
 		step := s.control.steps[at]?
 		switch step.op {
 			case .label, .branch, .jump, .jump_table, .direct, .call, .import_call, .dispatch, .ret, .location:
-				return false
+				return 0
 		}
 		origin := s.origins[at]?
 		if origin != 0 {
 			use := s.transfers[origin.wrap_sub(1)]?
 			if use.slot == loop.index.slot && (use.action != Action.read || vector(use.lane)) {
-				return false
+				return 0
+			}
+			if use.action == Action.element {
+				count = count.wrap_add(costs.address)
+			} else if use.action == Action.copy || use.action == Action.clear || use.action == Action.guarded {
+				// Bulk operations can become calls. Guarded operations
+				// must keep their status consumer.
+				return 0
+			} else if use.action.expression() {
+				count = count.wrap_add(1)
+			}
+		} else if step.op == Operation.omit {
+			continue
+		}
+		count = count.wrap_add(1)
+	}
+	return count
+}
+
+@private
+func copies(s Schedule, @borrow_mut plan Layout, @borrow loop Counted, count int64) Result {
+	for i in int64(0)..count {
+		for at in loop.first..loop.end {
+			plan.before(loop.loop.first, s.control.steps[at]?, s.origins[at]?)?
+		}
+		for at in loop.advance..loop.limit {
+			plan.before(loop.loop.first, s.control.steps[at]?, s.origins[at]?)?
+		}
+	}
+}
+
+// Execute a short prefix, then rotate the counted loop. Its iteration
+// count is positive and the remaining count divides evenly into groups.
+@private
+func fixed(s Schedule, @borrow_mut plan Layout, @borrow loop Counted, factor, remainder int64) Result {
+	first := loop.loop.first
+	header := s.control.steps[first]?
+	copies(s, plan, loop, remainder)?
+	plan.before(first, header)?
+	copies(s, plan, loop, factor)?
+	test := first.wrap_add(1)
+	plan.before(first, s.control.steps[test]?, s.origins[test]?)?
+	branch := s.control.steps[test.wrap_add(1)]?
+	branch.cc = branch.cc.inverse()
+	branch.value = header.value
+	plan.before(first, branch)?
+	plan.erase(first, loop.loop.end)?
+}
+
+// A group can start when its last iteration passes the original test.
+// The entry comparison proves the adjusted bound is representable.
+// After each group test the real (possibly wrapped) counter again.
+// A short input or remainder continues in the untouched scalar loop.
+@private
+func dynamic(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted, factor int64) Result<bool> {
+	index := loop.index
+	if index.limit_slot == 0 || index.stride > 0x1fffffff || !fits_imm32(int64.wrap(index.start)) {
+		return false
+	}
+	distance := factor.wrap_sub(1).wrap_mul(int64.wrap(index.stride))
+	offset := index.descending ? int64(0).wrap_sub(distance) : distance
+	threshold := int64.wrap(index.start).wrap_add(offset)
+	if !fits_imm32(threshold) {
+		return false
+	}
+	first := loop.loop.first
+	header := s.control.steps[first]?
+	bound := Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.result, width: 8}
+	plan.before(first, bound)?
+	plan.before(first, immediate(Operation.compare, Lane.result, threshold, 8))?
+	plan.before(first, Step{
+		op: Operation.branch, cc: index.descending ? Cond.greater_equal : Cond.less_equal, value: header.value,
+	})?
+	s.control.labels = s.control.labels.try_add(1)?
+	header.value = s.control.labels
+	plan.before(first, header)?
+	copies(s, plan, loop, factor)?
+	plan.before(first, bound)?
+	plan.before(first, immediate(Operation.sub, Lane.result, offset, 8))?
+	plan.before(first, Step{op: Operation.read, args: Args.local, target: index.slot, dst: Lane.arg0, width: 8})?
+	plan.before(first, pair(Operation.compare, Lane.arg0, Lane.result, 8))?
+	plan.before(first, Step{
+		op: Operation.branch, cc: index.descending ? Cond.greater : Cond.less, value: header.value,
+	})?
+	return true
+}
+
+func unroll(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow loop Counted,
+			@borrow costs Costs, @borrow_mut stats Statistics) Result {
+	index := loop.index
+	if !index.constant && index.limit_slot == 0 {
+		return
+	}
+	cost := estimate(s, loop, costs)?
+	if cost == 0 || cost > costs.expansion {
+		return
+	}
+	if index.constant && index.trips <= 8 && cost.wrap_mul(int64.wrap(index.trips)) <= costs.expansion {
+		for i in int64(0)..int64.wrap(index.trips) {
+			value := index.at(uint64.wrap(i))
+			for at in loop.first..loop.end {
+				copy(s, plan, at, loop.loop.first, index.slot, value)?
 			}
 		}
+		plan.erase(loop.loop.first, loop.loop.end)?
+		stats.unrolled = stats.unrolled.wrap_add(1)
+		return
 	}
-	for i in int64(0)..count {
-		value := loop.index.start.wrap_add(uint64.wrap(i))
-		for at in loop.first..loop.end {
-			copy(s, plan, at, loop.loop.first, loop.index.slot, value)?
+	cost = cost.wrap_add(loop.limit.wrap_sub(loop.advance))
+	factor := costs.group
+	for factor >= 2 {
+		// Power-of-two groups have cheap remainders even for huge bounds.
+		remainder := int64.wrap(index.trips) & factor.wrap_sub(1)
+		size := factor.wrap_add(remainder).wrap_mul(cost)
+		if size <= costs.expansion {
+			if index.constant && index.trips >= uint64.wrap(factor.wrap_mul(2)) {
+				fixed(s, plan, loop, factor, remainder)?
+			} else if index.constant || !dynamic(s, plan, loop, factor)? {
+				return
+			}
+			stats.unrolled = stats.unrolled.wrap_add(1)
+			stats.partial = stats.partial.wrap_add(1)
+			return
 		}
+		factor = factor >> 1
 	}
-	plan.erase(loop.loop.first, loop.loop.end)?
-	return true
 }

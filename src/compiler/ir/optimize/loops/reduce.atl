@@ -1,0 +1,121 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// An integer reduction may regroup associative modular operations.
+// Floating-point reductions retain the original order, including the
+// seed. Only the independent work feeding each addition is packed.
+from compiler.ir.lanes import Lane
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, local
+from compiler.ir.steps import Step, Operation, Args, pair, unary, immediate
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.vector.pack import operation, word_op, packed_step, lane_count
+from compiler.ir.optimize.loops.counted import Counted
+
+struct Reduction {
+	var slot, width, input int64
+	var op Operation
+
+	@readonly
+	func begin(@borrow_mut plan Layout, at int64) Result {
+		switch this.op {
+			case .vector_fadd:
+				plan.before(at, Step{
+					op: Operation.read, args: Args.local, target: this.slot, width: byte.wrap(this.width), dst: Lane.fp5,
+				})?
+			case .vector_and:
+				plan.before(at, immediate(Operation.copy, Lane.result, -1, 8))?
+				plan.before(at, pair(Operation.splat, Lane.fp5, Lane.result, 8))?
+			default:
+				plan.before(at, unary(Operation.zero_fp, Lane.fp5, 16))?
+		}
+	}
+
+	@readonly
+	func update(@borrow_mut plan Layout, at int64) Result {
+		if this.op != Operation.vector_fadd {
+			return plan.before(at, packed_step(this.op, Lane.fp5, Lane.fp0, this.width))
+		}
+		mask := this.width == 4 ? int64(0x39) : int64(0x4e)
+		for i in int64(0)..lane_count(this.width) {
+			if i != 0 {
+				plan.before(at, Step{op: Operation.shuffle, dst: Lane.fp0, src: Lane.fp0, width: 16, value: mask})?
+			}
+			plan.before(at, pair(Operation.fadd, Lane.fp5, Lane.fp0, this.width))?
+		}
+	}
+
+	@readonly
+	func finish(@borrow_mut plan Layout, at int64) Result {
+		dst := Step{op: Operation.write, args: Args.local, target: this.slot, width: byte.wrap(this.width), dst: Lane.fp5}
+		if this.op == Operation.vector_fadd {
+			return plan.before(at, dst)
+		}
+		// Combine 64- and 32-bit halves by shuffling dwords. For smaller
+		// elements shift within each dword. Only the low element survives.
+		distance := int64(8)
+		for distance >= this.width {
+			plan.before(at, pair(Operation.copy_vector, Lane.fp0, Lane.fp5, 16))?
+			if distance >= 4 {
+				mask := distance == 8 ? int64(0x4e) : int64(0xb1)
+				plan.before(at, Step{op: Operation.shuffle, dst: Lane.fp0, src: Lane.fp0, width: 16, value: mask})?
+			} else {
+				plan.before(at, immediate(Operation.shift_vector, Lane.fp0, distance.wrap_mul(8), 4))?
+			}
+			plan.before(at, packed_step(this.op, Lane.fp5, Lane.fp0, this.width))?
+			distance = distance >> 1
+		}
+		bits := this.width == 8 ? int64(8) : int64(4)
+		plan.before(at, pair(Operation.bit_cast, Lane.result, Lane.fp5, bits))?
+		plan.before(at, Step{
+			op: Operation.read, args: Args.local, target: this.slot, width: dst.width, dst: Lane.arg0,
+		})?
+		plan.before(at, pair(word_op(this.op), Lane.result, Lane.arg0, 8))?
+		dst.dst = Lane.result
+		plan.before(at, dst)?
+	}
+}
+
+func reduction(g Graph, s Schedule, @borrow range Counted, output, slot, width int64) Result<Reduction?> {
+	home := g.storage.homes[slot]?
+	if home.exposed || home.indirect || home.writes != 2 {
+		return null
+	}
+	read := g.input(output, Role.operand)?
+	copy := g.values[read]?
+	if copy.kind != Kind.load || copy.indirect || copy.replacement != 0 || copy.folded || int64(copy.width) != width {
+		return null
+	}
+	id := g.input(read, Role.operand)?
+	value := g.values[id]?
+	if value.kind != Kind.binary || value.origin == 0 || value.folded || value.replacement != 0 ||
+		value.at < range.first || value.at >= range.end || int64(value.width) != width ||
+		(s.transfers[value.origin.wrap_sub(1)]?).action != Action.binary {
+		return null
+	}
+	op := operation(value.op, value.form)
+	if op != Operation.vector_add && op != Operation.vector_xor && op != Operation.vector_or &&
+		op != Operation.vector_and && op != Operation.vector_fadd {
+		return null
+	}
+	left := g.input(id, Role.left)?
+	operand := g.values[left]?
+	if operand.kind != Kind.load || operand.indirect || operand.replacement != 0 || operand.folded ||
+		int64(operand.width) != width {
+		return null
+	}
+	phi := g.values[g.input(left, Role.operand)?]?
+	if phi.kind != Kind.phi || phi.block != range.loop.header || phi.name != local(slot) {
+		return null
+	}
+	edge := phi.inputs
+	for edge != 0 {
+		arg := g.edges[edge]?
+		if arg.value == output {
+			return Reduction{op: op, slot: slot, width: width, input: g.input(id, Role.right)?}
+		}
+		edge = arg.next_input
+	}
+	return null
+}

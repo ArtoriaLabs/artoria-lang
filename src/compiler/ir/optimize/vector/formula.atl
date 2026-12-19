@@ -1,0 +1,158 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Build a vector expression by following typed SSA operands backwards
+// from a single result. Preserve association and operand order. Use the
+// low vector lanes as a stack and keep loop invariants in the high lanes.
+from compiler.ir.lanes import Lane, float_arg
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.steps import Step, Args, Operation, pair
+from compiler.ir.optimize.vector.pack import broadcast, operation, packed_step
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.stream import Stream, stream
+from compiler.ir.optimize.layout import Layout
+
+// arg1 is the end address. The remaining argument lanes hold streams.
+func pointer(i int64) Lane {
+	return switch i {
+		0 => Lane.arg0,
+		1 => Lane.arg2,
+		_ => Lane.arg3,
+	}
+}
+
+struct Formula {
+	var width, streams, high, budget int64
+	var arrays Stream[3]
+	@private var factors int64[6]
+	@private var constants int64
+
+	// Two different pointer values alone cannot prove independence.
+	// For multiple arrays demand distinct borrowed or copied roots.
+	func register(@borrow array Stream) Result<Lane> {
+		for i in int64(0)..this.streams {
+			if (this.arrays[i]?).same(array) {
+				return pointer(i)
+			}
+			if !array.independent || !(this.arrays[i]?).independent {
+				return Lane.none
+			}
+		}
+		if this.streams == this.arrays.len {
+			return Lane.none
+		}
+		this.arrays.set(this.streams, array)?
+		this.streams = this.streams.wrap_add(1)
+		return pointer(this.streams.wrap_sub(1))
+	}
+
+	@private
+	func invariant(s Schedule, origin, depth int64) Result<Lane> {
+		use := s.transfers[origin.wrap_sub(1)]?
+		for i in int64(0)..this.constants {
+			other := s.transfers[(this.factors[i]?).wrap_sub(1)]?
+			if use.slot == other.slot && use.offset == other.offset {
+				return float_arg(this.high.wrap_sub(i).wrap_sub(1))
+			}
+		}
+		if depth >= this.high.wrap_sub(this.constants).wrap_sub(1) {
+			return Lane.none
+		}
+		this.factors.set(this.constants, origin)?
+		this.constants = this.constants.wrap_add(1)
+		return float_arg(this.high.wrap_sub(this.constants))
+	}
+
+	@readonly
+	func setup(s Schedule, @borrow_mut plan Layout, first int64) Result {
+		for i in int64(0)..this.constants {
+			use := s.transfers[(this.factors[i]?).wrap_sub(1)]?
+			broadcast(plan, first, use, float_arg(this.high.wrap_sub(i).wrap_sub(1)))?
+		}
+		for i in int64(0)..this.streams {
+			plan.before(first, (this.arrays[i]?).load(pointer(i)))?
+		}
+	}
+
+	// Restrict duplicate evaluation of DAG nodes to the size of the
+	// original body. A loop-carried input, checked edge, narrowing cast,
+	// address escape or extra memory operation cancels this candidate.
+	func expression(g Graph, s Schedule, @borrow range Counted, @borrow_mut body List<Step>,
+					id, depth int64, nesting int64 = 0) Result<Lane> {
+		// Left-deep expressions need little register space but consume
+		// stack in this tree walk. Decline pathological source chains.
+		if nesting >= 64 || depth >= this.high.wrap_sub(this.constants) {
+			return Lane.none
+		}
+		dst := float_arg(depth)
+		for id != 0 && this.budget > 0 {
+			this.budget = this.budget.wrap_sub(1)
+			node := g.values[id]?
+			if !node.live || node.folded || node.replacement != 0 || node.observable ||
+				node.at < range.first || node.at >= range.end || int64(node.width) != this.width || node.origin == 0 {
+				return Lane.none
+			}
+			use := s.transfers[node.origin.wrap_sub(1)]?
+			switch node.kind {
+				case .assign:
+					if use.indirect || use.action != Action.write {
+						return Lane.none
+					}
+					id = g.input(id, Role.operand)?
+				case .literal:
+					if !use.literal() {
+						return Lane.none
+					}
+					return this.invariant(s, node.origin, depth)
+				case .load:
+					if use.slot == 0 || use.global_id != 0 || use.offset != 0 || use.reference {
+						return Lane.none
+					}
+					if use.indirect {
+						address := g.input(id, Role.address)?
+						if array := stream(g, s, range, address, this.width, false)? {
+							src := this.register(array)?
+							if src != Lane.none {
+								body.append(Step{op: Operation.copy_vector, args: Args.load, dst: dst, src: src, width: 16})?
+								return dst
+							}
+						}
+						return Lane.none
+					}
+					id = g.input(id, Role.operand)?
+					parent := g.values[id]?
+					if parent.at < range.first || parent.at >= range.end {
+						home := g.storage.homes[use.slot]?
+						if parent.kind == Kind.phi || id == 0 || home.writes != 1 || home.indirect || home.exposed ||
+							!g.dom.dominates(parent.block, range.loop.entry)? {
+							return Lane.none
+						}
+						return this.invariant(s, node.origin, depth)
+					}
+				case .binary:
+					op := operation(node.op, node.form)
+					if op == Operation.omit || use.action != Action.binary {
+						return Lane.none
+					}
+					left := this.expression(g, s, range, body, g.input(id, Role.left)?, depth, nesting.wrap_add(1))?
+					if left == Lane.none {
+						return Lane.none
+					}
+					if left != dst {
+						body.append(pair(Operation.copy_vector, dst, left, 16))?
+					}
+					right := this.expression(g, s, range, body, g.input(id, Role.right)?, depth.wrap_add(1), nesting.wrap_add(1))?
+					if right == Lane.none {
+						return Lane.none
+					}
+					body.append(packed_step(op, dst, right, this.width))?
+					return dst
+				default:
+					return Lane.none
+			}
+		}
+		return Lane.none
+	}
+}

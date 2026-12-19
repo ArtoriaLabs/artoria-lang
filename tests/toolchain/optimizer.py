@@ -398,14 +398,48 @@ def check_vector_shapes(compiler, listing):
         "divide_wave": ("vector_fdiv", "f64x2"),
         "translate_wave": ("vector_fadd", "f64x2"),
         "subtract_both": ("vector_sub", "u64x2"),
+        "blend_arrays": ("vector_fmul", "f32x4"),
+        "advance_positions": ("vector_fadd", "f64x2"),
+        "subtract_from": ("vector_sub", "u16x8"),
+        "difference": ("vector_sub", "u32x4"),
     }
     for target in ("linux-amd64", "linux-arm64"):
         final = inspect(compiler, listing, "vector_test.atl", target=target)
         for name, (operation, shape) in cases.items():
             if not any(shape in row for row in live(final, name, operation)):
                 raise AssertionError(f"{target} failed to pack {name} as {operation} {shape}")
-        if live(final, "subtract_and_read", "vector_sub"):
-            raise AssertionError("an observed intermediate result was overwritten")
+        for name in ("subtract_and_read", "prefix_sum", "overwrite_from_neighbor"):
+            if any(row[0].startswith("vector_") for _, row in final[name]):
+                raise AssertionError(f"unsafe packing of a dependent operation in {name}")
+
+        reductions = inspect(compiler, listing, "reduction_test.atl", target=target)
+        for name, shape in (("sum_bytes", "u8x16"), ("sum_words", "u32x4"), ("full_sum", "u64x2")):
+            if not any(shape in row for row in live(reductions, name, "vector_add")):
+                raise AssertionError(f"missing modular {shape} reduction in {name}")
+        for name in ("dot", "dot_wide"):
+            if not live(reductions, name, "vector_fmul") or not live(reductions, name, "fadd"):
+                raise AssertionError(f"expected packed products followed by ordered additions in {name}")
+            if live(reductions, name, "vector_fadd"):
+                raise AssertionError(f"{name} reassociated floating-point additions")
+        if live(reductions, "chain", "vector_add"):
+            raise AssertionError("regrouped a non-associative recurrence")
+
+
+def check_induction(compiler, listing):
+    initial = inspect(compiler, listing, "induction_test.atl", stage="initial")
+    final = inspect(compiler, listing, "induction_test.atl")
+    for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step"):
+        if not live(initial, name, "phi") or live(final, name, "phi"):
+            raise AssertionError(f"failed to specialize all iterations of {name}")
+    for name in ("cross_high", "cross_low", "cross_signed", "live_counter"):
+        if not live(final, name, "phi"):
+            raise AssertionError(f"lost a wrapping or observable loop counter in {name}")
+    for name in ("decimate", "count_back", "fixed_partial"):
+        def products(graphs):
+            return sum(row[1] == "wrap_mul" for row in live(graphs, name, "binary"))
+
+        if not live(final, name, "phi") or products(final) <= products(initial):
+            raise AssertionError(f"missing partially unrolled loop in {name}")
 
 
 def check_algebra(compiler, listing):
@@ -634,6 +668,7 @@ def verify(compiler, work):
     check_mutable_reuse(compiler, listing)
     check_floating(compiler, listing)
     check_algebra(compiler, listing)
+    check_induction(compiler, listing)
     check_vector_shapes(compiler, listing)
     check_typed_joins(compiler, listing)
     check_memory(compiler, listing)

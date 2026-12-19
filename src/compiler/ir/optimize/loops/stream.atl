@@ -1,0 +1,127 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.model import Mode
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Step, Operation, Args, Cond, immediate, pair
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.induction import Induction
+from compiler.ir.optimize.vector.pack import shift, lane_count
+
+struct Stream {
+	var slot int64
+	var slice, independent bool
+
+	@readonly
+	func same(@borrow other Stream) bool {
+		return this.slot == other.slot && this.slice == other.slice
+	}
+
+	@readonly
+	func load(dst Lane) Step {
+		return Step{
+			op: Operation.read, args: this.slice ? Args.indirect : Args.local, target: this.slot, dst: dst, width: 8,
+		}
+	}
+}
+
+// Prove unit stride from the actual induction variable. Only the address
+// of an array itself inherits the no-alias fact of its parameter. Loading
+// a pointer out of a slice descriptor does not transfer that fact.
+func stream(g Graph, s Schedule, @borrow range Counted, address, width int64, write bool) Result<Stream?> {
+	element := g.values[address]?
+	if element.kind != Kind.element || element.bits != width || element.replacement != 0 {
+		return null
+	}
+	index := g.input(address, Role.index)?
+	array := g.input(address, Role.address)?
+	root := g.values[array]?
+	if (g.values[index]?).kind != Kind.load || g.input(index, Role.operand)? != range.index.value ||
+		root.folded || root.replacement != 0 || root.origin == 0 {
+		return null
+	}
+	source := s.transfers[root.origin.wrap_sub(1)]?
+	if source.action != Action.operand || source.slot == 0 || source.offset != 0 || source.global_id != 0 {
+		return null
+	}
+	owner := g.input(array, source.indirect ? Role.address : Role.operand)?
+	if owner == 0 || !g.dom.dominates((g.values[owner]?).block, range.loop.entry)? {
+		return null
+	}
+	home := g.storage.homes[source.slot]?
+	if home.writes != 1 || home.exposed || (source.indirect && write && home.loan != Mode.write) {
+		return null
+	}
+	if source.reference {
+		if root.kind != Kind.address || !source.indirect {
+			return null
+		}
+	} else if root.kind != Kind.load || source.width != 8 {
+		return null
+	}
+	return Stream{
+		slot: source.slot, slice: source.indirect && !source.reference,
+		independent: source.reference && (home.loan == Mode.write || home.loan == Mode.read),
+	}
+}
+
+func range_fits(@borrow index Induction, width int64) bool {
+	if index.width != 8 || index.start != 0 || index.stride != 1 || index.descending {
+		return false
+	}
+	if !index.constant {
+		return index.limit_slot != 0
+	}
+	scale := uint64.wrap(shift(width)) & 3
+	return index.trips >= uint64.wrap(lane_count(width)) && index.trips <= (uint64(0x7fffffffffffffff) >> scale)
+}
+
+func range_tail(@borrow index Induction, lanes int64) bool {
+	return !index.constant || (index.trips & uint64.wrap(lanes.wrap_sub(1))) != 0
+}
+
+// Set arg1 to the vectorized prefix length. A short input jumps directly
+// to the original loop without touching the root pointer or the index.
+func prefix(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted, width int64) Result<Step> {
+	first := range.loop.first
+	index := range.index
+	lanes := lane_count(width)
+	header := s.control.steps[first]?
+	mask := int64(0).wrap_sub(lanes)
+	if index.constant {
+		limit := int64.wrap(index.trips) & mask
+		plan.before(first, immediate(Operation.copy, Lane.arg1, limit, 8))?
+	} else {
+		plan.before(first, Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.arg1, width: 8})?
+		plan.before(first, immediate(Operation.bit_and, Lane.arg1, mask, 8))?
+		plan.before(first, immediate(Operation.compare, Lane.arg1, 0, 8))?
+		plan.before(first, Step{op: Operation.branch, cc: Cond.less_equal, value: header.value})?
+	}
+	if range_tail(index, lanes) {
+		// The scalar epilogue starts at the first unprocessed element.
+		plan.before(first, Step{op: Operation.write, args: Args.local, target: index.slot, dst: Lane.arg1, width: 8})?
+		s.control.labels = s.control.labels.try_add(1)?
+		header.value = s.control.labels
+	} else {
+		plan.erase(first, range.loop.end)?
+	}
+	return header
+}
+
+func limit(@borrow_mut plan Layout, first, width int64) Result {
+	scale := shift(width)
+	if scale != 0 {
+		plan.before(first, immediate(Operation.shl, Lane.arg1, scale, 8))?
+	}
+	plan.before(first, pair(Operation.add, Lane.arg1, Lane.arg0, 8))?
+}
+
+func back_edge(@borrow_mut plan Layout, first, label int64) Result {
+	plan.before(first, immediate(Operation.add, Lane.arg0, 16, 8))?
+	plan.before(first, pair(Operation.compare, Lane.arg0, Lane.arg1, 8))?
+	plan.before(first, Step{op: Operation.branch, cc: Cond.unequal, value: label})?
+}

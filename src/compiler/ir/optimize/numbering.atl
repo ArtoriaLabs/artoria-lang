@@ -54,7 +54,7 @@ struct Entry {
 
 @private
 struct Number {
-	var canonical, available int64
+	var canonical, available, resident int64
 }
 
 @private
@@ -252,10 +252,54 @@ struct Numbering {
 		}
 	}
 
+	// A multi-definition slot is usable locally until its next write.
+	// A direct load witnesses the reaching version even when that version
+	// is a loop phi. Never carry a witness into a sibling or successor.
+	@private @readonly @inline
+	func current(g Graph, id, block int64) Result<bool> {
+		slot := (g.values[id]?).name.wrap_sub(all_memory)
+		access_id := g.work[slot]?
+		@borrow witness := g.values[access_id]?
+		return access_id != 0 && witness.block == block &&
+			(access_id == id || (witness.kind == Kind.load && g.input(access_id, Role.operand)? == id))
+	}
+
+	@private
+	func observe(@borrow_mut g Graph, id, number, slot int64, @borrow node Value) Result {
+		@borrow home := g.storage.homes[slot]?
+		if home.writes <= 1 || home.exposed || home.indirect {
+			return
+		}
+		// Unrolled expressions reuse the same scratch slot in each
+		// copy. Extending such a slot across an accumulator assignment
+		// prevents register coalescing at the loop back edge.
+		last := (g.versions[all_memory.wrap_add(slot)]?).last
+		if last == 0 || (g.bindings.defs[last.wrap_sub(1)]?).previous == 0 {
+			return
+		}
+		def := id
+		if node.kind == Kind.load {
+			def = g.input(id, Role.operand)?
+			@borrow value := g.values[def]?
+			if value.name != all_memory.wrap_add(slot) || value.width != node.width {
+				return
+			}
+		}
+		g.work.set(slot, id)?
+		current := (this.numbers[number]?).resident
+		if current == 0 || !this.current(g, current, node.block)? {
+			(this.numbers[number]?).resident = def
+		}
+	}
+
 	@private @readonly
 	func reuse(@borrow_mut g Graph, @borrow_mut s Schedule, id, number int64, @borrow node Value,
 				@borrow_mut stats Statistics) Result {
-		leader := (this.numbers[number]?).available
+		options := this.numbers[number]?
+		leader := options.available
+		if options.resident != 0 && this.current(g, options.resident, node.block)? {
+			leader = options.resident
+		}
 		if leader == 0 {
 			return
 		}
@@ -288,10 +332,15 @@ struct Numbering {
 
 	func run(@borrow_mut g Graph, @borrow_mut s Schedule, @borrow_mut stats Statistics) Result {
 		this.reset(g.values.len)?
+		g.work.clear()
+		g.work.resize(g.storage.homes.len)?
 		// Definitions were numbered in dominator preorder. The current
 		// candidate can come from a sibling, so always check dominance.
 		for id in int64(1)..g.values.len {
 			node := g.values[id]?
+			if node.name > all_memory && node.name < g.memory_base && node.at >= 0 {
+				g.work.set(node.name.wrap_sub(all_memory), 0)?
+			}
 			if node.kind == Kind.call || node.kind == Kind.barrier {
 				this.last_effect = id
 				continue
@@ -308,13 +357,24 @@ struct Numbering {
 			number := this.equivalent(g, s, id, node, stats)?
 			(this.numbers[id]?).canonical = number
 			if node.kind == Kind.load && !node.folded {
+				if !node.indirect && node.origin != 0 {
+					slot := (s.transfers[node.origin.wrap_sub(1)]?).slot
+					if slot != 0 && (g.storage.homes[slot]?).writes > 1 {
+						this.observe(g, id, number, slot, node)?
+					}
+				}
 				this.reuse(g, s, id, number, node, stats)?
 			} else if node.kind == Kind.binary || node.kind == Kind.assign {
 				if node.kind == Kind.binary && !node.observable && node.name > all_memory &&
 					number != id && (this.numbers[number]?).available == 0 {
 					consider(g, this.requests, number, id)?
 				}
-				this.remember(g, id, number, node)?
+				if node.name > all_memory && node.name < g.memory_base &&
+					(g.storage.homes[node.name.wrap_sub(all_memory)]?).writes > 1 {
+					this.observe(g, id, number, node.name.wrap_sub(all_memory), node)?
+				} else {
+					this.remember(g, id, number, node)?
+				}
 			}
 		}
 	}

@@ -1,0 +1,106 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Replace an element-wise assignment only when the entire straight-line
+// block computes one output. Other live values must stay inside the body.
+from compiler.ir.lanes import Lane
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.steps import Step, Operation, Args, immediate
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.vector.formula import Formula, pointer
+from compiler.ir.optimize.loops.stream import stream, range_fits, prefix, limit, back_edge
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.reduce import Reduction, reduction
+
+@private
+func closed(g Graph, @borrow range Counted, output int64) Result<bool> {
+	for at in range.first..range.end {
+		id := (g.sites[at]?).value
+		node := g.values[id]?
+		if !node.live || id == output {
+			continue
+		}
+		if node.observable || (node.kind != Kind.element && node.kind != Kind.load &&
+			node.kind != Kind.binary && node.kind != Kind.assign && node.kind != Kind.literal) {
+			return false
+		}
+		edge := node.uses
+		for edge != 0 {
+			use := g.edges[edge]?
+			user := g.values[use.user]?
+			if user.live && (user.block != node.block || user.kind == Kind.phi) {
+				return false
+			}
+			edge = use.next_use
+		}
+	}
+	return true
+}
+
+func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted,
+				@borrow_mut body List<Step>) Result<bool> {
+	if range.first >= range.end {
+		return false
+	}
+	output := (g.sites[range.end.wrap_sub(1)]?).value
+	store := g.values[output]?
+	width := int64(store.width)
+	if store.kind != Kind.assign || !store.live || store.origin == 0 || store.indirect != store.observable ||
+		(width != 1 && width != 2 && width != 4 && width != 8) || !range_fits(range.index, width) {
+		return false
+	}
+	dst := s.transfers[store.origin.wrap_sub(1)]?
+	if dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 || !closed(g, range, output)? {
+		return false
+	}
+	var formula Formula
+	formula.width = width
+	formula.high = 6
+	formula.budget = range.end.wrap_sub(range.first).wrap_mul(3)
+	var fold Reduction
+	input := g.input(output, Role.operand)?
+	if store.indirect {
+		address := g.input(output, Role.address)?
+		if array := stream(g, s, range, address, width, true)? {
+			_ = formula.register(array)?
+		} else {
+			return false
+		}
+	} else if match := reduction(g, s, range, output, dst.slot, width)? {
+		fold = match
+		input = fold.input
+		formula.high = 5
+	} else {
+		return false
+	}
+	body.clear()
+	result := formula.expression(g, s, range, body, input, 0)?
+	if result == Lane.none || formula.streams == 0 || (fold.slot != 0 && result != Lane.fp0) {
+		return false
+	}
+	first := range.loop.first
+	header := prefix(s, plan, range, width)?
+	formula.setup(s, plan, first)?
+	limit(plan, first, width)?
+	if fold.slot != 0 {
+		fold.begin(plan, first)?
+	}
+	plan.before(first, header)?
+	for step in body {
+		plan.before(first, step)?
+	}
+	if fold.slot != 0 {
+		fold.update(plan, first)?
+	} else {
+		plan.before(first, Step{op: Operation.copy_vector, args: Args.store, dst: result, src: Lane.arg0, width: 16})?
+	}
+	for i in int64(1)..formula.streams {
+		plan.before(first, immediate(Operation.add, pointer(i), 16, 8))?
+	}
+	back_edge(plan, first, header.value)?
+	if fold.slot != 0 {
+		fold.finish(plan, first)?
+	}
+	return true
+}
