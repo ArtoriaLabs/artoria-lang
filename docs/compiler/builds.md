@@ -73,7 +73,10 @@ inside formatted strings expand. End a line with `\` to continue a definition.
 `atl expand [-o output.atl] input.atl` shows one file after preprocessing.
 
 `#define SCALE(x) ((x) * LIMIT)` accepts arguments. Keep `(` adjacent to the
-name. A repeated parameter repeats evaluation. Prefer a function when a value
+name. Macro names and parameters cannot use keywords, built-in names or
+language attributes. A macro cannot overlap a declaration of the same
+unqualified name. Use `#undef` to end a definition before reusing its name.
+A repeated parameter repeats evaluation. Prefer a function when a value
 must be evaluated once.
 
 Use `-D LIMIT=256` for a build-wide value. Only the entry file can use

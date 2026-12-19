@@ -164,7 +164,7 @@ floating-point lists, `field.value().as_packed_le()?` borrows the bytes.
 `field.set_packed_le(bytes)?` replaces whole elements in one operation.
 
 `meta.create<T, word>(bytes, fill)` initializes a fresh value and calls
-`func fill(@borrow_mut view meta.MutableRecordView<word>, bytes string) Result`.
+`func fill(@borrow_mut view meta.MutableRecordView<word>, data string) Result`.
 Failure cleans up partially initialized owners. Structs with defaultable
 owning fields get automatic construction and destruction. A custom
 lifetime requires both `new` and `destroy`.

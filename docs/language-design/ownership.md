@@ -103,11 +103,11 @@ already borrows a pointer to the object.
 ```atl
 @no_copy
 struct Page {
-	var bytes uint8[4096]
+	var block uint8[4096]
 }
 
 func inspect(@borrow page Page) int64 {
-	return page.bytes.len
+	return page.block.len
 }
 
 func enqueue(@borrow_mut pages List<Page>) Result {

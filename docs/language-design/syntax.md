@@ -17,8 +17,14 @@ to the whole group.
   This introduces no implicit ownership operation: `other := owner` cannot copy
   a resource-owning value, while `other := move(owner)` infers the transferred mode.
   Use `var x, y int64` for default values, or `var (...)` for a group with separate
-  initializers. Redeclaration rules remain open;
-  inference does not introduce an `int` type.
+  initializers. Inference does not introduce an `int` type.
+- Names cannot hide visible declarations. This includes imports, parameters,
+  type parameters, loop variables, pattern bindings and file declarations
+  written later. Use `as` on imports. Disjoint blocks can reuse a name.
+- Reserve keywords, built-in types and built-in functions for the language.
+  Fields and named payloads also reject built-in type names. Qualified
+  members have their own scope, so `list.len()`, `this.id = id` and
+  `type Window = Scene.Window` are valid.
 - Trailing parameters can have literal, enum or null defaults, e.g.
   `func save(path Path, sync bool = false)`. Write `save(file)` or
   `save(file, sync: true)`. Positional arguments come first. Named arguments

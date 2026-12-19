@@ -41,13 +41,11 @@ type identity, methods, ownership rules and generic specializations. Put
 ownership and borrowing qualifiers at the use site. Alias cycles are errors.
 
 ```atl
-type byte = uint8
-type bytes = List<byte>
 type PacketId = uint32
 type Inbox = List<@owned Packet>
 ```
 
-`byte` and `bytes` are built in. A buffer from `data := bytes.new(256)?` has
+`byte` and `bytes` are built-in aliases for `uint8` and `List<byte>`. A buffer from `data := bytes.new(256)?` has
 the same capacity, cleanup obligation and API as `List<uint8>.new(256)?`.
 Use `byte[]` for a borrowed slice.
 
