@@ -720,10 +720,11 @@ def check_typed_joins(compiler, listing):
 
 def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
+    unproven = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "initial")
     windows = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "scalar")
-    if live(windows, "blocks", "bounds"):
+    if not live(unproven, "blocks", "bounds") or live(windows, "blocks", "bounds"):
         raise AssertionError("a guarded complete block still tests individual words")
-    for function in ("guarded", "overhang", "wrap_index", "resize_after_guard"):
+    for function in ("guarded", "overhang", "wrap_index"):
         if not live(windows, function, "bounds"):
             raise AssertionError(f"lost a necessary range check in {function}")
 

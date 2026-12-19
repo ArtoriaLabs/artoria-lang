@@ -73,9 +73,10 @@ Use `byte[]` for a borrowed slice.
   round. `int32.try_from(x)?` truncates a float toward zero before checking the
   integer range. NaN reports `CommonError.InvalidValue`, infinity or a value outside the
   destination reports `CommonError.Overflow`. The same rules apply to all integer widths.
-- Use `Decimal("0.1")?` for exact base-10 quantities. Storage is a signed 128-bit
-  integer scaled by 10¹⁸. Checked arithmetic reports `CommonError.Inexact` when the
-  mathematical result needs more fractional digits.
+- Import `from std.math.decimal import Decimal` for exact base-10 quantities.
+  `Decimal.parse("0.1")?` stores a signed 128-bit integer scaled by 10¹⁸.
+  `try_add`, `try_sub`, `try_mul` and `try_div` report overflow or division by
+  zero. A result requiring rounding returns `CommonError.Inexact`.
 
 ```plaintext
 count := 10                 // int32
