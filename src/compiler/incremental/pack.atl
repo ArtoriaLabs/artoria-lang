@@ -7,28 +7,79 @@
 from compiler.driver.cache.digest import checksum, Key
 from compiler.driver.cache.store import store
 from std.collections.string_table import StringTable
+from std.errors import CommonError
 from std.fs.path import Path
+from std.hash.hex import encode
 
 @private
 const (
 	digest_size int64 = 32
+	prefix_size = digest_size * 2
 	header_size = digest_size + 8
+	delta_threshold int64 = 65536
 )
 
 @private
 struct Entry {
 	var start, end int64
-	var live bool
+	var live, delta bool
 }
 
-// Group functions by manifest module to amortize filesystem operations.
-// The on-disk index is just a checked sequence of digest, size and body.
-// A missing pack, or an interrupted or corrupt write, means a cold build.
+// The first digest covers the second one and all records. A base pack
+// belongs to one compiler, target, module and layer. A delta belongs to
+// one exact base generation. A racing publication can only cause a miss.
+@private
+func read(path Path, identity string, @borrow_mut data bytes) Result<bool> {
+	file := path.read_into(data)
+	if file is Result.Err {
+		file.ignore_error()
+		return false
+	}
+	if data.len < prefix_size || data.text().slice(digest_size, prefix_size)? != identity {
+		return false
+	}
+	hash := checksum(data.text().drop(digest_size))?
+	return hash.text() == data.text().prefix(digest_size)
+}
+
+@private
+func write(path Path, identity string, @borrow_mut data bytes) Result {
+	for i, c in identity {
+		data.set(unchecked(digest_size + i), c)?
+	}
+	digest := checksum(data.text().drop(digest_size))?
+	for i, c in digest {
+		data.set(i, c)?
+	}
+	store(path, data.text(), index: true)?
+}
+
+@private
+func index(@borrow_mut entries StringTable<Entry>, data string, delta bool) Result {
+	pos := prefix_size
+	for pos < data.len {
+		at := unchecked(pos + digest_size)
+		key := data.slice(pos, at)?
+		start := unchecked(pos + header_size)
+		size := data.read_le<int64>(at)?
+		end := checked(start + size)?
+		if size < 0 || end > data.len {
+			return_err CommonError.InvalidValue
+		}
+		_ = entries.intern(key, Entry{start: start, end: end, delta: delta})?
+		pos = end
+	}
+}
+
+// Store a module in one contiguous pack. Edits to large modules go
+// into a smaller file so changing one function doesn't copy, hash or
+// write all of its siblings. Compact on writes only.
 @no_copy
 struct Pack {
 	@owned @private var file Path
+	@private var identity byte[32]
 	@private var entries StringTable<Entry>
-	@private var data bytes
+	@private var original, changes bytes
 	@private var dirty bool
 	@private var retained int64
 	var hits, misses int64
@@ -39,53 +90,51 @@ struct Pack {
 		key.add(module)?
 		key.add(manifest)?
 		key.add(layer)?
-		scoped digest := key.name()?
+		this.identity = key.sum()?
+		scoped digest := encode(this.identity)?
 		pending this.file = (checked(root / digest)?).add_suffix(layer)?
 		pending this.entries = StringTable<Entry>.new()?
-		pending this.data = bytes.new()?
+		pending this.original = bytes.new()?
+		pending this.changes = bytes.new()?
 	}
 
 	@no_heap
 	func destroy() {
-		this.data.destroy()
+		this.changes.destroy()
+		this.original.destroy()
 		this.entries.destroy()
 		this.file.destroy()
 	}
 
 	@private
 	func load() Result {
-		this.file.read_into(this.data)?
-		if this.data.len < digest_size {
-			this.data.clear()
+		if !read(this.file, this.identity.text(), this.original)? {
+			this.original.clear()
 			return
 		}
-		hash := checksum(this.data.text().drop(digest_size))?
-		if hash.text() != this.data.text().prefix(digest_size) {
-			this.data.clear()
+		index(this.entries, this.original.text(), false)?
+		if this.original.len < delta_threshold {
 			return
 		}
-		pos := digest_size
-		for pos < this.data.len {
-			at := unchecked(pos + digest_size)
-			key := this.data.text().slice(pos, at)?
-			start := unchecked(pos + header_size)
-			size := this.data.read_le<int64>(at)?
-			end := checked(start + size)?
-			_ = this.entries.intern(key, Entry{start: start, end: end})?
-			pos = end
+		scoped path := this.file.add_suffix(".delta")?
+		if read(path, this.original.text().prefix(digest_size), this.changes)? {
+			index(this.entries, this.changes.text(), true)?
+		} else {
+			this.changes.clear()
 		}
 	}
 
 	func lookup(key string) Result<int64> {
-		if this.data.len == 0 {
+		if this.original.len == 0 {
 			loaded := this.load()
 			if loaded is Result.Err {
 				loaded.ignore_error()
-				this.data.clear()
+				this.original.clear()
+				this.changes.clear()
 				this.entries.clear()
 			}
-			if this.data.len == 0 {
-				this.data.resize(digest_size)?
+			if this.original.len == 0 {
+				this.original.resize(prefix_size)?
 			}
 		}
 		id := this.entries.find(key)?
@@ -103,50 +152,74 @@ struct Pack {
 		return id
 	}
 
+	@private @pure
+	func record(entry Entry, start int64) Result<@borrow(this) string> {
+		if entry.delta {
+			return this.changes.text().slice(start, entry.end)
+		}
+		return this.original.text().slice(start, entry.end)
+	}
+
 	@pure
 	func body(id int64) Result<@borrow(this) string> {
 		entry := this.entries.value(id)?
-		return this.data.text().slice(entry.start, entry.end)
+		return this.record(entry, entry.start)
 	}
 
 	func add(key, payload string) Result {
-		this.data.extend(key)?
-		this.data.append_le(payload.len)?
-		start := this.data.len
-		this.data.extend(payload)?
-		_ = this.entries.intern(key, Entry{start: start, end: this.data.len, live: true})?
+		// Decide once, from the size read off disk. The first build
+		// always creates a single pack even if it grows very large.
+		if !this.dirty && this.original.len >= delta_threshold && this.changes.len == 0 {
+			this.changes.resize(prefix_size)?
+		}
+		delta := this.changes.len != 0
+		var start int64
+		if delta {
+			start = append_record(this.changes, key, payload)?
+		} else {
+			start = append_record(this.original, key, payload)?
+		}
+		end := unchecked(start + payload.len)
+		_ = this.entries.intern(key, Entry{start: start, end: end, live: true, delta: delta})?
 		this.retained = unchecked(this.retained + header_size + payload.len)
 		this.dirty = true
 	}
 
-	// Keep recently edited versions for undo and adjacent test programs.
-	// Compact only on writes, when stale bytes dominate the active graph.
 	@private
 	func compact() Result {
-		scoped fresh := bytes.new(unchecked(digest_size + this.retained))?
-		fresh.resize(digest_size)?
+		scoped fresh := bytes.new(unchecked(prefix_size + this.retained))?
+		fresh.resize(prefix_size)?
 		for i in int64(0)..this.entries.len() {
 			entry := this.entries.value(unchecked(i + 1))?
 			if entry.live {
-				fresh.extend(this.data.text().slice(unchecked(entry.start - header_size), entry.end)?)?
+				fresh.extend(this.record(entry, unchecked(entry.start - header_size))?)?
 			}
 		}
-		this.data.swap(fresh)
+		this.original.swap(fresh)
 	}
 
 	func save() Result {
 		if !this.dirty {
 			return
 		}
-		if this.data.len > unchecked(2 * this.retained + 1048576) {
+		stale := unchecked(this.original.len + this.changes.len) > unchecked(2 * this.retained + 1048576)
+		if stale || this.changes.len > this.original.len / 4 {
 			this.compact()?
+		} else if this.changes.len != 0 {
+			scoped path := this.file.add_suffix(".delta")?
+			return write(path, this.original.text().prefix(digest_size), this.changes)
 		}
-		digest := checksum(this.data.text().drop(digest_size))?
-		for i, c in digest {
-			this.data.set(i, c)?
-		}
-		store(this.file, this.data.text(), index: true)?
+		write(this.file, this.identity.text(), this.original)?
 	}
+}
+
+@private
+func append_record(@borrow_mut data bytes, key, payload string) Result<int64> {
+	data.extend(key)?
+	data.append_le(payload.len)?
+	start := data.len
+	data.extend(payload)?
+	return start
 }
 
 struct Reuse {
