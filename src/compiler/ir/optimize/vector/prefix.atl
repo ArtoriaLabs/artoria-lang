@@ -1,0 +1,91 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Lane equality and mask reduction inspired by Go's byte comparison.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/bytealg/equal_amd64.s#L42-L78
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.model import Model
+from compiler.ir.code import Code
+from compiler.ir.policy import Level
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Args, Operation, Cond, Step
+from compiler.ir.values.machine import load, store
+
+// for x, y in zip(a, b) { if x != y { ... } }
+// All effects are confined to unequal elements. Once a block differs,
+// resume the original loop, including arbitrary control flow and writes.
+@private
+func skips_equal(m Model, @borrow loop, item Node) bool {
+	guard := m.tree.node(m.tree.node(loop.right).left)
+	if guard.op != Op.conditional || guard.next != 0 || guard.third != 0 {
+		return false
+	}
+	test := m.tree.node(guard.left)
+	if test.op != Op.binary || m.tree.token(test.token).operator != Operator.unequal {
+		return false
+	}
+	left := m.tree.node(test.left)
+	right := m.tree.node(test.right)
+	if left.op != Op.name || right.op != Op.name {
+		return false
+	}
+	a := m.tree.text(left.token)
+	b := m.tree.text(right.token)
+	x := m.tree.text(item.third)
+	y := m.tree.text(item.token)
+	return (a == x && b == y) || (a == y && b == x)
+}
+
+// The minimum length is already snapshotted by zip. Use the same index
+// as the scalar loop and never issue a load beyond either input.
+func skip_prefix(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow a, b, size, index Value,
+				typ, end int64) {
+	if !c.optimizing || c.checking || c.level == Level.size || m.feedback.writer != 0 ||
+		!c.pipeline.plan.costs.vectors.automatic() || !m.typ(typ).numeric() || !skips_equal(m, loop, item) {
+		return
+	}
+	stride := m.typ(typ).size
+	lanes := switch stride {
+		1 => int64(16),
+		2 => int64(8),
+		4 => int64(4),
+		_ => int64(2),
+	}
+	if size.immediate && size.bits < lanes {
+		return
+	}
+	load(c, a, Lane.arg0)
+	load(c, b, Lane.arg1)
+	c.pair(Operation.compare, Lane.arg0, Lane.arg1, 8)
+	c.branch(Cond.equal, end)
+	scalar := c.label()
+	again := c.label()
+	c.begin_cycle(again)
+	load(c, index, Lane.result)
+	load(c, size, Lane.aux)
+	c.pair(Operation.sub, Lane.aux, Lane.result, 8)
+	c.immediate(Operation.compare, Lane.aux, lanes, 8)
+	c.branch(Cond.below, scalar)
+	load(c, a, Lane.arg0)
+	load(c, b, Lane.arg1)
+	block := Step{
+		op: Operation.copy_vector, args: Args.load, dst: Lane.fp0, src: Lane.arg0,
+		index: Lane.result, scale: byte.wrap(stride), width: 16,
+	}
+	c.emit(block)
+	block.dst = Lane.fp1
+	block.src = Lane.arg1
+	c.emit(block)
+	c.pair(Operation.equal_bytes, Lane.fp0, Lane.fp1, 16)
+	c.pair(Operation.high_bits, Lane.aux, Lane.fp0, 4)
+	c.immediate(Operation.compare, Lane.aux, 65535, 4)
+	c.branch(Cond.unequal, scalar)
+	c.immediate(Operation.add, Lane.result, lanes, 8)
+	store(c, index)
+	c.jump(again)
+	c.end_cycle()
+	c.mark(scalar)
+}

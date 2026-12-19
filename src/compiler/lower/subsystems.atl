@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.types.model import Model
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane, input_bit
+from compiler.ir.values.machine import address, branch_nonzero, store
+from compiler.ir.values.values import flag
+from std.collections.maps.sparse import SparseTable
+
+// An import alone never starts a subsystem. The first live operation
+// adds the hooks to the same work queue as all other concrete calls.
+func activate(@borrow_mut m Model, @borrow_mut c Code, file int64) Result {
+	unit := m.tree.unit(file)
+	if (unit.startup == 0 && unit.shutdown == 0) || m.tree.manual {
+		return
+	}
+	state := m.info(unit.root)
+	if state.live {
+		return
+	}
+	state.live = true
+	m.details.set(unit.root, state)?
+	c.hooks.append(file)?
+	if unit.startup != 0 {
+		c.calls.append(unit.startup)?
+	}
+	if unit.shutdown != 0 {
+		c.calls.append(unit.shutdown)?
+	}
+}
+
+@private
+struct Pending {
+	var file, first, end int64
+	var ready bool
+}
+
+// Follow calls from hooks only. Ordinary mutually recursive operations
+// and circular imports impose no startup order. Teardown uses the same
+// dependencies so a service is still available to its consumers.
+@private
+func dependencies(m Model, calls List<int64>, file int64, @borrow_mut seen SparseTable<int64>,
+					@borrow_mut work, edges List<int64>) Result<void, Error> {
+	unit := m.tree.unit(file)
+	work.clear()
+	if unit.startup != 0 {
+		work.append(unit.startup)?
+	}
+	if unit.shutdown != 0 {
+		work.append(unit.shutdown)?
+	}
+	var i int64
+	for i < work.len {
+		id := work[i]?
+		unchecked(i++)
+		info := m.info(id)
+		for edge in info.calls..info.limit {
+			target := calls[edge]?
+			if target <= 0 || (seen.get(target) ?? -1) == file {
+				continue
+			}
+			seen.set(target, file)?
+			decl := m.node(target)
+			other := m.tree.file_of(decl.token)
+			source := m.tree.unit(other)
+			if target == source.startup || target == source.shutdown {
+				return_err m.tree.error_at(decl.token, "explicit lifecycle calls require manual in atl.mod")
+			}
+			if other != file && (source.startup != 0 || source.shutdown != 0) &&
+				(seen.get(source.root) ?? -1) != file {
+				seen.set(source.root, file)?
+				edges.append(other)?
+			}
+			work.append(target)?
+		}
+	}
+}
+
+func order(m Model, @borrow_mut c Code) Result<void, Error> {
+	if c.hooks.len == 0 {
+		return
+	}
+	scoped seen := SparseTable<int64>.new(m.details.limit(), 64)?
+	scoped work := List<int64>.new()?
+	scoped edges := List<int64>.new()?
+	scoped pending_hooks := List<Pending>.new(c.hooks.len)?
+	scoped ready := bytes.new(m.tree.files.len)?
+	ready.resize(m.tree.files.len)?
+	for file in c.hooks {
+		first := edges.len
+		dependencies(m, c.calls, file, seen, work, edges)?
+		pending_hooks.append(Pending{file: file, first: first, end: edges.len})?
+	}
+	c.hooks.clear()
+	for c.hooks.len < pending_hooks.len {
+		first := c.hooks.len
+		for @borrow_mut item in pending_hooks {
+			if item.ready {
+				continue
+			}
+			for item.first < item.end && ready[edges[item.first]?]? != 0 {
+				unchecked(item.first++)
+			}
+			if item.first == item.end {
+				c.hooks.append(item.file)?
+				ready.set(item.file, 1)?
+				item.ready = true
+			}
+		}
+		if c.hooks.len == first {
+			pending message := bytes.new()?
+			message.extend("circular subsystem initialization")?
+			for item in pending_hooks {
+				if !item.ready {
+					message.extend(f"\n  {m.tree.module_path(item.file)} requires {m.tree.module_path(edges[item.first]?)}"?)?
+				}
+			}
+			return_err Error.box(message.take_string())?
+		}
+	}
+}
+
+// A failed startup transfers to the shutdown for the previous service.
+// The generated success path has no flags, checks or indirect calls.
+func start(m Model, @borrow_mut c Code, @borrow_mut failures List<int64>) Result {
+	for i in int64(0)..c.hooks.len {
+		id := m.tree.unit(c.hooks[i]?).startup
+		var failure int64
+		if id != 0 {
+			typ := m.info(id).typ
+			if typ == 0 {
+				c.direct(id, 0)
+			} else {
+				result := c.temp(m, typ)
+				if m.typ(typ).returns_buffer() {
+					address(c, result, Lane.arg0)
+					c.direct(id, input_bit(Lane.arg0))
+				} else {
+					c.direct(id, 0)
+					store(c, result)
+				}
+				failure = c.label()
+				branch_nonzero(c, flag(m, result), failure)
+			}
+		}
+		failures.append(failure)?
+	}
+}
+
+func stop(m Model, @borrow_mut c Code, failures List<int64>) Result {
+	i := c.hooks.len
+	for i > 0 {
+		unchecked(i--)
+		id := m.tree.unit(c.hooks[i]?).shutdown
+		if id != 0 {
+			c.direct(id, 0)
+		}
+		failure := failures[i]?
+		if failure != 0 {
+			c.mark(failure)
+		}
+	}
+}

@@ -30,52 +30,124 @@ func bind_providers(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error>
 	}
 }
 
-// A breadth-first search recovers the shortest reason for inclusion.
-// No parent map is needed during an ordinary successful compilation.
-func call_path(m Model, calls List<int64>, first, limit, goal int64) Result<@owned string> {
-	scoped parents := SparseTable<int64>.new(m.details.limit(), m.functions.len)?
-	scoped pending_ids := List<int64>.new()?
-	for i in first..limit {
-		root := calls[i]?
-		parents.set(root, 0)?
-		pending_ids.append(root)?
+// A breadth-first walk records one shortest reason per declaration.
+// Ordinary successful builds need no parent map.
+@private
+struct Trace {
+	var parents SparseTable<int64>
+	var nodes List<int64>
+
+	func new() {
+		pending this.parents = SparseTable<int64>.new(0, 0)?
+		pending this.nodes = List<int64>.new()?
 	}
-	var next int64
-	for next < pending_ids.len && parents.get(goal) == null {
-		id := pending_ids[next]?
-		unchecked(next++)
-		info := m.info(id)
-		for i in info.calls..info.limit {
-			edge := calls[i]?
-			child := edge < 0 ? unchecked(-edge) : edge
-			if parents.get(child) == null {
-				parents.set(child, id)?
-				pending_ids.append(child)?
+
+	func destroy() {
+		this.nodes.destroy()
+		this.parents.destroy()
+	}
+
+	@private
+	func add(id, parent int64) Result {
+		if id != 0 && this.parents.get(id) == null {
+			this.parents.set(id, parent)?
+			this.nodes.append(id)?
+		}
+	}
+
+	func collect(m Model, c Code, first, limit int64) Result {
+		this.parents.grow(m.details.limit())?
+		for i in first..limit {
+			this.add(c.calls[i]?, 0)?
+		}
+		var next int64
+		for next < this.nodes.len {
+			id := this.nodes[next]?
+			unchecked(next++)
+			info := m.info(id)
+			for i in info.calls..info.limit {
+				edge := c.calls[i]?
+				this.add(edge < 0 ? unchecked(-edge) : edge, id)?
+			}
+			if c.hooks.len != 0 {
+				file := m.tree.unit(m.tree.file_of(m.node(id).token))
+				this.add(file.startup, id)?
+				this.add(file.shutdown, id)?
 			}
 		}
 	}
-	pending_ids.clear()
-	at := goal
-	for at != 0 {
-		pending_ids.append(at)?
-		at = parents.get(at) ?? 0
+
+	@readonly
+	func path(m Model, goal int64) Result<@owned string> {
+		scoped stack := List<int64>.new()?
+		at := goal
+		for at != 0 {
+			stack.append(at)?
+			at = this.parents.get(at) ?? 0
+		}
+		pending text := bytes.new()?
+		i := stack.len
+		for i > 0 {
+			unchecked(i--)
+			id := stack[i]?
+			token := m.node(id).token
+			if text.len != 0 {
+				text.extend(" -> ")?
+			}
+			if m.info(id).provided {
+				text.extend(m.tree.module_path(m.tree.file_of(token)))?
+				text.append('.')?
+			}
+			text.extend(m.tree.text(token))?
+		}
+		return text.take_string()
 	}
-	pending text := bytes.new()?
-	i := pending_ids.len
-	for i > 0 {
-		unchecked(i--)
-		id := pending_ids[i]?
+}
+
+func explain_dependencies(m Model, @borrow_mut c Code, first, limit int64, query string) Result<void, Error> {
+	scoped trace := Trace.new()?
+	trace.collect(m, c, first, limit)?
+	scoped reported := bytes.new()?
+	reported.resize(m.tree.files.len)?
+	var matched bool
+	for id in trace.nodes {
 		token := m.node(id).token
-		if text.len != 0 {
-			text.extend(" -> ")?
+		file := m.tree.file_of(token)
+		name := m.tree.module_path(file)
+		if name.len == 0 {
+			continue
 		}
-		if m.info(id).provided {
-			text.extend(m.tree.module_path(m.tree.file_of(token)))?
-			text.append('.')?
+		info := m.info(id)
+		if query.len != 0 && name != query {
+			if !query.starts_with(name) || (query.get(name.len) ?? 0) != '.' ||
+				query.drop(unchecked(name.len + 1)) != m.tree.text(token) {
+				continue
+			}
 		}
-		text.extend(m.tree.text(token))?
+		matched = true
+		if !info.provided && (reported[file]? != 0 || file == m.tree.driver) && query.len == 0 {
+			continue
+		}
+		reported.set(file, 1)?
+		scoped path := trace.path(m, id)?
+		if info.provided {
+			target := c.calls[info.calls]?
+			module := m.tree.module_path(m.tree.file_of(m.node(target).token))
+			c.pipeline.plan.notes.extend(f"{path} from {module}\n"?)?
+		} else {
+			c.pipeline.plan.notes.extend(f"{name} via {path}\n"?)?
+		}
 	}
-	return text.take_string()
+	if query.len != 0 && !matched {
+		c.pipeline.plan.notes.extend(f"{query} is unreachable\n"?)?
+	}
+	if query.len == 0 {
+		for index in int64(0)..c.hooks.len {
+			file := c.hooks[index]?
+			c.pipeline.plan.notes.extend(f"startup {unchecked(index + 1)} {m.tree.module_path(file)}\n"?)?
+		}
+		c.pipeline.plan.notes.extend(f"{trace.nodes.len} reachable declarations\n"?)?
+	}
 }
 
 func resolve_providers(m Model, @borrow_mut c Code, first, limit int64) Result<void, Error> {
@@ -87,7 +159,9 @@ func resolve_providers(m Model, @borrow_mut c Code, first, limit int64) Result<v
 		if info.calls == info.limit {
 			token := m.node(id).token
 			service := m.tree.module_path(m.tree.file_of(token))
-			scoped path := call_path(m, c.calls, first, limit, id)?
+			scoped trace := Trace.new()?
+			trace.collect(m, c, first, limit)?
+			scoped path := trace.path(m, id)?
 			return_err m.tree.error_at(token, f"missing provider for {path}, select provide {service} from module.implementation in atl.mod"?)
 		}
 		if !c.checking {
