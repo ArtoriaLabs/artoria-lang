@@ -1,8 +1,8 @@
 module controller
 no_std
 
-#ifdef LAB
-#ifdef SPARK
+#ifdef OS_LAB
+#ifdef ARCH_SPARK
 image_base 0
 #ifdef SMALL_STACK
 stack_size 128

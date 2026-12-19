@@ -11,13 +11,13 @@ Set-Content $source @'
 #define TARGET_NAME old_name
 #undef TARGET_NAME
 #define TARGET_NAME main
-#platform linux || luna
-#ifdef ARM64
+#platform OS_LINUX || OS_LUNA
+#ifdef ARCH_ARM64
 func TARGET_NAME() int32 {
 	return 0
 }
 #else
-#ifdef LINUX
+#ifdef OS_LINUX
 func TARGET_NAME() int32 {
 	return 0
 }
@@ -37,8 +37,33 @@ $log = & $tool check -target luna-amd64 $source 2>&1
 if ($LASTEXITCODE -ne 1 -or "$log" -notmatch 'wrong_architecture') {
     throw "Incorrect platform selection, got $log"
 }
-foreach ($prefix in @('func before() {}', '#platform linux', '#global_define FLAG', "#ifdef LINUX`n#endif")) {
-    Set-Content $source "$prefix`n#platform linux`nfunc main() int32 {`n`treturn 0`n}"
+Set-Content $source @'
+#platform OS_AMD64 && (ARCH_ARM64 || ARCH_RISCV64) && !ARCH_AMD64
+#ifdef OS_AMD64
+#ifdef ARCH_ARM64
+func main() int32 {
+	unknown_arm_board()
+	return 0
+}
+#endif
+#endif
+'@
+$log = & $tool check -target amd64-arm64 $source 2>&1
+if ($LASTEXITCODE -ne 1 -or "$log" -notmatch 'unknown_arm_board') {
+    throw "OS/architecture name collision, got $log"
+}
+& $tool check -target linux-arm64 $source
+if ($LASTEXITCODE -ne 0) {
+    throw 'Failed to exclude a custom OS on a matching architecture'
+}
+foreach ($bad in 'OS_AMD64', 'ARCH_NEW') {
+    $log = & $tool check -D $bad $source 2>&1
+    if ($LASTEXITCODE -ne 1 -or "$log" -notmatch 'reserved build symbol') {
+        throw "Expected a reserved target name for $bad, got $log"
+    }
+}
+foreach ($prefix in @('func before() {}', '#platform OS_LINUX', '#global_define FLAG', "#ifdef OS_LINUX`n#endif")) {
+    Set-Content $source "$prefix`n#platform OS_LINUX`nfunc main() int32 {`n`treturn 0`n}"
     $log = & $tool check -target linux $source 2>&1
     if ($LASTEXITCODE -ne 1 -or "$log" -notmatch '#platform') {
         throw "Expected a misplaced or repeated platform constraint after $prefix, got $log"

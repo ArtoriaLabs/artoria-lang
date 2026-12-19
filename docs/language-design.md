@@ -45,4 +45,5 @@ construction. The owning window or dock decides where to attach it.
 - [Lifetimes, persistent references and allocation](language-design/lifetimes.md)
 - [Deferred calls, results and diagnostics](language-design/errors.md)
 - [Imports, modules and dependencies](language-design/projects.md)
+- [Proposed platform services and runtime selection](language-design/platforms.md)
 - [Concurrency and embedded systems](language-design/concurrency.md)

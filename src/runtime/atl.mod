@@ -3,9 +3,9 @@
 
 module rt
 require ../stdlib
-#ifdef WINDOWS
+#ifdef OS_WINDOWS
 require ./platform/windows
 #endif
-#ifdef UNIX
+#ifdef FAMILY_UNIX
 require ./platform/unix
 #endif

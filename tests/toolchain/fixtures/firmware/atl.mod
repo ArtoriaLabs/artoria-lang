@@ -7,12 +7,12 @@ require ../chip
 require ../device_std
 stack_size 65536
 
-#ifdef ARM64
+#ifdef ARCH_ARM64
 image_base 0x40200000
 #endif
-#ifdef RISCV64
+#ifdef ARCH_RISCV64
 image_base 0x80200000
 #endif
-#ifdef AMD64
+#ifdef ARCH_AMD64
 image_base 0x200000
 #endif

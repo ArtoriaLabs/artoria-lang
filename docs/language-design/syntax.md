@@ -370,6 +370,34 @@ can read but cannot write, even inside `unsafe`. Unavailable bodies are
 skipped. The condition cannot change a virtual slot, operator, error
 conversion or lifecycle method. No runtime metadata is needed.
 
+### Proposed optional generic contracts
+
+Expose required operations in the signature so callers and editors can see
+them without inspecting a generic body. Candidate syntax uses ATL's usual
+name followed by type.
+
+```atl
+interface Writer {
+	func write_all(data byte[]) Result
+}
+
+func send_frame<W Writer>(@borrow_mut out W, frame byte[]) Result {
+	out.write_all(frame)?
+}
+```
+
+Match public method signatures structurally, including ownership and
+effects. The type needn't declare `: Writer`. Keep `W` concrete for
+specialization. Satisfying a constraint alone emits no interface table.
+
+Check the definition using only the guarantees of `Writer`.
+Calling `out.seek(...)` or forwarding `out` to a helper requiring seek
+must fail at the definition even if every current caller passes a file.
+Unconstrained `<W>` keeps today's specialization rules.
+
+Open questions include the spelling, how to combine contracts and when a
+structurally matching value can become a borrowed `Writer` interface view.
+
 ### Explicit phantom parameters
 
 ```atl
