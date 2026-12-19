@@ -370,11 +370,7 @@ can read but cannot write, even inside `unsafe`. Unavailable bodies are
 skipped. The condition cannot change a virtual slot, operator, error
 conversion or lifecycle method. No runtime metadata is needed.
 
-### Proposed optional generic contracts
-
-Expose required operations in the signature so callers and editors can see
-them without inspecting a generic body. Candidate syntax uses ATL's usual
-name followed by type.
+### Optional generic contracts
 
 ```atl
 interface Writer {
@@ -386,17 +382,19 @@ func send_frame<W Writer>(@borrow_mut out W, frame byte[]) Result {
 }
 ```
 
-Match public method signatures structurally, including ownership and
-effects. The type needn't declare `: Writer`. Keep `W` concrete for
-specialization. Satisfying a constraint alone emits no interface table.
+`<W Writer>` accepts any type with the public methods promised by
+`Writer`. Parameter names, defaults, types, ownership and required
+effects are part of the contract. The type needn't declare `: Writer`.
+The compiler checks the body against those promises, including calls
+through helpers. Calling `out.seek()` fails even if every caller passes
+a file. Plain `<W>` checks operations only at specialization.
 
-Check the definition using only the guarantees of `Writer`.
-Calling `out.seek(...)` or forwarding `out` to a helper requiring seek
-must fail at the definition even if every current caller passes a file.
-Unconstrained `<W>` keeps today's specialization rules.
-
-Open questions include the spelling, how to combine contracts and when a
-structurally matching value can become a borrowed `Writer` interface view.
+Use `@borrow_mut out W` for a concrete specialization. Matching alone
+emits no table. Use `@borrow_mut out Writer` for a borrowed view with
+dynamic dispatch. A concrete value can become a view structurally.
+Tests and casts between unrelated interface views see only explicitly
+declared implementations. Creating a view elsewhere never changes their
+result.
 
 ### Explicit phantom parameters
 

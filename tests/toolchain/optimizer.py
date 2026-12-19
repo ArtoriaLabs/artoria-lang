@@ -25,6 +25,7 @@ def arithmetic():
     """Use the old destination twice, including after a partial update."""
     for name, _, _ in word_types():
         yield f"""
+@pure
 func mix_{name}(a, b, c {name}, limit int64) {name} {{
 	for i in int64(0)..limit {{
 		old := a
@@ -43,6 +44,7 @@ func mix_{name}(a, b, c {name}, limit int64) {name} {{
 	return a ^ b ^ c
 }}
 
+@pure
 func step_{name}(x, i, end {name}) {name} {{
 	for i < end {{
 		x = x.wrap_mul(6).wrap_add(i.wrap_mul(11)).wrap_sub(7)
@@ -51,6 +53,7 @@ func step_{name}(x, i, end {name}) {name} {{
 	return x
 }}
 
+@pure
 func fixed_{name}(x {name}) {name} {{
 	for i in {name}(2)..99 {{
 		x = i.wrap_sub(x.wrap_mul(31)).wrap_add(17)
@@ -58,6 +61,7 @@ func fixed_{name}(x {name}) {name} {{
 	return x
 }}
 
+@pure
 func divide_{name}(a, b, quotient, remainder {name}) Result {{
 	assert(checked(a / b)? == quotient)?
 	assert(checked(a % b)? == remainder)?
@@ -127,6 +131,7 @@ def arithmetic_checks():
 def joins(count):
     # Late predecessors and loop back edges can disprove an early constant.
     yield """
+@pure
 func select_path(seed int64, limit int64) int64 {
 	var initial int64
 	for {
@@ -166,6 +171,7 @@ def wide_records():
         yield f"\tvar v{i} int64\n"
     yield """}
 
+@no_heap
 func transmit(@borrow_mut previous, current Packet, seed int64, reverse bool) int64 {
 	var total int64
 """
@@ -183,6 +189,7 @@ func transmit(@borrow_mut previous, current Packet, seed int64, reverse bool) in
 	return total
 }
 
+@pure
 func wide_local(seed int64) int64 {
 	var row Packet
 	var total int64
@@ -204,14 +211,17 @@ from std.errors import CommonError
 
 var ticks int64
 
+@no_heap
 func running() bool {
 	return ticks < 7
 }
 
+@no_heap
 func advance() {
 	ticks = ticks.wrap_add(1)
 }
 
+@no_heap
 func pump() {
 	for running() {
 		advance()
@@ -222,6 +232,7 @@ struct Pair {
 	var x, y int64
 }
 
+@pure
 func read(n int64) Result<int64> {
 	if n == 0 {
 		return_err CommonError.NotFound
@@ -229,6 +240,7 @@ func read(n int64) Result<int64> {
 	return n.wrap_mul(31)
 }
 
+@pure
 func decode(seed int64) Result<int64> {
 	var total Pair
 """
@@ -263,6 +275,7 @@ func decode(seed int64) Result<int64> {
     yield from joins(count)
     yield from wide_records()
     yield """
+@no_heap
 func exercise() Result {
 	pump()
 	assert(ticks == 7)?
@@ -295,6 +308,7 @@ func exercise() Result {
 	assert(false)?
 }}
 
+@no_heap
 func main() int32 {{
 	if exercise() is Result.Err(error) {{
 		return 1
@@ -768,6 +782,7 @@ def check_profile(compiler, directory, binary, source, listing):
 import std.thread
 import std.os.arguments as os
 
+@pure
 func adjust(x int64) int64 {
 	v := x.wrap_mul(5)
 	if x < 5 {
@@ -776,6 +791,7 @@ func adjust(x int64) int64 {
 	return v.wrap_sub(1)
 }
 
+@pure
 func sample(limit int64) Result<int64> {
 	var total int64
 	for i in int64(0)..limit {

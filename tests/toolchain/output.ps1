@@ -59,7 +59,7 @@ const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 #define ENTRY main
 #endif
 
-func check() Result {
+@pure func check() Result {
 	CHECK(used())
 	assert(choices.len == 3 && choices.contains("two"))?
 }
@@ -79,7 +79,7 @@ const (
 	answer = start + 2
 )
 
-func used() int32 {
+@pure func used() int32 {
 	return answer
 }
 '@

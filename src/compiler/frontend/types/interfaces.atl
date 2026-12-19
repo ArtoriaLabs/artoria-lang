@@ -4,9 +4,11 @@
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.defaults import check_method_defaults
+from compiler.frontend.types.diagnostics import describe
+from compiler.frontend.types.defaults import matching_defaults
 from compiler.frontend.types.model import Model, Info, Form
 
+@pure
 func implementation(m Model, owner, contract int64) int64 {
 	id := m.info(m.typ(owner).decl).offset
 	for id != 0 {
@@ -19,11 +21,12 @@ func implementation(m Model, owner, contract int64) int64 {
 	return 0
 }
 
-@private
+@private @pure
 func same_type(x, y Info) bool {
 	return x.typ == y.typ && x.mode == y.mode && x.immutable == y.immutable
 }
 
+@pure
 func compatible(m Model, actual, required int64, named bool = true) bool {
 	fn := m.node(actual)
 	if fn.op != Op.function || m.tree.has(fn.attrs, "static") || m.tree.restricted(fn.attrs) {
@@ -64,6 +67,56 @@ func compatible(m Model, actual, required int64, named bool = true) bool {
 	return a == 0 && b == 0
 }
 
+// The same signature rules apply to declared views and structural
+// constraints. Matching alone must never allocate an interface table.
+// Method-set diagnostics informed by Go's missingMethod.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/lookup.go#L375-L422
+func require_methods(m Model, owner, contract, token int64, effects bool = false) Result<void, Error> {
+	_ = matches(m, owner, contract, token, effects)?
+}
+
+func matches(m Model, owner, contract int64, token int64 = 0, effects bool = true) Result<bool, Error> {
+	target := m.typ(contract).decl
+	method := m.node(target).left
+	for method != 0 {
+		required := m.tree.node(method)
+		name := m.tree.text(required.token)
+		actual := m.field(owner, name)
+		attrs := m.node(actual).attrs
+		if m.tree.has(attrs, "traversal") || m.tree.has(attrs, "extend_traversal") {
+			if token == 0 {
+				return false
+			}
+			return_err m.tree.issue(token, Reason.interface_method, "a traversal has multiple participants, use an ordinary method to invoke it from the interface", required.token)
+		}
+		if !compatible(m, actual, method) || (effects && !promises(m, attrs, required.attrs)) {
+			if token == 0 {
+				return false
+			}
+			scoped actual_type := bytes.new()?
+			describe(m, owner, 0, actual_type)?
+			interface_name := m.tree.text(m.node(target).token)
+			return_err m.tree.issue(token, Reason.interface_method,
+				f"{actual_type.text()} needs a compatible public method {name} for {interface_name}"?, required.token)
+		}
+		if !matching_defaults(m, actual, method, Reason.interface_method, token != 0)? {
+			return false
+		}
+		method = required.next
+	}
+	return true
+}
+
+@private @pure
+func promises(m Model, actual, required int64) bool {
+	if m.tree.has(actual, "pure") {
+		return true
+	}
+	return !m.tree.has(required, "pure") &&
+		(!m.tree.has(required, "no_heap") || m.tree.has(actual, "no_heap")) &&
+		(!m.tree.has(required, "thread_safe") || m.tree.has(actual, "thread_safe"))
+}
+
 func implement(@borrow_mut m Model, id int64) Result<void, Error> {
 	owner := m.info(id).typ
 	current := owner
@@ -80,9 +133,7 @@ func implement(@borrow_mut m Model, id int64) Result<void, Error> {
 
 @private
 func add_interfaces(@borrow_mut m Model, id, first int64) Result<void, Error> {
-	decl := m.node(id)
-	meta := m.info(id)
-	owner := meta.typ
+	owner := m.info(id).typ
 	base_id := first
 	for m.tree.node(base_id).op == Op.base_type {
 		n := m.tree.node(base_id)
@@ -98,44 +149,88 @@ func add_interfaces(@borrow_mut m Model, id, first int64) Result<void, Error> {
 		if implementation(m, owner, head.typ) != 0 {
 			return_err m.tree.error_at(n.token, f"duplicate implementation of {name}"?)
 		}
-		method := m.node(target).left
-		for method != 0 {
-			member := m.tree.node(method)
-			member_name := m.tree.text(member.token)
-			actual := m.field(owner, member_name)
-			attrs := m.node(actual).attrs
-			if m.tree.has(attrs, "traversal") || m.tree.has(attrs, "extend_traversal") {
-				return_err m.tree.issue(n.token, Reason.interface_method, "a traversal has multiple participants, use an ordinary method to invoke it from the interface", member.token)
+		require_methods(m, owner, head.typ, n.token)?
+		_ = bind_table(m, owner, head.typ, base_id)?
+		base_id = n.next
+	}
+}
+
+@private
+func bind_table(@borrow_mut m Model, owner, contract, base_id int64) Result<int64> {
+	id := m.typ(owner).decl
+	meta := m.info(id)
+	target := m.typ(contract).decl
+	head := m.info(target)
+	// Each implementation participates in two lists. The contract's
+	// list drives dispatch and casts, the owner's list resolves views.
+	key := m.details.limit()
+	table := Info{typ: head.typ, receiver: owner, origin: base_id, structural: base_id == 0, offset: head.offset, size: meta.offset}
+	class_id := m.typ(owner).class_id
+	if class_id != 0 {
+		layout := m.classes[unchecked(int64(class_id) - 1)]?
+		for i in layout.first..unchecked(layout.first + layout.count) {
+			slot := m.slots[i]?
+			if slot.target == 0 && m.info(slot.edge).typ == head.typ {
+				table.slot = uint32.try_from(slot.edge)?
+				break
 			}
-			if !compatible(m, actual, method) {
-				type_name := m.tree.text(decl.token)
-				return_err m.tree.issue(n.token, Reason.interface_method, f"{type_name} needs a compatible public method {member_name} for {name}"?, member.token)
-			}
-			check_method_defaults(m, actual, method, Reason.interface_method)?
-			method = member.next
 		}
-		// Each implementation participates in two lists. The contract's
-		// list drives dispatch and casts, the owner's list resolves views.
-		key := m.details.limit()
-		table := Info{typ: head.typ, receiver: owner, origin: base_id, offset: head.offset, size: meta.offset}
-		class_id := m.typ(owner).class_id
-		if class_id != 0 {
-			layout := m.classes[unchecked(int64(class_id) - 1)]?
-			for i in layout.first..unchecked(layout.first + layout.count) {
-				slot := m.slots[i]?
-				if slot.target == 0 && m.info(slot.edge).typ == head.typ {
-					table.slot = uint32.try_from(slot.edge)?
-					break
+	}
+	m.details.grow(unchecked(key + 1))?
+	m.details.set(key, table)?
+	m.tables.append(key)?
+	meta.offset = key
+	m.details.set(id, meta)?
+	head.offset = key
+	m.details.set(target, head)?
+	return key
+}
+
+// Only an actual view conversion requests storage. Keep structural views
+// out of unrelated interface casts so a conversion elsewhere cannot change
+// the meaning of an existing 'is' expression.
+func structural_view(@borrow_mut m Model, owner, contract, token int64) Result<int64, Error> {
+	key := implementation(m, owner, contract)
+	if key == 0 {
+		require_methods(m, owner, contract, token, effects: true)?
+		key = bind_table(m, owner, contract, 0)?
+	}
+	return key
+}
+
+// A class may have overrides. A structural conversion requests a local
+// lookup for this one base class and its observable descendants, without
+// retroactively reserving a slot in unrelated class layouts.
+func family_index(@borrow_mut m Model, table, token int64) Result<int64> {
+	info := m.info(table)
+	if info.slot != 0 {
+		return int64(info.slot)
+	}
+	index := m.details.limit()
+	m.details.grow(unchecked(index + 1))?
+	m.details.set(index, Info{receiver: info.receiver, typ: info.typ, offset: token, dispatch_edge: true})?
+	m.families.append(index)?
+	info.slot = uint32.try_from(index)?
+	m.details.set(table, info)?
+	return index
+}
+
+func bind_families(@borrow_mut m Model, checking bool) Result<void, Error> {
+	for i in int64(0)..m.families.len {
+		view := m.info(m.families[i]?)
+		if !checking && !view.live {
+			continue
+		}
+		for k in int64(0)..m.classes.len {
+			typ := (m.classes[k]?).typ
+			if (checking || m.typ(typ).observable) && m.derives(typ, view.receiver) {
+				table := structural_view(m, typ, view.typ, view.offset)?
+				if !checking {
+					info := m.info(table)
+					info.live = true
+					m.details.set(table, info)?
 				}
 			}
 		}
-		m.details.grow(unchecked(key + 1))?
-		m.details.set(key, table)?
-		m.tables.append(key)?
-		meta.offset = key
-		m.details.set(id, meta)?
-		head.offset = key
-		m.details.set(target, head)?
-		base_id = n.next
 	}
 }

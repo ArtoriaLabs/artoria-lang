@@ -13,12 +13,12 @@ Set-Content $source @'
 #define TARGET_NAME main
 #platform OS_LINUX || OS_LUNA
 #ifdef ARCH_ARM64
-func TARGET_NAME() int32 {
+@pure func TARGET_NAME() int32 {
 	return 0
 }
 #else
 #ifdef OS_LINUX
-func TARGET_NAME() int32 {
+@pure func TARGET_NAME() int32 {
 	return 0
 }
 #else

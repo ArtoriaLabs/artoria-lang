@@ -12,14 +12,14 @@ def program(count):
     yield """// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-func pair<Source, Destination>() int32 {
+@pure func pair<Source, Destination>() int32 {
 	if Source is Destination {
 		return 1
 	}
 	return 0
 }
 
-func matches<Source>() int32 {
+@pure func matches<Source>() int32 {
 	var total int32
 """
     for index in range(count):
@@ -27,7 +27,7 @@ func matches<Source>() int32 {
     yield "\treturn total\n}\n\n"
     for index in range(count):
         yield f"struct Item{index} {{\n\tvar id int32\n}}\n"
-    yield "\nfunc main() int32 {\n\tvar total int32\n"
+    yield "\n@pure func main() int32 {\n\tvar total int32\n"
     for index in range(count):
         yield f"\ttotal = unchecked(total + matches<Item{index}>())\n"
     yield f"\treturn total == {count} ? 0 : 1\n}}\n"
@@ -43,7 +43,7 @@ def verify(compiler, work):
     # must still be diagnosed even though the condition depends on T.
     closed = work / "unreachable.atl"
     closed.write_text(
-        """func choose<T>() int32 {
+        """@pure func choose<T>() int32 {
 	if T is int32 {
 		return 1
 	} else {
@@ -52,7 +52,7 @@ def verify(compiler, work):
 	return 0
 }
 
-func main() int32 {
+@pure func main() int32 {
 	return choose<int32>()
 }
 """, encoding="utf-8")

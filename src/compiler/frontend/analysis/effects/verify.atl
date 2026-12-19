@@ -1,0 +1,107 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.edges import Dependency
+from compiler.frontend.analysis.effects.graph import Summary, infer
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Model, Mode, Form
+
+// Report the last call inside the module that promised not to allocate.
+@private
+func allocation_error(m Model, summaries List<Summary>, first Summary, pure bool) Result<Error> {
+	root := m.node(first.id).token
+	owner := m.tree.unit(m.tree.file_of(root)).owner
+	site := root
+	var step Summary = first
+	for {
+		cause := summaries[int64(step.heap)]?
+		if cause.id == step.id {
+			break
+		}
+		step = cause
+		token := m.node(step.id).token
+		if token != 0 && m.tree.unit(m.tree.file_of(token)).owner == owner {
+			site = token
+		}
+	}
+	name := m.tree.text(m.node(step.id).token)
+	contract := pure ? "@pure" : "@no_heap"
+	return m.tree.issue(root, Reason.no_heap, f"{contract} function may allocate via {name}"?, site)
+}
+
+@private
+func verify(m Model, summaries List<Summary>, item Summary) Result<void, Error> {
+	id := item.id
+	info := m.info(id)
+	fn := m.node(id)
+	if item.heap != 0 && (info.pure || m.tree.has(fn.attrs, "no_heap") || m.tree.has(fn.attrs, "from_err")) {
+		return_err allocation_error(m, summaries, item, info.pure)?
+	}
+	isolated := info.pure || (info.receiver != 0 && m.typ(info.receiver).division == id)
+	if isolated && item.external != 0 {
+		cause := (summaries[int64(item.external)]?).id
+		token := m.info(cause).effect
+		name := m.tree.text(fn.token)
+		if token == 0 {
+			return_err m.tree.issue(m.node(cause).token, Reason.impure, f"{name} depends on external state"?)
+		}
+		return_err m.tree.issue(token, Reason.impure, f"function {name} depends on {m.tree.text(token)}"?, fn.token)
+	}
+	if item.worker != 0 && (info.worker || m.tree.has(fn.attrs, "thread_safe")) {
+		cause := (summaries[int64(item.worker)]?).id
+		token := m.info(cause).effect
+		name := m.tree.text(fn.token)
+		return_err m.tree.issue(token, Reason.worker_effect, f"worker {name} depends on {m.tree.text(token)}"?, fn.token)
+	}
+}
+
+@private @pure
+func readonly_inputs(m Model, id int64) bool {
+	info := m.info(id)
+	if info.receiver != 0 && (info.writes_receiver || info.locked || info.mode == Mode.write ||
+		m.tree.text(m.node(id).token) == "destroy" ||
+		(m.tree.text(m.node(id).token) == "new" && m.typ(info.receiver).form != Form.enumeration)) {
+		return false
+	}
+	arg := m.first_param(id)
+	for arg != 0 {
+		mode := m.param_info(id, arg).mode
+		if mode == Mode.owner || mode == Mode.write {
+			return false
+		}
+		arg = m.tree.node(arg).next
+	}
+	return true
+}
+
+@private
+func require_annotation(m Model, item Summary) Result<void, Error> {
+	if item.heap != 0 || item.open_heap {
+		return
+	}
+	id := item.id
+	info := m.info(id)
+	fn := m.node(id)
+	// A concrete specialization cannot establish a guarantee for every
+	// other type. A virtual implementation shares its declared slot contract.
+	if fn.op != Op.function || fn.third == 0 || info.pure || info.origin != id || info.slot != 0 ||
+		m.tree.has(fn.attrs, "no_heap") || m.tree.has(fn.attrs, "from_err") {
+		return
+	}
+	pure := item.external == 0 && !item.open_state && readonly_inputs(m, id)
+	effect := pure ? "@pure" : "@no_heap"
+	return_err m.tree.issue(fn.token, Reason.missing_effect, f"mark {m.tree.text(fn.token)} with {effect}"?)
+}
+
+func check_effects(@borrow_mut m Model, calls List<Dependency>, checking bool) Result<void, Error> {
+	scoped summaries := List<Summary>.new(m.functions.len)?
+	limit := infer(m, calls, summaries, checking)?
+	// A violated promise takes precedence over a missing annotation.
+	for i in int64(1)..limit {
+		verify(m, summaries, summaries[i]?)?
+	}
+	for i in int64(1)..limit {
+		require_annotation(m, summaries[i]?)?
+	}
+}

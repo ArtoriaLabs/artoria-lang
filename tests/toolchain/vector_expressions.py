@@ -53,7 +53,7 @@ def kernel(rng, width, index):
         args.append(str(value))
         factors.append((param, [value] * size))
 
-    yield f"func {name}({', '.join(params)}) Result {{\n"
+    yield f"@no_heap\nfunc {name}({', '.join(params)}) Result {{\n"
     yield f"\tfor i in int64(0)..{size} {{\n"
     for field in args[:streams]:
         yield f"\t\t{field}_value := {field}[i]?\n"
@@ -78,7 +78,7 @@ def kernel(rng, width, index):
             value = compose(rng, mask, value, rhs)
     yield f"\t\tout[i]? = unchecked({value[0]})\n\t}}\n}}\n\n"
 
-    yield f"@test\nfunc check_{width}_{index}() Result {{\n"
+    yield f"@test @pure\nfunc check_{width}_{index}() Result {{\n"
     yield "\n".join(bindings) + "\n"
     yield f"\t{name}({', '.join(args)})?\n"
     yield f"\texpected := {array(kind, value[1])}\n"

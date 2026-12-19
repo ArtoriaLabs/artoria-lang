@@ -32,15 +32,15 @@ Set-Content "$project/suite.atl" @'
 import std.os.arguments as os
 from project.lib import read as answer
 
-func constant() int32 {
+@pure func constant() int32 {
 	return 42
 }
 
-func unused() int32 {
+@no_heap func unused() int32 {
 	return os.arg_count()
 }
 
-@test
+@test @no_heap
 func check_answer() Result {
 #ifdef ALTERNATIVE
 	assert(answer() != EXPECTED)?
@@ -51,7 +51,7 @@ func check_answer() Result {
 '@
 Set-Content "$project/lib.atl" @'
 from project.suite import constant
-func read() int32 {
+@no_heap func read() int32 {
 	return constant()
 }
 '@
@@ -68,27 +68,27 @@ Assert-TestRun $true $true
 
 Set-Content "$project/lib.atl" @'
 from project.nested import value
-func read() int32 {
+@no_heap func read() int32 {
 	return value()
 }
 '@
-Set-Content "$project/nested.atl" 'func value() int32 { return 42 }'
+Set-Content "$project/nested.atl" '@pure func value() int32 { return 42 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
-Set-Dependency "$project/nested.atl" 'func value() int32 { return 43 }'
+Set-Dependency "$project/nested.atl" '@pure func value() int32 { return 43 }'
 Assert-TestRun $false $false
 Assert-TestRun $false $false
 
 # External reads through inline expansion and deferred cleanup prevent reuse.
-Set-Content "$project/lib.atl" 'import std.os.arguments as os', '@inline func read() int32 { return os.arg_count().wrap_add(42) }'
+Set-Content "$project/lib.atl" 'import std.os.arguments as os', '@inline @no_heap func read() int32 { return os.arg_count().wrap_add(42) }'
 Assert-TestRun $true $false
 Assert-TestRun $true $false
 Set-Content "$project/lib.atl" @'
 import std.os.clock as os
-func audit() {
+@no_heap func audit() {
 	_ = os.monotonic_ns()
 }
-func read() int32 {
+@no_heap func read() int32 {
 	defer audit()
 	return 42
 }
@@ -103,31 +103,31 @@ require "./shared 计数"
 '@
 Set-Content "$project/lib.atl" @'
 from library.client import query
-func read() int32 {
+@no_heap func read() int32 {
 	return query()
 }
 '@
 Set-Content "$library/atl.mod" "module library`nrequire ../v1 as api"
 Set-Content "$library/client.atl" @'
 from api.data import value
-func query() int32 {
+@pure func query() int32 {
 	return value()
 }
 '@
 Set-Content "$project/v1/atl.mod" "module data`nrequire ../ as app"
 Set-Content "$project/v1/data.atl" @'
 from app.suite import constant
-func value() int32 {
+@pure func value() int32 {
 	return constant()
 }
 '@
 Set-Content "$project/v2/atl.mod" 'module data'
-Set-Content "$project/v2/data.atl" 'func value() int32 { return 41 }'
+Set-Content "$project/v2/data.atl" '@pure func value() int32 { return 41 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
 Set-Dependency "$library/atl.mod" "module library`nrequire ../v2 as api"
 Assert-TestRun $false $false
-Set-Dependency "$project/v2/data.atl" 'func value() int32 { return 42 }'
+Set-Dependency "$project/v2/data.atl" '@pure func value() int32 { return 42 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
 # Both spellings of a directory entry must share state. Adding a direct
@@ -138,40 +138,40 @@ from std.time import Duration
 
 var counter int32 = 41
 
-func increment() {
+@no_heap func increment() {
 	counter = counter.wrap_add(1)
 }
 
-func current() int32 {
+@no_heap func current() int32 {
 	return counter
 }
 '@
 Set-Content "$project/lib.atl" @'
 import project.counts
 from project.counts.export import increment
-func read() int32 {
+@no_heap func read() int32 {
 	increment()
 	return counts.current()
 }
 '@
 Assert-TestRun $true $false
 Assert-TestRun $true $true
-Set-Content "$project/counts.atl" 'func current() int32 { return 40 }'
+Set-Content "$project/counts.atl" '@no_heap func current() int32 { return 40 }'
 Assert-TestRun $false $false
-Set-Dependency "$project/counts.atl" 'func current() int32 { return 42 }'
+Set-Dependency "$project/counts.atl" '@no_heap func current() int32 { return 42 }'
 Assert-TestRun $true $false
 Assert-TestRun $true $true
 
 # The permitted import reaches the directory entry first. A shared file ID
 # does not grant the next importer access, even for a matching path prefix.
 $null = New-Item -ItemType Directory -Path "$project/render/internal", "$project/rendering"
-Set-Content "$project/render/internal/export.atl" 'func count() int32 { return 21 }'
+Set-Content "$project/render/internal/export.atl" '@pure func count() int32 { return 21 }'
 Set-Content "$project/render/export.atl" 'from project.render.internal export count'
 Set-Content "$project/rendering/export.atl" 'from project.render export count'
 Set-Content "$project/lib.atl" @'
 import project.render
 import project.rendering
-func read() int32 {
+@no_heap func read() int32 {
 	return render.count().wrap_add(rendering.count())
 }
 '@
@@ -183,7 +183,7 @@ Assert-Diagnostic "$project/lib.atl" 'E3217'
 # An alias gives no extra rights, even when the other module is physically
 # nested inside the directory containing the internal implementation.
 $null = New-Item -ItemType Directory -Path "$project/internal"
-Set-Content "$project/internal/data.atl" 'func number() int32 { return 42 }'
+Set-Content "$project/internal/data.atl" '@pure func number() int32 { return 42 }'
 Set-Content "$project/v1/data.atl" 'from app.internal.data export number'
 Assert-Diagnostic "$project/v1/data.atl" 'E3217'
 Write-Output 'Verified test caching and dependency changes'
