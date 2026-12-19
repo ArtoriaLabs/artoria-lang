@@ -6,7 +6,7 @@
 
 from compiler.backend.amd64.ir.instructions import Asm, Args, Inst, Cond
 from compiler.backend.amd64.ir.registers import Reg
-from compiler.backend.amd64.assembler import Assembler
+from compiler.backend.amd64.assembler import Assembler, Procedure
 from compiler.backend.amd64.optimize.operands import compare_registers, combine_registers, defines_register, overwrites, fold_leaf, coalesce, killed
 
 // Upper bounds include prefixes and displacements. Conservative estimates
@@ -110,124 +110,129 @@ func optimize(@borrow_mut u Assembler) Result {
 	scoped targets := List<int64>.new(unchecked(last_label + 1))?
 	targets.resize(unchecked(last_label + 1))?
 	for proc in u.procedures {
-		var next Inst
-		var next_at int64
-		var distance int64 = 1
-		at := proc.end
-		for at > proc.start {
-			unchecked(at--)
-			ins := u.instructions[at]?
-			if ins.op == Asm.omit {
+		optimize_procedure(u.instructions, targets, proc)?
+	}
+}
+
+@no_heap
+func optimize_procedure(@borrow_mut code List<Inst>, @borrow_mut targets List<int64>, proc Procedure) Result {
+	var next Inst
+	var next_at int64
+	var distance int64 = 1
+	at := proc.end
+	for at > proc.start {
+		unchecked(at--)
+		ins := code[at]?
+		if ins.op == Asm.omit {
+			continue
+		}
+		if ins.args == Args.commutative {
+			ins = combine_registers(code, at, proc.start, ins)?
+			code.set(at, ins)?
+			if coalesce(code, at, proc.end, ins, ins.src, true)? {
+				ins = code[at]?
+			}
+		}
+		if ins.op == Asm.label {
+			targets.set(ins.value, distance)?
+		} else if ins.op == Asm.jump || ins.op == Asm.branch {
+			target := targets[ins.value]?
+			if target == distance {
+				code.set(at, Inst{})?
 				continue
 			}
-			if ins.args == Args.commutative {
-				ins = combine_registers(u.instructions, at, proc.start, ins)?
-				u.instructions.set(at, ins)?
-				if coalesce(u.instructions, at, proc.end, ins, ins.src, true)? {
-					ins = u.instructions[at]?
+			if ins.op == Asm.branch {
+				ins = fuse(code, at, proc.start, ins)?
+				// Jcc A, JMP B, A: becomes J!cc B, A:. No intervening
+				// label may target the discarded jump. The backward
+				// scan has already fixed its contribution to distance.
+				if next.op == Asm.jump && target != 0 && unchecked(distance - target) == bound(next) {
+					code.set(next_at, Inst{})?
+					distance = target
+					ins.cc = ins.cc.inverse()
+					ins.value = next.value
+					ins.width = next.width
+					target = targets[ins.value]?
 				}
 			}
-			if ins.op == Asm.label {
-				targets.set(ins.value, distance)?
-			} else if ins.op == Asm.jump || ins.op == Asm.branch {
-				target := targets[ins.value]?
-				if target == distance {
-					u.instructions.set(at, Inst{})?
+			if target != 0 && unchecked(distance - target) <= 127 {
+				ins.width = 1
+			}
+			code.set(at, ins)?
+		} else if ins.op == Asm.compare_values {
+			ins = compare_registers(code, at, proc.start, ins)?
+			code.set(at, ins)?
+		} else if ins.op == Asm.lea && ins.value == 0 && ins.target == 0 && next.args == Args.load &&
+			next.src == ins.dst && next.dst == ins.dst && next.target == 0 &&
+			(next.scale == 0 || (ins.scale == 0 && next.index != ins.dst)) &&
+			(next.op == Asm.movzx || next.op == Asm.movsx || (next.op == Asm.mov && next.width >= 4)) {
+			// The load consumes the address and overwrites its register.
+			// Put the scaled index directly on that memory operand.
+			if ins.scale != 0 {
+				next.index = ins.index
+				next.scale = ins.scale
+			}
+			next.src = ins.src
+			code.set(next_at, next)?
+			code.set(at, Inst{})?
+			continue
+		} else if ins.width == 4 && next.op == Asm.mov && next.width == 4 && next.args == Args.pair &&
+			next.src == ins.dst && next.dst == ins.dst && clears_high(ins) {
+			code.set(next_at, Inst{})?
+		} else if (ins.op == Asm.movzx || ins.op == Asm.movsx) && next.op == ins.op &&
+			next.args == Args.pair && next.src == ins.dst && next.dst == ins.dst && next.width == ins.width {
+			// Inlined returns can extend the same narrow value twice.
+			code.set(next_at, Inst{})?
+		} else if ins.op == Asm.mov && ins.args == Args.pair && ins.dst == next.dst && ins.width >= next.width &&
+			coalesce(code, next_at, proc.end, next, ins.src, false)? {
+			code.set(at, Inst{})?
+			next = code[next_at]?
+			continue
+		} else if next.op == Asm.imul && next.args == Args.immediate && next.src == ins.dst &&
+			next.dst == ins.dst && next.width >= 4 && ins.op == Asm.mov && ins.args == Args.pair && ins.width >= next.width {
+			// The immediate form of IMUL has independent input and output
+			// registers. Read the source before the move directly.
+			next.src = ins.src
+			code.set(next_at, next)?
+			code.set(at, Inst{})?
+			continue
+		} else if (ins.op == Asm.mov || ins.op == Asm.movaps) && ins.dst == next.src && ins.src == next.dst &&
+			round_trip(code, at, proc.start, ins, next)? {
+			// The second copy writes a value already in its destination.
+			// If the scratch register dies immediately after the round
+			// trip, remove both copies and keep scanning from its kill.
+			code.set(next_at, Inst{})?
+			after := unchecked(next_at + 1)
+			if after < proc.end {
+				kill := code[after]?
+				if killed(code, after, proc.end, ins.dst)? {
+					code.set(at, Inst{})?
+					distance = unchecked(distance - bound(next))
+					next = kill
+					next_at = after
 					continue
 				}
-				if ins.op == Asm.branch {
-					ins = fuse(u.instructions, at, proc.start, ins)?
-					// Jcc A, JMP B, A: becomes J!cc B, A:. No intervening
-					// label may target the discarded jump. The backward
-					// scan has already fixed its contribution to distance.
-					if next.op == Asm.jump && target != 0 && unchecked(distance - target) == bound(next) {
-						u.instructions.set(next_at, Inst{})?
-						distance = target
-						ins.cc = ins.cc.inverse()
-						ins.value = next.value
-						ins.width = next.width
-						target = targets[ins.value]?
-					}
-				}
-				if target != 0 && unchecked(distance - target) <= 127 {
-					ins.width = 1
-				}
-				u.instructions.set(at, ins)?
-			} else if ins.op == Asm.compare_values {
-				ins = compare_registers(u.instructions, at, proc.start, ins)?
-				u.instructions.set(at, ins)?
-			} else if ins.op == Asm.lea && ins.value == 0 && ins.target == 0 && next.args == Args.load &&
-				next.src == ins.dst && next.dst == ins.dst && next.target == 0 &&
-				(next.scale == 0 || (ins.scale == 0 && next.index != ins.dst)) &&
-				(next.op == Asm.movzx || next.op == Asm.movsx || (next.op == Asm.mov && next.width >= 4)) {
-				// The load consumes the address and overwrites its register.
-				// Put the scaled index directly on that memory operand.
-				if ins.scale != 0 {
-					next.index = ins.index
-					next.scale = ins.scale
-				}
-				next.src = ins.src
-				u.instructions.set(next_at, next)?
-				u.instructions.set(at, Inst{})?
-				continue
-			} else if ins.width == 4 && next.op == Asm.mov && next.width == 4 && next.args == Args.pair &&
-				next.src == ins.dst && next.dst == ins.dst && clears_high(ins) {
-				u.instructions.set(next_at, Inst{})?
-			} else if (ins.op == Asm.movzx || ins.op == Asm.movsx) && next.op == ins.op &&
-				next.args == Args.pair && next.src == ins.dst && next.dst == ins.dst && next.width == ins.width {
-				// Inlined returns can extend the same narrow value twice.
-				u.instructions.set(next_at, Inst{})?
-			} else if ins.op == Asm.mov && ins.args == Args.pair && ins.dst == next.dst && ins.width >= next.width &&
-				coalesce(u.instructions, next_at, proc.end, next, ins.src, false)? {
-				u.instructions.set(at, Inst{})?
-				next = u.instructions[next_at]?
-				continue
-			} else if next.op == Asm.imul && next.args == Args.immediate && next.src == ins.dst &&
-				next.dst == ins.dst && next.width >= 4 && ins.op == Asm.mov && ins.args == Args.pair && ins.width >= next.width {
-				// The immediate form of IMUL has independent input and output
-				// registers. Read the source before the move directly.
-				next.src = ins.src
-				u.instructions.set(next_at, next)?
-				u.instructions.set(at, Inst{})?
-				continue
-			} else if (ins.op == Asm.mov || ins.op == Asm.movaps) && ins.dst == next.src && ins.src == next.dst &&
-				round_trip(u.instructions, at, proc.start, ins, next)? {
-				// The second copy writes a value already in its destination.
-				// If the scratch register dies immediately after the round
-				// trip, remove both copies and keep scanning from its kill.
-				u.instructions.set(next_at, Inst{})?
-				after := unchecked(next_at + 1)
-				if after < proc.end {
-					kill := u.instructions[after]?
-					if killed(u.instructions, after, proc.end, ins.dst)? {
-						u.instructions.set(at, Inst{})?
-						distance = unchecked(distance - bound(next))
-						next = kill
-						next_at = after
-						continue
-					}
-				}
-			} else if defines_register(ins) {
-				if (ins.args != Args.load || ins.op == Asm.lea) && overwrites(next, ins.dst) {
-					u.instructions.set(at, Inst{})?
-					continue
-				}
-				// A -> temporary -> B. Write B directly when the next
-				// instruction kills the temporary without reading it.
-				if full_copy(next) && next.src == ins.dst && unchecked(next_at + 1) < proc.end &&
-					overwrites(u.instructions[unchecked(next_at + 1)]?, ins.dst) {
-					ins.dst = next.dst
-					u.instructions.set(at, ins)?
-					u.instructions.set(next_at, Inst{})?
-				}
 			}
-			distance = unchecked(distance + bound(ins))
-			next_at = at
-			next = ins
+		} else if defines_register(ins) {
+			if (ins.args != Args.load || ins.op == Asm.lea) && overwrites(next, ins.dst) {
+				code.set(at, Inst{})?
+				continue
+			}
+			// A -> temporary -> B. Write B directly when the next
+			// instruction kills the temporary without reading it.
+			if full_copy(next) && next.src == ins.dst && unchecked(next_at + 1) < proc.end &&
+				overwrites(code[unchecked(next_at + 1)]?, ins.dst) {
+				ins.dst = next.dst
+				code.set(at, ins)?
+				code.set(next_at, Inst{})?
+			}
 		}
-		if proc.ordinal != 0 && unchecked(proc.end - proc.start) <= 64 &&
-			(u.instructions[proc.start]?).op != Asm.push && (u.instructions[unchecked(proc.end - 1)]?).op == Asm.ret {
-			fold_leaf(u.instructions, proc.start, proc.end)?
-		}
+		distance = unchecked(distance + bound(ins))
+		next_at = at
+		next = ins
+	}
+	if proc.ordinal != 0 && unchecked(proc.end - proc.start) <= 64 &&
+		(code[proc.start]?).op != Asm.push && (code[unchecked(proc.end - 1)]?).op == Asm.ret {
+		fold_leaf(code, proc.start, proc.end)?
 	}
 }

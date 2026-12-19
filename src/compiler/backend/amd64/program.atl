@@ -4,11 +4,11 @@
 from compiler.target.abi.layout import aligned
 from compiler.backend.unit import Unit
 from compiler.backend.program import verify_rewritten
-from compiler.backend.amd64.assembler import Assembler
-from compiler.backend.amd64.optimize.peephole import optimize
+from compiler.backend.amd64.assembler import Assembler, Procedure
+from compiler.backend.amd64.optimize.peephole import optimize, optimize_procedure
 from compiler.backend.amd64.platform.adapters import adapters
 from compiler.backend.amd64.assembly.program import assembly as listing
-from compiler.backend.amd64.encode.program import encode as machine_code
+from compiler.backend.amd64.encode.program import Encoder
 from compiler.ir.policy import Level
 from compiler.timing import Timer
 import std.os.clock as clock
@@ -35,7 +35,7 @@ func prologue(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, siz
 		push(out.instructions, saved_reg(i))?
 	}
 	if size >= 4096 {
-		probe := unit.named("atl_probe_stack")?
+		probe := unit.helpers.stack(unit.obj)?
 		out.instructions.append(Inst{op: Asm.mov, args: Args.immediate, dst: Reg.rax, value: size, width: 4})?
 		out.instructions.append(Inst{op: Asm.call, value: probe})?
 		out.instructions.append(Inst{op: Asm.sub, dst: Reg.rsp, src: Reg.rax, width: 8})?
@@ -103,14 +103,38 @@ func function(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, fn 
 }
 
 @private
-func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, @borrow_mut watch Timer) Result<void, Error> {
+func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, @borrow_mut watch Timer, listing_only bool) Result<void, Error> {
 	scoped frame := Frame.new()?
-	out.instructions.reserve(unit.program.steps.len)?
-	out.procedures.reserve(unit.program.functions.len)?
+	scoped writer := Encoder.new()?
+	if listing_only {
+		out.instructions.reserve(unit.program.steps.len)?
+		out.procedures.reserve(unit.program.functions.len)?
+	} else {
+		writer.open(unit)?
+	}
 	for index in int64(0)..unit.program.functions.len {
 		var start int64
 		if watch.start != 0 {
 			start = clock.monotonic_ns()
+		}
+		// Hot functions are emitted in program order. Their final placement
+		// is known here, before paying for allocation or instruction selection.
+		source := unit.program.functions[index]?
+		stream := !listing_only && !source.cold
+		if stream && unit.cache.active {
+			placement := aligned(unit.obj.code.len, 16) & 31
+			hit := unit.cache.lookup(unit.program, index, placement)?
+			if hit {
+				writer.replay(unit, Procedure{symbol: source.symbol, ordinal: unchecked(index + 1)})?
+			}
+			if watch.start != 0 {
+				now := clock.monotonic_ns()
+				watch.encoded = unchecked(watch.encoded + (now - start))
+				start = now
+			}
+			if hit {
+				continue
+			}
 		}
 		fn := frame.live.rewrite.function(unit.program, index, unit.settings.level)?
 		if unit.settings.verify_ir {
@@ -134,23 +158,44 @@ func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, @borrow_mu
 			watch.allocated = unchecked(watch.allocated + (clock.monotonic_ns() - start))
 		}
 		function(unit, out, frame, fn, index, unit.settings.debug)?
+		if stream {
+			proc := out.procedures[unchecked(out.procedures.len - 1)]?
+			if watch.start != 0 {
+				start = clock.monotonic_ns()
+			}
+			if unit.settings.level != Level.off {
+				optimize_procedure(out.instructions, writer.targets, proc)?
+				if watch.start != 0 {
+					now := clock.monotonic_ns()
+					watch.peephole = unchecked(watch.peephole + (now - start))
+					start = now
+				}
+			}
+			writer.procedure(unit, out, proc, unit.cache.active)?
+			out.consume(proc)?
+			if watch.start != 0 {
+				watch.encoded = unchecked(watch.encoded + (clock.monotonic_ns() - start))
+			}
+		}
 	}
 	adapters(unit, out)?
-	watch.selected = unchecked(watch.lap() - watch.allocated - watch.optimized)
+	watch.selected = unchecked(watch.lap() - watch.allocated - watch.optimized - watch.peephole - watch.encoded)
 	if unit.settings.level != Level.off {
 		optimize(out)?
-		watch.peephole = watch.lap()
+		watch.peephole = unchecked(watch.peephole + watch.lap())
+	}
+	if !listing_only {
+		writer.finish(unit, out)?
 	}
 }
 
 func assembly(@borrow_mut unit Unit, @borrow_mut watch Timer) Result<@owned string, Error> {
 	scoped out := Assembler.new(unit.program.labels)?
-	select_program(out, unit, watch)?
+	select_program(out, unit, watch, true)?
 	return listing(unit, out)
 }
 
 func encode(@borrow_mut unit Unit, @borrow_mut watch Timer) Result<void, Error> {
 	scoped out := Assembler.new(unit.program.labels)?
-	select_program(out, unit, watch)?
-	return machine_code(unit, out)
+	return select_program(out, unit, watch, false)
 }

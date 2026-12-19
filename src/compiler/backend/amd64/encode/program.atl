@@ -8,7 +8,7 @@ from compiler.backend.amd64.encode.unwind import record, unwind
 from compiler.backend.amd64.encode.vector import sse
 from compiler.backend.amd64.ir.instructions import Args, Asm
 from compiler.backend.unit import Unit
-from compiler.backend.amd64.assembler import Assembler
+from compiler.backend.amd64.assembler import Assembler, Procedure
 from compiler.link.object import Object, Part, Relocation, Fix
 from compiler.target.platform import System
 
@@ -30,26 +30,45 @@ func encode_call(@borrow_mut obj Object, op Asm, symbol int64) Result {
 	return reference(obj, symbol)
 }
 
-func encode(@borrow_mut u Unit, machine Assembler) Result<void, Error> {
-	debug := u.settings.debug
-	last_label := machine.serial
-	var writer Writer
-	if debug {
-		writer.open(u.obj, u.sources)?
+@no_copy
+struct Encoder {
+	var targets List<int64>
+	@private var writer Writer
+	@private var labels List<int64>
+	@private var jumps List<Jump>
+	@private var slots List<uint16>
+	@private var xdata int64
+
+	@no_heap
+	func new() {
+		pending this.labels = List<int64>.new()?
+		pending this.targets = List<int64>.new()?
+		pending this.jumps = List<Jump>.new()?
+		pending this.slots = List<uint16>.new()?
 	}
-	scoped labels := List<int64>.new(unchecked(last_label + 1))?
-	labels.resize(unchecked(last_label + 1))?
-	scoped jumps := List<Jump>.new()?
-	scoped slots := List<uint16>.new(32)?
-	windows := u.settings.target.system == System.windows
-	var xdata int64
-	if windows {
-		xdata = u.obj.define(".xdata", Part.unwind, 0, false)?
+
+	@no_heap
+	func destroy() {
+		this.slots.destroy()
+		this.jumps.destroy()
+		this.targets.destroy()
+		this.labels.destroy()
 	}
-	u.obj.code.reserve(unchecked(machine.instructions.len * 4))?
-	for proc in machine.procedures {
-		jumps.clear()
-		slots.clear()
+
+	func open(@borrow_mut u Unit) Result {
+		if u.settings.debug {
+			this.writer.open(u.obj, u.sources)?
+		}
+		if u.settings.target.system == System.windows {
+			this.xdata = u.obj.define(".xdata", Part.unwind, 0, false)?
+		}
+		this.labels.resize(unchecked(u.program.labels + 1))?
+		this.targets.resize(unchecked(u.program.labels + 1))?
+		u.obj.code.reserve(unchecked(u.program.steps.len * 4))?
+	}
+
+	@private
+	func enter(@borrow_mut u Unit, proc Procedure) Result<int64, Error> {
 		for (u.obj.code.len & 15) != 0 {
 			u.obj.code.append(0xcc)?
 		}
@@ -61,35 +80,60 @@ func encode(@borrow_mut u Unit, machine Assembler) Result<void, Error> {
 		def.part = Part.code
 		def.value = first
 		u.obj.symbols.set(proc.symbol, def)?
-		if debug {
-			writer.enter(u.obj, u.sources, proc.ordinal, first)?
+		if u.settings.debug {
+			this.writer.enter(u.obj, u.sources, proc.ordinal, first)?
 		}
+		return first
+	}
+
+	func replay(@borrow_mut u Unit, proc Procedure) Result<void, Error> {
+		if u.cache.needs_probe()? {
+			_ = u.helpers.stack(u.obj)?
+		}
+		(u.obj.symbols[proc.symbol]?).part = Part.absent
+		first := this.enter(u, proc)?
+		u.cache.restore_image(u.obj, u.helpers.probe_stack)?
+		u.cache.metadata(u.obj, this.writer, first, this.xdata, false)?
+		if u.settings.debug {
+			this.writer.leave(u.obj, u.sources, u.obj.code.len)?
+		}
+	}
+
+	func procedure(@borrow_mut u Unit, machine Assembler, proc Procedure, capture bool) Result<void, Error> {
+		this.jumps.clear()
+		this.slots.clear()
+		first := this.enter(u, proc)?
+		references := u.obj.fixups.len
+		metadata := u.obj.unwind.len
 		var prologue int64
 		for @borrow ins in machine.instructions.slice(proc.start, proc.end)? {
 			switch ins.op {
 				case Asm.omit:
 					continue
 				case Asm.location:
-					writer.line(u.obj, u.obj.code.len, ins.target, ins.value)?
+					if capture {
+						u.cache.line(u.obj.code.len, ins.target, ins.value)?
+					}
+					this.writer.line(u.obj, u.obj.code.len, ins.target, ins.value)?
 				case Asm.label:
 					if ins.width != 0 {
 						align_loop(u.obj.code, int64(ins.width))?
 					}
-					labels.set(ins.value, unchecked(u.obj.code.len + 1))?
+					this.labels.set(ins.value, unchecked(u.obj.code.len + 1))?
 				case Asm.jump, Asm.branch:
-					emit_branch(u.obj.code, jumps, ins, labels[ins.value]?)?
+					emit_branch(u.obj.code, this.jumps, ins, this.labels[ins.value]?)?
 				case Asm.jump_table:
-					jump_table(u.obj.code, jumps, ins)?
+					jump_table(u.obj.code, this.jumps, ins)?
 				case Asm.call, Asm.import_call:
 					encode_call(u.obj, ins.op, ins.value)?
 				case Asm.save_reg, Asm.save_vector, Asm.alloc_stack:
-					if windows {
-						record(slots, ins, unchecked(u.obj.code.len - first))?
+					if this.xdata != 0 {
+						record(this.slots, ins, unchecked(u.obj.code.len - first))?
 					}
 				case Asm.end_prologue:
 					prologue = unchecked(u.obj.code.len - first)
-					if debug && prologue != 0 {
-						writer.prologue_end(u.obj)?
+					if u.settings.debug && prologue != 0 {
+						this.writer.prologue_end(u.obj)?
 					}
 				default:
 					if uint8(ins.op) >= uint8(Asm.movaps) {
@@ -104,15 +148,26 @@ func encode(@borrow_mut u Unit, machine Assembler) Result<void, Error> {
 					}
 			}
 		}
-		patch_branches(u.obj.code, labels, jumps, first)?
-		if windows {
-			unwind(u.obj, slots, xdata, first, prologue)?
+		patch_branches(u.obj.code, this.labels, this.jumps, first)?
+		if this.xdata != 0 {
+			unwind(u.obj, this.slots, this.xdata, first, prologue)?
 		}
-		if debug {
-			writer.leave(u.obj, u.sources, u.obj.code.len)?
+		if capture {
+			u.cache.capture(u.obj.code.text(), u.obj.fixups, u.obj.unwind.text(),
+				first, references, metadata, u.helpers.probe_stack, u.settings.debug && prologue != 0)?
+		}
+		if u.settings.debug {
+			this.writer.leave(u.obj, u.sources, u.obj.code.len)?
 		}
 	}
-	if debug {
-		writer.close(u.obj)?
+
+	func finish(@borrow_mut u Unit, machine Assembler) Result<void, Error> {
+		this.labels.resize(unchecked(machine.serial + 1))?
+		for proc in machine.procedures {
+			this.procedure(u, machine, proc, false)?
+		}
+		if u.settings.debug {
+			this.writer.close(u.obj)?
+		}
 	}
 }

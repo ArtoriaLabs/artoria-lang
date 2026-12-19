@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.debug.dwarf import Writer
+from compiler.incremental.bindings import Ids
+from compiler.incremental.machine_key import machine_key
+from compiler.incremental.pack import Pack
+from compiler.link.object import Fix, Object, Part, Relocation
+from std.codegen.program import Program
+
+@private
+const (
+	header int64 = 32
+	fix_size int64 = 18
+	line_size int64 = 24
+)
+
+@private
+struct Line {
+	var at, file, coordinates int64
+}
+
+// Machine code, unwind bytes, code relocations and line events. Native
+// addresses never escape the current link. Debug and procedure tables
+// are rebuilt against the new symbol, source and section positions.
+@no_copy
+struct Native {
+	var modules List<@owned Pack>
+	var owners List<int64>
+	@private var symbols Ids
+	@private var scratch bytes
+	@private var lines List<Line>
+	@private var owner, hit int64
+	@private var key byte[32]
+	var active bool
+
+	func new() {
+		pending this.modules = List<@owned Pack>.new()?
+		pending this.owners = List<int64>.new()?
+		pending this.symbols = Ids.new()?
+		pending this.scratch = bytes.new()?
+		pending this.lines = List<Line>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.lines.destroy()
+		this.scratch.destroy()
+		this.symbols.destroy()
+		this.owners.destroy()
+		this.modules.destroy()
+	}
+
+	func lookup(program Program, index, placement int64) Result<bool> {
+		this.owner = this.owners[index]?
+		this.key = machine_key(this.scratch, this.symbols, program, program.functions[index]?, placement)?
+		this.hit = (this.modules[this.owner]?).lookup(this.key.text())?
+		this.lines.clear()
+		return this.hit != 0
+	}
+
+	func line(at, file, coordinates int64) Result {
+		this.lines.append(Line{at: at, file: file, coordinates: coordinates})?
+	}
+
+	func capture(code string, fixups List<Relocation>, unwind string,
+				first, references, metadata, probe int64, prologue bool) Result {
+		@borrow_mut out := this.scratch
+		out.clear()
+		out.resize(header)?
+		out.write_le(0, unchecked(code.len - first))?
+		out.write_le(8, unchecked(unwind.len - metadata))?
+		out.write_le(16, this.lines.len)?
+		out.write_le(24, prologue ? int64(1) : int64(0))?
+		out.extend(code.drop(first))?
+		out.extend(unwind.drop(metadata))?
+		known := this.symbols.values.len
+		for @borrow fix in fixups.slice(references, fixups.len)? {
+			if fix.part != Part.code {
+				continue
+			}
+			var local int64
+			if probe != 0 && fix.target == probe {
+				out.write_le(25, byte(1))?
+			} else {
+				local = this.symbols.local(fix.target)?
+			}
+			out.append_le(unchecked(fix.offset - first))?
+			out.append_le(local)?
+			out.append_le(uint16(fix.kind))?
+		}
+		if known != this.symbols.values.len {
+			// A backend introduced a reference outside the input symbol set.
+			return
+		}
+		for line in this.lines {
+			out.append_le(unchecked(line.at - first))?
+			out.append_le(line.file)?
+			out.append_le(line.coordinates)?
+		}
+		(this.modules[this.owner]?).add(this.key.text(), out.text())?
+	}
+
+	@pure
+	func body() Result<@borrow(this) string> {
+		return (this.modules[this.owner]?).body(this.hit)
+	}
+
+	@pure
+	func needs_probe() Result<bool> {
+		return (this.body()?)[25]? != 0
+	}
+
+	@readonly
+	func restore_image(@borrow_mut obj Object, probe int64) Result {
+		this.restore(obj.code, obj.fixups, probe)?
+	}
+
+	@readonly
+	func restore(@borrow_mut code bytes, @borrow_mut fixups List<Relocation>, probe int64) Result {
+		body := this.body()?
+		start := code.len
+		size := body.read_le<int64>(0)?
+		unwind := body.read_le<int64>(8)?
+		lines := body.read_le<int64>(16)?
+		end := unchecked(header + size)
+		code.extend(body.slice(header, end)?)?
+		at := unchecked(end + unwind)
+		limit := unchecked(body.len - lines * line_size)
+		for at < limit {
+			offset := body.read_le<int64>(at)?
+			local := body.read_le<int64>(unchecked(at + 8))?
+			kind := Fix.new(body.read_le<uint16>(unchecked(at + 16))?)?
+			target := local == 0 ? probe : this.symbols.original(local)?
+			fixups.append(Relocation{part: Part.code, offset: unchecked(start + offset), kind: kind, target: target})?
+			at = unchecked(at + fix_size)
+		}
+	}
+
+	@readonly
+	func metadata(@borrow_mut obj Object, @borrow_mut writer Writer, start, xdata int64, arm bool) Result {
+		body := this.body()?
+		size := body.read_le<int64>(0)?
+		unwind := body.read_le<int64>(8)?
+		lines := body.read_le<int64>(16)?
+		if body[24]? != 0 {
+			writer.prologue_end(obj)?
+		}
+		at := unchecked(body.len - lines * line_size)
+		for i in int64(0)..lines {
+			offset := body.read_le<int64>(at)?
+			file := body.read_le<int64>(unchecked(at + 8))?
+			coordinates := body.read_le<int64>(unchecked(at + 16))?
+			writer.line(obj, unchecked(start + offset), file, coordinates)?
+			at = unchecked(at + line_size)
+		}
+		if unwind != 0 {
+			if arm {
+				obj.arm_procedure(xdata, start)?
+			} else {
+				obj.procedure(xdata, start)?
+			}
+			first := unchecked(header + size)
+			obj.unwind.extend(body.slice(first, unchecked(first + unwind))?)?
+		}
+	}
+}
