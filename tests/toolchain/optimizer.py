@@ -10,6 +10,7 @@ import struct
 import sys
 
 from native import expect_status, run
+from vector_expressions import generate as vector_expressions
 
 FIELD_COUNT = 73
 
@@ -467,6 +468,23 @@ def check_packing(compiler, listing):
                 raise AssertionError(f"unapplied edits in {target} final {name}")
 
 
+def check_expressions(compiler, listing):
+    source = listing.with_name("expressions.atl")
+    source.write_text("".join(vector_expressions()), encoding="utf-8", newline="\n")
+    for target in ("linux-amd64", "linux-arm64"):
+        graphs = inspect(compiler, listing, "expressions_test.atl", target=target)
+        for name in ("pressure_collision", "pressure_sum"):
+            if not live(graphs, name, "vector_add"):
+                raise AssertionError(f"{target} fell back to scalar code for {name}")
+        graphs = inspect(compiler, listing, source, target=target)
+        maps = [rows for key, rows in graphs.items() if key.startswith("map_")]
+        packed = sum(any(row[0].startswith("vector_") for _, row in rows) for rows in maps)
+        if not maps or packed * 3 < len(maps):
+            raise AssertionError(f"{target} packed too few generated expressions ({packed}/{len(maps)})")
+    for level in ("-O0", "-O3"):
+        run([compiler, "test", "-force", level, "-verify-ir", source])
+
+
 def check_vector_shapes(compiler, listing):
     cases = {
         "shift_pixels": ("vector_add", "u8x16"),
@@ -841,6 +859,7 @@ def verify(compiler, work):
     check_floating(compiler, listing)
     check_algebra(compiler, listing)
     check_induction(compiler, listing)
+    check_expressions(compiler, listing)
     check_vector_shapes(compiler, listing)
     check_typed_joins(compiler, listing)
     check_memory(compiler, listing)
