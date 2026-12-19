@@ -8,12 +8,14 @@ The entry module owns the load address and stack size in bytes.
 
 ```text
 module firmware
-no_std
+require ../chip
+provide std.platform.heap from chip.memory
+provide std.platform.console from chip.console
 stack_size 65536
-#ifdef ARM64
+#ifdef ARCH_ARM64
 image_base 0x40200000
 #endif
-#ifdef RISCV64
+#ifdef ARCH_RISCV64
 image_base 0x80200000
 #endif
 ```
@@ -21,8 +23,7 @@ image_base 0x80200000
 The native ELF writer requires a 4096-byte aligned base and a positive
 16-byte aligned stack below 2 GiB. Address zero is valid. The entry object
 records the base and reserves the stack in BSS. Use `atl obj -lib` for
-additional objects and `atl link entry.o drivers.o - firmware.elf` to link
-without a runtime.
+additional objects and `atl link entry.o drivers.o firmware.elf` to link them.
 
 ## Loader contract
 
@@ -38,14 +39,14 @@ There are no OS guard pages.
 | RV64G | Machine mode with physical addressing |
 
 Startup sets the stack pointer, enables floating point on ARM64 and RV64G,
-runs global initialization and calls `func main() int32`. Returning from
+runs initializers and selected startup hooks, then calls `func main() int32`. Returning from
 `main` parks the processor. Supply shutdown or reset in board code when
 the return status matters.
 
 ## Device access
 
-The [fixture](../../tests/toolchain/fixtures/firmware) supplies its own
-`std.raw` declarations and board drivers. In an unsafe block,
+The [fixture](../../tests/toolchain/fixtures/firmware) uses `std.raw` for
+board drivers. In an unsafe block,
 `raw.volatile_load<uint32>(address)` and
 `raw.volatile_store<byte>(address, data)` each issue one naturally aligned
 access of the specified unsigned width. The caller guarantees that the

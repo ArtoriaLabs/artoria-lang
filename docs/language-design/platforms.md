@@ -1,8 +1,8 @@
-# Platform services and runtime selection
+# Platform services and startup
 
-Proposal for replacing `no_std`. Keep explicit imports under one `std`
-namespace. Select SDK sources, program startup and platform services
-independently. A standalone process can still target a hosted OS.
+A program imports standard modules on any target. The compiler includes
+reachable ATL code from source. Portable algorithms can use fixed storage
+or accept a writer directly. Use a provider for an application-wide choice.
 
 ## Compile-time providers
 
@@ -43,19 +43,39 @@ provide std.platform.console from drivers.serial
 provide std.platform.sync from kernel.scheduler
 ```
 
-Manifest conditions already accept command-line symbols such as
-`-D MY_OPTION1`. Apply the same conditions to proposed `provide` lines.
+`-D MY_OPTION1` selects the first layout. The entry manifest overrides
+the selected service as a unit, including on a supported host. An omitted
+operation stays unavailable. The compiler never mixes two implementations
+of one service, such as allocating with one heap and freeing with another.
 
-- Bind only `@provided` declarations. Check signatures, borrowing, ownership,
-  safety and effects. Emit direct calls. Keep related operations such as
-  allocation, resizing and release with one compatible provider.
-- Require exactly one implementation per reachable operation after generic
-  specialization, including callbacks, dispatch, initialization and cleanup.
-  Report missing services with a call path in application checks and builds.
-  Keep ordinary import and type errors independent of provider availability.
-- Reserve `#if provided(std.platform.clock.monotonic_ns)` for deliberate
-  alternatives. Query the selected bindings before reachability analysis.
-  An unsupported-operation stub is an explicit compatibility choice.
+A provider defines or explicitly re-exports functions with the requested
+names. Parameter types, borrowing, ownership, safety and declared effects
+must agree. Calls are direct. A missing operation is a compile error when
+reachable through a call, callback, dispatch, initializer or cleanup.
+Use `#if provided(std.platform.clock.monotonic_ns)` for an explicit
+alternative. A query checks the selected operation without calling it.
+
+For example, `Path.stem()` needs no files. `Path.read_text()` uses
+`std.platform.files.read_into` to fill a buffer. A read-only device can
+supply that function alone. `Path.write_text()` then reports the missing
+writer. Use `atl build -explain-dependencies main.atl` for a summary or
+`atl explain main.atl std.platform.heap` to trace a particular service.
+
+## Lifecycle
+
+Declare at most one `@startup` and one `@shutdown` function per file.
+Reachable use activates the defining file's hooks. Dependencies start
+first and stop in reverse order. Cycles through either hook are compile
+errors, even though ordinary imports may form cycles.
+
+Hooks take no arguments and return nothing. A startup hook may return
+`Result`. On failure the program shuts down previously started services
+and exits with status 1. A Unix startup hook can instead receive the
+process entry arguments `(argc int64, argv, env uint64)`.
+
+Put `manual` in the entry manifest to call hooks explicitly, for example
+to bring up memory and devices in separate boot phases. With automatic
+startup, application code cannot call hooks directly.
 
 ## Target conditions
 
@@ -72,20 +92,3 @@ An OS named `amd64` on ARM64 selects `OS_AMD64 && ARCH_ARM64`. Keep CPU
 features, execution constraints and available services separate. In
 particular, ARM64 firmware with the MMU off needs alignment-safe loads,
 stores and aggregate copies even when SIMD is available.
-
-## Library and runtime boundaries
-
-Pass a writer to a streaming encoder so files, UARTs and device buffers
-can coexist. Require seeking or filesystem semantics only where needed.
-Use providers for application-wide defaults such as the heap.
-
-Keep portable helpers such as string equality and list growth usable
-without hosted startup. A growing map needs storage. An integer fixed map
-can work without a heap. In-memory formatting should work without a console.
-
-Packaging remains open. One candidate ships runtime sources and reuses
-native fragments built for the same ABI, CPU features, alignment rules
-and build policy. Bind provider calls at final link or rebuild affected
-code when a provider was inlined. Record service requirements before
-optimization so `atl check` can explain why a built-in operation such as
-`List.reserve` needs a heap, even across separate compilation.

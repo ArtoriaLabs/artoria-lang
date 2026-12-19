@@ -718,6 +718,20 @@ def check_typed_joins(compiler, listing):
             raise AssertionError(f"{name} failed to use the bounds from both predecessors")
 
 
+def check_divisions(compiler, listing):
+    before = inspect(compiler, listing, "division_test.atl", "-O2", "initial")
+    after = inspect(compiler, listing, "division_test.atl", "-O2", "final")
+
+    def divisions(graphs, name):
+        return sorted(row[1] for row in live(graphs, name, "binary") if row[1] in ("/", "%"))
+
+    for name in ("groups", "signed_digits"):
+        if divisions(before, name) != ["%", "/"] or divisions(after, name) != ["/"]:
+            raise AssertionError(f"{name} did not reuse the quotient")
+    if divisions(after, "changed_dividend") != ["%", "/"]:
+        raise AssertionError("combined divisions across a change to the dividend")
+
+
 def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
     unproven = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "initial")
@@ -886,6 +900,7 @@ def verify(compiler, work):
     check_expressions(compiler, listing)
     check_vector_shapes(compiler, listing)
     check_typed_joins(compiler, listing)
+    check_divisions(compiler, listing)
     check_memory(compiler, listing)
     check_packing(compiler, listing)
     check_arguments(compiler, listing)

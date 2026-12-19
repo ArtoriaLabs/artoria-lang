@@ -33,7 +33,7 @@ construction. The owning window or dock decides where to attach it.
 
 ## Topics
 
-- [Compiler, runtime and native builds](compiler/builds.md)
+- [Compiler and native builds](compiler/builds.md)
 - [Optimization levels and SSA inspection](compiler/optimization.md)
 - [Intermediate representation and external backends](compiler/backends.md)
 - [Declarations, enums, bitflags, generics and nullable values](language-design/syntax.md)
@@ -45,5 +45,5 @@ construction. The owning window or dock decides where to attach it.
 - [Lifetimes, persistent references and allocation](language-design/lifetimes.md)
 - [Deferred calls, results and diagnostics](language-design/errors.md)
 - [Imports, modules and dependencies](language-design/projects.md)
-- [Proposed platform services and runtime selection](language-design/platforms.md)
+- [Platform services and startup](language-design/platforms.md)
 - [Concurrency and embedded systems](language-design/concurrency.md)

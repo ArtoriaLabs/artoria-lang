@@ -54,19 +54,8 @@ to build against the local `std` module. Other programs can use the bundled
 `std` by default. Remote fetching and
 version selection remain open.
 
-## Standalone builds
+## Target services
 
-```plaintext
-module board
-no_std
-require ../devices
-```
-
-`no_std` in the entry manifest disables the SDK fallback for the whole
-dependency graph and omits the target runtime. Explicit local dependencies
-still work. A dependency can also use `no_std` to reject implicit SDK imports
-in its own files. The compiler supplies process entry, stack probes and
-memory operations as needed. A hosted executable still starts at
-`func main() int32`. Code requiring runtime services needs its own
-implementation. Tests, benchmarks and heap statistics use the hosted runtime.
-For a machine without a host OS, select a [freestanding target](../compiler/firmware.md).
+An application can override [platform services](platforms.md) in its manifest.
+The SDK remains available on [freestanding targets](../compiler/firmware.md).
+Only reachable operations require implementations.

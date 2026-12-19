@@ -90,6 +90,12 @@ something := int64(my_uint8)
 
 ## Integer arithmetic
 
+Import `mul_wide` and `div_wide` from `std.math.bits` for unsigned 64-bit
+arithmetic with two-word intermediates. `mul_wide(x, y)` returns `low` and `high`.
+`div_wide(high, low, divisor)?` returns `quotient` and `remainder`.
+A zero divisor yields `DivisionByZero`, and `high >= divisor` yields `Overflow`
+for a nonzero divisor.
+
 - Ordinary operators require a proof that the operation is valid. Track
   constants and small sets of ranges from local conditions. Bound analysis
   cost. Widen or discard facts when wrapping or merging paths becomes complex.

@@ -50,7 +50,7 @@ that many bytes from `input` before returning. Otherwise preserve the word
 as supplied, including a possible address. Call `raw.invoke_result` once
 with separate aligned storage for `R`, then move the result out exactly
 once with `raw.take<R>`. For a fresh native thread use `std.thread.context`
-to prepare shared runtime state before launch and enter the thread heap
+to prepare shared state before launch and enter the thread heap
 on the worker. Failure or destruction must leave no work using the input.
 A cooperative scheduler can cancel a task that has yet to start.
 
@@ -97,13 +97,6 @@ explicit tradeoffs: no scheduler, allocation rejection, or allocation without
 reclamation are different modes. TinyGo normally retains garbage collection;
 Artoria's no-GC requirement stands.
 
-Proposed architectural consequences, to decide when designing the runtime:
-
-- Core code can run without an OS or scheduler; runtime facilities are optional.
-- Allow explicit allocators and fixed-capacity storage. A possible `@no_heap`
-  function contract must cover callees too, including indirect calls; unknown
-  allocation effects cannot silently pass as allocation-free.
-- Support target memory layouts, ROM/flash constants, startup, interrupts, and
-  native calling conventions without imposing desktop facilities on all targets.
-- Keep fast builds viable without depending on expensive whole-program optimizer
-  passes to remove unwanted runtime costs. Implement embedded backends later.
+Freestanding code can use fixed-capacity storage and `@no_heap` without
+a scheduler. Select `std.platform.heap` for dynamic allocation or
+`std.platform.sync` for lock operations when needed.

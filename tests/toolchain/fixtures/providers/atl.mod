@@ -7,6 +7,10 @@ module board
 provide std.platform.console from board.capture
 #endif
 
+#ifdef VIRTUAL_FILES
+provide std.platform.files from board.storage
+#endif
+
 #ifdef MANUAL
 manual
 #endif

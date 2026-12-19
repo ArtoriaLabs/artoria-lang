@@ -16,8 +16,8 @@ func load() Result<@owned string> {
 
 `read_into` appends to a reusable byte buffer and preserves its original
 length on failure. `list_files` and `list_dirs` return sorted, owned names.
-The runtime supplies process startup data and allocation services. Platform
-modules under `std.os` implement OS calls, file layouts and text conversion.
+Modules under `std.os` implement OS calls, file layouts and text conversion.
+The entry project can replace the providers in `std.platform`.
 Use `std.build.build_id` for the linker-generated image identifier and
 `std.memory.counters` for heap metrics in `-mem` builds.
 

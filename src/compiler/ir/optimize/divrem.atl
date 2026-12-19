@@ -1,0 +1,88 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Combining dominated integer division and remainder operations is inspired by LLVM.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/DivRemPairs.cpp#L325-L404
+
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.frame import Action, Frame, Slot, Transfer
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.liveness import Lanes
+from compiler.ir.ssa.model import Graph, Value, all_memory
+from compiler.ir.ssa.storage import Home
+from compiler.ir.steps import Step
+
+// Operands are transfers, never source expressions. The inserted steps
+// read existing values without reevaluating calls or propagating errors.
+@private
+func temporary(@borrow_mut g Graph, @borrow_mut s Schedule, @borrow_mut frame Frame,
+		@borrow_mut layout Layout, at int64, left, right Transfer, op Operator) Result<Transfer> {
+	frame.slots.append(Slot{width: left.width, typ: left.typ})?
+	g.storage.homes.append(Home{})?
+	out := Transfer{
+		action: Action.binary, slot: frame.slots.len, width: left.width, typ: left.typ,
+		form: left.form, signed: left.signed, op: op,
+	}
+	s.transfers.append(left)?
+	s.transfers.append(right)?
+	s.transfers.append(out)?
+	layout.before(at, Step{}, s.transfers.len)?
+	out.action = Action.operand
+	out.op = Operator.none
+	return out
+}
+
+// A binary operation is already proven safe or dominated by its checks.
+// Do the division where the first operation ran, never on a new path.
+// Use a fresh quotient slot across joins and reassignment of the dividend.
+func pair_division(@borrow_mut g Graph, @borrow_mut s Schedule, @borrow_mut frame Frame,
+		@borrow_mut layout Layout, lanes Lanes, first, other Value) Result<bool> {
+	if first.observable || other.observable || other.name <= all_memory ||
+		first.folded || other.folded || first.origin < 3 || other.origin < 3 ||
+		layout.changed(first.at)? || layout.changed(other.at)? ||
+		!lanes.free_after(first.at)? || !lanes.free_after(other.at)? {
+		return false
+	}
+	x := s.transfers[unchecked(first.origin - 3)]?
+	y := s.transfers[unchecked(first.origin - 2)]?
+	if y.literal() {
+		d := uint64.wrap(y.offset)
+		if y.signed && y.offset < 0 {
+			d = unchecked(-d)
+		}
+		// A shift and a mask are cheaper.
+		if (d & unchecked(d - 1)) == 0 {
+			return false
+		}
+	}
+	div := first.op == Operator.div ? first : other
+	mod := first.op == Operator.mod ? first : other
+	dst := s.transfers[unchecked(div.origin - 1)]?
+	rem := s.transfers[unchecked(mod.origin - 1)]?
+	if dst.action != Action.binary || dst.op != Operator.div || rem.action != Action.binary || rem.op != Operator.mod ||
+		dst.slot == 0 || rem.slot == 0 || dst.indirect || rem.indirect ||
+		x.typ != dst.typ || y.typ != dst.typ || x.width != dst.width || y.width != dst.width {
+		return false
+	}
+	quotient := temporary(g, s, frame, layout, first.at, x, y, Operator.div)?
+	left := s.transfers[unchecked(mod.origin - 3)]?
+	right := s.transfers[unchecked(mod.origin - 2)]?
+	product := temporary(g, s, frame, layout, mod.at, quotient, right, Operator.wrap_mul)?
+
+	// The identity r = x - q*y holds modulo the operand width, including
+	// signed truncation towards zero. Only the original division can fail.
+	rem.op = Operator.wrap_sub
+	s.transfers.append(left)?
+	s.transfers.append(product)?
+	s.transfers.append(rem)?
+	layout.before(mod.at, Step{}, s.transfers.len)?
+	layout.erase(mod.at, unchecked(mod.at + 1))?
+	dst.action = Action.copy
+	dst.op = Operator.none
+	s.transfers.append(quotient)?
+	s.transfers.append(dst)?
+	layout.before(div.at, Step{}, s.transfers.len)?
+	layout.erase(div.at, unchecked(div.at + 1))?
+	return true
+}

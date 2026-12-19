@@ -67,6 +67,17 @@ def verify(compiler, work):
     build("custom.atl", "CAPTURE", "MANUAL", "CALL_HOOK")
     invoke([binary])
     invoke([compiler, "check", "-D", "CAPTURE", "-D", "CALL_HOOK", SOURCE / "custom.atl"], 1)
+    # A read-only replacement can re-export a differently named operation.
+    # Reaching a missing operation must not silently pick the host version.
+    build("image.atl", "VIRTUAL_FILES")
+    invoke([binary])
+    image = SOURCE / "image.atl"
+    lines = invoke([compiler, "explain", "-D", "VIRTUAL_FILES", image, "std.platform.files"])
+    if not any("read_into from board.rom" in line for line in lines):
+        raise AssertionError(f"unexpected file provider {lines}")
+    lines = invoke([compiler, "check", "-D", "VIRTUAL_FILES", "-D", "WRITE", image], 1)
+    if lines is not None and not any("missing provider" in line and "std.platform.files.write_text" in line for line in lines):
+        raise AssertionError(f"unavailable file write did not identify its caller {lines}")
     print("Verified providers, lifecycle ordering and manual control")
 
 

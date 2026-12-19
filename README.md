@@ -1,15 +1,13 @@
 # Artoria (ATL)
 
-Artoria is a native, cross-platform language with simple and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs\language-design\errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
+Artoria is a native, cross-platform language with readable and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs\language-design\errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
 
 <details>
 
 <summary><strong>AI Disclosure</strong></summary>
 
 
-The entire language, including its tooling and infrastructure, was written by [GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/) through OpenAI's [Codex](https://github.com/openai/codex) client.
-
-Development was conducted under continuous human supervision. All generated code and language design decisions were rigorously reviewed and tested by a human, who retained full control over the project's architecture, design philosophy, and direction.
+The language, including its tooling and infrastructure, are made with LLMs assistance under continuous human supervision. All generated code and language design decisions were rigorously reviewed and tested by a human, who retained full control over the project's architecture, design philosophy, and direction.
 
 The language is designed and extensively tested with LLM-assisted software development in mind. This philosophy directly influences several of its core design principles:
 
@@ -28,14 +26,14 @@ The language therefore favors syntax that is not only easy to read, but also eas
 
 You can also find a list of reference ecosystems/languages that we've been inspired from in [this list](scripts\external-references.psd1).
 
-The [compiler](src/compiler/), assembler, linker, [runtime](src/runtime/) and [standard library](src/stdlib)
+The [compiler](src/compiler/), assembler, linker and [standard library](src/stdlib)
 are written in ATL. A single [release](https://github.com/ArtoriaLabs/artoria-lang/releases)
 for your host can target Windows, Linux, macOS and Android on AMD64 and ARM64,
 plus Linux on RISC-V (RV64G) and LoongArch64. We test Android command-line
 programs with Bionic under QEMU, Linux ARM64, RISC-V and LoongArch64 with QEMU and
 macOS AMD64 with Darling. Windows and macOS ARM64 image checks cover linking
 and file structure. Their native loaders and system libraries remain unverified.
-ATL also builds [freestanding firmware](docs/compiler/firmware.md) for all three architectures.
+ATL also builds [freestanding firmware](docs/compiler/firmware.md) on AMD64, ARM64 and RISC-V.
 
 You can find benchmarks and comparisons with different programming languages in [here](https://github.com/ArtoriaLabs/atl-benchmarks).
 
@@ -43,7 +41,7 @@ You can find benchmarks and comparisons with different programming languages in 
 
 Use a recent ATL distribution to build the next one. Extract the archive
 for your host and run `atl bootstrap -o .local-build/toolchain` from the
-repository root. Keep the compiler together with its runtime and libraries.
+repository root. Keep the compiler together with its `stdlib` source directory.
 
 In PowerShell 7.3+, you can also put the host archive in `.local-build/release`
 or put `atl` on PATH, then run

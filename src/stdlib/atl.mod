@@ -5,6 +5,11 @@ module std
 
 #ifdef OS_WINDOWS
 provide std.platform.heap from std.os.windows.heap
+provide std.platform.files from std.os.windows.files
+provide std.platform.paths from std.os.windows.paths
+provide std.platform.directory from std.os.windows.directory
+provide std.platform.process from std.os.windows.process
+provide std.platform.cpu from std.os.windows.affinity
 provide std.platform.arguments from std.os.windows.arguments
 provide std.platform.clock from std.os.windows.clock
 provide std.platform.console from std.os.buffered
@@ -12,6 +17,15 @@ provide std.platform.sync from std.os.locks
 #endif
 #ifdef FAMILY_UNIX
 provide std.platform.heap from std.os.posix.heap
+provide std.platform.files from std.os.posix.io
+provide std.platform.paths from std.os.posix.paths
+provide std.platform.directory from std.os.posix.directory
+provide std.platform.process from std.os.posix.process
+#ifdef KERNEL_LINUX
+provide std.platform.cpu from std.os.linux.affinity
+#else
+provide std.platform.cpu from std.os.macos.affinity
+#endif
 provide std.platform.arguments from std.os.posix.arguments
 provide std.platform.clock from std.os.posix.clock
 provide std.platform.console from std.os.buffered

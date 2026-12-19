@@ -75,7 +75,7 @@ callbacks, mutable globals or unsynchronized writes.
 atl obj -lib -o rate.o rate.atl
 atl obj -lib -o account.o account.atl
 atl obj -o app.o main.atl
-atl link app.o account.o rate.o runtime.o app
+atl link app.o account.o rate.o app
 ```
 
 A library roots its entry file's `@export` functions. Declare the same

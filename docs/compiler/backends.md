@@ -15,11 +15,11 @@ executable writers in `link`. `driver` owns commands, projects and builds.
 ```text
 atl build -target linux-arm64 -o controller tests/toolchain/fixtures/controller
 atl obj -target linux-riscv64 -o board.o tests/toolchain/fixtures/standalone
-atl link board.o - board
+atl link board.o board
 ```
 
 ATL emits machine instructions, resolves relocations and writes the target
-image directly. A dash in the runtime position links an independent ATL object.
+image directly.
 
 | System | Architectures | Objects and images |
 | --- | --- | --- |
@@ -31,7 +31,7 @@ image directly. A dash in the runtime position links an independent ATL object.
 
 The ARM64 desktop tests compare direct and separate links, walk Windows
 unwind tables and verify every signed macOS page. QEMU executes the
-linked `no_std` fixture code with a Linux process entry and exit harness.
+linked standalone fixture code with a Linux process entry and exit harness.
 These checks leave native desktop OS integration untested.
 
 Use `atl build -target android-arm64 -o tool main.atl` to build a command-line
@@ -117,9 +117,9 @@ operand forms and external services it cannot implement.
   compare-exchange acquire and release. Compare-exchange takes the expected
   word in `dst` and replacement in `index`. It acquires on mismatch. All
   except store return the original word in `dst`.
-* A hosted program can reference external runtime functions. Use `no_std`
-  for independent targets. Large aggregate operations may need memory
-  copy and zero implementations in the backend.
+* Hosted programs may call native APIs from the selected providers.
+  Large aggregate operations may need memory copy and zero implementations
+  in the backend. Respect strict alignment on freestanding ARM64.
 
 The reader checks symbol, function and slot ranges and builds each
 function's control-flow graph. A tool that edits a module can call

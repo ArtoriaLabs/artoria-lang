@@ -13,7 +13,7 @@ from compiler.frontend.syntax.declarations import parse_file
 from compiler.frontend.syntax.directives import Profiling, Symbols, Suite
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.names import bind_imports
-from compiler.frontend.syntax.references import name_bit
+from compiler.frontend.syntax.requests import imported, method_features, parse_features
 from compiler.frontend.syntax.tree import Syntax, Node, Op, diagnostic
 from std.fs.lexical import separator, separates
 #ifdef OS_WINDOWS
@@ -274,6 +274,64 @@ func supplier(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut pro
 	return s.unit(unit).root
 }
 
+@private
+func load_import(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project, standard Path,
+				symbols Symbols, index, id int64, @borrow_mut name bytes) Result<void, Error> {
+	decl := s.node(id)
+	owner := s.unit(index).owner
+	if decl.token == decl.right {
+		return_err s.error_at(decl.token, "expected module.file")
+	}
+	resolved := project.resolve(owner, s.text(decl.token), symbols, standard)
+	if resolved is Result.Err {
+		message := f"{resolved.error}"
+		resolved.ignore_error()
+		scoped text := message?
+		return_err s.error_at(decl.token, text)
+	}
+	target := resolved.value
+	import_path(s, decl, project, index, target, name)?
+	decl.third = sources.load(s, Path(name.text()), target, symbols, project, standard, true)?
+	if internal_directory(s.text(decl.right)) {
+		path := Path(s.path(decl.third))
+		if path.name() == "export.atl" {
+			check_directory(s, index, target, decl.right, path.parent().parent())?
+		}
+	}
+	s.nodes.set(id, decl)?
+}
+
+@private
+func offers(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project, standard Path,
+			symbols Symbols, root int64, name string) Result<bool, Error> {
+	var hops int64
+	var alias int64
+	for root != 0 {
+		head := s.node(root).left
+		operation := alias == 0 ? name : s.text(alias)
+		item := s.node(s.find(head, operation))
+		if item.op == Op.function {
+			return item.third != 0 && !s.restricted(item.attrs)
+		}
+		export_id := imported(s, head, operation, published: true).item
+		if export_id == 0 {
+			return false
+		}
+		entry := s.node(export_id)
+		unchecked(hops++)
+		if hops > s.declarations {
+			return_err s.error_at(entry.token, "cyclic export")
+		}
+		if s.probing {
+			scoped path := bytes.new()?
+			load_import(s, sources, project, standard, symbols, s.file_of(entry.token), entry.third, path)?
+		}
+		root = s.unit(s.node(entry.third).third).root
+		alias = entry.token
+	}
+	return false
+}
+
 // The caller can still be in the middle of its imports. Inspect only the
 // chosen supplier's declarations in an independent token stream. Normal
 // loading below checks the signature and records both files as build inputs.
@@ -307,8 +365,7 @@ func provided(s Syntax, @borrow_mut project Project, standard Path, symbols Symb
 	probe.preprocessor.inherit(s.preprocessor, probe.source_data, s.source_data.text())?
 	scoped sources := Sources.new()?
 	root := supplier(probe, sources, project, standard, symbols, target, canonical)?
-	item := probe.node(probe.find(probe.node(root).left, name.drop(last)))
-	available := item.op == Op.function && item.third != 0 && !probe.restricted(item.attrs)
+	available := offers(probe, sources, project, standard, symbols, root, name.drop(last))?
 	(project.queries[index]?).available = available
 	(project.queries[index]?).resolved = true
 	return available
@@ -338,26 +395,7 @@ func load_imports(@borrow_mut s Syntax, @borrow_mut sources Sources, index int64
 			if decl.op != Op.import_decl {
 				break
 			}
-			if decl.token == decl.right {
-				return_err s.error_at(decl.token, "expected module.file")
-			}
-			resolved := project.resolve(owner, s.text(decl.token), symbols, standard)
-			if resolved is Result.Err {
-				message := f"{resolved.error}"
-				resolved.ignore_error()
-				scoped text := message?
-				return_err s.error_at(decl.token, text)
-			}
-			target := resolved.value
-			import_path(s, decl, project, index, target, name)?
-			decl.third = sources.load(s, Path(name.text()), target, symbols, project, standard, true)?
-			if internal_directory(s.text(decl.right)) {
-				path := Path(s.path(decl.third))
-				if path.name() == "export.atl" {
-					check_directory(s, index, target, decl.right, path.parent().parent())?
-				}
-			}
-			s.nodes.set(id, decl)?
+			load_import(s, sources, project, standard, symbols, index, id, name)?
 			id = decl.next
 		}
 		unchecked(index++)
@@ -382,70 +420,27 @@ func primitive_scope(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_
 	return s.unit(file).root
 }
 
-// A receiver can name an alias or a type parameter. Ordinary records
-// with their own parse methods should not pull in the numeric sources.
-@private @pure
-func indirect_parse(s Syntax) bool {
-	var names uint64
-	for @borrow n in s.nodes {
-		if n.op == Op.alias || n.op == Op.type_param {
-			names = names | name_bit(s.text(n.token))
-		}
-	}
-	if names == 0 {
-		return false
-	}
-	for @borrow n in s.nodes {
-		if n.op == Op.member && s.text(n.token) == "parse" {
-			owner := s.node(n.left)
-			if owner.op == Op.name && (names & name_bit(s.text(owner.token))) != 0 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// Operators are implicit calls. Ordinary methods require a named
-// member expression, including references in generic or inlined bodies.
-@private @pure
-func method_features(s Syntax, first int64) Feature {
-	var added Feature
-	for method in s.methods {
-		if s.features.has(method.features) {
-			continue
-		}
-		name := s.text(method.token)
-		for i in first..s.nodes.len {
-			if s.node(i).op == Op.member && s.text(s.node(i).token) == name {
-				added |= method.features
-				break
-			}
-		}
-	}
-	return added
-}
-
 // Load declarations using the same path, import and cache rules as any
 // other source. Only a reference from a live body requests machine code.
 @private
 func load_definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
 					standard Path, symbols Symbols) Result<void, Error> {
-	var scanned int64
+	var scanned, methods int64
 	for {
 		if s.methods.len != 0 {
-			s.features |= method_features(s, scanned)
-			scanned = s.nodes.len
+			s.features |= method_features(s, methods == s.methods.len ? scanned : 0)
+			methods = s.methods.len
 		}
+		if s.features.has(Feature.indirect_parse) && !s.features.has(Feature.integers | Feature.floating) {
+			s.features |= parse_features(s, scanned)
+		}
+		scanned = s.members.len
 		first := s.files.len
 		if s.features.has(Feature.formatting) && s.writing == 0 {
 			s.writing = definitions(s, sources, project, standard, symbols, "std.internal.format.writer")?
 			s.numbers = definitions(s, sources, project, standard, symbols, "std.internal.format.format")?
 			s.console = definitions(s, sources, project, standard, symbols, "std.internal.format.sinks")?
 			s.real_text = definitions(s, sources, project, standard, symbols, "std.internal.format.float")?
-		}
-		if s.features.has(Feature.indirect_parse) && (s.integer_scope == 0 || s.float_scope == 0) && indirect_parse(s) {
-			s.features |= Feature.integers | Feature.floating
 		}
 		if s.features.has(Feature.integers) && s.integer_scope == 0 {
 			s.integer_scope = primitive_scope(s, sources, project, standard, symbols, "std.numeric.integers")?
@@ -507,9 +502,7 @@ func complete_sources(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow
 			return_err Error.box(f"{path} is not a provided operation"?)?
 		}
 		(s.nodes[declaration]?).used = true
-		target := s.find(s.node(s.unit(file).supplier).left, operation)
-		item := s.node(target)
-		available := item.op == Op.function && item.third != 0 && !s.restricted(item.attrs)
+		available := offers(s, sources, project, standard, symbols, s.unit(file).supplier, operation)?
 		if available != (project.queries[i]?).available {
 			return_err Error.box(f"provider for {path} changed during compilation"?)?
 		}

@@ -1,20 +1,14 @@
-# Compiler and runtime
+# Compiler and native builds
 
-- A previous ATL compiler seeds a self-hosted build. The runtime uses explicit
-  ownership. Windows uses system DLLs and Linux uses direct system calls.
-  macOS calls libSystem through the platform ABI.
-- Each build starts from `main`, the entry file's `@test` functions, or the
-  runtime exports. Calls, callbacks, cleanup and dynamic dispatch determine
-  which bodies and storage are needed. The linker also prunes runtime fragments.
-- The only application entry signature is `func main() int32`. The application
-  handles failures, chooses what to report and returns an exit status. The
-  runtime passes that status to the platform.
-- `check` analyzes the entire imported program, including unused bodies.
-- Cache hits require matching compiler, target, runtime, build options, module
-  manifests and imported file contents. Tests that observe external state run
-  again. Use `test -force` to ignore saved passes.
-- `build -timings` reports the emitted program code and constants in bytes
-  before linking the runtime. Static descriptors are part of the constants.
+- A previous ATL compiler seeds a self-hosted build. A distribution contains
+  the compiler and standard library sources. Windows uses system DLLs, Linux
+  uses system calls and macOS uses libSystem.
+- A program starts at `func main() int32`. The platform entry code handles
+  its status. Tests and benchmarks use generated entry points. Calls,
+  callbacks, dispatch, cleanup and selected hooks determine which code and
+  storage a build needs. `check` also analyzes unused imported bodies.
+- `build -timings` reports code and constant sizes before linking, compilation
+  phases and cache reuse. Static descriptors count toward constants.
 - Debug builds include class-qualified DWARF method names and source lines.
   A class hierarchy uses one table pointer per instance. The shared table
   identifies its active layer and supplies live dispatch slots. Release
@@ -25,6 +19,20 @@
 - `likely(condition)` and `unlikely(condition)` guide release code layout.
   Error propagation and failed bounds checks already use cold paths.
   `@cold` groups infrequent functions. `@inline` requests bounded expansion.
+
+## Incremental builds
+
+The shared cache lives under `Artoria/native` in the user's cache directory
+(`LOCALAPPDATA` on Windows, `~/Library/Caches` on macOS, `XDG_CACHE_HOME`
+or `~/.cache` on Linux). Override it with `-cache PATH`. Changing `-o`
+or putting each game build in a fresh output directory keeps reuse intact.
+
+For an unchanged build the compiler checks source and manifest contents,
+compiler identity, target and build options. After an edit it can reuse
+parsed modules, optimized functions and native code while checking the
+current dependencies. Debug information also depends on source paths.
+A test that observes external state runs again. `test -force` ignores
+saved test passes.
 
 ## Tests and benchmarks
 
@@ -52,12 +60,13 @@ and exits unsuccessfully if any test failed.
 
 ## Target selection
 
-Use one `#platform linux || macos` in the file header to select the entire file.
+Use one `#platform OS_LINUX || OS_MACOS` in the file header to select the entire file.
 Comments, blank lines, `#define` and `#undef` may come first. Code, conditional
 blocks and global macros end the header.
 Use `#ifdef NAME`, `#ifndef NAME`, `#else` and `#endif` inside files and
-manifests. Target symbols include `WINDOWS`, `LINUX`, `ANDROID`, `MACOS`, `UNIX`,
-`AMD64`, `ARM64`, `RISCV64`, `LOONG64` and `FREESTANDING`. Use `LINUX_KERNEL` to share
+manifests. Target symbols include `OS_WINDOWS`, `OS_LINUX`, `OS_ANDROID`,
+`OS_MACOS`, `OS_FREESTANDING`, `FAMILY_UNIX`, `ARCH_AMD64`, `ARCH_ARM64`,
+`ARCH_RISCV64` and `ARCH_LOONG64`. Use `KERNEL_LINUX` to share
 system calls between Linux and Android. Build symbols include `TEST`, `DEBUG` and
 `RELEASE`. Use `-D NAME` for project symbols. Source analysis accepts custom
 OS and architecture names.

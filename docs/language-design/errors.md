@@ -194,6 +194,12 @@ if result is Result.Success {
   reads, clocks/randomness, I/O, caller-visible mutation and heap allocation.
   This includes indirect calls and cleanup. `@pure` implies `@no_heap` because
   allocation failure depends on the state of the heap.
+- ATL verifies these guarantees across the call graph. When it proves an
+  unannotated function pure or heap-free, E3305 requires an explicit
+  `@pure` or `@no_heap`. An open contract can limit what the compiler proves.
+- A function that supplies heap storage itself, even from a static arena,
+  uses `@allocates` from `std.memory.effects`. Calls through that boundary
+  count as allocation. Ordinary callers need no allocation annotation.
 
 ## Diagnostics
 
@@ -229,7 +235,7 @@ if result is Result.Success {
   `Result<void, uint8>` has 257 states and needs more than one byte.
 - On AMD64, `Error` occupies a single word. Two low bits distinguish an
   aligned owner, a common code, a static literal descriptor and a native
-  `int32`. The runtime owns the tag operations. Zero encodes success in
+  `int32`. Zero encodes success in
   `Result<void, Error>`.
 - `Error.box(value, move(cause))?` attaches a cause explicitly. Inspect the
   public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
