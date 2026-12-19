@@ -1,0 +1,150 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Reuse individually keyed work products as in rustc's incremental loader.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_incremental/src/persist/load.rs#L78-L124
+
+from compiler.driver.cache.digest import checksum, Key
+from compiler.driver.cache.store import store
+from std.collections.string_table import StringTable
+from std.fs.path import Path
+
+@private
+const (
+	digest_size int64 = 32
+	header_size = digest_size + 8
+)
+
+@private
+struct Entry {
+	var start, end int64
+	var live bool
+}
+
+// Group functions by manifest module to amortize filesystem operations.
+// The on-disk index is just a checked sequence of digest, size and body.
+// A missing pack, or an interrupted or corrupt write, means a cold build.
+@no_copy
+struct Pack {
+	@owned @private var file Path
+	@private var entries StringTable<Entry>
+	@private var data bytes
+	@private var dirty bool
+	@private var retained int64
+	var hits, misses int64
+
+	func new(root Path, identity, module, manifest, layer string) {
+		scoped key := Key.new()?
+		key.add(identity)?
+		key.add(module)?
+		key.add(manifest)?
+		key.add(layer)?
+		scoped digest := key.name()?
+		pending this.file = (checked(root / digest)?).add_suffix(layer)?
+		pending this.entries = StringTable<Entry>.new()?
+		pending this.data = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.data.destroy()
+		this.entries.destroy()
+		this.file.destroy()
+	}
+
+	@private
+	func load() Result {
+		this.file.read_into(this.data)?
+		if this.data.len < digest_size {
+			this.data.clear()
+			return
+		}
+		hash := checksum(this.data.text().drop(digest_size))?
+		if hash.text() != this.data.text().prefix(digest_size) {
+			this.data.clear()
+			return
+		}
+		pos := digest_size
+		for pos < this.data.len {
+			at := unchecked(pos + digest_size)
+			key := this.data.text().slice(pos, at)?
+			start := unchecked(pos + header_size)
+			size := this.data.read_le<int64>(at)?
+			end := checked(start + size)?
+			_ = this.entries.intern(key, Entry{start: start, end: end})?
+			pos = end
+		}
+	}
+
+	func lookup(key string) Result<int64> {
+		if this.data.len == 0 {
+			loaded := this.load()
+			if loaded is Result.Err {
+				loaded.ignore_error()
+				this.data.clear()
+				this.entries.clear()
+			}
+			if this.data.len == 0 {
+				this.data.resize(digest_size)?
+			}
+		}
+		id := this.entries.find(key)?
+		if id == 0 {
+			unchecked(this.misses++)
+			return 0
+		}
+		entry := this.entries.value(id)?
+		if !entry.live {
+			entry.live = true
+			this.entries.set(id, entry)?
+			this.retained = unchecked(this.retained + header_size + entry.end - entry.start)
+		}
+		unchecked(this.hits++)
+		return id
+	}
+
+	@pure
+	func body(id int64) Result<@borrow(this) string> {
+		entry := this.entries.value(id)?
+		return this.data.text().slice(entry.start, entry.end)
+	}
+
+	func add(key, payload string) Result {
+		this.data.extend(key)?
+		this.data.append_le(payload.len)?
+		start := this.data.len
+		this.data.extend(payload)?
+		_ = this.entries.intern(key, Entry{start: start, end: this.data.len, live: true})?
+		this.retained = unchecked(this.retained + header_size + payload.len)
+		this.dirty = true
+	}
+
+	// Keep recently edited versions for undo and adjacent test programs.
+	// Compact only on writes, when stale bytes dominate the active graph.
+	@private
+	func compact() Result {
+		scoped fresh := bytes.new(unchecked(digest_size + this.retained))?
+		fresh.resize(digest_size)?
+		for i in int64(0)..this.entries.len() {
+			entry := this.entries.value(unchecked(i + 1))?
+			if entry.live {
+				fresh.extend(this.data.text().slice(unchecked(entry.start - header_size), entry.end)?)?
+			}
+		}
+		this.data.swap(fresh)
+	}
+
+	func save() Result {
+		if !this.dirty {
+			return
+		}
+		if this.data.len > unchecked(2 * this.retained + 1048576) {
+			this.compact()?
+		}
+		digest := checksum(this.data.text().drop(digest_size))?
+		for i, c in digest {
+			this.data.set(i, c)?
+		}
+		store(this.file, this.data.text(), index: true)?
+	}
+}

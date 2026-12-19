@@ -95,6 +95,7 @@ def test(target, config):
         import cleanup
         import cross
         import encoding
+        import incremental
         import network
         import objects
         import optimizer
@@ -105,7 +106,7 @@ def test(target, config):
         diagnostics(WORK / "tests/rejected")
         scratch = WORK / (target + "-checks")
         scratch.mkdir()
-        for check in (arithmetic, cleanup, encoding, network, objects, optimizer, providers, specialization, standalone, backends):
+        for check in (arithmetic, cleanup, encoding, incremental, network, objects, optimizer, providers, specialization, standalone, backends):
             check.verify(compiler, scratch)
         if target == "linux":
             cross.verify(compiler, scratch)

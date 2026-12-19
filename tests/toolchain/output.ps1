@@ -64,8 +64,15 @@ const choices := {"one": 1, "two": PAYLOAD, "three": 3}
 	assert(choices.len == 3 && choices.contains("two"))?
 }
 
+@pure func accepts(name string) Result {
+	assert(choices.contains(name))?
+}
+
 DECL ENTRY() int32 {
 	if check() is Result.Err {
+		return 1
+	}
+	if accepts("one") is Result.Err {
 		return 1
 	}
 	println(build_id())

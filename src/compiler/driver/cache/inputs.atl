@@ -3,9 +3,11 @@
 
 import std.thread
 import std.os.system as os
-from compiler.driver.cache.digest import checksum
+from compiler.driver.cache.digest import checksum, Key
 from compiler.driver.project.modules import Project
 from compiler.frontend.syntax.tree import Syntax
+from compiler.frontend.syntax.directives import Symbols
+from std.fs.lexical import separates
 from std.fs.path import Path
 
 @private
@@ -15,35 +17,93 @@ const digest_size int64 = 32
 @private
 const folder_bit uint32 = 0x80000000
 
+// Replay import choices, never the absolute directories from an old
+// checkout. All manifests are inputs, including those declaring aliases
+// for requirements whose source files were not needed.
 @private
-func append_input(@borrow_mut out bytes, path Path, source string, folder bool = false) Result {
-	digest := checksum(source)?
-	size := uint32.try_from(path.len)?
-	out.append_le(folder ? size | folder_bit : size)?
-	out.extend(path)?
-	out.extend(digest)?
-}
-
-// Frame paths by byte count. A path may contain whitespace, including
-// line breaks. The digest covers exactly the bytes used by this build.
-func record(tree Syntax, project Project, external bool) Result<@owned string> {
-	pending data := bytes.new(unchecked(tree.files.len * 128))?
-	data.append(external ? uint8(1) : uint8(0))?
-	files := tree.driver != 0 ? tree.driver : tree.files.len
-	for i in int64(0)..files {
-		append_input(data, Path(tree.path(i)), tree.source(i), tree.unit(i).folder_import)?
-	}
-	if project.sdk != 0 {
-		@borrow sdk := project.modules[project.sdk]?
-		scoped manifest := sdk.root.join("atl.mod")?
-		append_input(data, manifest, sdk.manifest)?
-	}
+func manifests(project Project) Result<uint8[32]> {
+	scoped key := Key.new()?
 	for module in project.modules {
+		key.add(module.manifest)?
 		for requirement in module.requires {
-			append_input(data, requirement.path, requirement.manifest)?
+			key.add(requirement.manifest)?
 		}
 	}
-	return data.take_string()
+	return key.sum()
+}
+
+// The benchmark driver is generated between real inputs. Its imports and
+// other implicitly loaded sources must still participate in validation.
+func record(@borrow_mut data bytes, tree Syntax, project Project) Result {
+	data.append_le(project.modules.len)?
+	for i in int64(1)..project.modules.len {
+		@borrow module := project.modules[i]?
+		data.append_le(module.parent)?
+		data.append_le(module.binding)?
+	}
+	data.extend(manifests(project)?)?
+	for i in int64(0)..tree.files.len {
+		if i == tree.driver && i != 0 {
+			continue
+		}
+		file := tree.unit(i)
+		@borrow module := project.modules[file.owner]?
+		full := tree.path(i)
+		start := module.root.len
+		if separates(full.get(start) ?? 0) {
+			unchecked(start++)
+		}
+		path := full.drop(start)
+		size := uint32.try_from(path.len)?
+		data.append_le(file.owner)?
+		data.append_le(file.folder_import ? size | folder_bit : size)?
+		data.extend(path)?
+		data.extend(checksum(tree.source(i))?)?
+	}
+}
+
+@private
+func reopen(@borrow_mut project Project, data string, standard Path, symbols Symbols) Result<int64, Error> {
+	count := data.read_le<int64>(0)?
+	pos := int64(8)
+	for i in int64(1)..count {
+		owner := data.read_le<int64>(pos)?
+		binding := data.read_le<int64>(unchecked(pos + 8))?
+		pos = unchecked(pos + 16)
+		if binding < 0 {
+			if project.resolve(owner, "std", symbols, standard)? != i {
+				return 0
+			}
+		} else {
+			scoped alias := ((project.modules[owner]?).requires[binding]?).alias.clone()?
+			if project.resolve(owner, alias, symbols, standard)? != i {
+				return 0
+			}
+		}
+	}
+	end := unchecked(pos + digest_size)
+	expected := data.slice(pos, end)?
+	current := manifests(project)?
+	return current.text() == expected ? end : int64(0)
+}
+
+// Build a contiguous work list for the readers. A module root can change
+// independently of the entry or SDK directory.
+@private
+func paths(@borrow_mut out bytes, project Project, data string, pos int64) Result {
+	scoped path := bytes.new()?
+	for pos < data.len {
+		owner := data.read_le<int64>(pos)?
+		header := data.read_le<uint32>(unchecked(pos + 8))?
+		first := unchecked(pos + 12)
+		end := unchecked(first + int64(header & ~folder_bit))
+		(project.modules[owner]?).root.write_directory(path)?
+		path.extend(data.slice(first, end)?)?
+		out.append_le(uint32.try_from(path.len)? | (header & folder_bit))?
+		out.extend(path.text())?
+		pos = unchecked(end + digest_size)
+		out.extend(data.slice(end, pos)?)?
+	}
 }
 
 @private
@@ -100,26 +160,36 @@ func validate_pair(data string) Result<bool, Error> {
 	return thread.join(move(first))? && second
 }
 
-@private
-func unchanged(data string, entry Path) Result<bool, Error> {
-	if data.len < 5 || (data.get(0) ?? 2) > 1 || int64(data.read_le<uint32>(1)? & 0x7fffffff) != entry.len {
+func unchanged(data string, entry, standard Path, @borrow_mut project Project, symbols Symbols) Result<bool, Error> {
+	pos := reopen(project, data, standard, symbols)?
+	if pos == 0 {
 		return false
 	}
-	end := unchecked(entry.len + 5)
-	if Path(data.slice(5, end)?) != entry {
+	scoped work := bytes.new(data.len)?
+	paths(work, project, data, pos)?
+	return verify_inputs(work.text(), entry)
+}
+
+@private
+func verify_inputs(data string, entry Path) Result<bool, Error> {
+	if int64(data.read_le<uint32>(0)? & ~folder_bit) != entry.len {
+		return false
+	}
+	end := unchecked(entry.len + 4)
+	if Path(data.slice(4, end)?) != entry {
 		return false
 	}
 	start := unchecked(end + digest_size)
 	// Small graphs never pay for CPU discovery or worker startup.
 	if unchecked(data.len - start) < 65536 {
-		return validate(data.drop(1))?
+		return validate(data)?
 	}
 	cpus := os.parallelism()
 	if cpus < 2 {
-		return validate(data.drop(1))?
+		return validate(data)?
 	}
 	// Check the entry before starting up to three additional readers.
-	if !validate(data.slice(1, start)?)? {
+	if !validate(data.prefix(start))? {
 		return false
 	}
 	rest := data.drop(start)
@@ -130,20 +200,4 @@ func unchanged(data string, entry Path) Result<bool, Error> {
 	pending first := thread.start(validate_pair, rest.prefix(middle))?
 	second := validate_pair(rest.drop(middle))?
 	return thread.join(move(first))? && second
-}
-
-func previous(index, entry Path) Result<@owned string> {
-	result := index.read_text()
-	if result is Result.Err {
-		result.ignore_error()
-		return "".clone()
-	}
-	content := move(result.value)
-	valid := unchanged(content, entry)
-	if valid is Result.Success && valid.value {
-		return content
-	}
-	valid.ignore_error()
-	content.destroy()
-	return "".clone()
 }

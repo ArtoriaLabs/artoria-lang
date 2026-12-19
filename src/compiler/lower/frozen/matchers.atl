@@ -5,11 +5,14 @@ from compiler.ir.code import Code, Matcher
 from compiler.ir.dispatch.lookup import lookup
 from compiler.ir.dispatch.strings import StringCases, MatchAction
 from compiler.lower.emission import finish_leaf
+from compiler.lower.frozen.literals import string_literal
 from compiler.ir.steps import Operation, Cond, Step
 from compiler.ir.lanes import Lane, input_bit
-from compiler.ir.values.machine import address, load, store
+from compiler.ir.values.machine import address, constant, load, store
 from compiler.ir.values.strings import load_key
 from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.literals import unquote
+from compiler.frontend.syntax.tree import Node
 from compiler.link.object import Part
 from compiler.lower.value.literal_keys import add_text, scalar
 from compiler.frontend.types.model import Model, Info
@@ -83,17 +86,83 @@ func prepare(@borrow_mut m Model, @borrow_mut c Code, literal, typ int64) Result
 	return id
 }
 
+// For short tables, try a literal lookup before building a dispatch table.
+// An undecodable entry keeps the ordinary lookup and its diagnostics.
+@private
+func constant_row(m Model, @borrow_mut c Code, n Node, @borrow key Value) Result<int64, Error> {
+	if key.typ == m.text {
+		if !key.literal || key.global_id >= 0 {
+			return -1
+		}
+	} else if !key.immediate {
+		return -1
+	}
+	item := n.right
+	var row int64
+	for item != 0 {
+		unchecked(row++)
+		entry := m.tree.node(item)
+		if key.typ == m.text {
+			expr := m.tree.node(entry.left)
+			token := m.tree.token(expr.token)
+			if !string_literal(expr, token.kind) {
+				return -1
+			}
+			text := c.constants.data(unchecked(-key.global_id))?
+			if token.escaped {
+				c.decoded.clear()
+				unquote(m.tree.span(token.start, token.end), token.kind, c.decoded)?
+				if c.decoded.text() == text {
+					return row
+				}
+			} else if m.tree.literal_span(token) == text {
+				return row
+			}
+		} else {
+			value := scalar(m, c, entry.left, key.typ, false)?
+			if !value.known {
+				return -1
+			}
+			if value.bits == key.bits {
+				return row
+			}
+		}
+		item = entry.next
+	}
+	return 0
+}
+
 // Prepare the index once per constant. Reuse it in hot loops within the
 // caller's inlining budget. Other sites share one out-of-line leaf.
 // A missing label requests a zero-based index. Without one, keep the
 // one-based ID so zero still denotes a miss.
 func match_known(@borrow_mut m Model, @borrow_mut c Code, @borrow table, key, id Value, fail int64) Result<bool, Error> {
-	if c.checking || c.collecting || c.debug || m.target.strict_alignment() {
+	if c.checking || c.debug {
 		return false
 	}
 	literal := table.frozen_literal(m)
 	n := m.tree.node(literal)
 	if n.third == 0 || n.third > 65535 {
+		return false
+	}
+	if n.third <= 16 {
+		found := constant_row(m, c, n, key)?
+		if found >= 0 {
+			if fail != 0 && found == 0 {
+				c.jump(fail)
+			} else {
+				constant(c, id, fail == 0 ? found : unchecked(found - 1))
+			}
+			return true
+		}
+	}
+	if m.target.strict_alignment() {
+		return false
+	}
+	if c.collecting {
+		// The matcher's symbols belong to the final unit. Capturing the
+		// fallback call here would retain both columns of the source map.
+		c.unit_bound = true
 		return false
 	}
 	row := m.info(literal).offset
