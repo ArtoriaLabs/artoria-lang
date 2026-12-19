@@ -1,0 +1,88 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.allocate.verify import RegisterFile
+from compiler.backend.amd64.frame.allocation import Frame
+from compiler.backend.amd64.frame.scratch import candidates
+from compiler.backend.amd64.ir.registers import Reg, saved_reg, saved_vector
+from compiler.backend.amd64.select import physical
+from compiler.ir.lanes import vector, input_bit
+from compiler.ir.steps import Args, Operation
+from compiler.target.abi.layout import aligned
+from std.codegen.program import Function, Program
+from std.collections.map import Map
+
+@private
+struct Spill {
+	var width, past int64
+	var escaped bool
+}
+
+@private
+func permitted(@borrow_mut registers RegisterFile, frame Frame, p Program, fn Function) Result<void, Error> {
+	for lane in candidates {
+		if (frame.live.fixed & input_bit(lane)) != 0 {
+			continue
+		}
+		var first int64
+		end := fn.first.wrap_add(fn.inputs)
+		for i in fn.first..(end < fn.end ? end : fn.end) {
+			step := p.steps[i]?
+			if step.op == Operation.write && step.args == Args.local && step.dst == lane {
+				first = i.wrap_add(1)
+			}
+		}
+		registers.allow(int64(physical(lane)), false, vector(lane), first)?
+	}
+	for i in int64(0)..frame.saved {
+		registers.allow(int64(saved_reg(i)), true, false)?
+	}
+	for i in int64(0)..frame.vectors {
+		registers.allow(int64(saved_vector(i)), true, true)?
+	}
+}
+
+func verify(frame Frame, p Program, fn Function) Result<void, Error> {
+	var registers RegisterFile
+	permitted(registers, frame, p, fn)?
+	scoped spills := Map<int64, Spill>.new()?
+	for head in frame.live.starts {
+		current := head
+		for current != 0 {
+			index := current.wrap_sub(1)
+			slot := frame.live.slots[index]?
+			current = slot.next
+			if !slot.used && !slot.pinned {
+				continue
+			}
+			home := frame.homes[index]?
+			if home.color != Reg.memory {
+				registers.claim(int64(home.color), index, slot)?
+				continue
+			}
+			width := aligned(slot.width, 8)
+			if width <= 0 || home.offset < width || home.offset > frame.bytes || (home.offset & 7) != 0 {
+				return_err Error.box(f"spill outside frame for local s{index.wrap_add(1)}"?)?
+			}
+			@borrow_mut prior := spills.entry(home.offset, Spill{width: width})?
+			if prior.width != width || prior.past > slot.first || prior.escaped || (slot.escaped && prior.past != 0) {
+				return_err Error.box(f"overlapping spill at local s{index.wrap_add(1)}"?)?
+			}
+			prior.past = slot.past
+			prior.escaped = slot.escaped
+		}
+	}
+	// Each dedicated or reusable home tiles the frame exactly once.
+	// Check endpoints instead of allocating a bitmap the size of a
+	// user-provided array on the stack.
+	end := frame.bytes
+	for i in int64(0)..spills.len {
+		if end == 0 || spills.find(end)? == null {
+			return_err Error.literal("overlapping or missing stack homes")
+		}
+		end = end.wrap_sub((spills[end]?).width)
+	}
+	if end != 0 {
+		return_err Error.literal("incomplete stack allocation")
+	}
+}

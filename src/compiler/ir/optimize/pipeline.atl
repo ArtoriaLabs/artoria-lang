@@ -3,7 +3,7 @@
 
 from compiler.ir.policy import Level, Snapshot
 from compiler.ir.frame import Frame
-from compiler.ir.optimize.plan import Pass, Plan
+from compiler.ir.optimize.plan import Pass, Plan, Trigger
 from compiler.ir.optimize.proofs import Proofs
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph
@@ -13,6 +13,7 @@ from compiler.ir.ssa.dump import dump
 from compiler.ir.optimize.dead import eliminate
 from compiler.ir.optimize.stores import Stores
 from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.materialize import materialize
 from compiler.ir.optimize.loops.discover import Loops
 from compiler.ir.optimize.loops.motion import hoist
 from compiler.ir.optimize.loops.transform import transform
@@ -38,7 +39,7 @@ struct Pipeline {
 	var numbers Numbering
 	var listing bytes
 	var plan Plan
-	@private var pack bool
+	@private var pack, changed, moved, unrolled bool
 	var stats Statistics
 
 	func new() {
@@ -84,7 +85,7 @@ struct Pipeline {
 		switch pass {
 			case .storage:
 				this.graph.storage.analyze(frame, this.plan.level != Level.off, this.plan.level.scalar())?
-				if this.plan.measure {
+				if this.plan.measure || this.plan.report {
 					this.stats.promoted = this.stats.promoted.wrap_add(this.graph.storage.promoted)
 					this.stats.splits = this.stats.splits.wrap_add(this.graph.storage.split)
 					this.stats.loans = this.stats.loans.wrap_add(this.graph.storage.loans)
@@ -93,7 +94,7 @@ struct Pipeline {
 				s.build(frame.body, frame.moves, frame.cold, labels)?
 			case .construct:
 				construct(this.graph, s, frame.slots, output)?
-				if this.plan.measure {
+				if this.plan.measure || this.plan.report {
 					this.collect()?
 				}
 			case .validate:
@@ -110,8 +111,18 @@ struct Pipeline {
 				rewrite(this.graph, s, this.solver, this.stats)?
 			case .eliminate:
 				this.layout.reset(s.origins.len)
-				removed := eliminate(this.graph, s, this.solver)?
-				this.stats.removed = this.stats.removed.wrap_add(removed)
+				changes := eliminate(this.graph, s, this.solver)?
+				this.changed = changes.simplify
+				this.stats.removed = this.stats.removed.wrap_add(changes.removed)
+			case .materialize:
+				if this.numbers.requests.len != 0 {
+					count := materialize(this.graph, s, frame, this.numbers.requests, this.loops.lanes, this.layout)?
+					if count != 0 {
+						this.layout.apply(s)?
+						this.changed = true
+						this.stats.preserved = this.stats.preserved.wrap_add(count)
+					}
+				}
 			case .loops:
 				this.loops.discover(this.graph, s)?
 				this.pack = this.plan.vectorize && this.graph.storage.word_stores >= 4
@@ -119,12 +130,16 @@ struct Pipeline {
 					this.loops.lanes.analyze(this.graph, this.pack)?
 				}
 			case .motion:
+				this.moved = false
 				if this.loops.items.len != 0 {
 					moved := hoist(this.graph, s, this.loops, this.layout)?
+					this.moved = moved != 0
 					this.stats.hoisted = this.stats.hoisted.wrap_add(moved)
 				}
 			case .transform:
+				before := this.stats.unrolled
 				transform(this.graph, s, this.solver, this.loops, this.layout, this.stats, this.plan.vectorize)?
+				this.unrolled = this.stats.unrolled != before
 			case .pack:
 				if this.pack {
 					packed := straight(this.graph, s, this.loops.lanes, this.layout)?
@@ -142,22 +157,49 @@ struct Pipeline {
 		}
 	}
 
+	@private
+	func revisit(trigger Trigger) bool {
+		switch trigger {
+			case .scalar:
+				if this.changed {
+					this.stats.revisited = this.stats.revisited.wrap_add(1)
+					return true
+				}
+			case .motion:
+				if this.moved {
+					this.stats.remapped = this.stats.remapped.wrap_add(1)
+					return true
+				}
+			case .unroll:
+				if this.unrolled {
+					this.stats.specialized = this.stats.specialized.wrap_add(1)
+					return true
+				}
+		}
+		return false
+	}
+
 	func run(@borrow_mut s Schedule, @borrow_mut frame Frame, labels int64, output Output, name string) Result<void, Error> {
 		var previous int64
 		if this.plan.measure {
 			previous = clock.monotonic_ns()
 		}
-		for i in int64(0)..this.plan.stages.len {
-			pass := (this.plan.stages[i]?).pass
-			this.execute(pass, s, frame, labels, output, name)?
+		var i int64
+		for i < this.plan.stages.len {
+			stage := this.plan.stages[i]?
+			if stage.trigger != Trigger.always && !this.revisit(stage.trigger) {
+				i = stage.skip
+				continue
+			}
+			this.execute(stage.pass, s, frame, labels, output, name)?
 			if this.plan.measure {
 				now := clock.monotonic_ns()
 				delta := now.wrap_sub(previous)
 				previous = now
-				@borrow_mut stage := this.plan.stages[i]?
-				stage.elapsed = stage.elapsed.wrap_add(delta)
+				(this.plan.stages[i]?).elapsed = stage.elapsed.wrap_add(delta)
 				this.stats.elapsed = this.stats.elapsed.wrap_add(delta)
 			}
+			i = i.wrap_add(1)
 		}
 	}
 }

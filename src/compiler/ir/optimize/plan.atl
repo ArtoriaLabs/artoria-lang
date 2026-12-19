@@ -6,7 +6,7 @@ from compiler.ir.policy import Level, Snapshot
 // Resolve target capabilities and optimization policy once per translation.
 enum Pass: byte {
 	@default storage, schedule, construct, validate, stores, numbering, proofs, propagate,
-	eliminate, loops, motion, transform, pack, inspect, publish, rebuild
+	eliminate, materialize, loops, motion, transform, pack, inspect, publish, rebuild
 
 	@pure
 	func name() string {
@@ -20,32 +20,77 @@ enum Pass: byte {
 			.proofs => "range proofs",
 			.propagate => "propagate constants",
 			.eliminate => "dead code",
+			.materialize => "preserve shared values",
 			.loops => "loop and lane analysis",
 			.motion => "hoist invariants",
 			.transform => "transform loops",
 			.pack => "pack statements",
 			.inspect => "print SSA",
 			.publish => "apply layout",
-			.rebuild => "rebuild final SSA",
+			.rebuild => "rebuild SSA",
 		}
 	}
 }
 
+// A conditional group runs once when a preceding pass exposed useful
+// work. Its first stage records the end so unchanged functions skip the
+// group with one branch. Rebuilding discards all old instruction IDs.
+enum Trigger: byte {
+	@default always, scalar, motion, unroll
+}
+
 struct Stage {
 	var pass Pass
-	var elapsed int64
+	var trigger Trigger
+	var skip, elapsed int64
+	var repeated bool
 }
 
 @no_copy
 struct Plan {
 	var stages List<Stage>
+	var notes bytes
 	var level Level
 	var snapshot Snapshot
-	var inspect, measure, vectorize bool
+	var inspect, measure, report, vectorize bool
 
 	@private
 	func add(pass Pass) Result {
 		this.stages.append(Stage{pass: pass})?
+	}
+
+	@private
+	func scalar(checking bool) Result {
+		this.add(Pass.numbering)?
+		this.add(Pass.proofs)?
+		if checking {
+			this.add(Pass.validate)?
+		}
+		this.add(Pass.propagate)?
+		this.add(Pass.stores)?
+		this.add(Pass.eliminate)?
+	}
+
+	@private
+	func revisit(trigger Trigger, checking bool) Result {
+		first := this.stages.len
+		if trigger == Trigger.motion {
+			this.add(Pass.publish)?
+		}
+		this.add(Pass.rebuild)?
+		if checking {
+			this.add(Pass.validate)?
+		}
+		this.scalar(checking)?
+		if trigger == Trigger.motion {
+			this.add(Pass.loops)?
+		}
+		for i in first..this.stages.len {
+			(this.stages[i]?).repeated = true
+		}
+		@borrow_mut gate := this.stages[first]?
+		gate.trigger = trigger
+		gate.skip = this.stages.len
 	}
 
 	func configure(level Level, native_packing bool, snapshot Snapshot, checking, measure bool) Result {
@@ -67,28 +112,22 @@ struct Plan {
 		if checking || inspect {
 			this.add(Pass.validate)?
 		}
-		if !level.scalar() || snapshot == Snapshot.initial {
-			if inspect {
-				this.add(Pass.inspect)?
-			}
-			if !level.scalar() {
-				return
-			}
+		if inspect && (!level.scalar() || snapshot == Snapshot.initial) {
+			this.add(Pass.inspect)?
 		}
-		this.add(Pass.numbering)?
-		this.add(Pass.proofs)?
-		if checking {
-			this.add(Pass.validate)?
+		if !level.scalar() {
+			return
 		}
-		this.add(Pass.propagate)?
-		this.add(Pass.stores)?
-		this.add(Pass.eliminate)?
+		this.scalar(checking)?
 		if snapshot == Snapshot.scalar {
 			this.add(Pass.inspect)?
 		}
+		this.add(Pass.materialize)?
+		this.revisit(Trigger.scalar, checking)?
 		this.add(Pass.loops)?
 		this.add(Pass.motion)?
 		if level == Level.speed {
+			this.revisit(Trigger.motion, checking)?
 			this.add(Pass.transform)?
 			if this.vectorize {
 				this.add(Pass.pack)?
@@ -99,6 +138,9 @@ struct Plan {
 		}
 		// No pre-layout instruction ID or analysis is valid past here.
 		this.add(Pass.publish)?
+		if level == Level.speed {
+			this.revisit(Trigger.unroll, checking)?
+		}
 		if checking || snapshot == Snapshot.final {
 			this.add(Pass.rebuild)?
 			this.add(Pass.validate)?
@@ -110,8 +152,16 @@ struct Plan {
 
 	@readonly
 	func print() {
+		var cleanup int64
 		for stage in this.stages {
-			eprintln("    ", stage.pass.name(), stage.elapsed / 1000, "us")
+			if stage.repeated {
+				cleanup = cleanup.wrap_add(stage.elapsed)
+			} else {
+				eprintln("    ", stage.pass.name(), stage.elapsed / 1000, "us")
+			}
+		}
+		if cleanup != 0 {
+			eprintln("    conditional cleanup", cleanup / 1000, "us")
 		}
 	}
 }

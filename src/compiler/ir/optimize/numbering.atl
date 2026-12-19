@@ -11,6 +11,9 @@ from compiler.ir.steps import Operation
 from compiler.ir.schedule import Schedule, access
 from compiler.ir.ssa.model import Graph, Value, Kind, Role, all_memory
 from compiler.ir.optimize.stats import Statistics
+from compiler.ir.optimize.algebra import simplify, Identity
+from compiler.ir.optimize.constants.domain import narrow
+from compiler.ir.optimize.materialize import Demand, consider
 from compiler.ir.optimize.stores import forward
 
 @private
@@ -65,11 +68,14 @@ func commutative(op Operator) bool {
 
 @no_copy
 struct Numbering {
+	var requests List<Demand>
 	@private var buckets List<int64>
 	@private var entries List<Entry>
 	@private var numbers List<Number>
+	@private var last_effect int64
 
 	func new() {
+		pending this.requests = List<Demand>.new()?
 		pending this.buckets = List<int64>.new()?
 		pending this.entries = List<Entry>.new()?
 		pending this.numbers = List<Number>.new()?
@@ -79,10 +85,13 @@ struct Numbering {
 		this.numbers.destroy()
 		this.entries.destroy()
 		this.buckets.destroy()
+		this.requests.destroy()
 	}
 
 	@private
 	func reset(count int64) Result {
+		this.requests.clear()
+		this.last_effect = 0
 		this.entries.clear()
 		this.numbers.clear()
 		this.numbers.resize(count)?
@@ -120,7 +129,7 @@ struct Numbering {
 	}
 
 	@private
-	func equivalent(g Graph, s Schedule, id int64, @borrow node Value) Result<int64> {
+	func equivalent(@borrow_mut g Graph, s Schedule, id int64, @borrow node Value, @borrow_mut stats Statistics) Result<int64> {
 		key := Key{kind: node.kind, op: node.op, width: node.width, typ: node.typ, form: node.form, signed: node.signed}
 		if node.folded || node.kind == Kind.literal {
 			key.kind = Kind.literal
@@ -130,8 +139,38 @@ struct Numbering {
 			right := g.input(id, Role.right)?
 			key.x = this.number(left)?
 			key.y = this.number(right)?
+			if node.kind == Kind.binary || node.kind == Kind.guarded {
+				match := simplify(g, node, key.x, key.y)?
+				if match != Identity.none {
+					stats.identities = stats.identities.wrap_add(1)
+					if node.kind == Kind.guarded {
+						predicate := (g.sites[node.at]?).predicate
+						(g.values[predicate]?).folded = true
+						stats.safe = stats.safe.wrap_add(1)
+					}
+					if match == Identity.left || match == Identity.right {
+						return match == Identity.left ? key.x : key.y
+					}
+					constant := match == Identity.ones ? ~uint64(0) : uint64(0)
+					bits := int64.wrap(narrow(constant, node.width, node.signed))
+					// Seed propagation without claiming that the instruction
+					// itself was rewritten. Live users may still need its slot.
+					(g.values[id]?).known = true
+					(g.values[id]?).bits = bits
+					return this.intern(Key{
+						kind: Kind.literal, x: bits, typ: node.typ, form: node.form,
+						width: node.width, signed: node.signed,
+					}, id)
+				}
+			}
 			// Canonicalize operands together with their extension rules.
-			if node.kind == Kind.binary && key.x > key.y && commutative(node.op) {
+			if node.form == Form.real {
+				// Restrict floating-point CSE to the same block and the
+				// same side of every call. Even addition keeps operand
+				// order because NaN payload selection is observable.
+				key.region = node.block
+				key.memory = this.last_effect
+			} else if node.kind == Kind.binary && key.x > key.y && commutative(node.op) {
 				tmp := key.x
 				key.x = key.y
 				key.y = tmp
@@ -253,20 +292,28 @@ struct Numbering {
 		// candidate can come from a sibling, so always check dominance.
 		for id in int64(1)..g.values.len {
 			node := g.values[id]?
-			if node.width == 0 || node.width > 8 || node.form == Form.real {
+			if node.kind == Kind.call || node.kind == Kind.barrier {
+				this.last_effect = id
 				continue
 			}
-			if node.kind == Kind.load && node.origin != 0 && node.form.numeric() {
+			if node.width == 0 || node.width > 8 {
+				continue
+			}
+			if node.kind == Kind.load && node.origin != 0 && (node.form.numeric() || node.form == Form.real) {
 				@borrow use := s.transfers[node.origin.wrap_sub(1)]?
 				if use.indirect && use.slot != 0 {
 					forward(g, s, id, use)?
 				}
 			}
-			number := this.equivalent(g, s, id, node)?
+			number := this.equivalent(g, s, id, node, stats)?
 			(this.numbers[id]?).canonical = number
 			if node.kind == Kind.load && !node.folded {
 				this.reuse(g, s, id, number, node, stats)?
 			} else if node.kind == Kind.binary || node.kind == Kind.assign {
+				if node.kind == Kind.binary && !node.observable && node.name > all_memory &&
+					number != id && (this.numbers[number]?).available == 0 {
+					consider(g, this.requests, number, id)?
+				}
 				this.remember(g, id, number, node)?
 			}
 		}

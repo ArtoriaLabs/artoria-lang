@@ -343,48 +343,115 @@ def check_joins(listing):
         raise AssertionError("missing memory join across pump's loop")
 
 
+def inspect(compiler, listing, filename, level="-O3", stage=None, target=None):
+    source = Path(__file__).resolve().parents[1] / "language" / "optimization" / filename
+    args = [compiler, "ssa", "-test", level, "-verify-ir", "-o", listing]
+    if stage:
+        args.extend(("-stage", stage))
+    if target:
+        args.extend(("-target", target))
+    run([*args, source])
+    graphs = {}
+    for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
+        name, *lines = section.splitlines()
+        rows = []
+        for line in lines:
+            if " = " in line:
+                identifier, value = line.split(" = ", 1)
+                rows.append((identifier.split()[1], value.split()))
+        graphs[re.sub(r"^atl_\d+_", "", name)] = rows
+    return graphs
+
+
+def live(graphs, function, kind):
+    return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
+
+
 def check_packing(compiler, listing):
-    source = Path(__file__).resolve().parents[1] / "language" / "optimization" / "loops_test.atl"
     for target in ("linux-amd64", "linux-arm64"):
-        run([compiler, "ssa", "-test", "-O3", "-stage", "loops", "-target", target, "-verify-ir", "-o", listing, source])
-        graphs = {}
-        for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
-            name, *lines = section.splitlines()
-            graphs[re.sub(r"^atl_\d+_", "", name)] = lines
-        if not any("rescheduled" in line for line in graphs["adjust"]):
+        graphs = inspect(compiler, listing, "loops_test.atl", stage="loops", target=target)
+        if not any("rescheduled" in row for _, row in graphs["adjust"]):
             raise AssertionError(f"{target} should still pack independent updates")
-        for name in ("adjust_head", "adjust_and_read", "adjust_and_replace"):
-            lines = graphs[name]
-            moved = set(re.findall(r"\bv(\d+) = .*rescheduled", "\n".join(lines)))
-            uses = [m[1] for line in lines if "dead" not in line
-                    if (m := re.search(r"reuse\(v(\d+)\)", line))]
+        for name in ("adjust_head", "adjust_and_read", "adjust_and_replace", "observe_adjustments"):
+            moved = {v for v, row in graphs[name] if "rescheduled" in row}
+            uses = {m[1] for _, row in graphs[name] if "dead" not in row
+                    for token in row if (m := re.fullmatch(r"reuse\((v\d+)\)", token))}
             if not uses or moved.intersection(uses):
                 raise AssertionError(f"{target} lost a forwarded value in {name}")
+
+        # The default dump must describe the published vector program.
+        final = inspect(compiler, listing, "loops_test.atl", target=target)
+        for name, op in (("adjust", "vector_add"), ("combine", "vector_xor"), ("combine", "vector_sub")):
+            if len(live(final, name, op)) != 1:
+                raise AssertionError(f"{target} final {name} missing the packed {op}")
+            if any("rescheduled" in row or "dead" in row for _, row in final[name]):
+                raise AssertionError(f"unapplied edits in {target} final {name}")
+
+
+def check_composition(compiler, listing):
+    initial = inspect(compiler, listing, "loops_test.atl", stage="initial")
+    final = inspect(compiler, listing, "loops_test.atl")
+
+    def products(graphs, name):
+        return sum(row[1] == "wrap_mul" for row in live(graphs, name, "binary"))
+
+    for name in ("weighted", "unrolled_sum"):
+        if not live(initial, name, "phi") or live(final, name, "phi"):
+            raise AssertionError(f"expected full unrolling of {name}")
+    if products(final, "weighted") != 1:
+        raise AssertionError("unrolling duplicated an invariant product")
+    if products(final, "unrolled_sum"):
+        raise AssertionError("constant products survived unrolling")
+    if products(initial, "folded_input") != 2 or products(final, "folded_input") != 1:
+        raise AssertionError("a constant join should enable reuse of the first product")
+
+
+def check_mutable_reuse(compiler, listing):
+    initial = inspect(compiler, listing, "reuse_test.atl", stage="initial")
+    final = inspect(compiler, listing, "reuse_test.atl")
+    for name in ("retain_first", "across_path", "retain_multiple"):
+        products = [sum(row[1] == "wrap_mul" for row in live(g, name, "binary"))
+                    for g in (initial, final)]
+        if products != [2, 1]:
+            raise AssertionError(f"{name} failed to preserve the product across a reassignment")
+    if not live(final, "across_path", "phi"):
+        raise AssertionError("lost the conditional definition of the original variable")
+
+
+def check_floating(compiler, listing):
+    before = inspect(compiler, listing, "floating_test.atl", stage="initial")
+    after = inspect(compiler, listing, "floating_test.atl")
+
+    def count(graphs, name, op):
+        return sum(row[1] == op for row in live(graphs, name, "binary"))
+
+    for name, op in (("identical_products", "*"), ("repeated_quotient", "/")):
+        if count(before, name, op) != 2 or count(after, name, op) != 1:
+            raise AssertionError(f"identical floating-point operations survived in {name}")
+    if count(after, "reversed_sum", "+") != 2:
+        raise AssertionError("reordered floating-point operands")
+    if count(after, "signed_zero", "+") != 1:
+        raise AssertionError("folded a signed-zero-sensitive addition")
+
+
+def check_typed_joins(compiler, listing):
+    before = inspect(compiler, listing, "joins_test.atl", stage="initial")
+    after = inspect(compiler, listing, "joins_test.atl", stage="final")
+    for name, integer in (("through_join", "i64"), ("combine_limits", "u32"), ("combine_signed", "i32")):
+        if not any(row[1].startswith("local.") and integer in row for row in live(after, name, "phi")):
+            raise AssertionError(f"{name} lost the {integer} join")
+        if name == "through_join":
+            products = [sum(row[1] == "wrap_mul" for row in live(g, name, "binary")) for g in (before, after)]
+            if products != [2, 1]:
+                raise AssertionError("the repeated product across a join should be computed once")
+        elif not live(before, name, "guarded") or live(after, name, "guarded"):
+            raise AssertionError(f"{name} failed to use the bounds from both predecessors")
 
 
 def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
-    directory = Path(__file__).resolve().parents[1] / "language" / "optimization"
-
-    def inspect(level, filename="memory_test.atl"):
-        source = directory / filename
-        run([compiler, "ssa", "-test", level, "-stage", "scalar", "-verify-ir", "-o", listing, source])
-        graphs = {}
-        for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
-            name, *lines = section.splitlines()
-            rows = []
-            for line in lines:
-                if " = " in line:
-                    identifier, value = line.split(" = ", 1)
-                    rows.append((identifier.split()[1], value.split()))
-            graphs[re.sub(r"^atl_\d+_", "", name)] = rows
-        return graphs
-
-    original = inspect("-O0")
-    optimized = inspect("-O3")
-
-    def live(graphs, function, kind):
-        return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
+    original = inspect(compiler, listing, "memory_test.atl", "-O0", "scalar")
+    optimized = inspect(compiler, listing, "memory_test.atl", "-O3", "scalar")
 
     for kind in ("bounds", "element"):
         before = live(original, "pair_at", kind)
@@ -428,7 +495,7 @@ def check_memory(compiler, listing):
         raise AssertionError("only the mutating call should supply a new memory version")
 
     def aggregate_accesses(level):
-        graphs = inspect(level, "records_test.atl")
+        graphs = inspect(compiler, listing, "records_test.atl", level, "scalar")
         return [row for kind in ("load", "assign") for row in live(graphs, "move_x", kind)
                 if "u192" in row or any(x.startswith("memory=") for x in row)]
 
@@ -526,6 +593,13 @@ def verify(compiler, work):
     source = directory / "program.atl"
     source.write_text("".join(fixture(131)), encoding="utf-8", newline="\n")
     listing = directory / "program.ssa"
+    for args in (("ssa", "-stage", "unknown"), ("ssa", "-stage", "initial", "-stage", "final"),
+                 ("obj", "-stage", "final")):
+        expect_status([compiler, *args, "-o", listing, source], 1)
+    check_composition(compiler, listing)
+    check_mutable_reuse(compiler, listing)
+    check_floating(compiler, listing)
+    check_typed_joins(compiler, listing)
     check_memory(compiler, listing)
     check_packing(compiler, listing)
     run([compiler, "ssa", "-O3", "-stage", "scalar", "-verify-ir", "-o", listing, source])
@@ -540,6 +614,12 @@ def verify(compiler, work):
     verified = directory / "verified.o"
     binary = directory / ("app.exe" if sys.platform == "win32" else "app")
     visitors = Path(__file__).resolve().parents[1] / "attributes" / "sharing_test.atl"
+    joins = visitors.parents[1] / "language" / "optimization" / "joins_test.atl"
+    args = [compiler, "obj", "-test", "-O3"]
+    run([*args, "-o", original, joins])
+    run([*args, "-opt-report", "-o", verified, joins])
+    if not filecmp.cmp(original, verified, shallow=False):
+        raise AssertionError("printing source names in the report changed a release object")
     for mode in ("-release", "-debug"):
         run([compiler, "ssa", mode, "-O0", "-o", listing, source])
         check_joins(listing.read_text(encoding="utf-8"))

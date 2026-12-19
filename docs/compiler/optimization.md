@@ -1,6 +1,8 @@
 # Optimization
 
-Choose one level independently of the build mode. `-debug` retains source
+**Release defaults to `-O1` for build speed.** Use `-O2` for scalar SSA
+optimizations or `-O3` for loop transformations. Specify the level when
+benchmarking. Build mode is independent. `-debug` retains source
 locations and error traces even with `-O3`. `-release -O0` still uses the
 release ABI. The level is part of the build and test cache keys.
 
@@ -13,20 +15,31 @@ release ABI. The level is part of the build and test cache keys.
 | `-Os` | Scalar passes with a smaller inline budget and no loop padding. |
 
 ```text
-atl ssa -O2 -test -o example.ssa tests/language/optimization/memory_test.atl
+atl ssa -O2 -test -stage scalar -o example.ssa tests/language/optimization/memory_test.atl
+atl obj -O3 -opt-report -o app.o app.atl
 atl asm -O3 -bench -o example.s benchmarks.atl
 atl build -O3 -verify-ir -timings app.atl
 ```
 
-`ssa` prints the graph before instruction selection, with removed, folded,
-reused and rescheduled values marked. Each `v` has one definition. A phi
-selects its input by incoming edge. Block zero has no predecessors, even
-when a function starts with a loop. `-verify-ir` checks the graph's use
-lists, dominance, replacement storage, joins and condition producers,
-then checks control flow
-and operands after legalization. Inspection or verification can construct
-SSA at a lower level without enabling the scalar passes. `-timings`
-includes the individual passes within the middle-end total.
+Each SSA value has one definition. A phi selects a value by incoming
+edge. Block zero has no predecessors, even for a leading loop.
+
+| `ssa -stage` | Graph |
+| --- | --- |
+| `initial` | Before scalar optimization. |
+| `scalar` | First scalar pass, including dead, folded and reused values. |
+| `loops` | Loop and packing decisions with pending moves marked. |
+| `final` (default) | Published operations before legalization, including inserted vector instructions. |
+
+`-verify-ir` checks SSA edges, dominance, replacement storage, typed
+joins and condition producers. It rechecks the published graph and
+validates low-level control flow and operands. Native builds also check
+register lifetimes, call preservation and stack placement. Inspection and
+verification at lower levels never enable extra optimizations.
+
+`-timings` includes pass costs and aggregate counts. For `obj`, `asm`,
+`ssa`, `ir` and `emit`, `-opt-report` prints nonzero counts per function
+to stderr. Source names in the report do not change release symbols.
 
 ## Profile-guided builds
 
@@ -53,14 +66,22 @@ target, defines or heap accounting. Optimization levels can differ.
 The function schedule holds typed operands, source ranges, arithmetic,
 checks and element addresses alongside calls and control flow. SSA names
 promotable locals, transient results and memory versions. Address-taken or
-overlapping storage stays in memory. The optimizer records edits against
-stable program points and applies layout changes after the last consumer
-of the original graph.
+overlapping storage stays in memory. For many independent definitions,
+iterated dominance frontiers restrict merge placement to affected blocks.
+Values reused from a different slot have explicit dependencies on its
+definition, including when packing adjacent statements.
+
+Passes edit stable program points within a phase. Publishing a new
+layout invalidates instruction IDs, dominance and memory versions.
+The optimizer rebuilds these before further analysis. A changed live
+expression can trigger one scalar cleanup. At `-O3`, moving invariants
+refreshes loop analysis and unrolling enables another scalar cleanup.
 
 An exclusive input with a stable address can have independent memory
 versions for disjoint fields and constant array indices. Inlining preserves
 these byte ranges when a helper accesses the borrowed storage directly.
-Overlaps or a large number of ranges fall back to one version per input.
+Overlapping byte ranges share one version. Dead-store analysis tracks
+repeated writes to disjoint ranges in batches of 64.
 Pointers stored inside a record do not inherit exclusivity.
 
 A load can reuse an exact store only if that store follows the last
