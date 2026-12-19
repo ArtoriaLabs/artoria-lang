@@ -106,8 +106,12 @@ operand forms and external services it cannot implement.
 * Packed arithmetic and shifts produce 16 bytes. The width specifies
   the element size. Integer addition, subtraction and multiplication wrap
   per element. `vector_mul` accepts 1-, 2- and 4-byte elements.
+  `shift_vector` and `shift_vector_left` are logical right and left shifts
+  by a positive immediate smaller than the element width in bits.
   Floating-point operations preserve scalar evaluation order per element.
   `splat` repeats the low element of an integer lane across a vector.
+  `vector_sum` reduces the integer elements in `dst` modulo the element
+  width. Only the low element of the result is defined.
 * Atomic operations accept a naturally aligned 4- or 8-byte location in
   `src`. Load acquires and store releases. Swap, wrapping add and successful
   compare-exchange acquire and release. Compare-exchange takes the expected

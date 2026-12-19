@@ -12,25 +12,69 @@ from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.vector.loops.formula import Formula, pointer
 from compiler.ir.optimize.vector.shape import shift
+from compiler.ir.optimize.vector.loops.stream import Stream
+
+// A range over out.len normally saves that very field immediately
+// before its header. The saved bound also covers the rounded-down
+// prefix. Require adjacency so no intervening effect can change it.
+@private
+func saved_length(g Graph, s Schedule, @borrow range Counted) Result<Stream?> {
+	if range.index.limit_slot == 0 || range.index.width != 8 || range.loop.first < 2 {
+		return null
+	}
+	test := (g.sites[range.loop.test]?).value
+	right := g.input(test, Role.right)?
+	save := g.input(right, Role.operand)?
+	entry := g.values[save]?
+	if entry.kind != Kind.assign || entry.at != unchecked(range.loop.first - 1) || entry.replacement != 0 {
+		return null
+	}
+	id := g.input(save, Role.operand)?
+	source := g.values[id]?
+	if source.kind != Kind.load || source.at != unchecked(entry.at - 1) || source.origin == 0 ||
+		source.width != 8 || source.folded || source.replacement != 0 {
+		return null
+	}
+	use := s.transfers[unchecked(source.origin - 1)]?
+	if use.offset != 8 || use.slot == 0 || use.global_id != 0 || use.reference {
+		return null
+	}
+	return Stream{slot: use.slot, slice: use.indirect}
+}
 
 // A guard may replace only the same unsigned index < length check
 // on a stable stream descriptor. It must not suppress a check performed
 // for a different array, an arithmetic fault, or an unrelated index.
 func lengths(g Graph, s Schedule, @borrow range Counted, @borrow formula Formula) Result<byte?> {
 	var mask byte
+	limit := saved_length(g, s, range)?
 	for at in range.first..range.end {
 		id := (g.sites[at]?).value
 		node := g.values[id]?
-		if !node.live || node.kind != Kind.bounds {
+		if node.kind == Kind.control {
+			switch (s.control.steps[at]?).op {
+				case .label, .location, .branch:
+					continue
+				default:
+					return null
+			}
+		}
+		if node.kind != Kind.bounds {
 			continue
+		}
+		// The counted-loop proof checked the condition at each exit.
+		// Reject a check used elsewhere, including a forwarded value.
+		block := g.cfg.graph.blocks[node.block]?
+		if block.end != unchecked(at + 2) || block.limit != unchecked(block.edges + 2) {
+			return null
 		}
 		left := g.input(id, Role.left)?
 		right := g.input(id, Role.right)?
 		index := g.values[left]?
 		size := g.values[right]?
 		if index.kind != Kind.load || index.indirect || index.width != range.index.width ||
-				g.input(left, Role.operand)? != range.index.value || size.kind != Kind.load ||
-				size.origin == 0 || size.width != 8 || size.replacement != 0 || size.folded {
+			index.folded || index.replacement != 0 || g.input(left, Role.operand)? != range.index.value ||
+			size.kind != Kind.load || size.origin == 0 || size.width != 8 || size.replacement != 0 || size.folded {
 			return null
 		}
 		use := s.transfers[unchecked(size.origin - 1)]?
@@ -41,17 +85,19 @@ func lengths(g Graph, s Schedule, @borrow range Counted, @borrow formula Formula
 		for i in int64(0)..formula.streams {
 			array := formula.arrays[i]?
 			if array.slot == use.slot && array.slice == use.indirect {
-				mask = mask | (byte(1) << byte(i & 7))
 				found = true
+				if bound := limit {
+					if bound.same(array) {
+						break
+					}
+				}
+				mask = mask | (byte(1) << byte(i & 7))
 				break
 			}
 		}
 		if !found {
 			return null
 		}
-	}
-	if mask == 0 {
-		return null
 	}
 	return mask
 }

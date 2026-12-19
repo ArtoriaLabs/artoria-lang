@@ -10,9 +10,9 @@ import tempfile
 from pathlib import Path
 
 
-def run(command, *, timeout=60):
+def run(command, *, timeout=60, capture=False):
     if os.environ.get("ATL_DARLING") != "1":
-        return subprocess.run(command, check=True, timeout=timeout)
+        return subprocess.run(command, check=True, timeout=timeout, capture_output=capture)
 
     args = [
         "/Volumes/SystemRoot" + str(arg.resolve()) if isinstance(arg, Path) else arg
@@ -22,7 +22,7 @@ def run(command, *, timeout=60):
     # neither the SSH connection nor a pipe whose reader waits for EOF.
     with tempfile.TemporaryFile() as log:
         try:
-            return subprocess.run(
+            result = subprocess.run(
                 ["darling", "shell", *args],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
@@ -30,9 +30,17 @@ def run(command, *, timeout=60):
                 check=True,
                 timeout=timeout,
             )
-        finally:
+        except BaseException:
             log.seek(0)
             shutil.copyfileobj(log, sys.stdout.buffer)
+            raise
+        log.seek(0)
+        if capture:
+            result.stdout = log.read()
+            result.stderr = b""
+        else:
+            shutil.copyfileobj(log, sys.stdout.buffer)
+        return result
 
 
 def expect_status(command, expected):

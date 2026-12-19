@@ -40,6 +40,14 @@ verification at lower levels never enable extra optimizations.
 `-timings` includes pass costs and aggregate counts. For `obj`, `asm`,
 `ssa`, `ir` and `emit`, `-opt-report` prints nonzero counts per function
 to stderr. Source names in the report do not change release symbols.
+Vectorization reports include `length-checks` and `alias-checks` for
+generated guards. A remaining scalar loop gets one principal `miss-`
+reason, such as `miss-induction` for an unsupported counter or
+`miss-access` for an unproven memory access. A legal candidate may still
+report `miss-cost`. The estimate includes temporary setup, target-specific
+expansions, guards and reduction work. A variable-length loop can use
+its short-input branch to skip packing below the estimated break-even
+length.
 
 ## Calls
 
@@ -141,9 +149,11 @@ Adjacent field assignments can combine when their expression trees
 agree and no observer or shifted read depends on an earlier store.
 Loops over independent local accumulators can carry a single vector,
 packing once on entry and unpacking on exit. Empty loops skip both.
-Element widths depend on the operation. Multi-array kernels require a
-proof of independence for distinct streams involving writes. Access to
-a descriptor alone provides no such proof. Integer reductions can regroup
+A packed prefix can start at a nonzero index. For slices, the optimizer
+checks required lengths and any unresolved overlap involving writes
+before advancing the counter. Read-only inputs may overlap. A failed
+guard runs the original loop from the start so earlier stores and the
+first failing index stay observable. Integer reductions can regroup
 wrapping sums and bitwise operations. Floating-point reductions keep the
 seed and source order, including signed zero and NaN behavior. There is
 no implicit reassociation or multiply-add contraction.

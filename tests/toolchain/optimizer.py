@@ -376,14 +376,23 @@ def check_joins(listing):
         raise AssertionError("missing memory join across pump's loop")
 
 
-def inspect(compiler, listing, filename, level="-O3", stage=None, target=None):
+def inspect(compiler, listing, filename, level="-O3", stage=None, target=None, remarks=None):
     source = Path(__file__).resolve().parents[1] / "language" / "optimization" / filename
     args = [compiler, "ssa", "-test", level, "-verify-ir", "-o", listing]
     if stage:
         args.extend(("-stage", stage))
     if target:
         args.extend(("-target", target))
-    run([*args, source])
+    if remarks is None:
+        run([*args, source])
+    else:
+        result = run([*args, "-opt-report", source], capture=True)
+        for line in (result.stdout + result.stderr).decode("utf-8").splitlines():
+            if line.startswith("opt "):
+                function = line.split(maxsplit=2)[1]
+                remarks[function] = Counter({
+                    key: int(value) for key, value in re.findall(r" ([a-z-]+)=(\d+)", line)
+                })
     graphs = {}
     for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
         name, *lines = section.splitlines()
@@ -491,6 +500,38 @@ def check_vector_shapes(compiler, listing):
                      "stagger_coordinate", "update_and_sample", "chain_values"):
             if any(row[0].startswith("vector_") for _, row in final[name]):
                 raise AssertionError(f"unsafe packing of a dependent operation in {name}")
+
+        remarks = {}
+        slices = inspect(compiler, listing, "slices_test.atl", target=target, remarks=remarks)
+        for name, operation in (("middle", "vector_add"), ("narrow_range", "vector_mul"),
+                                ("nested_ranges", "vector_xor"), ("nested_ranges", "vector_add"),
+                                ("map_slice", "vector_add"), ("offset_slice", "vector_sub"),
+                                ("intersect", "vector_and")):
+            if not live(slices, name, operation):
+                raise AssertionError(f"{target} failed to vectorize {name} with {operation}")
+        # Do not compare two read-only streams for overlap or re-check
+        # a length that supplied the loop's own exclusive upper bound.
+        for name, lengths, aliases in (("map_slice", 2, 2), ("offset_slice", 1, 1), ("intersect", 1, 0)):
+            report = remarks[name]
+            if (report["length-checks"], report["alias-checks"]) != (lengths, aliases):
+                raise AssertionError(f"{target} incorrect guards for {name} in {report}")
+            if not live(slices, name, "bounds"):
+                raise AssertionError(f"{target} lost the scalar failure path in {name}")
+
+        shifts = inspect(compiler, listing, "shifts_test.atl", target=target, remarks=remarks)
+        for name, shape in (("top_bits", "u8x16"), ("rotate_halfwords", "u16x8"),
+                            ("mix_bits", "u32x4"), ("wide_bits", "u64x2")):
+            if not any(shape in row for row in live(shifts, name, "shift_vector")):
+                raise AssertionError(f"{target} missing {shape} logical shift in {name}")
+        if live(shifts, "signs", "shift_vector"):
+            raise AssertionError(f"{target} replaced an arithmetic shift with a logical shift")
+        # Two 32-bit packed products cost 12 instructions on baseline
+        # AMD64 and two on ARM64. Four elements need a different choice.
+        if target == "linux-amd64":
+            if live(shifts, "triple_product", "vector_mul") or remarks["triple_product"]["miss-cost"] != 1:
+                raise AssertionError("failed to decline an expensive SSE2 product")
+        elif len(live(shifts, "triple_product", "vector_mul")) != 2:
+            raise AssertionError("missed a short profitable NEON product")
 
         reductions = inspect(compiler, listing, "reduction_test.atl", target=target)
         for name, shape in (("sum_bytes", "u8x16"), ("sum_samples", "u16x8"),

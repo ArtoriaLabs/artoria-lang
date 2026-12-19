@@ -6,10 +6,13 @@
 from compiler.ir.lanes import Lane
 from compiler.target.vector.capabilities import Simd
 from compiler.ir.optimize.vector.shape import preferred
+from compiler.ir.optimize.vector.report import Decision, Remarks
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.steps import Step, Operation, Args, immediate
 from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.vector.profit import Price
+from compiler.target.vector.costs import splat
 from compiler.ir.optimize.vector.loops.formula import Formula, pointer
 from compiler.ir.optimize.vector.loops.version import lengths, check_lengths, check_overlap
 from compiler.ir.optimize.vector.loops.stream import stream, range_fits, prefix, enter, offset, back_edge
@@ -17,23 +20,33 @@ from compiler.ir.optimize.loops.counted import Counted, closed
 from compiler.ir.optimize.vector.loops.reduce import Reduction, reduction
 
 func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted,
-				@borrow_mut body List<Step>, simd Simd) Result<bool> {
+				@borrow_mut body List<Step>, simd Simd, @borrow_mut remarks Remarks) Result<Decision> {
 	if range.first >= range.end {
-		return false
+		return Decision.skip
 	}
 	output := (g.sites[unchecked(range.end - 1)]?).value
 	store := g.values[output]?
 	width := int64(store.width)
 	shape := preferred(simd, store.form, width)
 	if store.kind != Kind.assign || !store.live || store.origin == 0 || store.indirect != store.observable ||
-		(width != 1 && width != 2 && width != 4 && width != 8) || !range_fits(range.index, shape) {
-		return false
+		(width != 1 && width != 2 && width != 4 && width != 8) {
+		return Decision.shape
+	}
+	if !range_fits(range.index, shape) {
+		if range.index.constant && range.index.trips < uint64.wrap(shape.lanes) {
+			return Decision.short
+		}
+		return Decision.counter
 	}
 	dst := s.transfers[unchecked(store.origin - 1)]?
-	if dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 || !closed(g, range, output)? {
-		return false
+	if dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 {
+		return Decision.memory
+	}
+	if !closed(g, range, output)? {
+		return Decision.effect
 	}
 	var formula Formula
+	formula.reason = Decision.use
 	formula.shape = shape
 	formula.high = 6
 	formula.budget = unchecked((range.end - range.first) * 3)
@@ -44,31 +57,47 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 		if array := stream(g, s, range, address, width, true)? {
 			_ = formula.register(array)?
 		} else {
-			return false
+			return Decision.memory
 		}
 	} else if match := reduction(g, s, range, output, dst.slot, width)? {
 		fold = match
 		input = fold.input
 		formula.high = 5
 	} else {
-		return false
+		return Decision.operation
 	}
 	body.clear()
 	result := formula.expression(g, s, range, body, input, 0)?
 	if result == Lane.none || formula.streams == 0 || (fold.slot != 0 && result != Lane.fp0) {
-		return false
+		return formula.reason
 	}
 	var checks byte
 	if range.checked_body {
 		if mask := lengths(g, s, range, formula)? {
 			checks = mask
 		} else {
-			return false
+			return Decision.memory
 		}
 	}
+	var price Price
+	price.setup = unchecked(formula.constants * splat(simd, width))
+	for step in body {
+		price.add(simd, step.args == Args.load ? Operation.read : step.op, width)
+	}
+	if fold.slot != 0 {
+		price.fold(simd, fold.op, shape)
+	} else {
+		price.add(simd, Operation.write, width)
+	}
+	price.guards(checks, formula.disjoint)
+	minimum := price.minimum(range.index, shape.lanes, formula.streams)?
+	if minimum == 0 {
+		return Decision.cost
+	}
+	remarks.guards(checks, formula.disjoint)
 	first := range.loop.first
 	fallback := (s.control.steps[first]?).value
-	prefix(plan, range, shape, fallback)?
+	prefix(plan, range, shape, fallback, minimum)?
 	if checks != 0 {
 		check_lengths(plan, formula, checks, first, fallback)?
 	}
@@ -101,5 +130,5 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 	if fold.slot != 0 {
 		fold.finish(plan, first, shape)?
 	}
-	return true
+	return Decision.packed
 }

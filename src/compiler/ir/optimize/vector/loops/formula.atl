@@ -9,11 +9,12 @@ from compiler.ir.frame import Action
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.steps import Step, Args, Operation, pair
-from compiler.ir.optimize.vector.operations import broadcast, operation, packed_step
+from compiler.ir.optimize.vector.operations import broadcast, operation, packed_step, shift_step
 from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.vector.loops.stream import Stream, stream
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.vector.shape import Shape
+from compiler.ir.optimize.vector.report import Decision
 
 // arg1 is the end address. The remaining argument lanes hold streams.
 func pointer(i int64) Lane {
@@ -26,11 +27,12 @@ func pointer(i int64) Lane {
 
 struct Formula {
 	var shape Shape
+	var reason Decision
 	var streams, high, budget int64
 	var disjoint byte
 	var arrays Stream[3]
 	@private var factors int64[6]
-	@private var constants int64
+	var constants int64
 
 	// Destination streams are registered first. Two read-only
 	// streams can alias, including partially overlapping slices.
@@ -41,6 +43,7 @@ struct Formula {
 			}
 		}
 		if this.streams == this.arrays.len || (array.writes && this.streams != 0) {
+			this.reason = Decision.pressure
 			return Lane.none
 		}
 		if this.streams != 0 {
@@ -65,6 +68,7 @@ struct Formula {
 			}
 		}
 		if depth >= unchecked(this.high - this.constants - 1) {
+			this.reason = Decision.pressure
 			return Lane.none
 		}
 		this.factors.set(this.constants, origin)?
@@ -92,6 +96,7 @@ struct Formula {
 		// Left-deep expressions need little register space but consume
 		// stack in this tree walk. Decline pathological source chains.
 		if nesting >= 64 || depth >= unchecked(this.high - this.constants) {
+			this.reason = Decision.pressure
 			return Lane.none
 		}
 		dst := float_arg(depth)
@@ -126,6 +131,8 @@ struct Formula {
 								body.append(Step{op: Operation.copy_vector, args: Args.load, dst: dst, src: src, width: byte.wrap(this.shape.span())})?
 								return dst
 							}
+						} else {
+							this.reason = Decision.memory
 						}
 						return Lane.none
 					}
@@ -141,7 +148,12 @@ struct Formula {
 					}
 				case .binary:
 					op := operation(node.op, node.form, node.width)
-					if op == Operation.omit || use.action != Action.binary {
+					var shift Step?
+					if op == Operation.omit {
+						shift = shift_step(g, id, dst)?
+					}
+					if use.action != Action.binary || (op == Operation.omit && shift == null) {
+						this.reason = Decision.operation
 						return Lane.none
 					}
 					left := this.expression(g, s, range, body, g.input(id, Role.left)?, depth, unchecked(nesting + 1))?
@@ -150,6 +162,10 @@ struct Formula {
 					}
 					if left != dst {
 						body.append(pair(Operation.copy_vector, dst, left, this.shape.span()))?
+					}
+					if move_bits := shift {
+						body.append(move_bits)?
+						return dst
 					}
 					right := this.expression(g, s, range, body, g.input(id, Role.right)?, unchecked(depth + 1), unchecked(nesting + 1))?
 					if right == Lane.none {
