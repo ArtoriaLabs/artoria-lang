@@ -5,7 +5,7 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp#L9-L20
 // Record one expression in reverse execution order. Every other lane
 // must cover the same operations, addresses and broadcast operands.
-from compiler.frontend.types.model import Mode
+from compiler.frontend.types.model import Mode, Form
 from compiler.ir.frame import Transfer, Action
 from compiler.ir.lanes import Lane, float_arg
 from compiler.ir.schedule import Schedule
@@ -14,6 +14,7 @@ from compiler.ir.steps import Step, Operation, Args, immediate
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.vector.shape import Shape
 from compiler.ir.optimize.vector.profit import Price
+from compiler.ir.optimize.vector.report import Decision
 from compiler.target.vector.capabilities import Simd
 from compiler.ir.optimize.vector.operations import broadcast, operation, packed_step, shift_step
 
@@ -27,8 +28,12 @@ struct Term {
 @no_copy
 struct Tree {
 	var shape Shape
+	var reason Decision
 	var pointer, pointer_value, offset int64
-	var cursor, floor, delta, position int64
+	var cursor, floor int64
+	@private var delta, position int64
+	@private var low, high int64
+	@private var occupied uint32
 	@private var terms List<Term>
 
 	func reset(@borrow dst Transfer, pointer_value, floor int64, shape Shape) {
@@ -36,8 +41,38 @@ struct Tree {
 		this.pointer_value = pointer_value
 		this.offset = dst.offset
 		this.shape = shape
+		this.low = 0
+		this.high = 0
+		this.occupied = 0
+		this.reason = Decision.shape
 		this.floor = floor
 		this.terms.clear()
+	}
+
+	// The source order can differ from the address order. Distinct,
+	// element-aligned offsets in a single span form a complete set once
+	// every lane is present. Each load must follow that same permutation.
+	func begin_lane(at, offset int64) bool {
+		span := this.shape.span()
+		delta := unchecked(offset - this.offset)
+		if delta <= unchecked(-span) || delta >= span || (delta & unchecked(this.shape.width - 1)) != 0 {
+			return false
+		}
+		if delta < this.low {
+			this.low = delta
+		} else if delta > this.high {
+			this.high = delta
+		}
+		// Within a 16-byte span the low four bits are unique.
+		bit := uint32(1) << (uint32.wrap(delta) & 15)
+		if (this.occupied & bit) != 0 || unchecked(this.high - this.low) >= span {
+			return false
+		}
+		this.occupied = this.occupied | bit
+		this.cursor = at
+		this.delta = delta
+		this.position = 0
+		return true
 	}
 
 	@readonly
@@ -97,9 +132,11 @@ struct Tree {
 			first := unchecked(use.offset - this.delta)
 			gap := unchecked(first - this.offset)
 			if gap != 0 && gap > unchecked(-this.shape.span()) && gap < this.shape.span() {
+				this.reason = Decision.memory
 				return false
 			}
 		} else if (g.storage.homes[this.pointer]?).loan != Mode.write || (g.storage.homes[use.slot]?).loan == Mode.plain {
+			this.reason = Decision.memory
 			return false
 		}
 		return this.match(Term{op: Operation.read, dst: dst, slot: use.slot, offset: use.offset, pointer_value: pointer_value})
@@ -110,11 +147,16 @@ struct Tree {
 	// through a forwarding dependency introduced by value numbering.
 	func expression(g Graph, s Schedule, id, parent, depth int64, nesting int64 = 0) Result<bool> {
 		if depth >= 6 || nesting >= 48 || id == 0 {
+			this.reason = Decision.pressure
 			return false
 		}
 		node := g.values[id]?
 		if !node.live || node.observable || node.folded || node.replacement != 0 || node.origin == 0 ||
-			node.at < this.floor || int64(node.width) != this.shape.width || !g.single_user(id, parent)? {
+			node.at < this.floor || int64(node.width) != this.shape.width {
+			return false
+		}
+		if !g.single_user(id, parent)? {
+			this.reason = Decision.use
 			return false
 		}
 		if (g.sites[node.at]?).value == id {
@@ -138,6 +180,7 @@ struct Tree {
 							return this.expression(g, s, g.input(id, Role.left)?, id, depth, level)
 						}
 					}
+					this.reason = Decision.operation
 					return false
 				}
 				right := unchecked(depth + 1)
@@ -184,11 +227,21 @@ struct Tree {
 		}
 	}
 
+	// The physical operation still evaluates every lane. Repeating
+	// valid operands keeps inactive lanes from introducing 0/0 or 0*Inf.
+	@private @readonly
+	func repeat_pair() bool {
+		return this.shape.form == Form.real && this.shape.lanes == 2 && this.shape.width == 4
+	}
+
 	@readonly
 	func profitable(simd Simd) Result<bool> {
 		price := Price{scalar: 1, packed: 1}
 		for term in this.terms {
 			price.add(simd, term.op, this.shape.width)
+			if term.op == Operation.read && this.repeat_pair() {
+				unchecked(price.packed++)
+			}
 		}
 		return price.profitable(this.shape.lanes)
 	}
@@ -202,8 +255,11 @@ struct Tree {
 			if term.op == Operation.read {
 				plan.before(at, Step{
 					op: Operation.read, args: Args.indirect, target: term.slot,
-					value: term.offset, dst: term.dst, width: byte.wrap(this.shape.span()),
+					value: unchecked(term.offset + this.low), dst: term.dst, width: byte.wrap(this.shape.span()),
 				})?
+				if this.repeat_pair() {
+					plan.before(at, Step{op: Operation.shuffle, dst: term.dst, src: term.dst, width: 16, value: 0x44})?
+				}
 			} else if term.op == Operation.shift_vector || term.op == Operation.shift_vector_left {
 				plan.before(at, immediate(term.op, term.dst, term.offset, this.shape.width))?
 			} else if term.op == Operation.splat {
@@ -214,7 +270,7 @@ struct Tree {
 		}
 		plan.before(at, Step{
 			op: Operation.write, args: Args.indirect, target: this.pointer,
-			value: this.offset, dst: Lane.fp0, width: byte.wrap(this.shape.span()),
+			value: unchecked(this.offset + this.low), dst: Lane.fp0, width: byte.wrap(this.shape.span()),
 		})?
 	}
 }

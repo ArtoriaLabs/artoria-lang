@@ -497,9 +497,38 @@ def check_vector_shapes(compiler, listing):
             if not any(shape in row for row in live(final, name, operation)):
                 raise AssertionError(f"{target} failed to pack {name} as {operation} {shape}")
         for name in ("subtract_and_read", "prefix_sum", "overwrite_from_neighbor",
-                     "stagger_coordinate", "update_and_sample", "chain_values"):
+                     "stagger_coordinate", "chain_values"):
             if any(row[0].startswith("vector_") for _, row in final[name]):
                 raise AssertionError(f"unsafe packing of a dependent operation in {name}")
+
+        # Sampling x and y keeps their definitions live. The independent
+        # suffix (z,w) can still become a low-half pair.
+        sampled = "update_and_sample"
+        if not live(final, sampled, "binary") or len(live(final, sampled, "vector_fadd")) != 1:
+            raise AssertionError(f"{target} failed to preserve the sample while packing the suffix")
+
+        remarks = {}
+        groups = inspect(compiler, listing, "components_test.atl", target=target, remarks=remarks)
+        for name, op in (("normalize_uv", "vector_fdiv"), ("adjust_channels", "vector_add"),
+                         ("translate_vertex", "vector_fadd")):
+            if remarks[name]["narrow-packs"] != 1 or not live(groups, name, op):
+                raise AssertionError(f"{target} missed the compact group in {name}")
+            for kind in ("load", "assign"):
+                for row in live(groups, name, kind):
+                    if any(token.startswith("*s") for token in row) and "u128" in row:
+                        raise AssertionError(f"{target} widened a partial {kind} in {name}")
+        if len(live(groups, "adjust_rotation", "vector_fsub")) != 1 or remarks["adjust_rotation"]["narrow-packs"]:
+            raise AssertionError(f"{target} missed the full permutation")
+        for name in ("advance_pair", "double_three"):
+            if remarks[name]["packs-after-unroll"] != 1 or not live(groups, name, "vector_fadd"):
+                raise AssertionError(f"{target} did not revisit the small unrolled array in {name}")
+            if live(groups, name, "element"):
+                raise AssertionError(f"{target} kept a fully specialized address in {name}")
+        if not live(groups, "increment_words", "vector_add"):
+            raise AssertionError(f"{target} missed a small integer array")
+        for name in ("skip_component", "different_order", "cascade"):
+            if any(row[0].startswith("vector_") for _, row in groups[name]):
+                raise AssertionError(f"{target} changed the field mapping in {name}")
 
         remarks = {}
         slices = inspect(compiler, listing, "slices_test.atl", target=target, remarks=remarks)
@@ -528,8 +557,9 @@ def check_vector_shapes(compiler, listing):
         # Two 32-bit packed products cost 12 instructions on baseline
         # AMD64 and two on ARM64. Four elements need a different choice.
         if target == "linux-amd64":
-            if live(shifts, "triple_product", "vector_mul") or remarks["triple_product"]["miss-cost"] != 1:
-                raise AssertionError("failed to decline an expensive SSE2 product")
+            counts = remarks["triple_product"]
+            if live(shifts, "triple_product", "vector_mul") or counts["miss-cost"] != 1 or counts["pack-miss-cost"] != 1:
+                raise AssertionError("loop and statement packing should each decline the expensive SSE2 product")
         elif len(live(shifts, "triple_product", "vector_mul")) != 2:
             raise AssertionError("missed a short profitable NEON product")
 

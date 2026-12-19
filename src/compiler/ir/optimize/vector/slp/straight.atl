@@ -8,67 +8,97 @@ from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.ssa.liveness import Lanes
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.vector.shape import preferred
+from compiler.ir.optimize.vector.report import Decision, Remarks
 from compiler.target.vector.capabilities import Simd
 from compiler.ir.optimize.vector.slp.tree import Tree
+
+@private
+struct Candidate {
+	var first, end int64
+	var result Decision
+}
 
 // A candidate starts at the first store. Walk the following stores
 // forward and each expression backward. Never cross a control edge,
 // a live observer, or a change already made by another transformation.
 @private
-func group(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mut tree Tree, floor, at, end int64, simd Simd) Result<int64> {
-	var first, previous, lane, count int64
+func group(g Graph, s Schedule, lanes Lanes, plan Layout, @borrow_mut tree Tree,
+		floor, at, end int64, simd Simd, compact bool) Result<Candidate> {
+	var first, previous, lane int64
+	var candidate Candidate
 	for at < end {
 		write := (g.sites[at]?).value
 		store := g.values[write]?
 		if store.kind != Kind.assign || !store.indirect || !store.observable || !store.live || store.origin == 0 {
-			return 0
+			return candidate
 		}
 		dst := s.transfers[unchecked(store.origin - 1)]?
 		if dst.slot == 0 || dst.action != Action.write || dst.global_id != 0 || dst.reference ||
 			(dst.width != 1 && dst.width != 2 && dst.width != 4 && dst.width != 8) {
-			return 0
+			return candidate
 		}
 		pointer_value := g.input(write, Role.address)?
 		if lane == 0 {
 			home := g.storage.homes[dst.slot]?
 			if pointer_value == 0 || home.exposed || (home.loan != Mode.write && dst.mode != Mode.write) {
-				return 0
+				return candidate
 			}
 			address := g.values[pointer_value]?
 			if address.block == store.block && address.at >= floor {
 				floor = unchecked(address.at + 1)
 			}
-			tree.reset(dst, pointer_value, floor, preferred(simd, dst.form, dst.width))
-			count = tree.shape.lanes
-		} else if dst.slot != tree.pointer || pointer_value != tree.pointer_value || dst.width != tree.shape.width ||
-			dst.offset != unchecked(tree.offset + lane * tree.shape.width) {
-			return 0
+			shape := preferred(simd, dst.form, dst.width)
+			if compact {
+				shape = shape.half()
+			}
+			if shape.lanes < 2 || shape.span() > g.storage.packable_bytes {
+				return candidate
+			}
+			tree.reset(dst, pointer_value, floor, shape)
+		} else {
+			if dst.slot != tree.pointer || pointer_value != tree.pointer_value {
+				return candidate
+			}
+			candidate.result = Decision.shape
+			if dst.width != tree.shape.width || dst.form != tree.shape.form {
+				return candidate
+			}
 		}
-		tree.cursor = at
-		tree.delta = unchecked(lane * tree.shape.width)
-		tree.position = 0
+		if !tree.begin_lane(at, dst.offset) {
+			return candidate
+		}
 		if !tree.expression(g, s, g.input(write, Role.operand)?, write, 0)? || !tree.complete() {
-			return 0
+			if lane > 0 {
+				candidate.result = tree.reason
+			}
+			return candidate
 		}
 		if lane == 0 {
 			first = tree.cursor
 		} else if first < tree.floor || !tree.skip(g, previous)? {
-			return 0
+			candidate.result = Decision.effect
+			return candidate
 		}
 		unchecked(lane++)
-		if lane == count {
-			if !lanes.free_after(at)? || !tree.profitable(simd)? {
-				return 0
+		if lane == tree.shape.lanes {
+			if !lanes.free_after(at)? {
+				candidate.result = Decision.pressure
+				return candidate
+			}
+			if !tree.profitable(simd)? {
+				candidate.result = Decision.cost
+				return candidate
 			}
 			limit := unchecked(at + 1)
 			for i in first..limit {
 				if plan.changed(i)? {
-					return 0
+					return Candidate{}
 				}
 			}
-			tree.emit(s, plan, first)?
-			plan.erase(first, limit)?
-			return limit
+			return Candidate{first: first, end: limit, result: Decision.packed}
+		}
+		if lane > 1 {
+			candidate.result = Decision.short
 		}
 		unchecked(at++)
 		previous = at
@@ -80,10 +110,11 @@ func group(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mu
 			unchecked(at++)
 		}
 	}
-	return 0
+	return candidate
 }
 
-func straight(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mut tree Tree, simd Simd) Result<int64> {
+func straight(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow_mut tree Tree,
+		simd Simd, @borrow_mut remarks Remarks) Result<int64> {
 	var count int64
 	for id in g.cfg.graph.order {
 		block := g.cfg.graph.blocks[id]?
@@ -92,13 +123,28 @@ func straight(g Graph, s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow
 		for at < block.end {
 			node := g.values[(g.sites[at]?).value]?
 			if node.kind == Kind.assign && node.live && node.indirect {
-				end := group(g, s, lanes, plan, tree, floor, at, block.end, simd)?
-				if end != 0 {
+				var found Candidate
+				if g.storage.packable_bytes >= simd.capacity() {
+					found = group(g, s, lanes, plan, tree, floor, at, block.end, simd, false)?
+				}
+				if found.result != Decision.packed && int64(node.width) < simd.minimum_span() {
+					small := group(g, s, lanes, plan, tree, floor, at, block.end, simd, true)?
+					if small.result == Decision.packed || found.result == Decision.skip {
+						found = small
+					}
+				}
+				if found.result == Decision.packed {
+					tree.emit(s, plan, found.first)?
+					plan.erase(found.first, found.end)?
+					if !tree.shape.full(simd) {
+						unchecked(remarks.narrow++)
+					}
 					unchecked(count++)
-					at = end
-					floor = end
+					at = found.end
+					floor = at
 					continue
 				}
+				remarks.statements.decline(found.result)
 			}
 			unchecked(at++)
 		}

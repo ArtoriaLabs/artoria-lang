@@ -1,12 +1,13 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.frontend.types.model import Mode
 from compiler.ir.frame import Action, Transfer
 from compiler.ir.lanes import Lane, vector
 from compiler.target.optimization import Costs
 from compiler.ir.optimize.stats import Statistics
-from compiler.ir.schedule import Schedule
-from compiler.ir.ssa.model import Graph
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.optimize.loops.recurrence import recurrence, Recurrence
 from compiler.ir.steps import Operation, Args, Step, Cond, fits_imm32, immediate, pair
 from compiler.ir.optimize.layout import Layout
@@ -14,42 +15,86 @@ from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.loops.induction import Induction
 from compiler.ir.optimize.constants.domain import narrow, width_mask
 
+// An element defined in this iteration has a constant displacement once
+// its index is specialized. Only carry through the address of the borrowed
+// storage itself. A pointer loaded from a descriptor has its own lifetime
+// and aliasing rules. The next SSA pass removes unused address temporaries.
 @private
-func specialize(@borrow_mut use Transfer, slot int64, value uint64) {
-	if use.slot == slot {
+func fold_element(g Graph, s Schedule, @borrow_mut use Transfer, id int64, @borrow loop Counted, value uint64) Result<bool> {
+	if !use.indirect || use.reference || id == 0 || value > 0x7fffffff {
+		return false
+	}
+	address := g.input(id, Role.address)?
+	element := g.values[address]?
+	if element.kind != Kind.element || element.at < loop.first || element.at >= loop.end ||
+		element.origin == 0 || element.replacement != 0 || element.bits < 1 || element.bits > 0x7fffffff {
+		return false
+	}
+	root := s.transfers[unchecked(element.origin - 3)]?
+	if !root.reference || !root.indirect || root.slot == 0 || root.global_id != 0 || root.offset != 0 ||
+		(g.storage.homes[root.slot]?).loan == Mode.plain {
+		return false
+	}
+	index := g.input(address, Role.index)?
+	subscript := g.values[index]?
+	if subscript.kind != Kind.load || subscript.indirect || subscript.replacement != 0 ||
+		subscript.width != loop.index.width || g.input(index, Role.operand)? != loop.index.value {
+		return false
+	}
+	offset := unchecked(int64(value) * element.bits + use.offset)
+	if use.offset < 0 || offset < 0 || offset > 0x7fffffff {
+		return false
+	}
+	use.slot = root.slot
+	use.offset = offset
+	return true
+}
+
+@private
+func specialize(g Graph, s Schedule, @borrow_mut use Transfer, id int64, @borrow loop Counted, value uint64) Result<bool> {
+	if use.slot == loop.index.slot {
 		use.slot = 0
 		use.offset = int64.wrap(narrow(value, byte.wrap(use.width), use.signed))
 		use.fact = 0
+		return true
 	}
+	return fold_element(g, s, use, id, loop, value)
 }
 
 // Each cloned expression still has its original source type. Specialize
 // only direct reads of the induction variable, after all guards and
 // memory dependencies have been checked.
 @private
-func copy(@borrow_mut s Schedule, @borrow_mut plan Layout, at, first, slot int64, value uint64) Result {
+func copy(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, at int64, @borrow loop Counted, value uint64) Result {
 	step := s.control.steps[at]?
 	origin := s.origins[at]?
 	if origin != 0 {
 		use := s.transfers[unchecked(origin - 1)]?
+		id := (g.sites[at]?).value
 		if use.action.expression() {
 			left := s.transfers[unchecked(origin - 3)]?
 			right := s.transfers[unchecked(origin - 2)]?
-			if left.slot == slot || right.slot == slot {
-				specialize(left, slot, value)
-				specialize(right, slot, value)
+			first := left.indirect ? g.input(id, Role.left)? : int64(0)
+			second := right.indirect ? g.input(id, Role.right)? : int64(0)
+			a := specialize(g, s, left, first, loop, value)?
+			b := specialize(g, s, right, second, loop, value)?
+			if a || b {
 				s.transfers.append(left)?
 				s.transfers.append(right)?
 				s.transfers.append(use)?
 				origin = s.transfers.len
 			}
-		} else if use.slot == slot {
+		} else if use.slot == loop.index.slot {
 			bits := narrow(value, byte.wrap(use.width), use.signed)
 			step = Step{op: Operation.copy, dst: use.lane, args: Args.immediate, value: int64.wrap(bits), width: 8}
 			origin = 0
+		} else if (use.action == Action.read || use.action == Action.write) && fold_element(g, s, use, id, loop, value)? {
+			s.transfers.append(use)?
+			origin = s.transfers.len
+			step = access(use)
 		}
 	}
-	plan.before(first, step, origin)?
+	plan.before(loop.loop.first, step, origin)?
 }
 
 // Estimate a single copy. Scalar loads from a home usually become
@@ -242,7 +287,7 @@ func unroll(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow lo
 		for i in int64(0)..int64.wrap(index.trips) {
 			value := index.at(uint64.wrap(i))
 			for at in loop.first..loop.end {
-				copy(s, plan, at, loop.loop.first, index.slot, value)?
+				copy(g, s, plan, at, loop, value)?
 			}
 		}
 		plan.erase(loop.loop.first, loop.loop.end)?
