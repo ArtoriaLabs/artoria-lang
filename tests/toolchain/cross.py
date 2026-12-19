@@ -5,7 +5,9 @@
 
 import filecmp
 import platform
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -44,6 +46,31 @@ def linked_program(compiler, directory, target, source, mode, runtime="-"):
     if not filecmp.cmp(binary, linked, shallow=False):
         raise RuntimeError(f"Object link differs from direct build of {binary}")
     return binary
+
+
+def check_source_ranges(binary):
+    """Use a separate DWARF reader to check relocated code and line ranges."""
+    reader = shutil.which("readelf")
+    if not reader:
+        return
+    listing = subprocess.check_output(
+        [reader, "--debug-dump=info", "--debug-dump=decodedline", binary],
+        text=True, errors="replace",
+    )
+    rows = [(int(line), int(pc, 16)) for line, pc in
+            re.findall(r"main\.atl\s+(\d+)\s+(0x[0-9a-fA-F]+)", listing)]
+    found = set()
+    for entry in listing.split("(DW_TAG_subprogram)")[1:]:
+        fields = dict(re.findall(r"DW_AT_(\w+)\s+:\s+(\S+)", entry.split("Abbrev Number:")[0]))
+        start = int(fields["low_pc"], 0)
+        end = start + int(fields["high_pc"], 0)
+        declaration = int(fields["decl_line"])
+        inside = [(line, pc) for line, pc in rows if start <= pc < end]
+        if not inside or inside[0] != (declaration, start) or not any(line > declaration for line, _ in inside):
+            raise AssertionError(f"{binary} has inconsistent source positions for {fields['name']}")
+        found.add(fields["name"])
+    if not {"main", "update"}.issubset(found):
+        raise AssertionError(f"{binary} is missing controller debug information")
 
 
 def native_libraries(compiler, directory, target, runner):
@@ -94,6 +121,8 @@ def verify(compiler, work):
         for name, status in PROGRAMS.items():
             for mode in ("release", "debug"):
                 binary = linked_program(compiler, directory, target, SOURCE / name, mode)
+                if mode == "debug" and name == "controller":
+                    check_source_ranges(binary)
                 if runner is not None:
                     binary.chmod(0o755)
                     expect_status([*runner, binary], status)

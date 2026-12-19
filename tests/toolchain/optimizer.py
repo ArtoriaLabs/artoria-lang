@@ -10,6 +10,8 @@ import sys
 
 from native import expect_status, run
 
+FIELD_COUNT = 73
+
 
 def word_types():
     for width in (8, 16, 32, 64):
@@ -121,6 +123,45 @@ func select_path(seed int64, limit int64) int64 {
 """
 
 
+def wide_records():
+    # Read a whole set of fields before updating more than a word of
+    # independently tracked regions. Vary order and control flow.
+    fields = range(FIELD_COUNT)
+    yield "\nstruct Packet {\n"
+    for i in fields:
+        yield f"\tvar v{i} int64\n"
+    yield """}
+
+func transmit(@borrow_mut previous, current Packet, seed int64, reverse bool) int64 {
+	var total int64
+"""
+    for i in fields:
+        yield f"\ttotal = total.wrap_add(previous.v{i})\n"
+    for i in reversed(fields):
+        yield f"\tcurrent.v{i} = seed\n"
+    yield "\tif reverse {\n"
+    for i in fields:
+        yield f"\t\tcurrent.v{i} = seed.wrap_sub({i + 1})\n"
+    yield "\t} else {\n"
+    for i in fields:
+        yield f"\t\tcurrent.v{i} = seed.wrap_add({i + 1})\n"
+    yield """	}
+	return total
+}
+
+func wide_local(seed int64) int64 {
+	var row Packet
+	var total int64
+"""
+    for i in fields:
+        yield f"\trow.v{i} = seed.wrap_mul({i + 1})\n"
+    for i in reversed(fields):
+        yield f"\ttotal = total.wrap_add(row.v{i})\n"
+    yield """	return total
+}
+"""
+
+
 def fixture(count):
     yield """// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
@@ -163,6 +204,20 @@ func decode(seed int64) Result<int64> {
     for i in range(0, count, 3):
         yield f"\t\tv{i} = v{i}.wrap_mul(5)\n"
     yield "\t}\n"
+    # Unlike the shared branch, these have independent dominance
+    # frontiers. A second update reaches the final read through a loop.
+    for i in range(count):
+        yield f"""	if seed != {i} {{
+		v{i} = v{i}.wrap_add({i})
+	}}
+"""
+    yield "\tfor j in int64(0)..3 {\n"
+    for i in range(0, count, 7):
+        yield f"""		if j == (v{i} & 3) {{
+			v{i} = v{i}.wrap_add(seed)
+		}}
+"""
+    yield "\t}\n"
     for i in range(count):
         key = "x" if i % 2 == 0 else "y"
         yield f"\ttotal.{key} = total.{key}.wrap_add(v{i})\n"
@@ -172,6 +227,7 @@ func decode(seed int64) Result<int64> {
 """
     yield from arithmetic()
     yield from joins(count)
+    yield from wide_records()
     yield """
 func exercise() Result {
 	pump()
@@ -182,9 +238,21 @@ func exercise() Result {
 	assert(select_path(-1, 4) == 73)?
 """
     yield from arithmetic_checks()
+    total = sum(range(1, FIELD_COUNT + 1))
+    yield f"""	var first, second Packet
+	assert(transmit(first, second, 6, false) == 0)?
+	assert(transmit(second, first, 10, true) == {6 * FIELD_COUNT + total})?
+	assert(transmit(first, second, 3, false) == {10 * FIELD_COUNT - total})?
+	assert(wide_local(17) == {17 * total})?
+"""
     for seed in (1, 2, 3, 99):
-        expected = sum((seed + i) * 31 * (5 if seed > 2 and i % 3 == 0 else 1)
-                       * (7 if i % 2 == 0 else -1) for i in range(count))
+        fields = [(seed + i) * 31 * (5 if seed > 2 and i % 3 == 0 else 1)
+                  + (i if seed != i else 0) for i in range(count)]
+        for j in range(3):
+            for i in range(0, count, 7):
+                if j == fields[i] & 3:
+                    fields[i] += seed
+        expected = sum(fields[::2]) * 7 - sum(fields[1::2])
         yield f"\tassert(decode({seed})? == {expected})?\n"
     yield f"""	if decode(-{count // 2}) is Result.Err(error) {{
 		assert(error is CommonError.NotFound)?
@@ -230,28 +298,68 @@ def check_dominators(section):
     for block, parent in parents.items():
         if block and dom[parent] != dom[block] ^ (1 << block):
             raise AssertionError(f"b{parent} is not the immediate dominator of b{block}")
+    return dom
+
+
+def check_pump_memory(section, dom, sources, header, phi, incoming):
+    # running() must see the prior iteration's advance(), or the initial
+    # memory on entry. A join anywhere else says nothing about this loop.
+    values = {value: (int(block), data) for block, value, data in
+              re.findall(r"\bb(\d+) v(\d+) = (.*)", section)}
+    edges = {bool(dom[sources[edge]] & (1 << header)): value for edge, value in incoming}
+    if len(incoming) != 2 or len(edges) != 2:
+        raise AssertionError("pump needs one entering edge and one loop back edge")
+    if values[edges[False]] != (0, "entry memory.all"):
+        raise AssertionError("the initial pump iteration must use the incoming memory")
+    calls = {value: re.search(r"\bmemory=v(\d+)", data)[1]
+             for value, (_, data) in values.items() if data.startswith("direct ")}
+    last = edges[True]
+    if len(calls) != 2 or calls.get(calls.get(last)) != phi or values[calls[last]][0] != header:
+        raise AssertionError("expected pump memory cycle through running and advance")
 
 
 def check_joins(listing):
     # Match phi arguments to CFG edges, including duplicate destinations.
     carried_memory = False
     for section in listing.split("func ")[1:]:
-        check_dominators(section)
+        name = section.splitlines()[0]
+        dom = check_dominators(section)
         incoming = {}
-        for line in section.splitlines():
-            if " idom " in line:
-                for edge, target in re.findall(r"\bedge(\d+)=b(\d+)", line):
-                    incoming.setdefault(target, set()).add(edge)
+        sources = {}
+        for block, outgoing in re.findall(r"\bb(\d+) idom b\d+ ->(.*)", section):
+            for edge, target in re.findall(r"\bedge(\d+)=b(\d+)", outgoing):
+                incoming.setdefault(target, set()).add(edge)
+                sources[edge] = int(block)
         if "0" in incoming:
             raise AssertionError("function entry has predecessors")
-        for block, kind, inputs in re.findall(r"\bb(\d+) v\d+ = phi (\S+)(.*)", section):
-            supplied = re.findall(r"\bedge(\d+)=v\d+", inputs)
-            if sorted(supplied) != sorted(incoming[block]):
+        for block, phi, kind, inputs in re.findall(r"\bb(\d+) v(\d+) = phi (\S+)(.*)", section):
+            supplied = re.findall(r"\bedge(\d+)=v(\d+)", inputs)
+            if sorted(edge for edge, _ in supplied) != sorted(incoming[block]):
                 raise AssertionError(f"wrong predecessor set for b{block} {kind}")
-            if kind == "memory.all" and len(supplied) > 1:
+            if name.endswith("_pump") and kind == "memory.all":
+                check_pump_memory(section, dom, sources, int(block), phi, supplied)
                 carried_memory = True
     if not carried_memory:
-        raise AssertionError("missing memory join across the loop")
+        raise AssertionError("missing memory join across pump's loop")
+
+
+def check_packing(compiler, listing):
+    source = Path(__file__).resolve().parents[1] / "language" / "optimization" / "loops_test.atl"
+    for target in ("linux-amd64", "linux-arm64"):
+        run([compiler, "ssa", "-test", "-O3", "-stage", "loops", "-target", target, "-verify-ir", "-o", listing, source])
+        graphs = {}
+        for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
+            name, *lines = section.splitlines()
+            graphs[re.sub(r"^atl_\d+_", "", name)] = lines
+        if not any("rescheduled" in line for line in graphs["adjust"]):
+            raise AssertionError(f"{target} should still pack independent updates")
+        for name in ("adjust_head", "adjust_and_read", "adjust_and_replace"):
+            lines = graphs[name]
+            moved = set(re.findall(r"\bv(\d+) = .*rescheduled", "\n".join(lines)))
+            uses = [m[1] for line in lines if "dead" not in line
+                    if (m := re.search(r"reuse\(v(\d+)\)", line))]
+            if not uses or moved.intersection(uses):
+                raise AssertionError(f"{target} lost a forwarded value in {name}")
 
 
 def check_memory(compiler, listing):
@@ -260,7 +368,7 @@ def check_memory(compiler, listing):
 
     def inspect(level, filename="memory_test.atl"):
         source = directory / filename
-        run([compiler, "ssa", "-test", level, "-verify-ir", "-o", listing, source])
+        run([compiler, "ssa", "-test", level, "-stage", "scalar", "-verify-ir", "-o", listing, source])
         graphs = {}
         for section in listing.read_text(encoding="utf-8").split("func ")[1:]:
             name, *lines = section.splitlines()
@@ -305,12 +413,14 @@ def check_memory(compiler, listing):
         return sum(row[0] == "assign" and "dead" in row and any(x.startswith("*s") for x in row)
                    for _, row in optimized[function])
 
-    if removed_writes("overwrite") != 1 or removed_writes("replace_on_both_paths") != 1:
-        raise AssertionError("a guaranteed overwrite left a redundant store")
+    for function in ("overwrite", "replace_on_both_paths", "save_constant", "save_result"):
+        if removed_writes(function) != 1:
+            raise AssertionError(f"a guaranteed overwrite left a redundant store in {function}")
     if removed_writes("loop_with_final_store") != 2:
         raise AssertionError("a loop with a guaranteed final overwrite retained a dead store")
-    if removed_writes("observe_on_one_path") or removed_writes("replace_after_loop"):
-        raise AssertionError("a conditional observation or zero-trip exit lost a store")
+    for function in ("observe_on_one_path", "replace_after_loop", "observe_between_stores"):
+        if removed_writes(function):
+            raise AssertionError(f"lost a potentially observable store in {function}")
     calls = {value for value, row in optimized["overwrite"] if row[0] == "direct"}
     inputs = {x.split("=")[1] for row in live(optimized, "overwrite", "load")
               for x in row if x.startswith("memory=")}
@@ -417,6 +527,15 @@ def verify(compiler, work):
     source.write_text("".join(fixture(131)), encoding="utf-8", newline="\n")
     listing = directory / "program.ssa"
     check_memory(compiler, listing)
+    check_packing(compiler, listing)
+    run([compiler, "ssa", "-O3", "-stage", "scalar", "-verify-ir", "-o", listing, source])
+    graphs = {re.sub(r"^atl_\d+_", "", s.splitlines()[0]): s
+              for s in listing.read_text(encoding="utf-8").split("func ")[1:]}
+    writes = re.findall(r" = assign .* \*s\d+\+\d+ dead", graphs["transmit"])
+    if len(writes) != FIELD_COUNT:
+        raise AssertionError("wide record lost independent store tracking")
+    if any("memory=" in row and " = assign " in row for row in graphs["wide_local"].splitlines()):
+        raise AssertionError("independent local fields failed to promote")
     original = directory / "original.o"
     verified = directory / "verified.o"
     binary = directory / ("app.exe" if sys.platform == "win32" else "app")
@@ -425,6 +544,8 @@ def verify(compiler, work):
         run([compiler, "ssa", mode, "-O0", "-o", listing, source])
         check_joins(listing.read_text(encoding="utf-8"))
         for level in ("-O0", "-O1", "-O2", "-O3", "-Os"):
+            run([compiler, "test", "-force", mode, level, "-verify-ir",
+                 visitors.parents[1] / "language" / "optimization"])
             args = [compiler, "obj", mode, level]
             # The inline budget changes whether the visitor body has already
             # been lowered when the next generic wrapper binds its callback.

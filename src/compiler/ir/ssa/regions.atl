@@ -1,78 +1,189 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Sorted, disjoint, half-open byte ranges. The same workspace first
+// partitions local aggregates and then memory behind exclusive loans.
+// Its size depends on the accesses, never on the declared array length.
 from compiler.ir.frame import Transfer
+from std.errors import CommonError
 
-// Partition only the bytes accessed directly through a stable loan.
-// An overlap or too many distinct ranges collapses the loan to a single
-// version before SSA construction. A derived pointer has no such proof.
 struct Region {
-	var slot, start, end, next int64
-	var whole, written bool
+	var slot, start, end int64
+	var tracker int64
+	var written, repeated, overlap bool
+
+	@readonly @inline
+	func before(@borrow other Region) bool {
+		return this.slot < other.slot || (this.slot == other.slot && this.start < other.start)
+	}
+
+	@readonly @inline
+	func width() int64 {
+		return this.end.wrap_sub(this.start)
+	}
+
+	func include(@borrow other Region) {
+		this.overlap = this.overlap || this.start != other.start || this.end != other.end
+		if other.end > this.end {
+			this.end = other.end
+		}
+		this.repeated = this.repeated || other.repeated || (this.written && other.written)
+		this.written = this.written || other.written
+	}
 }
 
 @no_copy
 struct Regions {
 	var items List<Region>
-	var repeated bool
+	var tracked, overlaps int64
+	@private var scratch List<Region>
+
+	func new() {
+		pending this.items = List<Region>.new()?
+		pending this.scratch = List<Region>.new()?
+	}
+
+	func destroy() {
+		this.scratch.destroy()
+		this.items.destroy()
+	}
 
 	func reset() {
 		this.items.clear()
-		this.repeated = false
+		this.tracked = 0
+		this.overlaps = 0
 	}
 
-	func include(head int64, @borrow use Transfer) Result<int64> {
-		end := use.offset.wrap_add(use.width)
-		write := use.action.writes()
-		current := head
-		var count int64
-		for current != 0 {
-			item := this.items[current.wrap_sub(1)]?
-			if item.whole {
-				return head
-			}
-			if item.start == use.offset && item.end == end {
-				if write {
-					this.repeated = this.repeated || item.written
-					(this.items[current.wrap_sub(1)]?).written = true
+	func add(@borrow use Transfer) Result {
+		if this.items.len != 0 {
+			@borrow_mut last := this.items[this.items.len.wrap_sub(1)]?
+			if last.slot == use.slot && last.start == use.offset && last.width() == use.width {
+				if use.action.writes() {
+					last.repeated = last.written
+					last.written = true
 				}
-				return head
+				return
 			}
-			if item.start < end && use.offset < item.end {
-				(this.items[head.wrap_sub(1)]?).whole = true
-				return head
+		}
+		this.items.append(Region{
+			slot: use.slot, start: use.offset, end: use.offset.wrap_add(use.width),
+			written: use.action.writes(),
+		})?
+	}
+
+	// Most records arrive in field order. Merge natural runs, reusing a
+	// worker's scratch space only when the access order requires it.
+	@private @readonly
+	func run_end(first int64) Result<int64> {
+		i := first.wrap_add(1)
+		for i < this.items.len && !(this.items[i]?).before(this.items[i.wrap_sub(1)]?) {
+			i = i.wrap_add(1)
+		}
+		return i
+	}
+
+	@private
+	func order() Result {
+		for {
+			mid := this.run_end(0)?
+			if mid == this.items.len {
+				return
 			}
-			current = item.next
-			count = count.wrap_add(1)
+			this.scratch.clear()
+			this.scratch.reserve(this.items.len)?
+			var left int64
+			for {
+				right := mid
+				end := this.run_end(mid)?
+				for left < mid && right < end {
+					if (this.items[right]?).before(this.items[left]?) {
+						this.scratch.append_reserved(this.items[right]?)?
+						right = right.wrap_add(1)
+					} else {
+						this.scratch.append_reserved(this.items[left]?)?
+						left = left.wrap_add(1)
+					}
+				}
+				this.scratch.extend(this.items.slice(left, mid)?)?
+				this.scratch.extend(this.items.slice(right, end)?)?
+				if end == this.items.len {
+					break
+				}
+				left = end
+				mid = this.run_end(left)?
+				if mid == this.items.len {
+					this.scratch.extend(this.items.slice(left, mid)?)?
+					break
+				}
+			}
+			this.items.swap(this.scratch)
 		}
-		if count == 32 {
-			(this.items[head.wrap_sub(1)]?).whole = true
-			return head
+	}
+
+	// Partially overlapping ranges share a memory version. This need not
+	// affect disjoint fields on the same parameter. Only repeated exact
+	// writes can benefit from dead-store tracking.
+	func partition(loans bool) Result {
+		if this.items.len == 0 {
+			return
 		}
-		this.items.append(Region{slot: use.slot, start: use.offset, end: end, next: head, written: write})?
-		return this.items.len
+		this.order()?
+		var current int64
+		for i in int64(1)..this.items.len {
+			item := this.items[i]?
+			@borrow_mut prior := this.items[current]?
+			if item.slot == prior.slot && item.start < prior.end {
+				prior.include(item)
+			} else {
+				current = current.wrap_add(1)
+				this.items.set(current, item)?
+			}
+		}
+		this.items.truncate(current.wrap_add(1))?
+		if loans {
+			for @borrow_mut item in this.items {
+				if item.overlap {
+					this.overlaps = this.overlaps.wrap_add(1)
+				} else if item.repeated {
+					this.tracked = this.tracked.wrap_add(1)
+					item.tracker = this.tracked
+				}
+			}
+		}
 	}
 
 	@readonly
-	func find(head int64, @borrow use Transfer) Result<int64> {
-		current := head
-		for current != 0 {
-			@borrow item := this.items[current.wrap_sub(1)]?
-			if item.whole || (item.start == use.offset && item.end == use.offset.wrap_add(use.width)) {
-				return current
+	func find(@borrow use Transfer) Result<int64> {
+		var first int64
+		end := this.items.len
+		for first < end {
+			mid := first.wrap_add(end.wrap_sub(first) >> 1)
+			@borrow item := this.items[mid]?
+			if item.slot < use.slot || (item.slot == use.slot && item.end <= use.offset) {
+				first = mid.wrap_add(1)
+			} else if item.slot > use.slot || use.offset < item.start {
+				end = mid
+			} else {
+				return mid.wrap_add(1)
 			}
-			current = item.next
 		}
 		return 0
 	}
 
-	// The backwards store analysis tracks at most one machine word of
-	// exact ranges per function. Memory SSA still covers the whole set.
 	@readonly
-	func mask(id int64) Result<uint64> {
-		if id == 0 || id > 64 || (this.items[id.wrap_sub(1)]?).whole {
-			return 0
+	func field(first, count, offset int64) Result<int64> {
+		var left int64
+		for left < count {
+			mid := left.wrap_add(count.wrap_sub(left) >> 1)
+			start := (this.items[first.wrap_sub(1).wrap_add(mid)]?).start
+			if start < offset {
+				left = mid.wrap_add(1)
+			} else if start > offset {
+				count = mid
+			} else {
+				return mid
+			}
 		}
-		return uint64(1) << (uint64.wrap(id.wrap_sub(1)) & 63)
+		return_err CommonError.InvalidValue
 	}
 }

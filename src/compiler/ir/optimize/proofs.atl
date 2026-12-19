@@ -17,7 +17,7 @@ from compiler.ir.optimize.stats import Statistics
 @private
 struct Fact {
 	var bounds Interval
-	var branch int64
+	var branch, missing int64
 }
 
 // An explicitly wrapping operation still has a useful interval if every
@@ -92,7 +92,7 @@ struct Proofs {
 
 	@private @readonly
 	func interval(g Graph, s Schedule, ranges List<Interval>, id int64, @borrow node Value) Result<Interval> {
-		if node.kind == Kind.literal {
+		if node.kind == Kind.literal || node.kind == Kind.clear {
 			return singleton(narrow(uint64.wrap(node.bits), node.width, node.signed))
 		}
 		if node.origin == 0 || !node.form.numeric() || node.width == 0 || node.width > 8 {
@@ -103,8 +103,12 @@ struct Proofs {
 			return ranges[use.fact.wrap_sub(1)]?
 		}
 		if node.kind == Kind.assign || node.kind == Kind.load {
-			input := g.input(id, Role.operand)?
+			input := node.replacement != 0 ? node.replacement : g.input(id, Role.operand)?
 			source := g.values[input]?
+			if source.kind == Kind.literal || source.kind == Kind.clear {
+				bits := narrow(uint64.wrap(source.bits), source.width, source.signed)
+				return singleton(narrow(bits, node.width, node.signed))
+			}
 			if source.width == node.width && source.signed == node.signed && source.typ == node.typ {
 				return (this.facts[input]?).bounds
 			}
@@ -142,12 +146,91 @@ struct Proofs {
 		return null
 	}
 
-	// One dominator-preorder walk. Never iterate an interval through a
-	// back edge. Let SCCP handle constant phis and newly unreachable blocks.
+	// Require every predecessor, including the back edge. A range on
+	// the initial iteration alone cannot prove a loop-carried guard.
+	@private @readonly
+	func merged(g Graph, @borrow phi Value) Result<Interval> {
+		var result Interval
+		next := phi.inputs
+		for next != 0 {
+			edge := g.edges[next]?
+			input := g.values[edge.value]?
+			bounds := (this.facts[edge.value]?).bounds
+			if !bounds.known || (input.signed != phi.signed && input.kind != Kind.clear) {
+				return Interval{}
+			}
+			result = result.known ? result.union(bounds, phi.signed) : bounds
+			next = edge.next_input
+		}
+		return result
+	}
+
+	// A single forward scan covers straight-line expressions. Index
+	// missing arguments before publishing the first phi. Each fact then
+	// changes from unknown to known once, even at high fan-in joins.
+	@private
+	func infer(@borrow_mut g Graph, s Schedule, ranges List<Interval>) Result {
+		g.work.clear()
+		for id in int64(1)..g.values.len {
+			@borrow node := g.values[id]?
+			if node.origin != 0 || node.kind == Kind.literal {
+				bounds := this.interval(g, s, ranges, id, node)?
+				(this.facts[id]?).bounds = bounds
+			}
+		}
+		for id in g.joins {
+			@borrow node := g.values[id]?
+			if node.uses == 0 || !node.form.numeric() || node.width > 8 {
+				continue
+			}
+			var missing int64
+			next := node.inputs
+			for next != 0 {
+				edge := g.edges[next]?
+				if !(this.facts[edge.value]?).bounds.known {
+					missing = missing.wrap_add(1)
+				}
+				next = edge.next_input
+			}
+			(this.facts[id]?).missing = missing
+			if missing == 0 {
+				g.work.append(id)?
+			}
+		}
+		for g.work.len != 0 {
+			id := g.work.pop()?
+			if (this.facts[id]?).bounds.known {
+				continue
+			}
+			@borrow node := g.values[id]?
+			bounds := node.kind == Kind.phi ? this.merged(g, node)? : this.interval(g, s, ranges, id, node)?
+			if !bounds.known {
+				continue
+			}
+			(this.facts[id]?).bounds = bounds
+			next := node.uses
+			for next != 0 {
+				edge := g.edges[next]?
+				next = edge.next_use
+				@borrow user := g.values[edge.user]?
+				@borrow_mut target := this.facts[edge.user]?
+				if user.kind == Kind.phi && target.missing != 0 {
+					target.missing = target.missing.wrap_sub(1)
+					if target.missing == 0 {
+						g.work.append(edge.user)?
+					}
+				} else if user.origin != 0 && !target.bounds.known {
+					g.work.append(edge.user)?
+				}
+			}
+		}
+	}
+
 	func run(@borrow_mut g Graph, s Schedule, ranges List<Interval>, numbers Numbering,
 			@borrow_mut stats Statistics) Result {
 		this.facts.clear()
 		this.facts.resize(g.values.len)?
+		this.infer(g, s, ranges)?
 		for id in int64(1)..g.values.len {
 			node := g.values[id]?
 			if node.kind == Kind.control {
@@ -160,15 +243,11 @@ struct Proofs {
 						}
 					}
 				}
-			} else if node.origin != 0 {
-				bounds := this.interval(g, s, ranges, id, node)?
-				(this.facts[id]?).bounds = bounds
-				if node.kind == Kind.guarded && bounds.known {
-					// A checked operation projects only its failure bit.
-					status := (g.sites[node.at]?).predicate
-					(g.values[status]?).folded = true
-					stats.safe = stats.safe.wrap_add(1)
-				}
+			} else if node.kind == Kind.guarded && (this.facts[id]?).bounds.known {
+				// A checked operation projects only its failure bit.
+				status := (g.sites[node.at]?).predicate
+				(g.values[status]?).folded = true
+				stats.safe = stats.safe.wrap_add(1)
 			}
 		}
 	}
