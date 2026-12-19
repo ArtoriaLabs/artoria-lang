@@ -430,6 +430,13 @@ def check_vector_shapes(compiler, listing):
         "divide_wave": ("vector_fdiv", "f64x2"),
         "translate_wave": ("vector_fadd", "f64x2"),
         "subtract_both": ("vector_sub", "u64x2"),
+        "product_pixels": ("vector_mul", "u8x16"),
+        "product_samples": ("vector_mul", "u16x8"),
+        "product_words": ("vector_mul", "u32x4"),
+        "product_mix": ("vector_mul", "u32x4"),
+        "product_pressure": ("vector_mul", "u32x4"),
+        "step_axes": ("vector_fadd", "f32x4"),
+        "pair_values": ("vector_fsub", "f64x2"),
         "move_coordinate": ("vector_fadd", "f32x4"),
         "interpolate_coordinate": ("vector_fsub", "f32x4"),
         "blend_arrays": ("vector_fmul", "f32x4"),
@@ -443,7 +450,7 @@ def check_vector_shapes(compiler, listing):
             if not any(shape in row for row in live(final, name, operation)):
                 raise AssertionError(f"{target} failed to pack {name} as {operation} {shape}")
         for name in ("subtract_and_read", "prefix_sum", "overwrite_from_neighbor",
-                     "stagger_coordinate", "update_and_sample"):
+                     "stagger_coordinate", "update_and_sample", "chain_values"):
             if any(row[0].startswith("vector_") for _, row in final[name]):
                 raise AssertionError(f"unsafe packing of a dependent operation in {name}")
 

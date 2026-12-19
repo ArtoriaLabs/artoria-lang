@@ -100,7 +100,8 @@ operand forms and external services it cannot implement.
   A `jump_table` consumes a one-based index in `result`. The first label is
   `value` and `target` is the number of consecutive labels.
 * Packed arithmetic and shifts produce 16 bytes. The width specifies
-  the element size. Integer addition and subtraction wrap per element.
+  the element size. Integer addition, subtraction and multiplication wrap
+  per element. `vector_mul` accepts 1-, 2- and 4-byte elements.
   Floating-point operations preserve scalar evaluation order per element.
   `splat` repeats the low element of an integer lane across a vector.
 * Atomic operations accept a naturally aligned 4- or 8-byte location in

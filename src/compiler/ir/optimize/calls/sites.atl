@@ -1,0 +1,99 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Propagate an argument across a closed set of direct callers, as in
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/SCCP.cpp#L43-L57
+from compiler.backend.unit import Unit
+from compiler.ir.lanes import Lane, input_bit
+from compiler.ir.steps import Operation, Args, Step
+from compiler.ir.values.arguments import Arguments
+from compiler.ir.optimize.calls.bodies import Bodies
+
+struct Summary {
+	var facts Arguments
+	var calls int64
+	var escapes bool
+}
+
+// Local SCCP has already changed constant arguments into immediates.
+// Only inspect the contiguous sequence preparing this call. Crossing a
+// label, branch or other operation would require a fresh reaching proof.
+@private
+func arguments(steps List<Step>, first, at, mask int64) Result<Arguments> {
+	var result Arguments
+	for mask != 0 && at > first {
+		at = at.wrap_sub(1)
+		@borrow step := steps[at]?
+		if step.op != Operation.read && step.op != Operation.read_signed && step.op != Operation.reference &&
+			(step.op != Operation.copy || step.args != Args.immediate) {
+			break
+		}
+		bit := input_bit(step.dst)
+		if (bit & mask) == 0 {
+			continue
+		}
+		mask = mask & ~bit
+		if step.op == Operation.copy && step.width == 8 {
+			result.mask = result.mask | bit
+			result.words.set(int64(step.dst).wrap_sub(int64(Lane.arg0)), step.value)?
+		}
+	}
+	return result
+}
+
+@no_copy
+struct Sites {
+	var summaries List<Summary>
+	@private var index List<int64>
+
+	@private
+	func expose(symbol int64) Result {
+		item := this.index[symbol]?
+		if item != 0 {
+			(this.summaries[item.wrap_sub(1)]?).escapes = true
+		}
+	}
+
+	// Index by resolved symbol so aliases of a body cannot disagree.
+	// Addresses can escape via code, read-only tables or a native adapter.
+	func collect(u Unit, bodies Bodies) Result<void, Error> {
+		this.index.resize(u.obj.symbols.len)?
+		this.summaries.resize(bodies.items.len)?
+		for i, item in bodies.items {
+			this.index.set(item.symbol, i.wrap_add(1))?
+		}
+		this.expose(u.program.main)?
+		this.expose(u.program.startup)?
+		for @borrow fixup in u.obj.fixups {
+			this.expose(fixup.target)?
+		}
+		for @borrow callback in u.callbacks {
+			this.expose(u.symbols.symbol(callback.target)?)?
+		}
+		for @borrow fn in u.program.functions {
+			for at in fn.first..fn.end {
+				@borrow step := u.program.steps[at]?
+				if step.op == Operation.direct {
+					item := this.index[u.symbols.symbol(step.value)?]?
+					if item == 0 {
+						continue
+					}
+					i := item.wrap_sub(1)
+					mask := step.target & (bodies.items[i]?).mask
+					site := arguments(u.program.steps, fn.first, at, mask)?
+					@borrow_mut summary := this.summaries[i]?
+					if summary.calls == 0 {
+						summary.facts = site
+					} else {
+						summary.facts.intersect(site)?
+					}
+					summary.calls = summary.calls.wrap_add(1)
+				} else if step.op == Operation.call {
+					this.expose(step.value)?
+				} else if step.args == Args.symbol || ((step.args == Args.load || step.args == Args.store) && step.target != 0) {
+					this.expose(u.symbols.symbol(step.target)?)?
+				}
+			}
+		}
+	}
+}

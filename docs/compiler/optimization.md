@@ -114,6 +114,10 @@ into one expression for a fixed count or one per group for a dynamic
 count. Checked failures and additional observable writes prevent this.
 
 AMD64 and ARM64 can pack independent updates into 128-bit vectors.
+Adjacent field assignments can combine when their expression trees
+agree and no observer or shifted read depends on an earlier store.
+Loops over independent local accumulators can carry a single vector,
+packing once on entry and unpacking on exit. Empty loops skip both.
 Element widths depend on the operation. Multi-array kernels require a
 proof of independence for distinct streams involving writes. Access to
 a descriptor alone provides no such proof. Integer reductions can regroup
