@@ -1,8 +1,8 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.ir.steps import Operation
-from compiler.ir.ssa.model import Graph, Kind, local
+from compiler.ir.steps import Operation, Cond
+from compiler.ir.ssa.model import Graph, Kind, Role, local
 from compiler.ir.schedule import Schedule
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.induction import Induction
@@ -15,6 +15,7 @@ struct Counted {
 	var loop Loop
 	var index Induction
 	var first, end, advance, limit int64
+	var checked_body bool
 }
 
 @private
@@ -31,7 +32,7 @@ func local_uses(g Graph, loop Loop, value int64) Result<bool> {
 	return true
 }
 
-func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Induction) Result<Counted?> {
+func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Induction, allow_checks bool = false) Result<Counted?> {
 	if loop.test == 0 || index.slot == 0 || loop.latch < unchecked(loop.header + 2) || loop.end >= g.sites.len ||
 		!lanes.free_at_entry(loop.header)? || !lanes.free_at_entry(unchecked(loop.latch + 1))? {
 		return null
@@ -44,13 +45,30 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 	if (g.cfg.predecessors(loop.latch)?).len != 1 {
 		return null
 	}
+	var checks bool
 	for id in unchecked(loop.header + 1)..loop.latch {
 		block := g.cfg.graph.blocks[id]?
-		if unchecked(block.limit - block.edges) != 1 || g.cfg.graph.edges[block.edges]? != unchecked(id + 1) ||
-			(g.cfg.predecessors(id)?).len != 1 {
+		if (g.cfg.predecessors(id)?).len != 1 || block.limit == block.edges ||
+				g.cfg.graph.edges[unchecked(block.limit - 1)]? != unchecked(id + 1) {
 			return null
 		}
-		if id != unchecked(loop.header + 1) &&
+		if unchecked(block.limit - block.edges) != 1 {
+			if !allow_checks || unchecked(block.limit - block.edges) != 2 || block.end < unchecked(block.first + 2) {
+				return null
+			}
+			// Permit a chain of bounds failures. Only a versioned
+			// transformation may consume this form.
+			last := unchecked(block.end - 1)
+			exit := s.control.steps[last]?
+			branch := (g.sites[last]?).value
+			test := (g.sites[unchecked(last - 1)]?).value
+			if exit.op != Operation.branch || exit.cc != Cond.above_equal ||
+					(g.values[test]?).kind != Kind.bounds || g.input(branch, Role.condition)? != test {
+				return null
+			}
+			checks = true
+		}
+		if !checks && id != unchecked(loop.header + 1) &&
 			(block.end != unchecked(block.first + 1) || (s.control.steps[block.first]?).op != Operation.label) {
 			return null
 		}
@@ -65,12 +83,12 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 	advance := (g.values[index.update]?).at
 	increment := (g.values[index.increment]?).at
 	limit := unchecked(increment + 1)
-	end := body.end
+	end := checks ? tail.first : body.end
 	if advance == unchecked(tail.first + 1) {
 		if limit != unchecked(tail.end - 1) {
 			return null
 		}
-	} else if advance >= body.first && limit == body.end && unchecked(tail.end - tail.first) == 2 {
+	} else if advance >= body.first && limit == end && unchecked(tail.end - tail.first) == 2 {
 		end = advance
 	} else {
 		return null
@@ -80,7 +98,7 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 			return null
 		}
 	}
-	return Counted{loop: loop, index: index, first: body.first, end: end, advance: advance, limit: limit}
+	return Counted{loop: loop, index: index, checked_body: checks, first: body.first, end: end, advance: advance, limit: limit}
 }
 
 // Allow a single output to leave the loop. In particular a hidden
@@ -92,6 +110,9 @@ func closed(g Graph, @borrow range Counted, output int64) Result<bool> {
 		if !node.live || id == output {
 			continue
 		}
+		if range.checked_body && (node.kind == Kind.bounds || node.kind == Kind.control) {
+			continue
+		}
 		if node.observable || (node.kind != Kind.element && node.kind != Kind.load &&
 			node.kind != Kind.binary && node.kind != Kind.assign && node.kind != Kind.literal) {
 			return false
@@ -100,7 +121,7 @@ func closed(g Graph, @borrow range Counted, output int64) Result<bool> {
 		for edge != 0 {
 			use := g.edges[edge]?
 			user := g.values[use.user]?
-			if user.live && (user.block != node.block || user.kind == Kind.phi) {
+			if user.live && (user.at < range.first || user.at >= range.end || user.kind == Kind.phi) {
 				return false
 			}
 			edge = use.next_use

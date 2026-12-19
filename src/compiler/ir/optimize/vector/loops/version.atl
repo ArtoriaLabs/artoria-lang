@@ -1,0 +1,105 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Guard the packed prefix and keep the original loop as the fallback.
+// Related memory checks in LLVM
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/LoopAccessAnalysis.cpp
+from compiler.ir.lanes import Lane
+from compiler.ir.schedule import Schedule
+from compiler.ir.steps import Step, Operation, Cond, immediate, pair, unary
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.loops.formula import Formula, pointer
+from compiler.ir.optimize.vector.shape import shift
+
+// A guard may replace only the same unsigned index < length check
+// on a stable stream descriptor. It must not suppress a check performed
+// for a different array, an arithmetic fault, or an unrelated index.
+func lengths(g Graph, s Schedule, @borrow range Counted, @borrow formula Formula) Result<byte?> {
+	var mask byte
+	for at in range.first..range.end {
+		id := (g.sites[at]?).value
+		node := g.values[id]?
+		if !node.live || node.kind != Kind.bounds {
+			continue
+		}
+		left := g.input(id, Role.left)?
+		right := g.input(id, Role.right)?
+		index := g.values[left]?
+		size := g.values[right]?
+		if index.kind != Kind.load || index.indirect || index.width != range.index.width ||
+				g.input(left, Role.operand)? != range.index.value || size.kind != Kind.load ||
+				size.origin == 0 || size.width != 8 || size.replacement != 0 || size.folded {
+			return null
+		}
+		use := s.transfers[unchecked(size.origin - 1)]?
+		if use.offset != 8 || use.slot == 0 || use.global_id != 0 || use.reference {
+			return null
+		}
+		var found bool
+		for i in int64(0)..formula.streams {
+			array := formula.arrays[i]?
+			if array.slot == use.slot && array.slice == use.indirect {
+				mask = mask | (byte(1) << byte(i & 7))
+				found = true
+				break
+			}
+		}
+		if !found {
+			return null
+		}
+	}
+	if mask == 0 {
+		return null
+	}
+	return mask
+}
+
+// arg1 is the absolute end index. Test before advancing the induction
+// variable. Short inputs must still run the original prefix and report
+// the first failure, including any earlier writes to the output.
+func check_lengths(@borrow_mut plan Layout, @borrow formula Formula, mask byte, first, fallback int64) Result {
+	for i in int64(0)..formula.streams {
+		if (mask & (byte(1) << byte(i & 7))) == 0 {
+			continue
+		}
+		size := (formula.arrays[i]?).load(Lane.result)
+		size.value = 8
+		plan.before(first, size)?
+		plan.before(first, pair(Operation.compare, Lane.arg1, Lane.result, 8))?
+		plan.before(first, Step{op: Operation.branch, cc: Cond.above, value: fallback})?
+	}
+}
+
+// For equal strides the start displacement cancels. Comparing both
+// unsigned differences avoids forming either possibly wrapping endpoint.
+func check_overlap(@borrow_mut plan Layout, @borrow formula Formula, @borrow range Counted, fallback int64) Result {
+	at := range.loop.first
+	plan.before(at, pair(Operation.copy, Lane.temp, Lane.arg1, 8))?
+	if range.index.start != 0 {
+		plan.before(at, immediate(Operation.sub, Lane.temp, int64.wrap(range.index.start), 8))?
+	}
+	scale := shift(formula.shape.width)
+	if scale != 0 {
+		if !range.index.constant && range.index.width == 8 {
+			plan.before(at, pair(Operation.copy, Lane.result, Lane.temp, 8))?
+			plan.before(at, immediate(Operation.shr, Lane.result, unchecked(64 - scale), 8))?
+			plan.before(at, pair(Operation.test, Lane.result, Lane.result, 8))?
+			plan.before(at, Step{op: Operation.branch, cc: Cond.unequal, value: fallback})?
+		}
+		plan.before(at, immediate(Operation.shl, Lane.temp, scale, 8))?
+	}
+	for i in int64(1)..formula.streams {
+		if (formula.disjoint & (byte(1) << byte(i & 7))) == 0 {
+			continue
+		}
+		plan.before(at, pair(Operation.copy, Lane.result, Lane.arg0, 8))?
+		plan.before(at, pair(Operation.sub, Lane.result, pointer(i), 8))?
+		plan.before(at, pair(Operation.compare, Lane.result, Lane.temp, 8))?
+		plan.before(at, Step{op: Operation.branch, cc: Cond.below, value: fallback})?
+		plan.before(at, unary(Operation.neg, Lane.result, 8))?
+		plan.before(at, pair(Operation.compare, Lane.result, Lane.temp, 8))?
+		plan.before(at, Step{op: Operation.branch, cc: Cond.below, value: fallback})?
+	}
+}

@@ -4,25 +4,29 @@
 // Replace an element-wise assignment only when the entire straight-line
 // block computes one output. Other live values must stay inside the body.
 from compiler.ir.lanes import Lane
+from compiler.target.vector.capabilities import Simd
+from compiler.ir.optimize.vector.shape import preferred
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.steps import Step, Operation, Args, immediate
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.vector.loops.formula import Formula, pointer
-from compiler.ir.optimize.vector.loops.stream import stream, range_fits, prefix, limit, back_edge
+from compiler.ir.optimize.vector.loops.version import lengths, check_lengths, check_overlap
+from compiler.ir.optimize.vector.loops.stream import stream, range_fits, prefix, enter, offset, back_edge
 from compiler.ir.optimize.loops.counted import Counted, closed
 from compiler.ir.optimize.vector.loops.reduce import Reduction, reduction
 
 func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted,
-				@borrow_mut body List<Step>) Result<bool> {
+				@borrow_mut body List<Step>, simd Simd) Result<bool> {
 	if range.first >= range.end {
 		return false
 	}
 	output := (g.sites[unchecked(range.end - 1)]?).value
 	store := g.values[output]?
 	width := int64(store.width)
+	shape := preferred(simd, store.form, width)
 	if store.kind != Kind.assign || !store.live || store.origin == 0 || store.indirect != store.observable ||
-		(width != 1 && width != 2 && width != 4 && width != 8) || !range_fits(range.index, width) {
+		(width != 1 && width != 2 && width != 4 && width != 8) || !range_fits(range.index, shape) {
 		return false
 	}
 	dst := s.transfers[unchecked(store.origin - 1)]?
@@ -30,7 +34,7 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 		return false
 	}
 	var formula Formula
-	formula.width = width
+	formula.shape = shape
 	formula.high = 6
 	formula.budget = unchecked((range.end - range.first) * 3)
 	var fold Reduction
@@ -54,10 +58,30 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 	if result == Lane.none || formula.streams == 0 || (fold.slot != 0 && result != Lane.fp0) {
 		return false
 	}
+	var checks byte
+	if range.checked_body {
+		if mask := lengths(g, s, range, formula)? {
+			checks = mask
+		} else {
+			return false
+		}
+	}
 	first := range.loop.first
-	header := prefix(s, plan, range, width)?
+	fallback := (s.control.steps[first]?).value
+	prefix(plan, range, shape, fallback)?
+	if checks != 0 {
+		check_lengths(plan, formula, checks, first, fallback)?
+	}
 	formula.setup(s, plan, first)?
-	limit(plan, first, width)?
+	if formula.disjoint != 0 {
+		check_overlap(plan, formula, range, fallback)?
+	}
+	header := enter(s, plan, range, shape, checks != 0 || formula.disjoint != 0)?
+	if range.index.start != 0 {
+		for i in int64(0)..formula.streams {
+			offset(plan, range, shape, pointer(i))?
+		}
+	}
 	if fold.slot != 0 {
 		fold.begin(plan, first)?
 	}
@@ -66,16 +90,16 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 		plan.before(first, step)?
 	}
 	if fold.slot != 0 {
-		fold.update(plan, first)?
+		fold.update(plan, first, shape)?
 	} else {
-		plan.before(first, Step{op: Operation.copy_vector, args: Args.store, dst: result, src: Lane.arg0, width: 16})?
+		plan.before(first, Step{op: Operation.copy_vector, args: Args.store, dst: result, src: Lane.arg0, width: byte.wrap(shape.span())})?
 	}
 	for i in int64(1)..formula.streams {
-		plan.before(first, immediate(Operation.add, pointer(i), 16, 8))?
+		plan.before(first, immediate(Operation.add, pointer(i), shape.span(), 8))?
 	}
-	back_edge(plan, first, header.value)?
+	back_edge(plan, first, header.value, shape)?
 	if fold.slot != 0 {
-		fold.finish(plan, first)?
+		fold.finish(plan, first, shape)?
 	}
 	return true
 }
