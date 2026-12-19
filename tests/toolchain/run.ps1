@@ -30,7 +30,6 @@ function Assert-Diagnostic([string] $Path, [string] $Rule, [switch] $WithNote) {
 Push-Location $root
 try {
     & $tool check src/compiler
-    & $tool check -runtime src/runtime
     & $tool test -force -cache $cache tests
     & $tool test -force -debug -cache $cache tests
     foreach ($example in Get-ChildItem examples -Directory) {
@@ -47,6 +46,7 @@ try {
         python -B "$PSScriptRoot/network.py" $tool $work
         python -B "$PSScriptRoot/objects.py" $tool $work
         python -B "$PSScriptRoot/optimizer.py" $tool $work
+        python -B "$PSScriptRoot/providers.py" $tool $work
         python -B "$PSScriptRoot/specialization.py" $tool $work
         python -B "$PSScriptRoot/standalone.py" $tool $work
         python -B "$PSScriptRoot/backends.py" $tool $work

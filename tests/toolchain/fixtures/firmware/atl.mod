@@ -3,6 +3,10 @@
 
 module firmware
 require ../chip
+
+provide std.platform.heap from chip.memory
+provide std.platform.console from chip.console
+
 stack_size 65536
 
 #ifdef ARCH_ARM64

@@ -71,8 +71,7 @@ foreach ($prefix in @('func before() {}', '#platform OS_LINUX', '#global_define 
 }
 $PSNativeCommandUseErrorActionPreference = $true
 
-# Cross builds must select the same runtime for a direct build and a
-# separately linked application. The foreign executable is never run here.
+# Direct builds and separate object links must produce identical images.
 foreach ($system in 'linux', 'macos') {
     $dist = Join-Path $work $system
     & $tool bootstrap -target "$system-amd64" -o $dist
@@ -80,11 +79,11 @@ foreach ($system in 'linux', 'macos') {
     Assert-SameFile "$dist/atl" "$dist/cross"
     & $tool bench -mem -c -target $system -cache $cache -o "$dist/runner" tests/toolchain/fixtures/runner_bench.atl
     & $tool obj -bench -mem -target $system tests/toolchain/fixtures/runner_bench.atl "$dist/runner.o"
-    & $tool link "$dist/runner.o" "$dist/runtime-mem.o" "$dist/measured"
+    & $tool link "$dist/runner.o" "$dist/measured"
     Assert-SameFile "$dist/runner" "$dist/measured"
     & $tool build -target $system -debug -cache $cache -o "$dist/debug" examples/numbers
     & $tool obj -target $system -debug examples/numbers "$dist/numbers.o"
-    & $tool link "$dist/numbers.o" "$dist/runtime.o" "$dist/linked"
+    & $tool link "$dist/numbers.o" "$dist/linked"
     Assert-SameFile "$dist/debug" "$dist/linked"
 }
 & $tool test -c -target linux -cache $cache -o "$work/paths" tests/stdlib/paths_test.atl

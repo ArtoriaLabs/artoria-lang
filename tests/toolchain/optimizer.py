@@ -897,7 +897,7 @@ def verify(compiler, work):
             run([*args, "-verify-ir", "-o", verified, source])
             if not filecmp.cmp(original, verified, shallow=False):
                 raise AssertionError(f"{mode} {level} verification changed the object")
-            run([compiler, "link", verified, compiler.parent / "runtime.o", binary])
+            run([compiler, "link", verified, binary])
             run([binary])
     check_profile(compiler, directory, binary, source, listing)
     print("Verified profile-guided inlining, SSA joins, verifier neutrality and execution at all optimization levels")

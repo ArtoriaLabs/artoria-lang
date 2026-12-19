@@ -14,10 +14,6 @@ SOURCE = Path(__file__).resolve().parent / "fixtures/objects"
 def verify(compiler, work, target=None, runner=()):
     directory = work / "objects"
     directory.mkdir(exist_ok=True)
-    runtime = compiler.parent
-    if target:
-        runtime = runtime / "targets" / target
-    runtime = runtime / "runtime.o"
     program = directory / "main.o"
     binary = directory / ("app.exe" if sys.platform == "win32" else "app")
     for mode in ("-release", "-debug"):
@@ -31,12 +27,12 @@ def verify(compiler, work, target=None, runner=()):
             run([compiler, "obj", "-lib", *options, "-o", obj, SOURCE / (name + ".atl")])
             libraries.append(obj)
         for order in (libraries, reversed(libraries)):
-            run([compiler, "link", program, *order, runtime, binary])
+            run([compiler, "link", program, *order, binary])
             run([*runner, binary])
 
     # A failed link must leave the previously published file runnable.
-    expect_status([compiler, "link", program, *libraries, libraries[0], runtime, binary], 1)
-    expect_status([compiler, "link", program, libraries[0], runtime, binary], 1)
+    expect_status([compiler, "link", program, *libraries, libraries[0], binary], 1)
+    expect_status([compiler, "link", program, libraries[0], binary], 1)
     run([*runner, binary])
     print("Verified cross-object calls, native imports and symbol resolution")
 

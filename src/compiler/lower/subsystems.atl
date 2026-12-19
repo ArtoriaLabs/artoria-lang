@@ -24,17 +24,22 @@ func activate(@borrow_mut m Model, @borrow_mut c Code, file int64) Result {
 	m.details.set(unit.root, state)?
 	c.hooks.append(file)?
 	if unit.startup != 0 {
-		c.calls.append(Dependency{target: unit.startup})?
+		c.calls.append(Dependency{target: unit.startup, usage: Usage.lifecycle})?
 	}
 	if unit.shutdown != 0 {
-		c.calls.append(Dependency{target: unit.shutdown})?
+		c.calls.append(Dependency{target: unit.shutdown, usage: Usage.lifecycle})?
 	}
 }
 
 @private
+enum State: byte {
+	@default unseen, visiting, ready
+}
+
+@private
 struct Pending {
-	var file, first, end int64
-	var ready bool
+	var first, end int64
+	var state State
 }
 
 // Follow calls from hooks only. Ordinary mutually recursive operations
@@ -66,15 +71,56 @@ func dependencies(m Model, calls List<Dependency>, file int64, @borrow_mut seen 
 			decl := m.node(target)
 			other := m.tree.file_of(decl.token)
 			source := m.tree.unit(other)
-			if target == source.startup || target == source.shutdown {
-				return_err m.tree.error_at(decl.token, "explicit lifecycle calls require manual in atl.mod")
-			}
 			if other != file && (source.startup != 0 || source.shutdown != 0) &&
 				(seen.get(source.root) ?? -1) != file {
 				seen.set(source.root, file)?
 				edges.append(other)?
 			}
 			work.append(target)?
+		}
+	}
+}
+
+// Iterative depth-first postorder keeps long chains off the host stack.
+// The visiting path is also a witness when a dependency closes a cycle.
+@private
+func schedule(m Model, file int64, @borrow_mut pending_hooks List<Pending>, edges List<int64>,
+				@borrow_mut stack, ordered List<int64>) Result<void, Error> {
+	stack.append(file)?
+	for stack.len != 0 {
+		top := unchecked(stack.len - 1)
+		current := stack[top]?
+		item := pending_hooks[current]?
+		if item.state == State.ready {
+			stack.truncate(top)?
+			continue
+		}
+		if item.first == item.end {
+			ordered.append(current)?
+			(pending_hooks[current]?).state = State.ready
+			stack.truncate(top)?
+			continue
+		}
+		item.state = State.visiting
+		next := edges[item.first]?
+		unchecked(item.first++)
+		pending_hooks.set(current, item)?
+		state := (pending_hooks[next]?).state
+		if state == State.unseen {
+			stack.append(next)?
+		} else if state == State.visiting {
+			pending message := bytes.new()?
+			message.extend("circular subsystem initialization")?
+			var cycle bool
+			for source in stack {
+				cycle = cycle || source == next
+				if cycle {
+					message.extend(f" {m.tree.module_path(source)} ->"?)?
+				}
+			}
+			message.append(' ')?
+			message.extend(m.tree.module_path(next))?
+			return_err Error.box(message.take_string())?
 		}
 	}
 }
@@ -86,41 +132,33 @@ func order(m Model, @borrow_mut c Code) Result<void, Error> {
 	scoped seen := SparseTable<int64>.new(m.details.limit(), 64)?
 	scoped work := List<int64>.new()?
 	scoped edges := List<int64>.new()?
-	scoped pending_hooks := List<Pending>.new(c.hooks.len)?
-	scoped ready := bytes.new(m.tree.files.len)?
-	ready.resize(m.tree.files.len)?
+	scoped pending_hooks := List<Pending>.new(m.tree.files.len)?
+	pending_hooks.resize(m.tree.files.len)?
+	var process int64 = -1
 	for file in c.hooks {
 		first := edges.len
 		dependencies(m, c.calls, file, seen, work, edges)?
-		pending_hooks.append(Pending{file: file, first: first, end: edges.len})?
-	}
-	c.hooks.clear()
-	for c.hooks.len < pending_hooks.len {
-		first := c.hooks.len
-		for @borrow_mut item in pending_hooks {
-			if item.ready {
-				continue
+		pending_hooks.set(file, Pending{first: first, end: edges.len})?
+		hook := m.node(m.tree.unit(file).startup)
+		if hook.left != 0 {
+			if process != -1 {
+				return_err m.tree.error_at(hook.token, "only one startup function can receive process arguments")
 			}
-			for item.first < item.end && ready[edges[item.first]?]? != 0 {
-				unchecked(item.first++)
+			if first != edges.len {
+				return_err m.tree.error_at(hook.token, "the process argument receiver runs before other subsystems")
 			}
-			if item.first == item.end {
-				c.hooks.append(item.file)?
-				ready.set(item.file, 1)?
-				item.ready = true
-			}
-		}
-		if c.hooks.len == first {
-			pending message := bytes.new()?
-			message.extend("circular subsystem initialization")?
-			for item in pending_hooks {
-				if !item.ready {
-					message.extend(f"\n  {m.tree.module_path(item.file)} requires {m.tree.module_path(edges[item.first]?)}"?)?
-				}
-			}
-			return_err Error.box(message.take_string())?
+			process = file
 		}
 	}
+	scoped ordered := List<int64>.new(c.hooks.len)?
+	work.clear()
+	if process != -1 {
+		schedule(m, process, pending_hooks, edges, work, ordered)?
+	}
+	for file in c.hooks {
+		schedule(m, file, pending_hooks, edges, work, ordered)?
+	}
+	c.hooks.swap(ordered)
 }
 
 // A failed startup transfers to the shutdown for the previous service.

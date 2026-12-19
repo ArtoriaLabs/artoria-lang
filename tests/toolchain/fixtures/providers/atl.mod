@@ -3,6 +3,10 @@
 
 module board
 
+#ifdef CAPTURE
+provide std.platform.console from board.capture
+#endif
+
 #ifdef MANUAL
 manual
 #endif

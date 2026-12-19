@@ -147,7 +147,7 @@ try {
     Assert-SameFile $next "$dest/rebuilt.exe"
     & $next build -debug -cache $cache examples/numbers "$work/direct.exe"
     & $next obj -debug examples/numbers "$work/program.o"
-    & $next link "$work/program.o" "$dest/runtime.o" "$work/linked.exe"
+    & $next link "$work/program.o" "$work/linked.exe"
     Assert-SameFile "$work/direct.exe" "$work/linked.exe"
 } finally {
     $env:PATH = $oldPath

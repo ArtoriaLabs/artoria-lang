@@ -34,7 +34,7 @@ def executor(machine):
     return [emulator, "-L", sysroot] if sysroot.is_dir() else [emulator]
 
 
-def linked_program(compiler, directory, target, source, mode, runtime="-"):
+def linked_program(compiler, directory, target, source, mode):
     options = ["-target", target, "-" + mode]
     suffix = ".exe" if target.startswith("windows-") else ""
     binary = directory / f"{target}-{source.name}-{mode}{suffix}"
@@ -42,7 +42,7 @@ def linked_program(compiler, directory, target, source, mode, runtime="-"):
     linked = binary.with_suffix(".linked" + suffix)
     run([compiler, "build", *options, "-o", binary, source])
     run([compiler, "obj", *options, "-o", obj, source])
-    run([compiler, "link", obj, runtime, linked])
+    run([compiler, "link", obj, linked])
     if not filecmp.cmp(binary, linked, shallow=False):
         raise RuntimeError(f"Object link differs from direct build of {binary}")
     return binary
@@ -74,7 +74,7 @@ def check_source_ranges(binary):
 
 
 def native_libraries(compiler, directory, target, runner):
-    """Link two independent no_std libraries with shared C imports."""
+    """Link two independent libraries with shared C imports."""
     source = SOURCE / "kernel"
     for mode in ("release", "debug"):
         files = []
@@ -85,7 +85,7 @@ def native_libraries(compiler, directory, target, runner):
             files.append(obj)
         binary = directory / f"{target}-native"
         for libraries in (files[1:], reversed(files[1:])):
-            run([compiler, "link", files[0], *libraries, "-", binary])
+            run([compiler, "link", files[0], *libraries, binary])
             if runner is not None:
                 binary.chmod(0o755)
                 run([*runner, binary])
@@ -104,9 +104,7 @@ def desktop_images(compiler, directory):
                 entry, regions = inspect(binary.read_bytes(), False)
                 if runner is not None:
                     arm64_images.execute_fixture(runner, binary, entry, regions, status)
-        runtime = directory / f"{target}-runtime.o"
-        run([compiler, "obj", "-runtime", "-target", target, "-o", runtime, root / "src/runtime"])
-        app = linked_program(compiler, directory, target, root / "src/compiler", "release", runtime)
+        app = linked_program(compiler, directory, target, root / "src/compiler", "release")
         inspect(app.read_bytes(), True)
         print(f"Verified {target} standalone and hosted images")
 
@@ -135,32 +133,31 @@ def verify(compiler, work):
         # Both targets use ELF and the same instruction set. They still
         # need distinct loaders, startup code and library names.
         foreign = directory / f"linux-{arch}-numbers.o"
-        expect_status([compiler, "link", binary.with_suffix(".o"), foreign, "-", binary], 1)
+        expect_status([compiler, "link", binary.with_suffix(".o"), foreign, binary], 1)
     desktop_images(compiler, directory)
     firmware.verify(compiler, directory, linked_program)
 
 
 def rebuild(compiler, root, directory, target, runner, options):
-    """Have the guest itself generate and link the same two objects."""
+    """Rebuild the same compiler object and image inside the guest."""
     guest = directory / "atl"
+    source = root / "src/compiler"
     standard = root / "src/stdlib"
-    for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
-        run([compiler, "obj", "-target", target, *options, *flags, root / "src" / name,
-             directory / (name + ".o"), standard])
-    run([compiler, "link", directory / "compiler.o", directory / "runtime.o", guest])
+    cross = directory / "compiler.o"
+    native = directory / "compiler.native"
+    run([compiler, "obj", "-target", target, *options, source, cross, standard])
+    run([compiler, "link", cross, guest])
     if target.startswith("android-"):
         android.inspect(guest)
     guest.chmod(0o755)
-    for name, flags in (("compiler", []), ("runtime", ["-runtime"])):
-        run([*runner, guest, "obj", *options, *flags, root / "src" / name,
-             directory / (name + ".native"), standard], timeout=180)
-        if not filecmp.cmp(directory / (name + ".o"), directory / (name + ".native"), shallow=False):
-            raise RuntimeError(f"{target} rebuilt a different {name} object")
+    run([*runner, guest, "obj", *options, source, native, standard], timeout=180)
+    if not filecmp.cmp(cross, native, shallow=False):
+        raise RuntimeError(f"{target} rebuilt a different compiler object")
     rebuilt = directory / "rebuilt"
-    run([*runner, guest, "link", directory / "compiler.native", directory / "runtime.native", rebuilt])
+    run([*runner, guest, "link", native, rebuilt])
     if not filecmp.cmp(guest, rebuilt, shallow=False):
         raise RuntimeError(f"{target} rebuilt a different compiler image")
-    print(f"Verified {target} compiler and runtime objects and executable")
+    print(f"Verified {target} compiler object and executable")
 
 
 def hosted(compiler, root, cache, target, runner, config):

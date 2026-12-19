@@ -98,7 +98,7 @@ def macho(image, hosted):
 
 
 def execute_fixture(runner, path, entry, regions, expected):
-    """These no_std fixtures have no dynamic imports. Keep their linked addresses
+    """These fixtures have no dynamic imports. Keep their linked addresses
     and code intact. Only process entry/exit comes from a Linux test harness.
     """
     page = 4096

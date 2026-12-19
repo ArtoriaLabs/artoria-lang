@@ -85,10 +85,6 @@ if ($IsWindows -and !$packed -and $OutputDirectory) {
         $work = Join-Path $PSScriptRoot ".local-tmp/bootstrap-$(New-Guid)"
         $null = New-Item -ItemType Directory -Path $work
         Copy-Item -LiteralPath $Seed -Destination $work
-        $runtime = Join-Path (Split-Path -Parent $Seed) 'runtime.o'
-        if (Test-Path -LiteralPath $runtime) {
-            Copy-Item -LiteralPath $runtime -Destination $work
-        }
         $Seed = Join-Path $work $binary
     }
 }
