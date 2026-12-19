@@ -493,8 +493,10 @@ def check_vector_shapes(compiler, listing):
                 raise AssertionError(f"unsafe packing of a dependent operation in {name}")
 
         reductions = inspect(compiler, listing, "reduction_test.atl", target=target)
-        for name, shape in (("sum_bytes", "u8x16"), ("sum_words", "u32x4"), ("full_sum", "u64x2")):
-            if not any(shape in row for row in live(reductions, name, "vector_add")):
+        for name, shape in (("sum_bytes", "u8x16"), ("sum_samples", "u16x8"),
+                            ("sum_words", "u32x4"), ("full_sum", "u64x2")):
+            if len(live(reductions, name, "vector_sum")) != 1 or not any(
+                    shape in row for row in live(reductions, name, "vector_add")):
                 raise AssertionError(f"missing modular {shape} reduction in {name}")
         for name in ("dot", "dot_wide"):
             if not live(reductions, name, "vector_fmul") or not live(reductions, name, "fadd"):

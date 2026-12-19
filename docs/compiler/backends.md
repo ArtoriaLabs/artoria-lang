@@ -89,6 +89,10 @@ operand forms and external services it cannot implement.
 * A function owns a slice of slot widths. Local slot numbers begin at one.
   Reads, writes and references address a slot, a pointer stored in a slot,
   or a symbol, plus a byte offset. `read_signed` sign extends the loaded word.
+  `call_buffer` takes a local address for a temporary argument or result.
+  The callee cannot retain it. Emitters can treat it as `reference` or
+  extend the slot's live range through the consuming call and reuse it
+  after the last use.
 * Lanes are short-lived values. Calls use `arg0` through `arg3` or the matching
   floating lanes, then indexed arguments. Return values use `result`, `fp0`,
   or `result` and `arg1` for a payload and status. Address returns may have a

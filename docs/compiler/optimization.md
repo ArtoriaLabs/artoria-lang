@@ -83,6 +83,11 @@ iterated dominance frontiers restrict merge placement to affected blocks.
 Values reused from a different slot have explicit dependencies on its
 definition, including when packing adjacent statements.
 
+A total integer expression used on both paths of a branch can run once
+before the branch if its inputs are already available. This includes a
+use on one path and a second at the join. Moving the expression must
+preserve checked failures and the values of both operands.
+
 Passes edit stable program points within a phase. Publishing a new
 layout invalidates instruction IDs, dominance and memory versions.
 The optimizer rebuilds these before further analysis. A changed live
@@ -108,6 +113,11 @@ After the passes, legalization chooses widths, scratch lanes, addressing
 and constant-division sequences. Checked arithmetic has distinct value
 and failure uses. A dead value alone never removes an observable failure.
 The same low-level program feeds all encoders and `atl ir`.
+
+Native targets share stack storage between non-overlapping intervals.
+Argument snapshots and hidden return buffers stay live through the call.
+Ordinary addresses that can escape retain dedicated storage. This
+optimization leaves heap requests and allocation failures observable.
 
 ## Loops and arithmetic
 
