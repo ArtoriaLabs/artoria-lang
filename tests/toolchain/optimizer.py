@@ -388,6 +388,40 @@ def check_packing(compiler, listing):
                 raise AssertionError(f"unapplied edits in {target} final {name}")
 
 
+def check_vector_shapes(compiler, listing):
+    cases = {
+        "shift_pixels": ("vector_add", "u8x16"),
+        "invert_pixels": ("vector_sub", "u8x16"),
+        "mix_samples": ("vector_sub", "u16x8"),
+        "advance_times": ("vector_add", "u64x2"),
+        "scale_wave": ("vector_fmul", "f32x4"),
+        "divide_wave": ("vector_fdiv", "f64x2"),
+        "translate_wave": ("vector_fadd", "f64x2"),
+        "subtract_both": ("vector_sub", "u64x2"),
+    }
+    for target in ("linux-amd64", "linux-arm64"):
+        final = inspect(compiler, listing, "vector_test.atl", target=target)
+        for name, (operation, shape) in cases.items():
+            if not any(shape in row for row in live(final, name, operation)):
+                raise AssertionError(f"{target} failed to pack {name} as {operation} {shape}")
+        if live(final, "subtract_and_read", "vector_sub"):
+            raise AssertionError("an observed intermediate result was overwritten")
+
+
+def check_algebra(compiler, listing):
+    initial = inspect(compiler, listing, "algebra_test.atl", stage="initial")
+    final = inspect(compiler, listing, "algebra_test.atl")
+    for name in ("neutral", "cancel", "all_bits"):
+        if not live(initial, name, "binary") or live(final, name, "binary"):
+            raise AssertionError(f"{name} did not simplify to a value")
+    if not any(row[1] == "^" for row in live(final, "compare_versions", "binary")):
+        raise AssertionError("identified values across a mutation")
+    effects = {v for v, row in final["keep_effect"] if row[0] in ("direct", "call", "assign")
+               and any(part.startswith("memory=") for part in row)}
+    if not any(f"memory={v}" in row for row in live(final, "keep_effect", "ret") for v in effects):
+        raise AssertionError("folding an unused product removed a side effect")
+
+
 def check_composition(compiler, listing):
     initial = inspect(compiler, listing, "loops_test.atl", stage="initial")
     final = inspect(compiler, listing, "loops_test.atl")
@@ -599,6 +633,8 @@ def verify(compiler, work):
     check_composition(compiler, listing)
     check_mutable_reuse(compiler, listing)
     check_floating(compiler, listing)
+    check_algebra(compiler, listing)
+    check_vector_shapes(compiler, listing)
     check_typed_joins(compiler, listing)
     check_memory(compiler, listing)
     check_packing(compiler, listing)

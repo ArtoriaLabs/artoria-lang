@@ -9,29 +9,38 @@ from compiler.ir.lanes import Lane
 from compiler.ir.steps import Operation, Args, Step, Cond, immediate, pair
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.counted import Counted
-from compiler.ir.optimize.vector.pack import Update, update, broadcast, combine, scalar, word
+from compiler.ir.optimize.vector.pack import Update, update, broadcast, combine, scalar, word, shift, lane_count, word_op
 
 struct Kernel {
 	var range Counted
 	var item Update
-	var array int64
+	var array, lanes int64
 	var slice, tail bool
 }
 
-// Require an exclusive, contiguous update with a four-byte stride.
+// Require an exclusive, contiguous update with unit stride.
 // Every other effect, including a checked failure or a second store,
 // blocks packing. The length may be captured from a slice at runtime.
-func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
+func recognize(g Graph, s Schedule, @borrow range Counted, packed bool) Result<Kernel?> {
 	if range.index.width != 8 || range.index.start != 0 || range.end.wrap_sub(range.first) != 4 ||
-		(range.index.constant ? (range.index.trips < 4 || range.index.trips > 0x1fffffffffffffff) : range.index.limit_slot == 0) {
+		(!range.index.constant && range.index.limit_slot == 0) {
 		return null
 	}
 	first := range.first
 	at := first.wrap_add(1)
 	if item := update(g, s, at, range.loop.entry)? {
+		width := item.scalar.width
+		if !packed && (width != 4 || word_op(item.op) == Operation.omit) {
+			return null
+		}
+		scale := shift(width)
+		lanes := lane_count(width)
+		if range.index.constant && (range.index.trips < uint64.wrap(lanes) || range.index.trips > (uint64(0x7fffffffffffffff) >> (uint64.wrap(scale) & 3))) {
+			return null
+		}
 		address := (g.sites[first]?).value
 		element := g.values[address]?
-		if element.kind != Kind.element || element.bits != 4 || item.source != address || item.offset != 0 {
+		if element.kind != Kind.element || element.bits != width || item.source != address || item.offset != 0 {
 			return null
 		}
 		index := g.input(address, Role.index)?
@@ -60,7 +69,7 @@ func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
 		}
 		return Kernel{
 			range: range, item: item, array: source.slot, slice: source.indirect && !source.reference,
-			tail: !range.index.constant || range.index.trips % 4 != 0,
+			lanes: lanes, tail: !range.index.constant || (range.index.trips & uint64.wrap(lanes.wrap_sub(1))) != 0,
 		}
 	}
 	return null
@@ -70,7 +79,7 @@ func recognize(g Graph, s Schedule, @borrow range Counted) Result<Kernel?> {
 // Between them allow only the second counter's initializer. In particular
 // a call, a memory observation or a different alias prevents fusion.
 func adjacent(g Graph, s Schedule, @borrow a, b Kernel) Result<bool> {
-	if a.tail || b.tail || a.array != b.array || a.slice != b.slice || a.range.index.trips != b.range.index.trips ||
+	if a.tail || b.tail || a.lanes != b.lanes || a.array != b.array || a.slice != b.slice || a.range.index.trips != b.range.index.trips ||
 		b.range.loop.entry != a.range.loop.latch.wrap_add(1) || (g.cfg.predecessors(b.range.loop.entry)?).len != 1 {
 		return false
 	}
@@ -91,12 +100,13 @@ func strip(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel Kerne
 	first := kernel.range.loop.first
 	index := kernel.range.index
 	header := s.control.steps[first]?
+	mask := int64(0).wrap_sub(kernel.lanes)
 	if index.constant {
-		limit := int64.wrap(index.trips) & -4
+		limit := int64.wrap(index.trips) & mask
 		plan.before(first, immediate(Operation.copy, Lane.arg1, limit, 8))?
 	} else {
 		plan.before(first, Step{op: Operation.read, args: Args.local, target: index.limit_slot, dst: Lane.arg1, width: 8})?
-		plan.before(first, immediate(Operation.bit_and, Lane.arg1, -4, 8))?
+		plan.before(first, immediate(Operation.bit_and, Lane.arg1, mask, 8))?
 		plan.before(first, immediate(Operation.compare, Lane.arg1, 0, 8))?
 		plan.before(first, Step{op: Operation.branch, cc: Cond.less_equal, value: header.value})?
 	}
@@ -129,7 +139,10 @@ func strip(@borrow_mut s Schedule, @borrow_mut plan Layout, @borrow kernel Kerne
 		op: Operation.read, args: kernel.slice ? Args.indirect : Args.local,
 		target: kernel.array, dst: Lane.arg0, width: 8,
 	})?
-	plan.before(first, immediate(Operation.shl, Lane.arg1, 2, 8))?
+	scale := shift(kernel.item.scalar.width)
+	if scale != 0 {
+		plan.before(first, immediate(Operation.shl, Lane.arg1, scale, 8))?
+	}
 	plan.before(first, pair(Operation.add, Lane.arg1, Lane.arg0, 8))?
 	plan.before(first, header)?
 	if packed {

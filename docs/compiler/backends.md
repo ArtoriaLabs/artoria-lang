@@ -99,6 +99,10 @@ operand forms and external services it cannot implement.
   operation's width in bytes. Signed and unsigned conditions are distinct.
   A `jump_table` consumes a one-based index in `result`. The first label is
   `value` and `target` is the number of consecutive labels.
+* Packed arithmetic and shifts produce 16 bytes. The width specifies
+  the element size. Integer addition and subtraction wrap per element.
+  Floating-point operations preserve scalar evaluation order per element.
+  `splat` repeats the low element of an integer lane across a vector.
 * Atomic operations accept a naturally aligned 4- or 8-byte location in
   `src`. Load acquires and store releases. Swap, wrapping add and successful
   compare-exchange acquire and release. Compare-exchange takes the expected
