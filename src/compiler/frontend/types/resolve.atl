@@ -12,7 +12,7 @@ from compiler.frontend.syntax.scope import resolve_type_name, lookup
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Ability, named
 from compiler.frontend.types.constraints import special
-from compiler.frontend.types.generics import Evidence, explicit_types, instantiate, complete_arguments
+from compiler.frontend.types.generics import Evidence, explicit_argument, explicit_types, instantiate, complete_arguments
 from compiler.frontend.types.model import Model, Info, Form, Mode, access
 from compiler.frontend.types.records import layout
 
@@ -50,6 +50,20 @@ func type_argument(m Model, token int64) int64 {
 		return 0
 	}
 	return binding.typ
+}
+
+// An @owned parameter describes stored fields and variant payloads.
+// Function inputs and returns still declare their transfer at the use site.
+@pure
+func stored_mode(m Model, id int64, value Info) Mode {
+	if value.mode != Mode.plain || m.active == 0 || !m.typ(value.typ).resource() {
+		return value.mode
+	}
+	n := m.tree.node(id)
+	if n.op == Op.type_name && n.left == 0 && m.tree.has(m.tree.node(parameter(m, n.token)).attrs, "owned") {
+		return Mode.owner
+	}
+	return value.mode
 }
 
 @pure
@@ -263,34 +277,23 @@ func concrete(@borrow_mut m Model, token, args int64) Result<int64, Error> {
 	if n.op != Op.record || n.right == 0 {
 		return_err m.tree.error_at(token, "expected a generic record")
 	}
-	scoped types := List<Evidence>.new()?
-	explicit_types(m, args, types, n.right)?
-	complete_arguments(m, decl, token, types)?
-	instance := instantiate(m, decl, token, types.view())?
+	var instance int64
+	if args != 0 && m.tree.node(args).next == 0 && m.tree.node(n.right).next == 0 {
+		var single Evidence[1]
+		single[0] = explicit_argument(m, args, n.right)?
+		instance = instantiate(m, decl, token, single.view())?
+	} else {
+		scoped types := List<Evidence>.new()?
+		explicit_types(m, args, types, n.right)?
+		complete_arguments(m, decl, token, types)?
+		instance = instantiate(m, decl, token, types.view())?
+	}
 	t := m.info(instance).typ
 	shape := m.typ(t)
 	if shape.align == 0 && (shape.form == Form.record || shape.form == Form.resource || shape.form == Form.union) {
 		layout(m, instance)?
 	}
 	return t
-}
-
-// A pointer-backed collection does not need the element layout while
-// laying out a recursive owner. Its record and methods still specialize
-// through the same key as an ordinary generic declaration.
-func list_type(@borrow_mut m Model, token, elem int64, item Info) Result<int64, Error> {
-	child := m.typ(elem)
-	if !(child.plain() && item.mode == Mode.plain) && !(child.resource() && item.mode == Mode.owner) {
-		return_err m.tree.error_at(token, "expected plain or owning list elements")
-	}
-	var args Evidence[1]
-	args[0] = Evidence{typ: elem, immutable: item.immutable}
-	instance := instantiate(m, m.tree.list_decl, token, args.view())?
-	typ := m.info(instance).typ
-	if m.typ(typ).align == 0 {
-		layout(m, instance)?
-	}
-	return typ
 }
 
 func frozen_type(@borrow_mut m Model, token, key, value int64) Result<int64, Error> {
@@ -316,7 +319,7 @@ func frozen_argument(@borrow_mut m Model, id int64) Result<int64, Error> {
 	return typ
 }
 
-func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom bool = false, locals Local[]? = null) Result<int64, Error> {
+func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal int64 = 0, locals Local[]? = null) Result<int64, Error> {
 	if id == 0 {
 		return 0
 	}
@@ -331,16 +334,6 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 		name := m.tree.node(n.left).token
 		if m.tree.text(name) == "Result" {
 			t = result_type(m, name, n.right)?
-		} else if m.tree.text(name) == "List" {
-			if n.right == 0 || m.tree.node(n.right).next != 0 {
-				return_err m.tree.error_at(name, "expected a single type argument")
-			}
-			elem := resolve_type(m, n.right)?
-			item := m.local_info(n.right)
-			if elem == m.text && m.tree.node(n.right).attrs == 0 {
-				item.mode = Mode.owner
-			}
-			t = list_type(m, name, elem, item)?
 		} else {
 			t = concrete(m, name, n.right)?
 		}
@@ -348,7 +341,7 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 		t = n.left != 0 ? named_type(m, n.token) : bare_type(m, n.token)?
 		if t != 0 {
 			shape := m.typ(t)
-			if shape.form == Form.attribute && (!phantom || n.attrs != 0) {
+			if shape.form == Form.attribute && (n.attrs != 0 || !m.tree.phantom_parameter(m.tree.node(formal))) {
 				return_err m.tree.issue(n.token, Reason.attribute_storage, "attributes only exist in static metadata")
 			}
 			if n.left != 0 {
@@ -369,8 +362,6 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 					key := frozen_argument(m, n.left)?
 					value := frozen_argument(m, second)?
 					t = frozen_type(m, n.token, key, value)?
-				case "List":
-					// Element ownership is resolved below.
 				default:
 					if n.left != 0 {
 						t = concrete(m, n.token, n.left)?
@@ -382,27 +373,9 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 		if m.tree.node(n.left).next != 0 {
 			return_err m.tree.error_at(n.token, "expected a single type argument")
 		}
-		element := m.tree.node(n.left)
-		list := n.op == Op.type_name && m.tree.text(n.token) == "List"
-		var elem int64
-		if list && element.op == Op.type_name && element.left == 0 && element.attrs == 0 {
-			// A list stores a pointer. Recursive record layouts do not
-			// need the element size until an actual list operation.
-			target := named_type(m, element.token)
-			inner := m.typ(target)
-			if m.layout_depth != 0 && inner.align == 0 && (inner.automatic || inner.form == Form.resource || inner.form == Form.union) {
-				elem = target
-				m.details.set(unchecked(n.left + m.shift), Info{typ: elem, mode: inner.ownership()})?
-			}
-		}
-		if elem == 0 {
-			elem = resolve_type(m, n.left, locals: locals)?
-		}
+		elem := resolve_type(m, n.left, locals: locals)?
 		element_info := m.local_info(n.left)
 		mode := element_info.mode
-		if list && elem == m.text && element.attrs == 0 {
-			element_info.mode = Mode.owner
-		}
 		immutable := element_info.immutable
 		if n.op == Op.array_type {
 			count := dimension(m, n.token, n.right, locals)?
@@ -431,8 +404,6 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 			} else {
 				return_err m.tree.error_at(n.token, "unsupported nullable type")
 			}
-		} else if m.tree.text(n.token) == "List" && elem != 0 {
-			t = list_type(m, n.token, elem, element_info)?
 		} else {
 			name := m.tree.text(n.token)
 			suggestion := constraint_hint(name)
@@ -467,7 +438,10 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, phantom 
 			}
 		}
 	}
-	if mode == Mode.owner && !resolved.resource() && form != Form.result {
+	// A storage parameter checks ownership against the completed layout,
+	// including arguments which refer to a still incomplete record.
+	if mode == Mode.owner && !resolved.resource() && form != Form.result &&
+		(formal == 0 || !m.tree.has(m.tree.node(formal).attrs, "owned")) {
 		return_err m.tree.error_at(n.token, "this type cannot own resources")
 	}
 	m.details.set(unchecked(id + m.shift), Info{typ: t, mode: mode, immutable: immutable})?

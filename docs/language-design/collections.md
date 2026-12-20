@@ -62,8 +62,9 @@ the current allocation.
 - Reject destroying or relocating backing storage while a view can still be used.
   This includes moving an inline array and list operations such as `reserve` that
   can relocate storage. The restriction ends after the view's final use.
-- A list holds plain values or owners. `List<@owned T>` destroys its elements
-  before releasing storage. Use a slice to borrow existing elements.
+- A list holds plain values (`List<int32>`) or owners (`List<@owned string>`).
+  It destroys owned elements before releasing storage. Use a slice to borrow
+  existing elements. `bytes` is an alias for `List<byte>`.
 - `.insert(i, x)` accepts indices through `.len`. Both insertion and replacement
   (`.set(i, x)`) consume owned inputs even on failure. `.remove(i)` shifts later
   elements left. `.swap_remove(i)` fills the gap with the last element in constant

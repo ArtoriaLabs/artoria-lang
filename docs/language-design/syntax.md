@@ -371,9 +371,16 @@ Generic functions, structs and classes specialize for values and owners.
 A direct `if T is string` tests a concrete type at specialization time.
 `if T is Plain` and `if T is Owned` use constraints imported from `std.generics`.
 A plain value can still forbid copying. Use an alias for `Plain & Copyable`
-when both are needed. In generic
-storage, `@owned T` owns strings and stores plain values inline. A return
-of `@borrow(this) T` borrows text and copies plain values.
+when both are needed.
+
+`struct Holder<@owned T Any> { var value T }` stores its value by ownership.
+Write `Holder<int32>` for plain values and `Holder<@owned string>` for
+resources. Both `Holder<@owned int32>` and `Holder<string>` are errors.
+Use `Holder<@owned U>` to forward a parameter `U` that may own resources.
+The marker disappears for plain specializations. This storage rule covers
+fields and `oneof` payloads. Method arguments and results declare transfers
+separately. A return of `@borrow(this) T` borrows text and copies plain values.
+
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 

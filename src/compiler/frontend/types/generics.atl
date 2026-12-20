@@ -15,6 +15,7 @@ from compiler.frontend.types.integers import integer_bits, maximum
 from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.types.signatures import signature
+from compiler.frontend.types.storage import require_storage
 
 struct Evidence {
 	var typ, extent int64
@@ -89,8 +90,8 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 	for param != 0 {
 		if index == types.len {
 			node := m.tree.node(param)
-			fallback := resolve_type(m, node.right, false, node.attrs != 0)?
-			types.append(Evidence{typ: fallback, immutable: m.local_info(node.right).immutable})?
+			fallback := explicit_argument(m, node.right, param)?
+			types.append(fallback)?
 		}
 		arg := types[index]?
 		binding := arg.constant ? bind_constant(m, param, token, arg, types.view())? : Info{typ: arg.typ, immutable: arg.immutable}
@@ -141,7 +142,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			_ = bind_constant(m, param, token, arg, types)?
 		} else if arg.constant {
 			return_err m.tree.error_at(token, "expected a type argument")
-		} else if m.tree.node(param).attrs == 0 {
+		} else if !m.tree.phantom_parameter(m.tree.node(param)) {
 			if arg.immutable && decl.attrs != 0 {
 				requires := m.tree.attr(decl.attrs, "requires_mutable")
 				name := m.tree.text(m.tree.node(param).token)
@@ -153,7 +154,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			t := m.typ(arg.typ)
 			// Owning structs keep their normal move and borrow checks in
 			// specialized functions just as they do in specialized records.
-			if !t.plain() && !t.inline_view() && arg.typ != m.text && t.form != Form.resource && t.form != Form.object &&
+			if !t.plain() && !t.inline_view() && !t.resource() &&
 				t.form != Form.optional && t.form != Form.result && t.form != Form.contract && t.form != Form.slice {
 				return_err m.tree.error_at(token, "unsupported type argument for this specialization")
 			}
@@ -221,7 +222,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 		param = first
 		for arg in types {
 			p := m.tree.node(param)
-			if p.attrs == 0 {
+			if !m.tree.phantom_parameter(p) {
 				append_le(m.instance_key, arg.key())?
 			}
 			param = p.next
@@ -296,28 +297,18 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	}
 	if decl.op == Op.record {
 		t := record_type(m, id, fn)?
-		if fn == m.tree.list_decl {
-			// The structural cleanup table can describe this storage
-			// exactly when destruction of its elements is structural too.
-			t.custom_lifetime = false
-			item := types[0]?
-			child := m.typ(item.typ)
-			t.elem = item.typ
-			t.mode = child.resource() ? Mode.owner : Mode.plain
-			t.immutable = item.immutable
-			t.carries = child.carries
-			if t.mode == Mode.owner || child.align == 0 {
-				m.inherit_lifetime(t, m.types.len, item.typ)?
-			}
-		}
 		// An owning wrapper may keep T behind a pointer. Its returned
 		// owners inherit T's lifetime dependencies even in that case.
 		if t.form == Form.resource {
 			param = first
 			for arg in types {
-				if !arg.constant && arg.typ != 0 && m.tree.node(param).attrs == 0 {
+				if !arg.constant && arg.typ != 0 && !m.tree.phantom_parameter(m.tree.node(param)) {
 					inner := m.typ(arg.typ)
-					t.carries = t.carries || inner.carries || inner.form == Form.result
+					if m.tree.has(m.tree.node(param).attrs, "owned") {
+						m.inherit_lifetime(t, m.types.len, arg.typ)?
+					} else {
+						t.carries = t.carries || inner.carries || inner.form == Form.result
+					}
 					t.thread_safe = t.thread_safe && (inner.synchronized || inner.thread_safe || arg.immutable ||
 						inner.plain() || (inner.automatic && !inner.custom_lifetime && !inner.carries))
 				}
@@ -353,48 +344,53 @@ func explicit_types(@borrow_mut m Model, first int64, @borrow_mut types List<Evi
 	param := parameters
 	arg := first
 	for arg != 0 {
-		n := m.tree.node(arg)
-		formal := m.tree.node(param)
-		param = formal.next
-		if n.op == Op.dimension {
-			if m.tree.token(n.token).kind == Kind.word {
-				truth := m.tree.text(n.token) == "true"
-				types.append(Evidence{typ: m.boolean, constant: true, extent: truth ? 1 : 0})?
-			} else {
-				negative := n.left != 0
-				bits := integer_bits(m.tree, n.token, m.typ(negative ? m.i64 : m.u64), negative)?
-				types.append(Evidence{constant: true, extent: int64.wrap(bits), negative: negative})?
-			}
-			arg = n.next
-			continue
-		}
-		if n.op == Op.type_name && n.attrs == 0 && n.left == 0 {
-			value := constant_argument(m, n.token)
-			if n.third != 0 {
-				member := resolve_type_name(m.tree, n.token)
-				if m.tree.node(member).op == Op.enum_member {
-					value = m.info(member)
-					value.size = value.offset
-					value.immediate = true
-				}
-			}
-			if value.immediate {
-				types.append(Evidence{typ: value.typ, constant: true, extent: value.size})?
-				arg = n.next
-				continue
-			}
-		}
-		// Passing a type to a template does not imply storing it inline.
-		// Only a field that actually needs its layout can form a cycle.
-		typ := resolve_type(m, arg, m.layout_depth != 0 && n.op == Op.type_name && n.left == 0, formal.attrs != 0)?
-		info := m.local_info(arg)
-		form := m.typ(typ).form
-		implicit_owner := (n.attrs == 0 || (info.immutable && m.tree.node(n.attrs).next == 0)) &&
-			(form == Form.resource || form == Form.object || form == Form.result || (form == Form.optional && m.typ(typ).resource()))
-		if (info.mode != Mode.plain && !implicit_owner) || (info.immutable && !implicit_owner) {
-			return_err m.tree.error_at(m.tree.node(arg).token, "unexpected qualifier on type argument")
-		}
-		types.append(Evidence{typ: typ, immutable: info.immutable})?
+		types.append(explicit_argument(m, arg, param)?)?
 		arg = m.tree.node(arg).next
+		param = m.tree.node(param).next
 	}
+}
+
+func explicit_argument(@borrow_mut m Model, arg, param int64) Result<Evidence, Error> {
+	n := m.tree.node(arg)
+	if n.op == Op.dimension {
+		if m.tree.token(n.token).kind == Kind.word {
+			truth := m.tree.text(n.token) == "true"
+			return Evidence{typ: m.boolean, constant: true, extent: truth ? 1 : 0}
+		}
+		negative := n.left != 0
+		bits := integer_bits(m.tree, n.token, m.typ(negative ? m.i64 : m.u64), negative)?
+		return Evidence{constant: true, extent: int64.wrap(bits), negative: negative}
+	}
+	if n.op == Op.type_name && n.attrs == 0 && n.left == 0 {
+		value := constant_argument(m, n.token)
+		if n.third != 0 {
+			member := resolve_type_name(m.tree, n.token)
+			if m.tree.node(member).op == Op.enum_member {
+				value = m.info(member)
+				value.size = value.offset
+				value.immediate = true
+			}
+		}
+		if value.immediate {
+			return Evidence{typ: value.typ, constant: true, extent: value.size}
+		}
+	}
+	// Passing a type to a template does not imply storing it inline.
+	// Only a field that actually needs its layout can form a cycle.
+	formal := m.tree.node(param)
+	phantom := m.tree.phantom_parameter(formal)
+	deferred := m.layout_depth != 0 && n.op == Op.type_name && n.left == 0
+	typ := resolve_type(m, arg, deferred, param)?
+	info := m.local_info(arg)
+	if formal.attrs != 0 && !phantom {
+		require_storage(m, param, arg, typ)?
+	} else {
+		t := m.typ(typ)
+		implicit_owner := (n.attrs == 0 || (info.immutable && m.tree.node(n.attrs).next == 0)) &&
+			(t.resource() || t.form == Form.result)
+		if !implicit_owner && (info.mode != Mode.plain || info.immutable || n.attrs != 0) {
+			return_err m.tree.error_at(n.token, "unexpected qualifier on type argument")
+		}
+	}
+	return Evidence{typ: typ, immutable: info.immutable}
 }
