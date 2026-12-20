@@ -17,6 +17,9 @@ explicit mechanisms for persistent references. Check functions against contracts
   mode but cannot silently change ownership. Resource-free copies/static literals
   need no `@owned`. Establishing a new borrowed alias from an owner still requires
   an explicit mode, such as `@borrow view := text`.
+- `var text @owned string` starts as an empty owner with no allocation.
+  A generic `var item @owned T` uses the element default for plain values.
+  Types that need construction still require an initializer.
 - `move(value)`: explicitly transfer ownership, invalidating the source until it
   is reinitialized. Moving a heap object's owner need not move the heap object.
   Return positions transfer eligible owned locals/parameters and owned result

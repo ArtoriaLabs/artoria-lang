@@ -4,6 +4,8 @@
 `bytes.new(capacity)?` creates an owning growable buffer with ordinary list
 cleanup. Use `byte[]` for a slice or `byte[N]` for a fixed array. Aliases
 share type identity, layout, specializations and optimized byte operations.
+Use `from std.encoding.endian import append_le` and `append_le(out, value)?`
+to append a number. `write_le` and `read_le<T>` access bytes at a given offset.
 
 ## Arrays, slices, and lists
 
@@ -27,9 +29,12 @@ the current allocation.
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@no_heap` code. It reports
   `CommonError.CapacityExceeded` when `.len == .capacity`. Normal `.append(x)` grows as needed.
-- `items.take(i)?` transfers a plain element or owned string and replaces it
-  with its default without changing the length. Resizing an owned string list
-  releases removed strings and creates empty strings in new slots.
+- `items.extend(source)?` copies a view of plain, copyable elements.
+  The source must stay disjoint from the destination.
+- `items.resize(length)?` and `items.take(i)?` require plain elements with
+  a default or owned strings. Growing initializes every new slot, including
+  previously truncated slots. Shrinking drops removed owners. Taking an
+  element replaces it with its default and keeps the length unchanged.
 - `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
   checked subrange and returns a result; bounds failures require handling. Both
   retain the backing-storage dependency without copying elements.
@@ -52,10 +57,8 @@ the current allocation.
 - Reject destroying or relocating backing storage while a view can still be used.
   This includes moving an inline array and list operations such as `reserve` that
   can relocate storage. The restriction ends after the view's final use.
-- Element ownership remains explicit: `List<@owned T>` destroys its owned elements
-  before releasing collection storage; `List<@borrow(source) T>` releases its
-  collection storage without destroying the borrowed targets. `destroy()` on the
-  list authorizes this cleanup according to its element contract.
+- A list holds plain values or owners. `List<@owned T>` destroys its elements
+  before releasing storage. Use a slice to borrow existing elements.
 - `.insert(i, x)` accepts indices through `.len`. Both insertion and replacement
   (`.set(i, x)`) consume owned inputs even on failure. `.remove(i)` shifts later
   elements left. `.swap_remove(i)` fills the gap with the last element in constant
@@ -72,6 +75,7 @@ Iteration:
 - In a pair, group attributes explicitly. `for @borrow_mut (a, b) in zip_equal(x, y)?`
   makes both writable. `(@borrow_mut a), b` and `(@borrow_mut a), (b)` mark only `a`.
   For indexed updates use `for i, (@borrow_mut item) in items`. The index is read-only.
+  Ungrouped `@borrow_mut a, b` is an error.
 - Elements are readonly borrows by default, following shallow access rules.
   Iteration does not copy whole structs, move owners, or retain shared references.
 - `for @borrow_mut element in collection` grants exclusive mutable access to

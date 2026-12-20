@@ -34,6 +34,8 @@
   length and capacity without allocating element storage. Classes and
   structs with explicit lifecycle methods retain addressable storage.
   Import `size_of` from `std.memory.layout` for the byte size as a `usize`.
+  `var encoded byte[size_of<T>()]` reserves that many bytes inline. The
+  ordinary fixed-array length limits apply after specialization.
   A generic `if size_of<T>() == 0` selects its branch at specialization,
   so unused storage operations require no provider.
 - Declare methods inside the type they belong to.

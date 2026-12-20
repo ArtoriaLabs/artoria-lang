@@ -8,10 +8,11 @@ from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Form
+from compiler.frontend.types.resolve import resolve_type
 from compiler.ir.code import Code
 from compiler.ir.frame import Action
 from compiler.ir.steps import Machine
-from compiler.ir.values.blocks import copy
+from compiler.ir.values.blocks import copy, zero
 from compiler.ir.values.collections import element
 from compiler.ir.values.machine import word, invoke_machine
 
@@ -44,7 +45,7 @@ func destination(m Model, @borrow loop, item Node) int64 {
 }
 
 @private
-func transfer(m Model, @borrow_mut c Code, @borrow dst, src, count Value, typ, stride int64) Result {
+func transfer(m Model, @borrow_mut c Code, @borrow dst, src, count Value, typ, stride int64, op Machine) Result {
 	if stride == 0 || (count.immediate && count.bits == 0) {
 		return
 	}
@@ -53,17 +54,23 @@ func transfer(m Model, @borrow_mut c Code, @borrow dst, src, count Value, typ, s
 		// target's inline transfer selection, including strict alignment.
 		width := unchecked(count.bits * stride)
 		left := element(m, c, dst, word(0), typ)
-		right := element(m, c, src, word(0), typ)
 		left.size = width
-		right.size = width
 		left.form = Form.array
-		right.form = Form.array
-		copy(c, left, right)
+		if op == Machine.zero_bytes {
+			zero(c, left)
+		} else {
+			right := element(m, c, src, word(0), typ)
+			right.size = width
+			right.form = Form.array
+			copy(c, left, right)
+		}
 		return
 	}
 	first := c.args.len
 	c.push(dst)?
-	c.push(src)?
+	if op == Machine.move_bytes {
+		c.push(src)?
+	}
 	if stride == 1 {
 		c.push(count)?
 	} else {
@@ -72,7 +79,7 @@ func transfer(m Model, @borrow_mut c Code, @borrow dst, src, count Value, typ, s
 		c.compute(Action.binary, count, word(stride), size, Operator.wrap_mul)
 		c.push(size)?
 	}
-	invoke_machine(c, Machine.move_bytes, first)?
+	invoke_machine(c, op, first)?
 }
 
 func copy_loop(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow left, right, count Value, typ int64) Result<bool> {
@@ -88,9 +95,48 @@ func copy_loop(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow lef
 		return false
 	}
 	if dst == item.third {
-		transfer(m, c, left, right, count, typ, t.size)?
+		transfer(m, c, left, right, count, typ, t.size, Machine.move_bytes)?
 	} else {
-		transfer(m, c, right, left, count, typ, t.size)?
+		transfer(m, c, right, left, count, typ, t.size, Machine.move_bytes)?
 	}
+	return true
+}
+
+// Accept a literal zero or a fresh default of exactly the element type.
+// A default may contain enum discriminants or explicit field initializers.
+// Never assume that the default for an arbitrary T is an all-zero image.
+func clear_loop(@borrow_mut m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow dst, count Value, typ int64) Result<bool, Error> {
+	if !c.optimizing || c.checking || m.feedback.writer != 0 || m.tree.text(item.token) == "_" {
+		return false
+	}
+	t := m.typ(typ)
+	if !t.plain() || t.parameter || t.no_copy {
+		return false
+	}
+	first := m.tree.node(m.tree.node(loop.right).left)
+	declared := first.op == Op.variable
+	store := declared ? m.tree.node(first.next) : first
+	if store.op != Op.assign || store.next != 0 || store.attrs != 0 || m.tree.text(store.token) != "=" {
+		return false
+	}
+	target := m.tree.node(store.left)
+	source := m.tree.node(store.right)
+	if target.op != Op.name || m.tree.text(target.token) != m.tree.text(item.token) {
+		return false
+	}
+	if declared {
+		if t.custom_default || t.needs_value || first.right != 0 || first.left == 0 || first.attrs != 0 ||
+			source.op != Op.name || m.tree.text(source.token) != m.tree.text(first.token) ||
+			m.tree.text(first.token) == m.tree.text(item.token) || resolve_type(m, first.left)? != typ {
+			return false
+		}
+	} else {
+		text := m.tree.text(source.token)
+		if source.op != Op.literal || !((t.numeric() && text == "0") ||
+			(t.form == Form.real && (text == "0" || text == "0.0")) || (t.form == Form.boolean && text == "false")) {
+			return false
+		}
+	}
+	transfer(m, c, dst, Value{}, count, typ, t.size, Machine.zero_bytes)?
 	return true
 }
