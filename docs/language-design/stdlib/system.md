@@ -23,6 +23,6 @@ Use `std.build.build_id` for the linker-generated image identifier and
 
 `std.memory.Block` owns uninitialized native storage. Its address stays
 valid until destruction. For direct output into a byte buffer, reserve
-capacity before calling `std.memory.buffer.spare` in an unsafe block.
-Keep exclusive access to the buffer and call `advance` with only the
+capacity before calling `buffer.spare()` in an unsafe block.
+Keep exclusive access to the buffer and call `buffer.advance(n)?` with only the
 number of bytes the producer initialized.

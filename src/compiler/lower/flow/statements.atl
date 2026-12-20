@@ -29,7 +29,7 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.value.optional import guard_value
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.tree import Hint, Node, Op, Syntax
-from compiler.frontend.types.capabilities import Domain
+from compiler.frontend.types.capabilities import Domain, Ability
 from compiler.frontend.types.model import Model, Form
 from compiler.frontend.types.resolve import immutable_argument, type_argument, resolve_type
 
@@ -45,6 +45,7 @@ func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) 
 }
 
 func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error> {
+	var plain_parameter int64
 	// A direct test of a type parameter selects the applicable code for
 	// this specialization, including during checking. Value casts stay dynamic.
 	if m.active != 0 {
@@ -58,33 +59,53 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 					if binding_type.op == Op.type_name && binding_type.left == 0 {
 						switch m.tree.text(binding_type.token) {
 							case "plain":
-								return selected_branch(m, c, n, m.typ(bound).plain() && !m.typ(bound).no_copy)?
+								original := m.typ(bound)
+								plain := original.plain() && !original.no_copy
+								if !m.proving || !original.parameter || !plain || original.proven_plain ||
+									original.promises.has(Ability.plain | Ability.copyable) {
+									return selected_branch(m, c, n, plain)?
+								}
+								plain_parameter = bound
 							case "immutable":
 								return selected_branch(m, c, n, immutable_argument(m, name.token))?
 							case "owned":
 								return selected_branch(m, c, n, m.typ(bound).resource())?
 						}
 					}
-					target := resolve_type(m, test.right)?
-					if m.proving && m.typ(bound).parameter && (target == m.text || target == m.boolean) {
-						// An abstract type is distinct from every concrete type.
-						// The fallback branch excludes the matched representation.
-						original := m.typ(bound)
-						narrowed := original
-						excluded := target == m.text ? Domain.text : Domain.boolean
-						narrowed.choices = original.choices & ~excluded
-						m.types.set(bound, narrowed)?
-						falls := selected_branch(m, c, n, false)?
-						m.types.set(bound, original)?
-						return falls
+					if plain_parameter == 0 {
+						return type_branch(m, c, n, bound, test.right)
 					}
-					return selected_branch(m, c, n, bound == target)?
 				}
 			}
 		}
 	}
+	return fork(m, c, n, plain_parameter)
+}
+
+@private
+func type_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, bound, type_node int64) Result<bool, Error> {
+	target := resolve_type(m, type_node)?
+	if m.proving && m.typ(bound).parameter && (target == m.text || target == m.boolean) {
+		// An abstract type is distinct from every concrete type.
+		// The fallback branch excludes the matched representation.
+		original := m.typ(bound)
+		narrowed := original
+		excluded := target == m.text ? Domain.text : Domain.boolean
+		narrowed.choices = original.choices & ~excluded
+		m.types.set(bound, narrowed)?
+		falls := selected_branch(m, c, n, false)?
+		m.types.set(bound, original)?
+		return falls
+	}
+	return selected_branch(m, c, n, bound == target)?
+}
+
+// For a type whose representation is still open, both arms must check.
+// The extra copy permission belongs only to the first arm.
+@private
+func fork(@borrow_mut m Model, @borrow_mut c Code, n Node, plain_parameter int64) Result<bool, Error> {
 	test := m.tree.node(n.left)
-	matching := variant_test(m, test)
+	matching := plain_parameter == 0 && variant_test(m, test)
 	binding := test.op == Op.variable
 	var slot int64
 	var hint Hint
@@ -101,7 +122,9 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 	has_else := n.third != 0 || training
 	var path Branch
 	var value Value
-	if matching {
+	if plain_parameter != 0 {
+		path = plan(c, hint, has_else)
+	} else if matching {
 		value = eval(m, c, test.left, 0)?
 		path = plan(c, hint, has_else)
 	} else if binding {
@@ -119,7 +142,7 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 		refine(m, c.flow, n.left, true)?
 	} else if binding {
 		bind(m, c.flow, test.token, value)?
-	} else {
+	} else if plain_parameter == 0 {
 		refine(m, c.flow, n.left, true)?
 	}
 	if training {
@@ -127,7 +150,17 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 	} else if hint != Hint.neutral && path.hint == hint && m.tree.prediction(n.left) == Hint.neutral {
 		unchecked(m.feedback.outlined++)
 	}
+	if plain_parameter != 0 {
+		plain := m.typ(plain_parameter)
+		plain.proven_plain = true
+		m.types.set(plain_parameter, plain)?
+	}
 	yes := sequence(m, c, m.tree.node(n.right).left)?
+	if plain_parameter != 0 {
+		plain := m.typ(plain_parameter)
+		plain.proven_plain = false
+		m.types.set(plain_parameter, plain)?
+	}
 	if binding || matching {
 		c.flow.leave(before.count)?
 	}
@@ -144,7 +177,9 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 		// A direct guard on an unbound Result must match all errors.
 		c.flow.relations.confirm(value.promise)?
 	}
-	refine(m, c.flow, n.left, false)?
+	if plain_parameter == 0 {
+		refine(m, c.flow, n.left, false)?
+	}
 	var no bool = true
 	if n.third != 0 {
 		no = statement(m, c, n.third)?

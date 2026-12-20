@@ -68,7 +68,10 @@ Iteration:
   collection expression once. Support ordinary `break` and `continue`.
 - `for a, b in zip_shortest(left, right)` stops when either input ends.
 - `for a, b in zip_equal(left, right)?` propagates `CommonError.LengthMismatch` before the first iteration if the lengths differ. For sparse views this counts occupied slots, so checking can require an extra pass over the masks.
-  Both inputs are evaluated once. `@borrow_mut` requires disjoint writable inputs.
+  Both inputs are evaluated once. A mutable binding requires disjoint inputs.
+- In a pair, group attributes explicitly. `for @borrow_mut (a, b) in zip_equal(x, y)?`
+  makes both writable. `(@borrow_mut a), b` and `(@borrow_mut a), (b)` mark only `a`.
+  For indexed updates use `for i, (@borrow_mut item) in items`. The index is read-only.
 - Elements are readonly borrows by default, following shallow access rules.
   Iteration does not copy whole structs, move owners, or retain shared references.
 - `for @borrow_mut element in collection` grants exclusive mutable access to

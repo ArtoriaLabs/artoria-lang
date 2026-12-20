@@ -3,6 +3,7 @@
 
 from std.abi.status import Fault
 from compiler.ir.code import Code
+from compiler.ir.optimize.loops.copy import copy_loop
 from compiler.ir.optimize.vector.prefix import skip_prefix, search_value, skip_unmatched
 from compiler.ir.steps import Cond
 from compiler.ir.values.blocks import copy
@@ -37,12 +38,14 @@ from compiler.frontend.types.model import Model, Mode, Form
 // lanes of an occupancy mask before returning to the refill code.
 struct Step {
 	var stride, take int64
+	var copied bool
+	var slots int64
 }
 
 @private
 struct Selection {
 	var first, last Filter
-	var zipped, equal bool
+	var zipped, equal, write_first bool
 }
 
 @private
@@ -202,6 +205,9 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	var context CallContext
 	var selection Selection
 	x := sources(m, c, n.left, item.third != 0, left, selection, context)?
+	if item.left != 0 && left.typ == 0 {
+		return_err m.tree.error_at(item.third, "an iteration index is read-only, put the borrow mode before the element")
+	}
 	if context.scan == Scan.metadata {
 		return fields(m, c, x, item, start, end)
 	}
@@ -212,7 +218,11 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 		return scan_text(m, c, n, start, end, x, context.scan)
 	}
 	count := length(m, c, x)?
+	selection.write_first = m.tree.has(item.left, "borrow_mut")
 	mutable := m.tree.has(item.attrs, "borrow_mut")
+	if left.typ != 0 && (selection.write_first || mutable) && c.flow.overlaps(m, left.origin(), x.origin()) {
+		return_err m.tree.error_at(item.token, "mutable iteration needs disjoint inputs")
+	}
 	ptr := pointer(m, c, x)
 	typ := element_type(m, x)
 	stride := m.typ(typ).size
@@ -242,9 +252,17 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 		other = pointer(m, c, left)
 	}
 	release(c, 0)?
+	if selection.zipped && (selection.write_first || mutable) && element_type(m, left) == typ &&
+		copy_loop(m, c, n, item, other, ptr, size, typ)? {
+		// The body still goes through the same ownership, type and
+		// mutability checks. Its machine code is already complete.
+		step.copied = true
+		step.slots = c.next_slot
+		c.checking = true
+	}
 	index := c.temp(m, m.index_type)
 	constant(c, index, 0)
-	if selection.zipped && !mutable && element_type(m, left) == typ {
+	if selection.zipped && !selection.write_first && !mutable && element_type(m, left) == typ {
 		skip_prefix(m, c, n, item, other, ptr, size, index, typ, end)
 	} else if needle.typ != 0 {
 		skip_unmatched(c, ptr, needle, size, index)
@@ -254,7 +272,7 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	branch_at_end(c, index, size, end)
 	if left.typ != 0 {
 		key := element(m, c, other, index, element_type(m, left))
-		bind_element(m, c, item.third, left, key, mutable)?
+		bind_element(m, c, item.third, left, key, selection.write_first)?
 	}
 	value := element(m, c, ptr, index, typ)
 	bind_element(m, c, item.token, x, value, mutable)?
@@ -306,7 +324,7 @@ func filtered(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow select
 			key_index = index
 		}
 		key := element(m, c, other, key_index, element_type(m, left))
-		bind_element(m, c, item.third, left, key, mutable)?
+		bind_element(m, c, item.third, left, key, selection.write_first)?
 	}
 	value := element(m, c, ptr, index, element_type(m, x))
 	bind_element(m, c, item.token, x, value, mutable)?
