@@ -9,21 +9,47 @@ from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.constraints import require_argument
 from compiler.frontend.types.model import Model, Info, Mode, Form, Specialization, Template
 from compiler.frontend.types.records import prepare_records, record_type
-from compiler.frontend.types.resolve import resolve_type, extent_argument, dimension
+from compiler.frontend.types.resolve import resolve_type, constant_argument
+from compiler.frontend.types.integers import integer_bits, maximum
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.types.signatures import signature
 
 struct Evidence {
 	var typ, extent int64
-	var literal, immutable bool
+	var literal, immutable, constant, negative bool
 
 	// Positive type keys reserve the low bit for the frozen qualifier.
 	@pure
 	func key() int64 {
-		if this.typ == 0 {
-			return unchecked(-this.extent)
+		if this.constant {
+			return this.extent
 		}
 		return unchecked(this.typ * 2 + (this.immutable ? int64(1) : int64(0)))
 	}
+}
+
+// Resolve a declared value type in the template scope. Earlier type
+// arguments are available for declarations such as <T Integer, const MAX T>.
+@private
+func bind_constant(@borrow_mut m Model, param, token int64, arg Evidence) Result<Info, Error> {
+	p := m.tree.node(param)
+	typ := resolve_type(m, p.third)?
+	t := m.typ(typ)
+	if !t.form.numeric() && typ != m.boolean && t.form != Form.enumeration {
+		return_err m.tree.error_at(p.token, "a constant parameter requires an integer, boolean or enum type")
+	}
+	if arg.typ != 0 && arg.typ != typ {
+		return_err m.tree.error_at(token, f"constant argument has the wrong type for {m.tree.text(p.token)}"?)
+	}
+	if arg.typ == 0 {
+		limit := maximum(t)
+		if !t.form.numeric() || (arg.negative ? (t.form != Form.signed_number || arg.extent < ~int64.wrap(limit)) :
+			uint64.wrap(arg.extent) > limit) {
+			return_err m.tree.error_at(token, f"constant argument out of range for {m.tree.text(p.token)}"?)
+		}
+	}
+	return Info{typ: typ, immediate: true, size: arg.extent}
 }
 
 // Evaluate trailing defaults in the record's scope so that e.g.
@@ -62,7 +88,8 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 			types.append(Evidence{typ: fallback, immutable: m.local_info(node.right).immutable})?
 		}
 		arg := types[index]?
-		m.details.set(unchecked(param + m.shift), Info{typ: arg.typ, size: arg.extent, immutable: arg.immutable})?
+		binding := arg.constant ? bind_constant(m, param, token, arg)? : Info{typ: arg.typ, immutable: arg.immutable}
+		m.details.set(unchecked(param + m.shift), binding)?
 		unchecked(index++)
 		param = m.tree.node(param).next
 	}
@@ -71,15 +98,14 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 	m.active = active
 }
 
-// Intern the declaration and ordered arguments. IDs and constant extents
-// are positive, so opposite signs keep their domains disjoint. The table
-// compares full keys on hash collisions and never changes discovery order.
+// A declaration fixes the kind of each slot, so a value parameter
+// can use all 64 bits, including zero. Compare full keys on collisions.
 @private
 func instance_key(@borrow_mut m Model, fn, id, view, token int64, types List<Evidence>) Result<int64> {
 	m.instance_key.clear()
 	m.instance_key.append_le(fn)?
 	if view != 0 {
-		// Zero never occurs among ordinary type or extent arguments.
+		// Projected calls have one type argument, whose ID is nonzero.
 		m.instance_key.append_le(int64(0))?
 	} else {
 		for arg in types {
@@ -99,15 +125,15 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
 		if m.tree.node(param).op != Op.type_param {
 			return_err m.tree.error_at(token, "too many type arguments")
 		}
-		if arg.typ == 0 && arg.extent == 0 {
+		if arg.typ == 0 && !arg.constant {
 			name := m.tree.text(m.tree.node(param).token)
 			return_err m.tree.error_at(token, f"cannot infer {name}, specify type arguments"?)
 		}
 		if m.tree.node(param).left != 0 {
-			if arg.extent == 0 {
-				return_err m.tree.error_at(token, "expected a constant capacity")
+			if !arg.constant {
+				return_err m.tree.error_at(token, "expected a constant argument")
 			}
-		} else if arg.extent != 0 {
+		} else if arg.constant {
 			return_err m.tree.error_at(token, "expected a type argument")
 		} else if m.tree.node(param).attrs == 0 {
 			if arg.immutable && decl.attrs != 0 {
@@ -121,7 +147,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
 			t := m.typ(arg.typ)
 			// Owning structs keep their normal move and borrow checks in
 			// specialized functions just as they do in specialized records.
-			if !t.plain() && arg.typ != m.text && t.form != Form.resource && t.form != Form.object && t.form != Form.list && t.form != Form.optional && t.form != Form.result && t.form != Form.contract {
+			if !t.plain() && arg.typ != m.text && t.form != Form.resource && t.form != Form.object && t.form != Form.list && t.form != Form.optional && t.form != Form.result && t.form != Form.contract && t.form != Form.slice {
 				return_err m.tree.error_at(token, "unsupported type argument for this specialization")
 			}
 		}
@@ -197,18 +223,40 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
 	}
 	param = first
 	for arg in types {
-		constraint := m.tree.node(param).third
-		if constraint != 0 {
-			require_argument(m, arg.typ, constraint, token)?
+		binding := Info{typ: view != 0 ? view : arg.typ, immutable: arg.immutable}
+		if arg.constant {
+			saved := m.active
+			offset := m.shift
+			m.active = fn
+			m.shift = shift
+			binding = bind_constant(m, param, token, arg)?
+			m.active = saved
+			m.shift = offset
 		}
-		m.details.set(unchecked(param + shift), Info{typ: view != 0 ? view : arg.typ, size: arg.extent, immutable: arg.immutable})?
+		m.details.set(unchecked(param + shift), binding)?
 		param = m.tree.node(param).next
 	}
+	// Bind every parameter before resolving constraints. A contract may
+	// depend on a later parameter or on the type being constrained.
+	saved_scope := m.active
+	saved_shift := m.shift
+	m.active = fn
+	m.shift = shift
+	param = first
+	for arg in types {
+		p := m.tree.node(param)
+		if !arg.constant {
+			require_argument(m, arg.typ, p.third, token)?
+		}
+		param = p.next
+	}
+	m.active = saved_scope
+	m.shift = saved_shift
 	if layout != 0 {
 		t := m.typ(m.info(layout).typ)
 		t.argument_shift = uint32.try_from(shift)?
 		index := m.define(t)?
-		m.details.set(id, Info{typ: index, origin: fn, specialization_root: root, specialization_depth: depth})?
+		m.details.set(id, Info{typ: index, origin: fn, proof: m.proving, specialization_root: root, specialization_depth: depth})?
 		unchecked(m.shared_records++)
 		return id
 	}
@@ -219,7 +267,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
 		if t.form == Form.resource {
 			param = first
 			for arg in types {
-				if arg.typ != 0 && m.tree.node(param).attrs == 0 {
+				if !arg.constant && arg.typ != 0 && m.tree.node(param).attrs == 0 {
 					inner := m.typ(arg.typ)
 					t.carries = t.carries || inner.carries || inner.form == Form.result
 					t.thread_safe = t.thread_safe && (inner.synchronized || inner.thread_safe || arg.immutable ||
@@ -229,7 +277,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types List<Evidence>, vie
 			}
 		}
 		index := m.define(t)?
-		m.details.set(id, Info{typ: index, origin: fn, specialization_root: root, specialization_depth: depth})?
+		m.details.set(id, Info{typ: index, origin: fn, proof: m.proving, specialization_root: root, specialization_depth: depth})?
 		m.records.append(id)?
 		prepare_records(m)?
 		return id
@@ -260,16 +308,33 @@ func explicit_types(@borrow_mut m Model, first int64, @borrow_mut types List<Evi
 		n := m.tree.node(arg)
 		formal := m.tree.node(param)
 		param = formal.next
-		var extent int64
 		if n.op == Op.dimension {
-			extent = dimension(m, n.token)?
-		} else if n.op == Op.type_name && n.attrs == 0 && n.left == 0 {
-			extent = extent_argument(m, n.token)
-		}
-		if extent != 0 {
-			types.append(Evidence{extent: extent})?
+			if m.tree.token(n.token).kind == Kind.word {
+				truth := m.tree.text(n.token) == "true"
+				types.append(Evidence{typ: m.boolean, constant: true, extent: truth ? 1 : 0})?
+			} else {
+				negative := n.left != 0
+				bits := integer_bits(m.tree, n.token, m.typ(negative ? m.i64 : m.u64), negative)?
+				types.append(Evidence{constant: true, extent: int64.wrap(bits), negative: negative})?
+			}
 			arg = n.next
 			continue
+		}
+		if n.op == Op.type_name && n.attrs == 0 && n.left == 0 {
+			value := constant_argument(m, n.token)
+			if n.third != 0 {
+				member := resolve_type_name(m.tree, n.token)
+				if m.tree.node(member).op == Op.enum_member {
+					value = m.info(member)
+					value.size = value.offset
+					value.immediate = true
+				}
+			}
+			if value.immediate {
+				types.append(Evidence{typ: value.typ, constant: true, extent: value.size})?
+				arg = n.next
+				continue
+			}
 		}
 		// Passing a type to a template does not imply storing it inline.
 		// Only a field that actually needs its layout can form a cycle.

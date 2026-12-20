@@ -19,7 +19,7 @@
 - Analyzer-enforced attributes such as `@immutable` and `@data_class`.
 - `@readonly` applies to fields, variables, and instance methods. Type qualifiers
   such as `@immutable` apply at one level, not recursively to an object graph.
-- Generics use `<T>`, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
+- Generics use `<T Any>` or a more specific bound, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
 - A struct, class or oneof can give trailing type parameters defaults.
   For `struct Pair<A = int32, B = A>`, `Pair` means `Pair<int32, int32>`
   and `Pair<byte>` means `Pair<byte, byte>`. Both spellings use the same

@@ -4,38 +4,160 @@
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.interfaces import require_methods
-from compiler.frontend.types.model import Form, Info, Model, Requirement, Template, Type
-from compiler.frontend.types.resolve import resolve_alias
+from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
+from compiler.frontend.types.diagnostics import describe
+from compiler.frontend.types.interfaces import matches, require_methods
+from compiler.frontend.types.model import Form, Info, Mode, Model, Requirement, Template
+from compiler.frontend.types.resolve import resolve_alias, concrete
 
-// Each constrained parameter has a distinct, compile-time-only identity.
-// Its method set comes exclusively from the stated interface. No witness
-// table or indirect call is involved in a concrete specialization.
+@private @pure
+func special(m Model, decl int64) bool {
+	return decl != 0 && m.tree.generic_scope != 0 && m.tree.unit(m.tree.file_of(m.tree.node(decl).token)).root == m.tree.generic_scope
+}
+
+// A single concrete alias keeps its ordinary type identity. Bound aliases
+// are compile-time expressions, including chains through imported aliases.
 @private
-func register(@borrow_mut m Model, id, param int64) Result<void, Error> {
-	var constrained, open bool
+func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> {
+	if depth > 128 {
+		return_err m.tree.issue(m.tree.node(id).token, Reason.recursive_layout, "cyclic or excessively deep type alias")
+	}
+	info := m.info(id)
+	if info.constrained || info.typ != 0 {
+		return info.constrained
+	}
+	body := m.tree.node(m.tree.node(id).left)
+	if body.op == Op.type_name {
+		decl := resolve_type_name(m.tree, body.token)
+		if !special(m, decl) && !(m.tree.node(decl).op == Op.alias && constraint_alias(m, decl, unchecked(depth + 1))?) {
+			return false
+		}
+	} else if body.op != Op.require_all && body.op != Op.require_one {
+		return false
+	}
+	info.constrained = true
+	m.details.set(id, info)?
+	return true
+}
+
+// Resolve the expression once. Aliases remain shared nodes, and neither
+// validation nor method lookup needs to expand a product of unions.
+@private
+func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, Error> {
+	bound := m.tree.node(id)
+	info := m.info(id)
+	if info.stale || depth > 128 {
+		return_err m.tree.issue(bound.token, Reason.recursive_layout, "cyclic or excessively deep constraint")
+	}
+	if info.constrained {
+		return info
+	}
+	m.details.set(id, Info{stale: true})?
+	level := unchecked(depth + 1)
+	if bound.op == Op.require_all || bound.op == Op.require_one {
+		left := resolve_bound(m, bound.left, level)?
+		right := resolve_bound(m, bound.right, level)?
+		info.dependency = bound.left
+		info.offset = bound.right
+		info.structural = left.structural || right.structural
+		if bound.op == Op.require_all {
+			info.promises = left.promises | right.promises
+			info.choices = left.choices & right.choices
+		} else {
+			info.promises = left.promises & right.promises
+			info.choices = left.choices | right.choices
+		}
+	} else if bound.op == Op.type_name && bound.attrs == 0 && bound.left != 0 {
+		decl := m.tree.node(resolve_type_name(m.tree, bound.token))
+		if decl.op != Op.record || m.tree.text(decl.third) != "interface" || decl.right == 0 {
+			return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic interface")
+		}
+		info.structural = true
+	} else if bound.op == Op.type_name && bound.attrs == 0 {
+		decl := resolve_type_name(m.tree, bound.token)
+		if special(m, decl) {
+			name := m.tree.text(m.tree.node(decl).token)
+			ability := named(name)
+			if ability == Ability.none && name != "Any" {
+				return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic constraint")
+			}
+			info.promises = implied(ability)
+		} else if m.tree.node(decl).op == Op.alias && constraint_alias(m, decl, level)? {
+			info.dependency = m.tree.node(decl).left
+			aliased := resolve_bound(m, info.dependency, level)?
+			info.promises = aliased.promises
+			info.choices = aliased.choices
+			info.structural = aliased.structural
+		} else {
+			info.typ = m.builtin(m.tree.text(bound.token))
+			if info.typ == 0 {
+				info.typ = m.tree.node(decl).op == Op.alias ? resolve_alias(m, decl)? : m.info(decl).typ
+			}
+			if info.typ == 0 {
+				return_err m.tree.issue(bound.token, Reason.interface_method, "expected a type or an imported generic constraint")
+			}
+			if m.typ(info.typ).form != Form.contract {
+				info.promises = supported(m, info.typ)
+			}
+		}
+	} else {
+		return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic constraint")
+	}
+	if info.dependency == 0 {
+		info.choices = domain(m, info.typ, info.promises)
+	}
+	info.constrained = true
+	m.details.set(id, info)?
+	return info
+}
+
+@private
+func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
+	var constrained, open, structural bool
+	param := first
 	for m.tree.node(param).op == Op.type_param {
 		p := m.tree.node(param)
-		if p.third == 0 {
+		if p.left != 0 {
 			open = true
-		} else {
-			constraint := m.tree.node(p.third)
-			decl := resolve_type_name(m.tree, constraint.token)
-			contract := m.tree.node(decl).op == Op.alias ? resolve_alias(m, decl)? : m.info(decl).typ
-			if m.typ(contract).form != Form.contract {
-				return_err m.tree.issue(constraint.token, Reason.interface_method, "expected an interface as a generic constraint")
+			type_node := m.tree.node(p.third)
+			name := m.tree.text(type_node.token)
+			previous := m.tree.find(first, name)
+			if previous == 0 || previous >= param || m.tree.node(previous).left != 0 {
+				decl := resolve_type_name(m.tree, type_node.token)
+				typ := m.builtin(name)
+				if typ == 0 {
+					typ = m.tree.node(decl).op == Op.alias ? resolve_alias(m, decl)? : m.info(decl).typ
+				}
+				kind := m.typ(typ).form
+				if !kind.numeric() && typ != m.boolean && kind != Form.enumeration {
+					return_err m.tree.error_at(type_node.token, "constant parameters need a concrete integer, boolean or enum type")
+				}
 			}
-			shape := Type{form: Form.record, decl: m.typ(contract).decl, size: 1, align: 1, parameter: true, custom_default: true, needs_value: true}
-			abstract_type := m.define(shape)?
-			m.details.set(p.third, Info{typ: contract})?
+		} else {
+			bound := resolve_bound(m, p.third)?
+			shape := m.typ(bound.typ)
+			var abstract_type int64
+			if bound.typ != 0 && shape.form != Form.contract {
+				abstract_type = bound.typ
+			} else if bound.promises.has(Ability.result_type) {
+				result := m.result(0, Mode.plain)?
+				t := m.typ(result)
+				t.parameter = true
+				t.promises = bound.promises
+				abstract_type = m.define(t)?
+			} else {
+				owner := shape.form == Form.contract ? shape.decl : p.third
+				abstract_type = m.define(abstract_shape(owner, bound.promises, bound.choices))?
+			}
 			m.details.set(param, Info{typ: abstract_type})?
 			constrained = true
+			structural = structural || bound.structural || bound.typ != 0 || bound.promises != Ability.none
 		}
 		param = p.next
 	}
 	if constrained {
 		meta := m.info(id)
-		meta.constrained = true
+		meta.constrained = structural
 		meta.open_parameters = open
 		m.details.set(id, meta)?
 		if !open {
@@ -46,30 +168,129 @@ func register(@borrow_mut m Model, id, param int64) Result<void, Error> {
 
 func register_constraints(@borrow_mut m Model) Result<void, Error> {
 	for file in int64(0)..m.tree.files.len {
-		id := m.tree.node(m.tree.unit(file).root).left
+		root := m.tree.unit(file).root
+		// Metadata operations are documentation stubs with compiler
+		// signatures. Their record and callback placeholders are not types.
+		if root == m.tree.attribute_scope {
+			continue
+		}
+		id := m.tree.node(root).left
 		for id != 0 {
 			n := m.tree.node(id)
 			if n.op == Op.record || n.op == Op.function {
 				register(m, id, n.op == Op.record ? n.right : n.left)?
+			} else if n.op == Op.alias && constraint_alias(m, id, 0)? {
+				_ = resolve_bound(m, n.left)?
 			}
 			id = n.next
 		}
 	}
 }
 
+@private
+func satisfies(m Model, typ, bound int64, abilities Ability) Result<bool, Error> {
+	expr := m.node(bound)
+	requirement := m.info(bound)
+	if expr.op == Op.require_one {
+		return satisfies(m, typ, requirement.dependency, abilities)? || satisfies(m, typ, requirement.offset, abilities)?
+	}
+	if expr.op == Op.require_all {
+		return satisfies(m, typ, requirement.dependency, abilities)? && satisfies(m, typ, requirement.offset, abilities)?
+	}
+	if requirement.dependency != 0 {
+		return satisfies(m, typ, requirement.dependency, abilities)
+	}
+	if requirement.typ == 0 {
+		return abilities.has(requirement.promises)
+	}
+	if m.typ(requirement.typ).form == Form.contract {
+		return matches(m, typ, requirement.typ)
+	}
+	return typ == requirement.typ
+}
+
+@private
+func check(m Model, typ, bound, token int64) Result<void, Error> {
+	t := m.typ(typ)
+	if t.parameter {
+		declared := t.decl
+		for m.node(declared).op == Op.type_name && m.info(declared).dependency != 0 {
+			declared = m.info(declared).dependency
+		}
+		for m.node(bound).op == Op.type_name && m.info(bound).dependency != 0 {
+			bound = m.info(bound).dependency
+		}
+		if declared == bound {
+			return
+		}
+	}
+	requirement := m.info(bound)
+	if m.typ(requirement.typ).form == Form.contract {
+		return require_methods(m, typ, requirement.typ, token, effects: true)
+	}
+	if !satisfies(m, typ, bound, supported(m, typ))? {
+		scoped actual := bytes.new()?
+		describe(m, typ, 0, actual)?
+		name := m.node(bound).token
+		return_err m.tree.issue(token, Reason.generic_bound,
+			f"{actual.text()} does not satisfy the generic constraint"?, name)
+	}
+}
+
+// Only interface applications depend on the arguments of a template.
+// Share every other subtree across all its specializations.
+@private
+func bind(@borrow_mut m Model, id int64) Result<int64, Error> {
+	bound := m.info(id)
+	if !bound.structural {
+		return id
+	}
+	n := m.tree.node(id)
+	if n.op == Op.require_all || n.op == Op.require_one {
+		bound.dependency = bind(m, n.left)?
+		bound.offset = bind(m, n.right)?
+	} else if bound.dependency != 0 {
+		// An alias resolves its arguments at the definition, even when
+		// the using scope has a parameter of the same name.
+		scope := m.active
+		shift := m.shift
+		m.active = 0
+		m.shift = 0
+		bound.dependency = bind(m, bound.dependency)?
+		m.active = scope
+		m.shift = shift
+	} else {
+		bound.typ = concrete(m, n.token, n.left)?
+	}
+	bound.origin = id
+	bound.structural = false
+	instance := unchecked(id + m.shift)
+	m.details.set(instance, bound)?
+	return instance
+}
+
 func require_argument(@borrow_mut m Model, arg, constraint, token int64) Result<void, Error> {
-	contract := m.info(constraint).typ
+	instance := bind(m, constraint)?
+	if instance != constraint && m.proving {
+		t := m.typ(arg)
+		if t.parameter && t.decl == constraint {
+			contract := m.info(instance).typ
+			t.decl = contract == 0 ? instance : m.typ(contract).decl
+			m.types.set(arg, t)?
+		}
+	}
+	constraint = instance
 	if m.preparing || m.layout_depth != 0 {
 		// A record's field can precede its argument's method declarations.
-		m.requirements.append(Requirement{typ: arg, contract: contract, token: token})?
+		m.requirements.append(Requirement{typ: arg, contract: constraint, token: token})?
 	} else {
-		require_methods(m, arg, contract, token, effects: true)?
+		check(m, arg, constraint, token)?
 	}
 }
 
 func check_arguments(@borrow_mut m Model) Result<void, Error> {
 	for item in m.requirements {
-		require_methods(m, item.typ, item.contract, item.token, effects: true)?
+		check(m, item.typ, item.contract, item.token)?
 	}
 	m.requirements.clear()
 }

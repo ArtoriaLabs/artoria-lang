@@ -84,9 +84,17 @@ func type_arguments(@borrow_mut s Syntax) Result<int64, Error> {
 	for {
 		s.lines()
 		var id int64
-		if s.kind() == Kind.integer {
+		if s.kind() == Kind.integer || s.at("-") || s.at("true") || s.at("false") {
+			var sign int64
+			if s.at("-") {
+				minus := s.take()
+				sign = s.add(Node{op: Op.prefix, token: minus})?
+				if s.kind() != Kind.integer {
+					return_err s.error("expected a constant integer")
+				}
+			}
 			token := s.take()
-			id = s.add(Node{op: Op.dimension, token: token})?
+			id = s.add(Node{op: Op.dimension, token: token, left: sign})?
 		} else {
 			id = parse_type(s)?
 		}
@@ -95,6 +103,13 @@ func type_arguments(@borrow_mut s Syntax) Result<int64, Error> {
 			break
 		}
 	}
+	close_types(s)?
+	return args.head
+}
+
+@private
+func close_types(@borrow_mut s Syntax) Result<void, Error> {
+	s.lines()
 	if s.at(">>") || s.at(">=") {
 		second := s.token(s.cursor)
 		second.operator = second.operator == Operator.shr ? Operator.greater : Operator.none
@@ -104,7 +119,6 @@ func type_arguments(@borrow_mut s Syntax) Result<int64, Error> {
 	} else {
 		s.expect(">")?
 	}
-	return args.head
 }
 
 func parse_type(@borrow_mut s Syntax) Result<int64, Error> {
@@ -114,6 +128,9 @@ func parse_type(@borrow_mut s Syntax) Result<int64, Error> {
 		return_err s.error("array dimensions follow the element type, use T[] or T[N]")
 	}
 	primary := s.type_path(Op.type_name)?
+	if s.at("(") {
+		return_err s.error_at(primary.token, "a computed type needs a named alias, use type Name = smallest_typeof(CAP)")
+	}
 	if s.at("<") {
 		primary.left = type_arguments(s)?
 	}
@@ -212,12 +229,48 @@ func fields(@borrow_mut s Syntax, @borrow_mut items Chain, attrs int64, site Sit
 	}
 }
 
+// Intersection binds more tightly than union. Keep a shared expression
+// tree for aliases and parameters instead of expanding unions to products.
+@private
+func constraint_expression(@borrow_mut s Syntax, intersection bool = false) Result<int64, Error> {
+	var left int64
+	if s.accept("(") {
+		s.enter()?
+		s.lines()
+		left = constraint_expression(s)?
+		s.lines()
+		s.expect(")")?
+		s.leave()
+	} else {
+		left = parse_type(s)?
+	}
+	for s.at("&") || (!intersection && s.at("|")) {
+		op := s.at("&") ? Op.require_all : Op.require_one
+		token := s.take()
+		s.lines()
+		var right int64
+		if op == Op.require_one {
+			right = constraint_expression(s, true)?
+		} else if s.accept("(") {
+			s.enter()?
+			right = constraint_expression(s)?
+			s.expect(")")?
+			s.leave()
+		} else {
+			right = parse_type(s)?
+		}
+		left = s.add(Node{op: op, token: token, left: left, right: right})?
+	}
+	return left
+}
+
 func type_params(@borrow_mut s Syntax, record bool) Result<int64, Error> {
 	if !s.accept("<") {
 		return 0
 	}
 	var params Chain
 	for {
+		s.lines()
 		attrs := attributes(s)?
 		var dimension int64
 		if s.at("const") {
@@ -225,16 +278,29 @@ func type_params(@borrow_mut s Syntax, record bool) Result<int64, Error> {
 		}
 		name := s.name()?
 		s.local_name(name)?
-		id := s.add(Node{op: Op.type_param, token: name, left: dimension, attrs: attrs})?
-		if dimension == 0 && s.kind() == Kind.word {
-			if attrs != 0 {
-				return_err s.error_at(name, "a phantom parameter cannot require an interface")
-			}
-			constraint := s.type_path(Op.type_name)?
-			bound := s.add(constraint)?
-			(s.nodes[id]?).third = bound
-			s.has_constraints = true
+		if s.find(params.head, s.text(name)) != 0 {
+			return_err s.error_at(name, "duplicate generic parameter")
 		}
+		id := s.add(Node{op: Op.type_param, token: name, left: dimension, attrs: attrs})?
+		if dimension != 0 {
+			for ch in s.text(name) {
+				if ch >= 'a' && ch <= 'z' {
+					return_err s.issue(name, Reason.generic_bound, "constant generic parameters must be UPPERCASE")
+				}
+			}
+			if s.kind() != Kind.word {
+				return_err s.issue(name, Reason.generic_bound, "declare a constant parameter type, for example const CAP usize")
+			}
+			bound := parse_type(s)?
+			(s.nodes[id]?).third = bound
+		} else {
+			if s.kind() != Kind.word && !s.at("(") {
+				return_err s.issue(name, Reason.generic_bound, "declare a generic bound, use Any from std.generics for unrestricted parameters")
+			}
+			bound := constraint_expression(s)?
+			(s.nodes[id]?).third = bound
+		}
+		s.has_constraints = true
 		if record && dimension == 0 && s.accept("=") {
 			fallback := parse_type(s)?
 			(s.nodes[id]?).right = fallback
@@ -244,7 +310,7 @@ func type_params(@borrow_mut s Syntax, record bool) Result<int64, Error> {
 			break
 		}
 	}
-	s.expect(">")?
+	close_types(s)?
 	return params.head
 }
 
@@ -327,7 +393,8 @@ func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int
 			if s.accept("func") {
 				return function_body(s, Node{op: Op.prototype, token: name, attrs: attrs}, true)
 			}
-			target := parse_type(s)?
+			target := constraint_expression(s)?
+			s.has_constraints = true
 			return s.add(Node{op: Op.alias, token: name, attrs: attrs, left: target})
 		}
 		s.expect("string")?
@@ -368,6 +435,24 @@ func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int
 				s.features = before
 			}
 			s.link(items, fn)?
+		} else if s.accept("type") {
+			alias := s.name()?
+			if a != 0 || s.find(record.right, s.text(alias)) != 0 {
+				return_err s.error_at(alias, "expected a distinct, unqualified type alias")
+			}
+			s.local_name(alias)?
+			s.expect("=")?
+			operation := s.type_path(Op.type_name)?
+			callee := s.add(operation)?
+			s.expect("(")?
+			value := s.name()?
+			param := s.find(record.right, s.text(value))
+			if param == 0 || s.node(param).left == 0 {
+				return_err s.error_at(value, "smallest_typeof requires a constant generic parameter")
+			}
+			s.expect(")")?
+			id := s.add(Node{op: Op.alias, token: alias, left: param, right: callee})?
+			s.link(items, id)?
 		} else if (s.at("struct") || s.at("class")) && (s.text(keyword) == "class" || s.text(keyword) == "struct") ||
 			(s.at("enum") && s.text(keyword) == "class") {
 			s.enter()?

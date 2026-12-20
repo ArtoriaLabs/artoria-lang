@@ -339,6 +339,32 @@ if options.has(RenderOptions.Lighting) {
 
 ## Generics
 
+Declare a bound for every type parameter, including on `oneof` and
+`interface`. Import `Any` from `std.generics` when no operations are needed.
+Use `&` for all requirements and `|` for alternatives. `&` binds more
+tightly. Only operations common to every alternative are available.
+
+Prefer descriptive aliases for long or repeated bounds. Keep a local
+alias private and near the type it describes.
+
+```atl
+from std.generics import Copyable, Default, Plain, smallest_typeof
+
+@private type StoredValue = Plain & Copyable & Default
+
+struct Buffer<T StoredValue, const CAP usize> {
+	type Count = smallest_typeof(CAP)
+
+	var items T[CAP]
+	var used Count
+}
+```
+
+Name constant parameters in uppercase and declare their value type.
+`CAP` retains its declared type in expressions. `smallest_typeof(CAP)`
+requires a named alias and selects the smallest unsigned type that holds
+zero through the capacity, inclusive. A capacity of 256 requires `uint16`.
+
 Generic functions, structs and classes specialize for values and owners.
 A direct `if T is string` selects a branch at specialization time. In generic
 storage, `@owned T` owns strings and stores plain values inline. A return
@@ -350,12 +376,11 @@ An `@immutable` type argument stays immutable through nested generic types.
 `if T is immutable` selects a branch at specialization time.
 
 ```atl
+from std.generics import Any
+
 @requires_mutable(A, C)
-class Layout<A, B, C> {
-	func measure(@borrow_mut first A, template B, @borrow_mut last C) {
-		first.size = template.size
-		last.size = template.size
-	}
+class Layout<A Any, B Any, C Any> {
+	func measure(@borrow_mut first A, template B, @borrow_mut last C) {}
 }
 ```
 
@@ -370,7 +395,7 @@ can read but cannot write, even inside `unsafe`. Unavailable bodies are
 skipped. The condition cannot change a virtual slot, operator, error
 conversion or lifecycle method. No runtime metadata is needed.
 
-### Optional generic contracts
+### Structural contracts
 
 ```atl
 interface Writer {
@@ -387,7 +412,7 @@ func send_frame<W Writer>(@borrow_mut out W, frame byte[]) Result {
 effects are part of the contract. The type needn't declare `: Writer`.
 The compiler checks the body against those promises, including calls
 through helpers. Calling `out.seek()` fails even if every caller passes
-a file. Plain `<W>` checks operations only at specialization.
+a file.
 
 Use `@borrow_mut out W` for a concrete specialization. Matching alone
 emits no table. Use `@borrow_mut out Writer` for a borrowed view with
@@ -400,8 +425,9 @@ result.
 
 ```atl
 from std.attributes import phantom
+from std.generics import Any
 
-struct Handle<@phantom T> {
+struct Handle<@phantom T Any> {
 	var id uint64
 }
 ```

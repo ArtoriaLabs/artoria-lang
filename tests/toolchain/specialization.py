@@ -12,14 +12,16 @@ def program(count):
     yield """// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-@pure func pair<Source, Destination>() int32 {
+from std.generics import Any
+
+@pure func pair<Source Any, Destination Any>() int32 {
 	if Source is Destination {
 		return 1
 	}
 	return 0
 }
 
-@pure func matches<Source>() int32 {
+@pure func matches<Source Any>() int32 {
 	var total int32
 """
     for index in range(count):
@@ -43,7 +45,9 @@ def verify(compiler, work):
     # must still be diagnosed even though the condition depends on T.
     closed = work / "unreachable.atl"
     closed.write_text(
-        """@pure func choose<T>() int32 {
+        """from std.generics import Any
+
+@pure func choose<T Any>() int32 {
 	if T is int32 {
 		return 1
 	} else {

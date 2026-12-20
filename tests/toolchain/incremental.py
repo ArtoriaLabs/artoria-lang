@@ -118,6 +118,7 @@ func scale(x int64) int64 {
 }
 """)
     write(source / "grid.atl", """import world.scale
+from std.generics import Any
 struct Tile {
 	struct Value {
 		var count int64
@@ -125,7 +126,7 @@ struct Tile {
 }
 
 @pure
-func tile<T>(value T) T {
+func tile<T Any>(value T) T {
 	return value
 }
 

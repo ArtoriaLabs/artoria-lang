@@ -30,6 +30,8 @@ from root.something import (
 )
 ```
 
+Prefer short, descriptive type aliases for long or repeated generic constraints, including in the standard library. Use a private alias near its declaration when the requirement is local, for example `@private type StoredValue = Plain & Copyable & Default`. Keep simple bounds inline.
+
 For intentional wrapping arithmetic, prefer `unchecked(x * scale + offset)` over chains of `wrap_mul` and `wrap_add`. Keep fallible inputs outside the expression. Use ordinary arithmetic when the bounds are proven.
 
 ## Source headers and attribution
