@@ -11,7 +11,7 @@ from compiler.frontend.types.model import Model, Form
 @private
 struct Place {
 	var slot, offset, field, root int64
-	var indirect bool
+	var indirect, shared, strict bool
 	var width byte
 
 	@pure
@@ -40,7 +40,7 @@ func place(@borrow v Value) Place {
 	}
 	return Place{
 		slot: v.slot, offset: v.offset, field: v.order_field, indirect: v.indirect,
-		root: v.origin().id, width: byte.wrap(v.size),
+		root: v.origin().id, width: byte.wrap(v.size), shared: v.may_alias_global(),
 	}
 }
 
@@ -80,7 +80,10 @@ struct Comparison {
 	var op Operator
 
 	@pure
-	func affected(@borrow v Value) bool {
+	func affected(@borrow v Value, shared bool) bool {
+		if shared && (this.a.shared || this.b.shared) {
+			return true
+		}
 		return this.a.overlaps(v) || this.b.overlaps(v)
 	}
 }
@@ -127,19 +130,23 @@ struct Relations {
 
 	// Copy only the part of the active chain above the oldest invalidated
 	// fact. A saved sibling branch still owns its original chain.
-	func forget(@borrow target Value) Result {
+	func forget(@borrow target Value, shared bool = false) Result {
 		if this.head == 0 {
 			return
 		}
-		if target.origin().field < 0 {
+		root := target.origin()
+		if root.field < 0 {
 			this.head = 0
 			return
 		}
+		// An incoming reference can alias a mutable global even if the
+		// global is named directly or written in a different function.
+		shared = shared || root.id < -1
 		index := this.head
 		prefix := index
 		for index != 0 {
 			@borrow fact := this.entries[unchecked(index - 1)]?
-			if fact.affected(target) {
+			if fact.affected(target, shared) {
 				prefix = fact.previous
 			}
 			index = fact.previous
@@ -149,7 +156,7 @@ struct Relations {
 		for index != prefix {
 			fact := this.entries[unchecked(index - 1)]?
 			index = fact.previous
-			if !fact.affected(target) {
+			if !fact.affected(target, shared) {
 				fact.previous = this.head
 				this.entries.append(fact)?
 				this.head = this.entries.len
@@ -182,8 +189,11 @@ struct Relations {
 		return uint32.try_from(this.entries.len)?
 	}
 
-	func assume(id uint32, yes bool) Result {
+	func assume(id uint32, yes, shared_stale bool) Result {
 		test := this.entries[unchecked(id - 1)]?
+		if shared_stale && (test.a.shared || test.b.shared) {
+			return
+		}
 		if !yes {
 			test.op = test.op.inverse()
 		}
@@ -299,17 +309,71 @@ struct Relations {
 		}
 	}
 
+	// A checked call and a branch both introduce an order fact. Store
+	// direct assumptions once, without a separate pending test.
+	func require(@borrow a, b Value, op Operator) Result {
+		if (a.slot == 0 && !a.immediate) || (b.slot == 0 && !b.immediate) ||
+			a.origin().field < 0 || b.origin().field < 0 {
+			return
+		}
+		test := Comparison{a: place(a), b: place(b), typ: a.typ, op: op, previous: this.head}
+		if op == Operator.greater || op == Operator.greater_equal {
+			test.a = place(b)
+			test.b = place(a)
+			test.op = op == Operator.greater ? Operator.less : Operator.less_equal
+		}
+		this.entries.append(test)?
+		this.head = this.entries.len
+	}
+
+	@readonly
+	func proves(m Model, @borrow a, b Value, op Operator) Result<bool> {
+		switch op {
+			case Operator.less:
+				return this.ordered(m, a, b, true)
+			case Operator.less_equal:
+				return this.ordered(m, a, b)
+			case Operator.greater:
+				return this.ordered(m, b, a, true)
+			case Operator.greater_equal:
+				return this.ordered(m, b, a)
+			case Operator.equal:
+				return this.ordered(m, a, b)? && this.ordered(m, b, a)?
+			case Operator.unequal:
+				if (a.immediate && a.bits == 0 && b.bounds.nonzero) || (b.immediate && b.bits == 0 && a.bounds.nonzero) {
+					return true
+				}
+				if this.ordered(m, a, b, true)? || this.ordered(m, b, a, true)? {
+					return true
+				}
+				if (a.slot != 0 || a.immediate) && (b.slot != 0 || b.immediate) {
+					x := place(a)
+					y := place(b)
+					index := this.head
+					for index != 0 {
+						@borrow fact := this.entries[unchecked(index - 1)]?
+						if fact.typ == a.typ && fact.op == Operator.unequal &&
+							((x.same(fact.a) && y.same(fact.b)) || (x.same(fact.b) && y.same(fact.a))) {
+							return true
+						}
+						index = fact.previous
+					}
+				}
+		}
+		return false
+	}
+
 	// Most queries have a direct interval proof, a field declaration or
 	// one controlling guard. Visit longer chains only if those fail.
 	@readonly
-	func ordered(m Model, @borrow x, y Value) Result<bool> {
+	func ordered(m Model, @borrow x, y Value, strict bool = false) Result<bool> {
 		if x.typ != y.typ || !x.form.numeric() {
 			return false
 		}
 		typ := m.typ(x.typ)
 		hi := range_of(x.bounds, typ).hi
 		lo := range_of(y.bounds, typ).lo
-		if hi == lo || less(hi, lo, x.form == Form.signed_number) {
+		if (!strict && hi == lo) || less(hi, lo, x.form == Form.signed_number) {
 			return true
 		}
 		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
@@ -317,7 +381,7 @@ struct Relations {
 		}
 		a := place(x)
 		b := place(y)
-		if covers(m, a, b) {
+		if !strict && covers(m, a, b) {
 			return true
 		}
 		var indirect bool
@@ -325,17 +389,23 @@ struct Relations {
 		for index != 0 {
 			@borrow fact := this.entries[unchecked(index - 1)]?
 			index = fact.previous
-			if fact.typ != x.typ || fact.op == Operator.unequal {
+			if fact.typ != x.typ {
+				continue
+			}
+			if fact.op == Operator.unequal {
+				if strict && declared(m, a, b) && ((a.same(fact.a) && b.same(fact.b)) || (a.same(fact.b) && b.same(fact.a))) {
+					return true
+				}
 				continue
 			}
 			if covers(m, a, fact.a) {
-				if covers(m, fact.b, b) {
+				if (!strict || fact.op == Operator.less) && covers(m, fact.b, b) {
 					return true
 				}
 				indirect = true
 			}
 			if fact.op == Operator.equal && covers(m, a, fact.b) {
-				if covers(m, fact.a, b) {
+				if !strict && covers(m, fact.a, b) {
 					return true
 				}
 				indirect = true
@@ -344,20 +414,20 @@ struct Relations {
 		if !indirect && a.field <= 0 {
 			return false
 		}
-		return this.follow(m, a, b, x.typ)
+		return this.follow(m, a, b, x.typ, strict)
 	}
 
 	// Follow only edges that still hold on this path. Each place is
-	// visited once, even for cycles such as a <= b && b <= a.
+	// visited at most once per strength, even on a <= b && b <= a.
 	@private @readonly
-	func follow(m Model, start, end Place, typ int64) Result<bool> {
+	func follow(m Model, start, end Place, typ int64, strict bool) Result<bool> {
 		scoped queue := List<Place>.new()?
 		queue.append(start)?
 		var cursor usize
 		for cursor < queue.len {
 			current := queue[cursor]?
 			unchecked(cursor++)
-			if covers(m, current, end) {
+			if (!strict || current.strict) && covers(m, current, end) {
 				return true
 			}
 			if current.field > 0 {
@@ -382,10 +452,14 @@ struct Relations {
 					continue
 				}
 				if covers(m, current, fact.a) {
-					enqueue(queue, fact.b)?
+					next := fact.b
+					next.strict = current.strict || (strict && fact.op == Operator.less)
+					enqueue(queue, next)?
 				}
 				if fact.op == Operator.equal && covers(m, current, fact.b) {
-					enqueue(queue, fact.a)?
+					next := fact.a
+					next.strict = current.strict
+					enqueue(queue, next)?
 				}
 			}
 		}
@@ -396,7 +470,7 @@ struct Relations {
 @private
 func enqueue(@borrow_mut queue List<Place>, candidate Place) Result {
 	for @borrow known in queue {
-		if candidate.same(known) {
+		if candidate.same(known) && (!candidate.strict || known.strict) {
 			return
 		}
 	}

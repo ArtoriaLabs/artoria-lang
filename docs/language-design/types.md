@@ -98,7 +98,9 @@ var my_uint8 uint8 = 10
 something := int64(my_uint8)
 ```
 
-## Field relations
+## Compile-time contracts
+
+### Field relations
 
 ```atl
 from std.contracts import always
@@ -135,7 +137,36 @@ Give the compiler a guard when it cannot prove a write. `unchecked` only
 changes arithmetic. It cannot waive the contract. Lending an individual
 constrained field for mutation is an error. A whole struct may be lent.
 
-The attribute adds no runtime checks, instance data or reflection metadata.
+### Functions and methods
+
+`@always` from `std.contracts` adds no runtime checks or metadata.
+
+```atl
+@always(high >= low && low >= 0) @pure
+func distance(high, low int32) int32 {
+	return high - low
+}
+
+struct Operations<T Any> {
+	@always(T is Comparable) @pure
+	func same(a, b T) bool {
+		return a == b
+	}
+}
+```
+
+Callers must prove every value condition. Compare integer parameters, stored
+struct fields such as `this.position`, lengths and constants of the same type.
+Use `<`, `<=`, `==`, `!=`, `>=` or `>`. Arguments are evaluated in source order.
+A by-value argument keeps its captured value. Writes and mutable borrows
+invalidate facts about the original storage. If a borrow can refer to a
+mutable global, a call with access to that global can also invalidate the
+proof. Conditions hold at function entry. Wrap a restricted call in a function that proves its conditions
+before passing it as an unrestricted callback.
+
+`T is Bound` strengthens the bound only inside that function or method.
+Other methods of the same type remain available. Import `Any` and `Comparable`
+from `std.generics`. Prefer aliases for long bounds using `&` and `|`.
 
 ## Integer arithmetic
 

@@ -1,0 +1,138 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value, shape
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.loans import invalidate
+from compiler.frontend.analysis.ranges import Interval
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model, Mode
+from compiler.frontend.types.preconditions import Input, Source
+from compiler.ir.code import Code
+from compiler.ir.values.collections import length
+
+enum Context: byte {
+	@default direct, entry, deferred, constructing
+}
+
+@private @no_heap
+func project(m Model, @borrow_mut c Code, @borrow operand Input, value Value) Result<Value, Error> {
+	if operand.source == Source.length {
+		return length(m, c, value)
+	}
+	if operand.source == Source.field {
+		info := m.info(operand.member)
+		field := shape(m, value.part(info.offset, 0), info.typ)
+		if info.field_range != 0 {
+			field.order_field = operand.member
+		}
+		field.derive(value)
+		return field
+	}
+	return value
+}
+
+@private @no_heap
+func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @borrow receiver Value,
+			first int64, context Context) Result<Value, Error> {
+	if operand.source == Source.literal {
+		return integer_constant(m, typ, operand.bits)
+	}
+	if operand.source == Source.constant {
+		return integer_constant(m, typ, uint64.wrap(m.info(operand.member).offset))
+	}
+	var argument Value = receiver
+	if operand.position != 0 {
+		i := unchecked(operand.position - 1)
+		switch context {
+			case Context.entry:
+				argument = (c.flow.locals[i]?).value
+			case Context.direct:
+				argument = c.args[unchecked(first + i)]?
+			case Context.deferred:
+				argument = c.cleanup.saved[unchecked(first + i)]?
+		}
+	}
+	// A later argument may have called code that replaces the global
+	// behind a borrow. Only a snapshot keeps the earlier refinement.
+	if argument.may_alias_global() && context != Context.entry {
+		argument.bounds = Interval{}
+	}
+	result := project(m, c, operand, argument)?
+	if result.may_alias_global() && (context == Context.deferred || context == Context.constructing) {
+		result.slot = 0
+	}
+	result.bounds = c.flow.relations.refined(m, result)
+	return result
+}
+
+// Expressions are evaluated in source order, then arranged by parameter.
+// Keep a snapshot equal to its source only until that source is written.
+func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow source, saved Value) Result<void, Error> {
+	id := checks
+	for id != 0 {
+		@borrow rule := m.preconditions[unchecked(id - 1)]?
+		id = rule.previous
+		if rule.left.position == unchecked(slot + 1) {
+			x := project(m, c, rule.left, source)?
+			y := project(m, c, rule.left, saved)?
+			c.flow.relations.require(x, y, Operator.equal)?
+		}
+		if rule.right.position == unchecked(slot + 1) {
+			x := project(m, c, rule.right, source)?
+			y := project(m, c, rule.right, saved)?
+			c.flow.relations.require(x, y, Operator.equal)?
+		}
+	}
+}
+
+// No test or branch is emitted. The same declaration binds call arguments
+// at the use site and introduces their proven relation at function entry.
+func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, first, site int64, context Context) Result<void, Error> {
+	info := m.info(fn)
+	id := info.conditions
+	for id != 0 {
+		@borrow rule := m.preconditions[unchecked(id - 1)]?
+		id = rule.previous
+		test := m.tree.node(rule.clause)
+		op := m.tree.token(test.token).operator
+		left := value_of(m, c, rule.left, rule.typ, receiver, first, context)?
+		right := value_of(m, c, rule.right, rule.typ, receiver, first, context)?
+		if context == Context.entry {
+			c.flow.relations.require(left, right, op)?
+		} else if !c.flow.relations.proves(m, left, right, op)? {
+			name := m.tree.text(m.node(fn).token)
+			a := m.tree.text(m.tree.node(test.left).token)
+			b := m.tree.text(m.tree.node(test.right).token)
+			sign := m.tree.node(test.right).third != 0 ? "-" : ""
+			return_err m.tree.issue(site, Reason.invariant,
+				f"cannot prove {a} {op.symbol()} {sign}{b} for {name}"?, test.token)
+		}
+	}
+	if context == Context.entry {
+		for i in usize(0)..c.flow.locals.len {
+			value := (c.flow.locals[i]?).value
+			if value.form.numeric() && value.mode == Mode.plain {
+				bounds := c.flow.relations.refined(m, value)
+				(c.flow.locals[i]?).value.bounds = bounds
+			}
+		}
+		return
+	}
+	if context == Context.deferred {
+		return
+	}
+	// The borrow starts during argument evaluation, but the callee has
+	// not yet written anything at the point where its rules must hold.
+	if receiver.typ != 0 && !info.readonly && m.tree.text(m.node(fn).token) != "new" {
+		invalidate(c.flow, receiver)?
+	}
+	param := m.first_param(fn)
+	for i in first..c.args.len {
+		if m.param_info(fn, param).mode == Mode.write {
+			invalidate(c.flow, c.args[i]?)?
+		}
+		param = m.tree.node(param).next
+	}
+}

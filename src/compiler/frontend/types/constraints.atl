@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.metadata import applied
 from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
@@ -112,6 +113,23 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 }
 
 @private
+func proof_type(@borrow_mut m Model, expr int64, bound Info) Result<int64, Error> {
+	shape := m.typ(bound.typ)
+	if bound.typ != 0 && shape.form != Form.contract {
+		return bound.typ
+	}
+	if bound.promises.has(Ability.result_type) {
+		result := m.result(0, Mode.plain)?
+		t := m.typ(result)
+		t.parameter = true
+		t.promises = bound.promises
+		return m.define(t)?
+	}
+	owner := shape.form == Form.contract ? shape.decl : expr
+	return m.define(abstract_shape(owner, bound.promises, bound.choices))?
+}
+
+@private
 func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 	var constrained, open, structural bool
 	var position int64
@@ -143,20 +161,7 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 			}
 		} else {
 			bound := resolve_bound(m, p.third)?
-			shape := m.typ(bound.typ)
-			var abstract_type int64
-			if bound.typ != 0 && shape.form != Form.contract {
-				abstract_type = bound.typ
-			} else if bound.promises.has(Ability.result_type) {
-				result := m.result(0, Mode.plain)?
-				t := m.typ(result)
-				t.parameter = true
-				t.promises = bound.promises
-				abstract_type = m.define(t)?
-			} else {
-				owner := shape.form == Form.contract ? shape.decl : p.third
-				abstract_type = m.define(abstract_shape(owner, bound.promises, bound.choices))?
-			}
+			abstract_type := proof_type(m, p.third, bound)?
 			m.details.set(param, Info{typ: abstract_type, offset: position})?
 			constrained = true
 			structural = structural || bound.structural || bound.typ != 0 || bound.promises != Ability.none
@@ -169,8 +174,11 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 		meta.constrained = structural
 		meta.open_parameters = open
 		m.details.set(id, meta)?
+		if m.tree.node(id).op == Op.record {
+			register_methods(m, id)?
+		}
 		if !open {
-			m.templates.append(Template{decl: id, token: m.node(id).token})?
+			queue_proofs(m, id, 0, m.node(id).token)?
 		}
 	}
 }
@@ -196,8 +204,153 @@ func register_constraints(@borrow_mut m Model) Result<void, Error> {
 	}
 }
 
+// Each restricted method gets a separate proof under the intersection of
+// its receiver's original bounds and its own additional promises.
+@private
+func register_methods(@borrow_mut m Model, decl int64) Result<void, Error> {
+	method := m.tree.node(decl).left
+	for method != 0 {
+		fn := m.tree.node(method)
+		if fn.op == Op.function && fn.attrs != 0 {
+			attr := applied(m.tree, fn.attrs, m.tree.always_marker)
+			for attr != 0 {
+				item := m.tree.node(attr)
+				id := item.left
+				for id != 0 {
+					clause := m.tree.node(id)
+					if clause.third != 0 {
+						bound := resolve_bound(m, clause.third)?
+						typ := proof_type(m, clause.third, bound)?
+						param := m.tree.node(clause.left).left
+						m.details.set(id, Info{typ: typ, dependency: param})?
+						m.details.set(method, Info{constrained: true})?
+					}
+					id = clause.next
+				}
+				attr = applied(m.tree, item.next, m.tree.always_marker)
+			}
+		}
+		method = fn.next
+	}
+}
+
+func queue_proofs(@borrow_mut m Model, decl, instance, token int64) Result {
+	m.templates.append(Template{decl: decl, instance: instance, token: token})?
+	if m.tree.node(decl).op != Op.record || m.tree.always_marker == 0 {
+		return
+	}
+	method := m.tree.node(decl).left
+	for method != 0 {
+		fn := m.tree.node(method)
+		if fn.op == Op.function && m.info(method).constrained {
+			m.templates.append(Template{decl: decl, instance: instance, token: fn.token, method: method})?
+		}
+		method = fn.next
+	}
+}
+
+@pure
+func proof_argument(m Model, method, param int64) int64 {
+	typ := m.info(param).typ
+	if method != 0 {
+		attr := applied(m.tree, m.tree.node(method).attrs, m.tree.always_marker)
+		for attr != 0 {
+			item := m.tree.node(attr)
+			id := item.left
+			for id != 0 {
+				refinement := m.info(id)
+				if refinement.dependency == param {
+					typ = refinement.typ
+				}
+				id = m.tree.node(id).next
+			}
+			attr = applied(m.tree, item.next, m.tree.always_marker)
+		}
+	}
+	return typ
+}
+
+// A promised intersection provides either constituent. A union promises
+// only what every alternative supplies. Preserve a named union as a whole
+// when passing it to a method with that same requirement.
+@private @pure
+func entails(m Model, given, needed int64) bool {
+	if given == needed {
+		return true
+	}
+	if given == 0 || needed == 0 {
+		return false
+	}
+	x := m.info(given)
+	y := m.info(needed)
+	if m.node(needed).op == Op.type_name && y.dependency != 0 {
+		return entails(m, given, y.dependency)
+	}
+	switch m.node(given).op {
+		case Op.type_name:
+			if x.dependency != 0 {
+				return entails(m, x.dependency, needed)
+			}
+		case Op.require_all:
+			return entails(m, x.dependency, needed) || entails(m, x.offset, needed)
+		case Op.require_one:
+			return entails(m, x.dependency, needed) && entails(m, x.offset, needed)
+	}
+	return false
+}
+
+// Bind generic interfaces before matching the method. Their signatures
+// may themselves be waiting in the record preparation queue.
+func prepare_conditions(@borrow_mut m Model, method int64) Result<void, Error> {
+	attr := applied(m.tree, m.tree.node(method).attrs, m.tree.always_marker)
+	for attr != 0 {
+		item := m.tree.node(attr)
+		id := item.left
+		for id != 0 {
+			clause := m.tree.node(id)
+			if clause.third != 0 {
+				typ := m.local_info(m.info(id).dependency).typ
+				bound := bind(m, clause.third)?
+				if m.proving && bound != clause.third {
+					t := m.typ(typ)
+					if t.parameter && t.decl == clause.third {
+						t.decl = bound
+						m.types.set(typ, t)?
+					}
+				}
+				m.details.set(unchecked(id + m.shift), Info{typ: typ, dependency: m.info(bound).offset})?
+			}
+			id = clause.next
+		}
+		attr = applied(m.tree, item.next, m.tree.always_marker)
+	}
+}
+
+func excluded_condition(m Model, method int64) Result<int64, Error> {
+	attr := applied(m.tree, m.tree.node(method).attrs, m.tree.always_marker)
+	for attr != 0 {
+		item := m.tree.node(attr)
+		id := item.left
+		for id != 0 {
+			clause := m.tree.node(id)
+			if clause.third != 0 {
+				test := m.local_info(id)
+				if !satisfies(m, test.typ, test.dependency, supported(m, test.typ))? {
+					return id
+				}
+			}
+			id = clause.next
+		}
+		attr = applied(m.tree, item.next, m.tree.always_marker)
+	}
+	return 0
+}
+
 @private
 func satisfies(m Model, typ, bound int64, abilities Ability) Result<bool, Error> {
+	if m.typ(typ).parameter && entails(m, m.typ(typ).decl, bound) {
+		return true
+	}
 	expr := m.node(bound)
 	requirement := m.info(bound)
 	if expr.op == Op.require_one {

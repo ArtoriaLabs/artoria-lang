@@ -22,6 +22,7 @@ from compiler.frontend.analysis.ranges import singleton
 from compiler.lower.attributes.views import make_view
 from compiler.lower.call.binding import Argument, Arguments
 from compiler.lower.call.inline import prepare_inline
+from compiler.lower.call.preconditions import Context, conditions, captured
 from compiler.lower.feedback import hit
 from compiler.lower.call.targets import invoke_symbol
 from compiler.lower.call.variadic import pack_values
@@ -94,6 +95,14 @@ func retain_source(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow s
 
 func check_safety(m Model, fn, token int64, in_unsafe bool) Result<void, Error> {
 	if m.info(fn).unavailable {
+		excluded := m.info(fn).excluded_by
+		if excluded != 0 {
+			rule := m.tree.node(int64(excluded))
+			param := m.tree.text(m.tree.node(rule.left).token)
+			name := m.tree.text(m.node(fn).token)
+			return_err m.tree.issue(token, Reason.generic_bound,
+				f"type argument {param} does not satisfy the @always constraint on {name}"?, rule.token)
+		}
 		return_err m.tree.issue(token, Reason.immutable_access,
 			"this method requires a mutable type argument", m.node(fn).token)
 	}
@@ -155,7 +164,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
 		}
 		if receiver.form != Form.enumeration && m.tree.text(decl.token) != "new" {
 			write := !info.readonly
-			reserve(m, c.flow, receiver, write, mark)?
+			reserve(m, c.flow, receiver, write, mark, info.conditions != 0)?
 			if receiver.form == Form.object || receiver.form == Form.contract {
 				pass_reference(m, c, receiver, fn, -1, inputs.site, inputs.direct)?
 			}
@@ -200,7 +209,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
 				if v.mode == Mode.owner && v.local == 0 && !v.temporary {
 					return_err m.tree.error_at(token, "bind the owner before borrowing it")
 				}
-				reserve(m, c.flow, v, spec.mode == Mode.write, mark)?
+				reserve(m, c.flow, v, spec.mode == Mode.write, mark, info.conditions != 0)?
 				if v.form == Form.object || v.form == Form.contract {
 					pass_reference(m, c, v, fn, unchecked(arg.slot + 1), inputs.site, inputs.direct)?
 				}
@@ -223,9 +232,16 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
 				}
 				// A moved @no_copy argument already grants the callee exclusive
 				// use of this slot. Other values need a private snapshot.
-				if !v.no_copy && ((m.typ(v.typ).aggregate() && !v.fresh(before)) ||
-					(inputs.arg != 0 && (v.local != 0 || v.indirect || v.global_id > 0))) {
-					v = snapshot(m, c, v)
+				// Later arguments can write an earlier operand through its
+				// parent or an alias. Only a fresh slot or an immediate is
+				// already independent of all preceding storage.
+				if !v.no_copy && !v.immediate && !v.fresh(before) &&
+					(inputs.arg != 0 || m.typ(v.typ).aggregate()) {
+					saved := snapshot(m, c, v)
+					if info.conditions != 0 {
+						captured(m, c, info.conditions, arg.slot, v, saved)?
+					}
+					v = saved
 				}
 		}
 		if carries && v.depends.id != 0 {
@@ -238,6 +254,14 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, receiver Va
 		put_argument(c.args, unchecked(first + arg.slot), v)?
 	}
 	c.flow.loans.truncate(mark)?
+	if info.conditions != 0 {
+		site := inputs.site != 0 ? inputs.site : c.flow.step
+		// Object allocation and field construction can invoke user code
+		// after collecting arguments and before the constructor starts.
+		t := m.typ(receiver.typ)
+		delayed := (t.form == Form.object || t.construct_fields) && m.tree.text(decl.token) == "new"
+		conditions(m, c, fn, receiver, first, site, delayed ? Context.constructing : Context.direct)?
+	}
 	if info.stores != 0 {
 		transfer_dependencies(m, c, fn, first, receiver, int64(info.stores))?
 	}
@@ -306,6 +330,7 @@ func indirect_call(@borrow_mut m Model, @borrow_mut c Code, value Value, args in
 	dst := destination(m, c, out)
 	inputs := pass_arguments(c, start)?
 	load(c, target, Lane.result)
+	c.shared_write()
 	c.emit(Step{op: Operation.dispatch, target: inputs, src: Lane.result})
 	c.calls.append(Dependency{target: fn})?
 	receive(c, dst)
@@ -329,6 +354,9 @@ func destination(m Model, @borrow c Code, out Value) Value {
 func invoke_prepared(@borrow_mut m Model, @borrow_mut c Code, fn, start int64, dst Value, direct bool = false, reverse bool = false, site int64 = 0) Result<void, Error> {
 	info := m.info(fn)
 	if info.slot != 0 && dispatch_class(m, c, fn, start, dst, direct, reverse)? {
+		if !info.pure {
+			c.shared_write()
+		}
 		return
 	}
 	var slot int64
@@ -349,6 +377,9 @@ func invoke_prepared(@borrow_mut m Model, @borrow_mut c Code, fn, start int64, d
 			info = m.info(fn)
 		}
 		if info.expansion != 0 && expand(c, info, start, dst)? {
+			if !info.pure {
+				c.shared_write()
+			}
 			// Keep the source-level edge for effect and lifecycle checks,
 			// even when the machine code needs no callable symbol.
 			c.calls.append(Dependency{target: fn, usage: Usage.inlined})?

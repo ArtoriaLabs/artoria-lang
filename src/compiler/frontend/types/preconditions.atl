@@ -1,0 +1,146 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.metadata import applied
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.integers import integer_bits
+from compiler.frontend.types.model import Model, Form
+from compiler.frontend.types.resolve import constant_argument
+
+enum Source: byte {
+	@default parameter, field, length, literal, constant
+}
+
+// Positions count ordinary arguments in declaration order, starting at
+// one. Zero denotes the receiver. ABI-only arguments never appear here.
+struct Input {
+	var source Source
+	var position, member int64
+	var bits uint64
+}
+
+struct Precondition {
+	var left, right Input
+	var typ, clause int64
+	var previous uint32
+}
+
+@private
+func operand(m Model, fn, receiver, id, expected int64, @borrow_mut typ int64) Result<Input, Error> {
+	n := m.tree.node(id)
+	if n.op == Op.literal {
+		bits := integer_bits(m.tree, n.token, m.typ(expected), n.third != 0)?
+		typ = expected
+		return Input{source: Source.literal, bits: bits}
+	}
+	root := n.op == Op.member ? m.tree.node(n.left).token : n.token
+	name := m.tree.text(root)
+	var input Input
+	if name == "this" {
+		attrs := m.tree.node(fn).attrs
+		if receiver == 0 || m.tree.has(attrs, "static") || m.tree.text(m.tree.node(fn).token) == "new" {
+			return_err m.tree.issue(root, Reason.invariant, "@always needs an initialized instance to read this")
+		}
+		typ = receiver
+	} else {
+		param := m.first_param(fn)
+		for param != 0 {
+			item := m.tree.node(param)
+			unchecked(input.position++)
+			if m.tree.text(item.token) == name {
+				break
+			}
+			param = item.next
+		}
+		if param == 0 {
+			if expected != 0 && n.op == Op.name {
+				arg := constant_argument(m, root)
+				if arg.immediate {
+					typ = arg.typ
+					return Input{source: Source.literal, bits: uint64.wrap(arg.size)}
+				}
+				decl := resolve_type_name(m.tree, root)
+				global := m.tree.node(decl)
+				if global.op == Op.variable && m.tree.has(global.attrs, "const") {
+					typ = expected
+					return Input{source: Source.constant, member: decl}
+				}
+			}
+			return_err m.tree.issue(root, Reason.invariant, "expected an integer argument or a field of an argument")
+		}
+		typ = m.local_info(param).typ
+	}
+	if n.op == Op.member {
+		form := m.typ(typ).form
+		field := m.tree.text(n.token)
+		if field == "len" && form.contiguous() {
+			input.source = Source.length
+			typ = m.index_type
+		} else {
+			member := m.field(typ, field)
+			if (form != Form.record && form != Form.resource && form != Form.list) || m.node(member).op != Op.field {
+				return_err m.tree.issue(n.token, Reason.invariant, "expected a stored integer field")
+			}
+			input.source = Source.field
+			input.member = member
+			typ = m.info(member).typ
+		}
+	}
+	if !m.typ(typ).numeric() {
+		return_err m.tree.issue(n.token, Reason.invariant, "a value condition requires integer operands")
+	}
+	return input
+}
+
+@private
+func resolve_constant(m Model, rule Precondition) Result<void, Error> {
+	if rule.right.source == Source.constant {
+		global := m.info(rule.right.member)
+		if !global.immediate || global.typ != rule.typ {
+			token := m.tree.node(m.tree.node(rule.clause).right).token
+			return_err m.tree.issue(token, Reason.invariant, "the argument and constant must have the same integer type")
+		}
+	}
+}
+
+func resolve_preconditions(m Model) Result<void, Error> {
+	for @borrow rule in m.preconditions {
+		resolve_constant(m, rule)?
+	}
+}
+
+func preconditions(@borrow_mut m Model, fn, receiver int64) Result<uint32, Error> {
+	decl := m.tree.node(fn)
+	attr := applied(m.tree, decl.attrs, m.tree.always_marker)
+	var first uint32
+	for attr != 0 {
+		item := m.tree.node(attr)
+		id := item.left
+		for id != 0 {
+			clause := m.tree.node(id)
+			if clause.third == 0 {
+				if m.tree.has(decl.attrs, "export") || m.tree.has(decl.attrs, "from_err") ||
+					m.tree.has(decl.attrs, "test") || m.tree.has(decl.attrs, "bench") {
+					return_err m.tree.issue(item.token, Reason.attribute_site, "a value condition requires a direct ATL call")
+				}
+				rule := Precondition{clause: id, previous: first}
+				var other int64
+				rule.left = operand(m, fn, receiver, clause.left, 0, rule.typ)?
+				rule.right = operand(m, fn, receiver, clause.right, rule.typ, other)?
+				if rule.typ != other {
+					return_err m.tree.issue(clause.token, Reason.invariant, "the operands must have the same integer type")
+				}
+				if m.constants_ready {
+					resolve_constant(m, rule)?
+				}
+				m.preconditions.append(rule)?
+				first = uint32.try_from(m.preconditions.len)?
+			}
+			id = clause.next
+		}
+		attr = applied(m.tree, item.next, m.tree.always_marker)
+	}
+	return first
+}
