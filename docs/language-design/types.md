@@ -21,6 +21,9 @@
 - Analyzer-enforced attributes such as `@immutable` and `@data_class`.
 - `@readonly` applies to fields, variables, and instance methods. Type qualifiers
   such as `@immutable` apply at one level, not recursively to an object graph.
+- `@private_set var len, capacity usize` allows public reads. Only the declaring
+  type can initialize, assign or mutably borrow these fields. A `@readonly`
+  field stays fixed after construction.
 - Generics use `<T Any>` or a more specific bound, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
 - A struct, class or oneof can give trailing type parameters defaults.
   For `struct Pair<A Any = int32, B Any = A>`, `Pair` means `Pair<int32, int32>`
@@ -117,9 +120,14 @@ struct Window {
 }
 ```
 
-`@always` relates distinct integer fields of the same type on one struct.
-Use `<=` or `>=` and join clauses with `&&`. Defaults, composite literals
-and each assignment must satisfy every applicable relation at compile time.
+Use `<=` or `>=` and join clauses with `&&`. Compare an integer field with
+another field of the same struct, a named constant, a constant parameter or
+an integer literal. Types must match. In `@always(len <= capacity && capacity <= LIMIT)`
+the compiler also knows `len <= LIMIT`. Bounds can be signed, as in
+`@always(delta >= -10 && delta <= 12)`.
+
+Defaults, composite literals and each assignment must satisfy every
+applicable relation at compile time.
 Give the compiler a guard when it cannot prove a write. `unchecked` only
 changes arithmetic. It cannot waive the contract. Lending an individual
 constrained field for mutation is an error. A whole struct may be lent.

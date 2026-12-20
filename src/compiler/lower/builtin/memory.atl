@@ -10,11 +10,12 @@ from compiler.ir.values.blocks import copy
 from compiler.ir.values.bytes import compare_mask
 from compiler.ir.values.machine import load, address, store, invoke_machine
 from compiler.frontend.analysis.loans import reserve
+from compiler.frontend.analysis.copies import check_copy
 from compiler.ir.values.values import snapshot, indirect
 from compiler.backend.foreign import callback_stub
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.lifecycle import pass_reference
-from compiler.frontend.analysis.ranges import singleton
+from compiler.frontend.analysis.constants import integer_constant
 from compiler.lower.builtin.words import word_access
 from compiler.lower.call.arguments import arity, exact
 from compiler.lower.call.targets import callback, function_address, symbol_address
@@ -26,20 +27,37 @@ from compiler.frontend.syntax.scope import resolve_name
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.resolve import resolve_type
 
+// Layout is a compile-time property. An abstract parameter in a proof
+// has a placeholder representation that must never decide a branch.
+func size_of_type(@borrow_mut m Model, @borrow_mut c Code, token, types, args int64) Result<Value, Error> {
+	if types == 0 || m.tree.node(types).next != 0 {
+		return_err m.tree.error_at(token, "size_of expects one type argument")
+	}
+	arity(m, token, args, 0)?
+	typ := resolve_type(m, types)?
+	t := m.typ(typ)
+	if t.parameter {
+		placeholder := c.temp(m, m.index_type)
+		placeholder.literal = true
+		return placeholder
+	}
+	result := integer_constant(m, m.index_type, uint64.wrap(t.size))
+	result.specialized = true
+	return result
+}
+
 // The binder resolved the std.raw declaration and checked lexical access.
 func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, token, types, args int64) Result<Value, Error> {
 	// A thread-safe binding vouches for its own raw storage. A scheduler
 	// may also accept a checked worker entry through an unsafe boundary.
 	// Neither promise makes an indirect call allocation-free.
-	if operation != Intrinsic.size {
-		invokes_callback := operation == Intrinsic.invoke || (operation == Intrinsic.invoke_result &&
-			!m.info(c.flow.fn).requires_unsafe)
-		if invokes_callback || (!m.typ(m.info(c.flow.fn).receiver).thread_safe &&
-			!m.tree.has(m.node(c.flow.fn).attrs, "thread_safe")) {
-			c.effect = token
-		} else {
-			c.external = true
-		}
+	invokes_callback := operation == Intrinsic.invoke || (operation == Intrinsic.invoke_result &&
+		!m.info(c.flow.fn).requires_unsafe)
+	if invokes_callback || (!m.typ(m.info(c.flow.fn).receiver).thread_safe &&
+		!m.tree.has(m.node(c.flow.fn).attrs, "thread_safe")) {
+		c.effect = token
+	} else {
+		c.external = true
 	}
 	var target int64
 	if operation == Intrinsic.attribute {
@@ -57,17 +75,17 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 	}
 	ownership := operation == Intrinsic.put || operation == Intrinsic.take
 	view := operation == Intrinsic.borrow || operation == Intrinsic.borrow_mut
-	if ownership || view || operation.word_access() || operation == Intrinsic.load || operation == Intrinsic.size {
+	if ownership || view || operation.word_access() || operation == Intrinsic.load {
 		if types == 0 || m.tree.node(types).next != 0 {
 			return_err m.tree.error_at(token, "expected one type argument")
 		}
 		target = resolve_type(m, types)?
 		t := m.typ(target)
 		if ownership {
-			if (!t.resource() && t.form != Form.result) || m.local_info(types).mode == Mode.read || m.local_info(types).mode == Mode.write {
-				return_err m.tree.error_at(token, "raw.put and raw.take require an owning type")
+			if (!t.plain() && !t.resource() && t.form != Form.result) || m.local_info(types).mode == Mode.read || m.local_info(types).mode == Mode.write {
+				return_err m.tree.error_at(token, "raw.put and raw.take require a plain value or owner")
 			}
-		} else if (view && t.resource()) || (operation == Intrinsic.size && (t.resource() || t.form == Form.result)) {
+		} else if view && t.resource() {
 			if operation == Intrinsic.borrow_mut && (t.form == Form.text || m.local_info(types).immutable) {
 				return_err m.tree.error_at(token, "cannot grant mutable access to immutable storage")
 			}
@@ -101,12 +119,6 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			// The target is an address, so no call graph can prove it allocation-free.
 			c.heap = true
 			return invoke_pair(m, c, args, operation == Intrinsic.invoke_result)?
-		case Intrinsic.size:
-			arity(m, token, args, 0)?
-			size := m.typ(target).size
-			out := shape(m, Value{immediate: true, literal: true, bits: size}, m.index_type)
-			out.bounds = singleton(uint64.wrap(size))
-			return out
 		case Intrinsic.address, Intrinsic.data:
 			arity(m, token, args, 1)?
 			out := c.temp(m, m.index_type)
@@ -184,7 +196,11 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			if v.form == Form.result || v.pool != 0 || (v.immutable && !m.local_info(types).immutable) {
 				return_err m.tree.error_at(token, "cannot transfer a pending Result, custom allocation or discard immutability in raw.put")
 			}
-			consume(m, c, v)?
+			if m.typ(target).plain() {
+				check_copy(m, v, token)?
+			} else {
+				consume(m, c, v)?
+			}
 			copy(c, shape(m, slot, target), v)
 			return Value{}
 		case Intrinsic.take:
@@ -193,7 +209,7 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			out := c.temp(m, target)
 			slot := indirect(c, source)
 			copy(c, out, shape(m, slot, target))
-			out.mode = Mode.owner
+			out.mode = m.typ(target).plain() ? Mode.plain : Mode.owner
 			out.immutable = m.local_info(types).immutable
 			return out
 		case Intrinsic.store, Intrinsic.view:

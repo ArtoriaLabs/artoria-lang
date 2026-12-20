@@ -9,7 +9,10 @@ share type identity, layout, specializations and optimized byte operations.
 
 Lengths, capacities and iteration indices have type `usize`. A contiguous
 allocation must fit the target's signed address range. A list always has
-`len <= capacity`, so `items.capacity - items.len` is safe.
+`len <= capacity`, so `items.capacity - items.len` is safe. For a byte
+buffer, `items.len + 2` also fits `usize` because `items.len <= isize.max`.
+This does not prove the sum fits `isize` or that two more bytes will fit
+the current allocation.
 
 - `T[N]` is a fixed-length array with inline element slots, following struct storage
   placement. Its length cannot change.
