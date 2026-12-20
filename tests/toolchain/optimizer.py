@@ -749,11 +749,24 @@ def check_memory(compiler, listing):
     original = inspect(compiler, listing, "memory_test.atl", "-O0", "scalar")
     optimized = inspect(compiler, listing, "memory_test.atl", "-O3", "scalar")
 
+    def block_loads(graphs, function):
+        return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]
+
+    for function in ("read_window", "window_fields", "joined"):
+        if not block_loads(original, function) or block_loads(optimized, function):
+            raise AssertionError(f"{function} should use the original storage without copying blocks")
+    for function in ("late_argument", "change_window"):
+        if not block_loads(optimized, function):
+            raise AssertionError(f"{function} must retain an independent writable snapshot")
+
     for kind in ("bounds", "element"):
         before = live(original, "pair_at", kind)
         after = live(optimized, "pair_at", kind)
         if len(before) != 2 * len(after) or len(after) != 2:
             raise AssertionError(f"expected one {kind} per distinct slice")
+    for function in ("neighbors", "update_neighbors"):
+        if len(live(optimized, function, "element")) != 2:
+            raise AssertionError(f"{function} needs one address per distinct array and index version")
     if len(live(optimized, "invalidated", "bounds")) != 2:
         raise AssertionError("a resized collection or changed index needs another check")
 

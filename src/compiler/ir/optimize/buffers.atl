@@ -1,0 +1,160 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.steps import Args, Step
+from compiler.ir.lanes import Lane
+from compiler.ir.frame import Action, Frame, Slot, Transfer
+from compiler.frontend.types.model import Model, Form, Mode
+
+// A candidate is a whole local initialized once, observed exclusively
+// through field reads or nonescaping read-only calls. Include cold
+// paths and later writes. A writable copy must stay independent.
+@private
+struct Use {
+	var copy, written int64
+	var borrowed, fields, other, changed, forwarded, incoming bool
+}
+
+// A local snapshot may share its source only within a single basic
+// block. A later argument can change the source through another alias.
+@private @pure
+func barrier(@borrow op Step) bool {
+	switch op.op {
+		case .copy, .zero_fp, .bit_cast, .zero_extend, .sign_extend:
+			return op.args == Args.store || op.args == Args.memory_immediate
+		default:
+			return true
+	}
+}
+
+@private @no_heap
+func observe(@borrow_mut uses List<Use>, frame Frame) Result {
+	var step, boundary int64
+	for i, (@borrow item) in frame.moves {
+		// Record the latest possible clobber once for all pending copies.
+		// Step and transfer indices both advance in program order.
+		for step < item.at {
+			if barrier(frame.body[step]?) {
+				boundary = isize(i)
+			}
+			unchecked(step++)
+		}
+		if item.slot == 0 {
+			continue
+		}
+		var invalidated bool
+		if item.borrowed {
+			at := (uses[item.slot]?).copy
+			if at != 0 {
+				@borrow src := frame.moves[unchecked(at - 1)]?
+				invalidated = !src.indirect && (boundary > at || (uses[src.slot]?).written > at)
+			}
+		}
+		@borrow_mut use := uses[item.slot]?
+		if item.action.writes() {
+			if item.indirect {
+				boundary = isize(i)
+			} else {
+				use.written = isize(i)
+			}
+		}
+		if item.action == Action.buffer && item.borrowed && item.offset == 0 && !item.indirect && use.copy != 0 {
+			use.other = use.other || invalidated
+			use.borrowed = true
+		} else if item.action == Action.copy && item.form == Form.array && !item.indirect && item.offset == 0 && use.copy == 0 {
+			use.copy = isize(i)
+		} else if (item.action == Action.read || item.action == Action.operand) && !item.indirect &&
+				!item.reference && use.copy != 0 && item.width < (frame.moves[use.copy]?).width {
+			use.fields = true
+		} else {
+			use.other = true
+		}
+		// Only a read of an incoming descriptor is harmless. Passing
+		// its pointer on, rebinding it or exposing a field loses proof.
+		if item.indirect {
+			if item.action.writes() || item.action == Action.address || item.action == Action.buffer || item.reference {
+				use.changed = true
+			}
+		} else if item.action != Action.write || item.at != 0 || use.incoming {
+			use.changed = true
+		} else {
+			use.incoming = true
+		}
+	}
+}
+
+// The descriptor and its backing storage have distinct lifetimes.
+// A pure caller cannot modify borrowed input or its backing storage.
+// Require a direct byte address computation and preserve the original
+// complete-span check. An unaligned pointer cannot replace an aligned
+// local when the target requires naturally aligned accesses.
+@private @pure
+func input_block(m Model, frame Frame, uses List<Use>, at int64, src Transfer) Result<bool> {
+	if m.target.strict_alignment() || at < 4 || src.offset != 0 {
+		return false
+	}
+	element := frame.moves[unchecked(at - 2)]?
+	if element.action != Action.element || element.stride != 1 || element.slot != src.slot || element.indirect {
+		return false
+	}
+	descriptor := frame.moves[unchecked(at - 4)]?
+	if descriptor.slot == 0 || descriptor.action != Action.operand || !descriptor.indirect || descriptor.reference ||
+			descriptor.offset != 0 || descriptor.width != 8 || (uses[descriptor.slot]?).changed {
+		return false
+	}
+	slot := frame.slots[unchecked(descriptor.slot - 1)]?
+	if !slot.parameter || (slot.mode != Mode.read && slot.mode != Mode.plain) {
+		return false
+	}
+	t := m.typ(slot.typ)
+	return t.form == Form.text || (t.form == Form.slice && t.elem == m.u8 && slot.mode == Mode.read)
+}
+
+func forward_buffers(m Model, @borrow_mut frame Frame, pure bool) Result {
+	scoped uses := List<Use>.new()?
+	uses.resize(unchecked(frame.slots.len + 1))?
+	observe(uses, frame)?
+	var count usize
+	for slot in usize(1)..uses.len {
+		use := uses[slot]?
+		if use.other || (!use.fields && !use.borrowed) || use.copy == 0 {
+			continue
+		}
+		at := use.copy
+		src := frame.moves[unchecked(at - 1)]?
+		dst := frame.moves[at]?
+		index := unchecked(slot - 1)
+		if src.action != Action.operand || src.slot == 0 || src.reference || src.width != dst.width ||
+				dst.width != (frame.slots[index]?).width {
+			continue
+		}
+		if src.indirect {
+			if !pure || !input_block(m, frame, uses, at, src)? {
+				continue
+			}
+		} else if use.fields || src.offset != 0 || src.width != (frame.slots[unchecked(src.slot - 1)]?).width {
+			continue
+		}
+		// Snapshot a pointer with an ordinary scalar move. Keep both
+		// transfer sites so source locations and cold ranges stay valid.
+		frame.slots.set(index, Slot{width: 8})?
+		frame.moves.set(unchecked(at - 1), Transfer{
+			at: src.at, slot: src.slot, action: src.indirect ? Action.read : Action.address, lane: Lane.arg0, width: 8,
+		})?
+		frame.moves.set(at, Transfer{at: dst.at, slot: dst.slot, action: Action.write, lane: Lane.arg0, width: 8})?
+		(uses[slot]?).forwarded = true
+		unchecked(count++)
+	}
+	if count != 0 {
+		for @borrow_mut item in frame.moves {
+			if item.slot == 0 || !(uses[item.slot]?).forwarded {
+				continue
+			}
+			if item.borrowed {
+				item = Transfer{at: item.at, slot: item.slot, action: Action.read, lane: item.lane, width: 8}
+			} else if item.action == Action.read || item.action == Action.operand {
+				item.indirect = true
+			}
+		}
+	}
+}

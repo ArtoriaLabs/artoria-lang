@@ -1,7 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.ir.code import Code
+from compiler.ir.code import Code, InitialPlace
 from compiler.frontend.analysis.invariants import Initializer, check_initializers
 from compiler.ir.values.blocks import copy
 from compiler.lower.value.defaults import initialize
@@ -56,14 +56,33 @@ func element(m Model, c Code, n Node, typ, item, index int64) Result<Element, Er
 	return Element{typ: field, offset: offset, borrowed: borrowed, ordered: ordered}
 }
 
+// The result of a by-value call can be constructed in its final field.
+// Do this only for a new aggregate. Assignment into an existing object
+// must still snapshot all inputs before any part of it is overwritten.
+@private
+func initializer(@borrow_mut m Model, @borrow_mut c Code, id, typ int64, @borrow dst Value) Result<Value, Error> {
+	op := m.tree.node(id).op
+	if !c.optimizing || (op != Op.call && op != Op.composite) || !m.typ(typ).returns_buffer() || !m.typ(typ).plain() ||
+			(m.typ(typ).form != Form.array && m.typ(typ).form != Form.record) {
+		return eval(m, c, id, typ)
+	}
+	outer := c.initial
+	c.initial = InitialPlace{expr: id, typ: typ, slot: dst.slot, offset: dst.offset, indirect: dst.indirect}
+	value := eval(m, c, id, typ)?
+	c.initial = outer
+	return value
+}
+
 func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Result<Value, Error> {
 	typ := aggregate_type(m, c, n)?
 	v := c.destination(m, typ, forward)
 	t := m.typ(typ)
 	v.literal = t.form == Form.array && numeric_layout(m, typ)
-	// A complete array literal writes every element in order. Preserve
-	// checks for types that require a declared default or constructor.
-	if t.form != Form.array || t.custom_default || n.third != t.count {
+	// A complete literal writes every byte, except for any padding
+	// between fields or at the end. Preserve default validation.
+	complete := (t.form == Form.array && n.third == t.count) ||
+		(t.form == Form.record && !t.padded && n.third == t.field_count)
+	if !complete || t.custom_default {
 		initialize(m, c, v, n.token, n.right)?
 	}
 	if m.typ(typ).borrows {
@@ -77,7 +96,8 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 		arg := m.tree.node(item)
 		part := element(m, c, n, typ, item, index)?
 		field := part.typ
-		x := eval(m, c, arg.left, field)?
+		dst := v.part(part.offset, m.typ(field).size)
+		x := initializer(m, c, arg.left, field, dst)?
 		y := coerce(m, c, x, field, arg.token)?
 		v.literal = v.literal && y.literal
 		if part.borrowed {
@@ -94,7 +114,9 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 		if part.ordered != 0 {
 			inputs.append(Initializer{field: part.ordered, value: y, generation: c.flow.mutations, shared: c.flow.shared_writes})?
 		}
-		copy(c, v.part(part.offset, y.size), y)
+		if dst.slot != y.slot || dst.offset != y.offset || dst.indirect != y.indirect || y.reference {
+			copy(c, dst, y)
+		}
 		item = arg.next
 		unchecked(index++)
 	}

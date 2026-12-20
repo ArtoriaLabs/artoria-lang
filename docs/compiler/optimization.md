@@ -111,6 +111,11 @@ repeated writes to disjoint ranges in batches of 64. A private by-value
 copy also supplies independent storage for its own fields.
 Pointers stored inside a record do not inherit exclusivity.
 
+Within a block, neighboring array accesses can share one scaled address.
+The base, stride and index definition must agree. Each access keeps its
+bounds check and memory dependencies. Narrow index arithmetic can wrap
+before widening, so it keeps its own calculation.
+
 A load can reuse an exact store only if that store follows the last
 possible clobber on every path. Unknown writes, atomics and calls that
 can write memory invalidate cached reads. Pure calls stay observable,
@@ -127,6 +132,13 @@ Native targets share stack storage between non-overlapping intervals.
 Argument snapshots and hidden return buffers stay live through the call.
 Ordinary addresses that can escape retain dedicated storage. This
 optimization leaves heap requests and allocation failures observable.
+
+A call can construct a plain field directly in a fresh result, including
+through an equal-size `bit_cast` when alignment permits. A read-only call
+can borrow the source of a block copy if the block cannot escape and no
+intervening write can change it. A later argument that mutates the source
+requires a snapshot. Strict-alignment targets keep the aligned copy of
+an unaligned byte window.
 
 ## Loops and arithmetic
 

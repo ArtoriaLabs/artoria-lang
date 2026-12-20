@@ -1,0 +1,82 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Related address folding in Go
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/addressingmodes.go#L12-L68
+
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.steps import fits_imm32
+
+struct Subscript {
+	var index, delta int64
+}
+
+// For a native-width index, (i + k) * stride has the same low address
+// bits as i * stride + k * stride. Never commute a narrower addition
+// past its sign or zero extension.
+@pure
+func subscript(g Graph, index int64) Result<Subscript> {
+	direct := Subscript{index: index}
+	@borrow node := g.values[index]?
+	if node.kind != Kind.binary || node.width != 8 {
+		return direct
+	}
+	right := g.input(index, Role.right)?
+	@borrow constant := g.values[right]?
+	if constant.kind != Kind.literal || constant.width != 8 {
+		return direct
+	}
+	left := g.input(index, Role.left)?
+	if (g.values[left]?).width != 8 {
+		return direct
+	}
+	switch node.op {
+		case .add, .wrap_add:
+			return Subscript{index: left, delta: constant.bits}
+		case .sub, .wrap_sub:
+			return Subscript{index: left, delta: unchecked(-constant.bits)}
+	}
+	return direct
+}
+
+// Reuse an existing address only for reads and writes with room for a
+// displacement. Keep every bounds check, memory version and access site.
+// A pointer used as a value or passed elsewhere must remain unchanged.
+@no_heap
+func displace(@borrow_mut g Graph, @borrow_mut s Schedule, id, anchor, distance int64) Result<bool> {
+	node := g.values[id]?
+	leader := g.values[anchor]?
+	slot := unchecked(leader.name - all_memory)
+	next := node.uses
+	for next != 0 {
+		edge := g.edges[next]?
+		@borrow user := g.values[edge.user]?
+		if edge.role != Role.address || user.block != node.block || user.origin == 0 ||
+				(user.kind != Kind.load && user.kind != Kind.assign) {
+			return false
+		}
+		@borrow use := s.transfers[unchecked(user.origin - 1)]?
+		if !use.indirect || use.reference || use.global_id != 0 || use.slot != unchecked(node.name - all_memory) ||
+				(use.action != Action.operand && use.action != Action.read && use.action != Action.write) ||
+				!fits_imm32(unchecked(use.offset + distance)) {
+			return false
+		}
+		next = edge.next_use
+	}
+	next = node.uses
+	for next != 0 {
+		edge := g.edges[next]?
+		user := g.values[edge.user]?
+		@borrow_mut use := s.transfers[unchecked(user.origin - 1)]?
+		use.slot = slot
+		use.offset = unchecked(use.offset + distance)
+		if use.action != Action.operand {
+			s.control.steps.set(user.at, access(use))?
+		}
+		next = edge.next_use
+	}
+	g.replace(id, anchor)?
+	return true
+}
