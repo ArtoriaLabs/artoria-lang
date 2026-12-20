@@ -65,7 +65,7 @@ struct Type {
 	var choices Domain
 	var default_member int64
 	var mask uint64
-	var register_result, no_copy, thread_safe bool
+	var register_result, no_copy, thread_safe, transferable bool
 	var niche, flags, custom_default, needs_value, borrows, carries bool
 	var immutable, subclassed, needs_init, needs_drop, observable, synchronized, shared_reads bool
 
@@ -163,6 +163,16 @@ struct Type {
 		return true
 	}
 
+	// Moving an owner to a different thread is independent of allowing
+	// concurrent reads. Neither borrows nor dependencies travel with it.
+	@pure
+	func can_transfer() bool {
+		if this.carries || this.borrows || this.opaque {
+			return false
+		}
+		return this.plain() || this.form == Form.text || this.form == Form.error || this.transferable
+	}
+
 	@pure
 	func ownership() Mode {
 		if this.form == Form.result || (this.resource() && this.form != Form.text) {
@@ -233,6 +243,33 @@ struct Compounds {
 @private
 struct LifetimeEdge {
 	var parent, child int64
+	var parameter, immutable, storage bool
+
+	// A forward reference has no final layout yet. Use exactly the same
+	// rules for those edges as for fields whose types were already known.
+	@readonly @no_heap
+	func apply(@borrow_mut outer Type, @borrow inner Type) bool {
+		var changed bool
+		if !outer.carries && (inner.carries || (this.parameter && inner.form == Form.result)) {
+			outer.carries = true
+			changed = true
+		}
+		if outer.transferable && !inner.can_transfer() {
+			outer.transferable = false
+			changed = true
+		}
+		if this.parameter && outer.thread_safe && !this.immutable && !inner.synchronized &&
+			!inner.thread_safe && !inner.plain() && inner.form != Form.text &&
+			!(inner.automatic && !inner.custom_lifetime && !inner.carries) {
+			outer.thread_safe = false
+			changed = true
+		}
+		if this.storage && !outer.custom_lifetime && inner.resource() && inner.requires_call() {
+			outer.custom_lifetime = true
+			changed = true
+		}
+		return changed
+	}
 }
 
 // Each new root accounts for analysis storage reserved by the instances it
@@ -422,13 +459,17 @@ class Model {
 		return arg
 	}
 
-	func inherit_lifetime(@borrow_mut parent Type, typ, child int64) Result {
+	func inherit_lifetime(@borrow_mut parent Type, typ, child int64,
+			parameter bool = false, immutable bool = false, storage bool = true) Result {
 		inner := this.typ(child)
-		parent.carries = parent.carries || inner.carries
-		parent.custom_lifetime = parent.custom_lifetime || (inner.resource() && inner.requires_call())
+		edge := LifetimeEdge{
+			parent: typ, child: child, parameter: parameter, immutable: immutable, storage: storage,
+		}
 		if inner.pending_lifetime || (inner.align == 0 && inner.decl != 0) {
 			parent.pending_lifetime = true
-			this.unresolved.append(LifetimeEdge{parent: typ, child: child})?
+			this.unresolved.append(edge)?
+		} else {
+			_ = edge.apply(parent, inner)
 		}
 	}
 
@@ -455,10 +496,7 @@ class Model {
 			for edge in this.unresolved {
 				child := this.typ(edge.child)
 				parent := this.typ(edge.parent)
-				custom := child.resource() && child.requires_call()
-				if (custom && !parent.custom_lifetime) || (child.carries && !parent.carries) {
-					parent.custom_lifetime = parent.custom_lifetime || custom
-					parent.carries = parent.carries || child.carries
+				if edge.apply(parent, child) {
 					this.types.set(edge.parent, parent)?
 					changed = true
 				}
@@ -706,6 +744,7 @@ class Model {
 		}
 		t := Type{form: form, elem: elem, count: count, mode: mode, align: 8, immutable: immutable}
 		if mode == Mode.owner && form == Form.optional {
+			t.transferable = true
 			this.inherit_lifetime(t, this.types.len, elem)?
 		}
 		if form == Form.array || form == Form.slice {

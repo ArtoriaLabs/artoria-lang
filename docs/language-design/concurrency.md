@@ -13,10 +13,16 @@ func both(data byte[]) Result<int64> {
 ```
 
 Each start creates an OS thread. The named worker takes one argument and
-returns a self-contained Result. Plain inputs are copied. A string, slice,
-list of plain elements or thread-safe handle can be borrowed until join.
-A mutable borrow also excludes reads. A borrowed worker must finish within
+returns a self-contained Result. Plain inputs are copied. A string, plain
+slice or thread-safe handle can be borrowed until join. An exclusive borrow
+of a transferable owner also excludes reads. A borrowed worker must finish within
 the starting function, even with `@depends`. It can hold a local descriptor.
+
+Import `transferable` from `std.memory.ownership` and apply `@transferable`
+to a struct or oneof to allow ownership to cross threads. Stored types must
+also transfer and the value cannot retain loans. Both success and failure
+payloads are checked. This permission does not grant concurrent read access.
+For raw storage the author must ensure another thread may use and release it.
 
 `thread.join(move(job))` consumes the owner and returns the worker's typed
 result. Destruction waits and releases any result. A pending job therefore
