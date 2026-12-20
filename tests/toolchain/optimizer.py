@@ -589,6 +589,10 @@ def check_vector_shapes(compiler, listing):
                             ("mix_bits", "u32x4"), ("wide_bits", "u64x2")):
             if not any(shape in row for row in live(shifts, name, "shift_vector")):
                 raise AssertionError(f"{target} missing {shape} logical shift in {name}")
+        rotations = live(shifts, "rotate_elements", "rotate_vector_right")
+        for shape in ("u16x8", "u32x4", "u64x2"):
+            if not any(shape in row for row in rotations):
+                raise AssertionError(f"{target} did not vectorize {shape} rotations")
         if live(shifts, "signs", "shift_vector"):
             raise AssertionError(f"{target} replaced an arithmetic shift with a logical shift")
         # Two 32-bit packed products cost 12 instructions on baseline
