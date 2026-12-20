@@ -36,6 +36,11 @@ attached to handles and access tokens. No global registration is needed.
   readonly. `@borrow(left, right)` on a return lists its possible origins.
 - `@retains(destination, input)` declares a mutating helper that can store
   an input in a parameter or `this`. Its caller must keep the sources alive.
+- `@releases(this)` or `@releases(parameter)` promises that a mutating void
+  call releases all retained borrows. Every return must prove this, including
+  every retaining field of a structural owner. Only opaque storage managers
+  need `unsafe { raw.release_borrows(this) }` after emptying their slots.
+  The allocation and its allocator loan remain live.
 - The compiler combines dependencies across moves, containers, branches,
   returned owners and payloads. Removing an element preserves its dependencies
   on both the result and the remaining list. Clearing a whole list releases

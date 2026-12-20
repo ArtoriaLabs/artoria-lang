@@ -18,7 +18,9 @@ the current allocation.
   placement. Its length cannot change.
 - `T[]` is a borrowed view of existing contiguous elements, represented by a storage
   reference and length. Creating a view does not allocate/copy elements, transfer
-  their ownership, or authorize resizing. Access follows the applicable qualifiers.
+  their ownership, or authorize resizing. A readonly `T[]` parameter accepts a
+  matching array or list. A readonly `byte[]` also accepts text. Mutable slice
+  arguments still require an explicit writable view.
 - Read suffixes left to right. `T?[]` holds nullable elements, `T[]?` is a nullable
   view and `T?[]?` permits both. An empty view can still be present.
 - `List<T>` is a small inline owner of separately allocated growable element

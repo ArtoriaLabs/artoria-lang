@@ -16,7 +16,7 @@ from compiler.ir.values.collections import (
 	bounds,
 	element,
 )
-from compiler.ir.values.machine import address, load, store, constant, word
+from compiler.ir.values.machine import address, load, store, word
 from compiler.ir.values.values import preserve, snapshot
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.indexes import within
@@ -24,7 +24,8 @@ from compiler.frontend.analysis.loans import reserve, writable
 from compiler.frontend.analysis.retention import emptied, retain
 from compiler.lower.call.arguments import arity, exact, index_arg
 from compiler.lower.collections.elements import incoming_element
-from compiler.lower.ownership import drop_tail, destroy, transfer
+from compiler.lower.collections.views import full_view
+from compiler.lower.ownership import destroy, transfer
 from compiler.lower.value.checked import ResultUse
 from compiler.lower.value.defaults import initialize, initial_image
 from compiler.lower.value.expressions import eval
@@ -69,52 +70,35 @@ func slice_value(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64,
 	return out
 }
 
-func edit(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64, truncate bool,
-			@borrow_mut use ResultUse) Result<Value, Error> {
+func set_element(@borrow_mut m Model, @borrow_mut c Code, x Value, args int64,
+				@borrow_mut use ResultUse) Result<Value, Error> {
+	t := m.typ(x.typ)
+	if t.mode == Mode.read || t.immutable {
+		return_err m.tree.error_at(c.flow.step, "cannot replace readonly elements")
+	}
 	count := length(m, c, x)?
 	index := index_arg(m, c, args)?
-	var item Value
-	t := element_type(m, x)
-	owning := m.typ(x.typ).mode == Mode.owner
-	if !truncate {
-		if m.typ(x.typ).mode == Mode.read || m.typ(x.typ).immutable {
-			return_err m.tree.error_at(c.flow.step, "cannot replace readonly elements")
-		}
-		right := m.tree.node(args).next
-		index = preserve(m, c, index, right)
-		item = incoming_element(m, c, x, right)?
-	}
+	right := m.tree.node(args).next
+	index = preserve(m, c, index, right)
+	item := incoming_element(m, c, x, right)?
 	out := use.prepare(m, c, 0, Mode.plain)?
 	fail := c.label()
-	proven := within(index, count, truncate)
+	proven := within(index, count, false)
 	if !proven {
-		bounds(c, index, count, fail, truncate)
+		bounds(c, index, count, fail, false)
 	}
-	if truncate {
-		if owning {
-			// An element destructor can change the original argument.
-			// The loop must use the count evaluated before the first drop.
-			keep := snapshot(m, c, index)
-			drop_tail(m, c, x, keep)?
-		} else {
-			load(c, index, Lane.result)
-			store(c, count)
-		}
-	} else {
-		operand := data(x)
-		dst := element(m, c, operand, index, t)
-		if owning {
-			destroy(m, c, dst)?
-		}
-		copy(c, dst, item)
+	dst := element(m, c, data(x), index, element_type(m, x))
+	if t.mode == Mode.owner {
+		destroy(m, c, dst)?
 	}
+	copy(c, dst, item)
 	use.success(m, c, out)
 	if proven {
 		return out
 	}
 	end := c.label()
 	split := c.begin_failure(fail, end)
-	if owning && !truncate {
+	if t.mode == Mode.owner {
 		destroy(m, c, item)?
 	}
 	use.reject(m, c, out, Fault.bounds, end, split)?
@@ -127,7 +111,7 @@ func collection(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args in
 	switch m.tree.text(token) {
 		case "set", "slice":
 			arity(m, token, args, 2)?
-		case "extend", "truncate", "resize", "swap", "match_mask", "take",
+		case "extend", "resize", "swap", "match_mask", "take",
 			"split", "prefix", "drop":
 			arity(m, token, args, 1)?
 		default:
@@ -174,24 +158,22 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
 			if m.tree.text(token) != "text" && !(partial && x.form == Form.text) {
 				t = m.slice_of(x.typ)?
 			}
-			out := c.temp(m, t)
-			out.mode = Mode.read
-			out.derive(x)
+			if partial {
+				piece := c.temp(m, t)
+				piece.mode = Mode.read
+				piece.derive(x)
+				n := length(m, c, x)?
+				index := index_arg(m, c, args)?
+				cut(c, x, n, index, piece, m.typ(elem).size, m.tree.text(token) == "drop")
+				return piece
+			}
+			out := full_view(m, c, x, t, token)?
 			if m.tree.text(token) == "view_mut" {
 				writable(m, c.flow, x)?
 				if x.form == Form.text || m.typ(x.typ).mode != Mode.plain || m.typ(x.typ).immutable {
 					return_err m.tree.error_at(token, "mutable views require plain elements")
 				}
 				out.mode = Mode.write
-			}
-			ptr := data(x)
-			n := length(m, c, x)?
-			if partial {
-				index := index_arg(m, c, args)?
-				cut(c, x, n, index, out, m.typ(elem).size, m.tree.text(token) == "drop")
-			} else {
-				copy(c, out.part(0, 8), ptr)
-				copy(c, out.part(8, 8), n)
 			}
 			return out
 		case "take_string":
@@ -211,7 +193,7 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
 		writable(m, c.flow, x)?
 	}
 	if m.tree.text(token) == "set" {
-		return edit(m, c, x, args, false, use)
+		return set_element(m, c, x, args, use)
 	}
 	if x.form != Form.list {
 		return_err m.tree.error_at(token, "expected list")
@@ -254,18 +236,6 @@ func operation(@borrow_mut m Model, @borrow_mut c Code, x Value, token, args int
 			initialize(m, c, slot, token, 0)?
 			use.finish(m, c, out, fail, Fault.bounds)?
 			return out
-	}
-	if m.tree.text(token) == "truncate" {
-		return edit(m, c, x, args, true, use)
-	}
-	if m.tree.text(token) == "clear" {
-		if m.typ(x.typ).mode == Mode.owner {
-			drop_tail(m, c, x, Value{})?
-			emptied(c.flow, x)?
-		} else {
-			constant(c, x.part(8, 8), 0)
-		}
-		return Value{}
 	}
 	start := c.args.len
 	out := use.prepare(m, c, 0, Mode.plain)?
