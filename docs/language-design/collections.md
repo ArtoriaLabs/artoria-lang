@@ -5,7 +5,11 @@
 cleanup. Use `byte[]` for a slice or `byte[N]` for a fixed array. Aliases
 share type identity, layout, specializations and optimized byte operations.
 Use `from std.encoding.endian import append_le` and `append_le(out, value)?`
-to append a number. `write_le` and `read_le<T>` access bytes at a given offset.
+to append a numeric value. `write_le(offset, value)` and `read_le<T>(offset)`
+use little-endian order for each number, including in a fixed array.
+An incomplete span returns a bounds error and leaves storage unchanged.
+`get_le<T>(offset)` returns `null` on a short read. Offsets count bytes
+and may be unaligned.
 
 ## Arrays, slices, and lists
 

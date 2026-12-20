@@ -141,8 +141,11 @@ func scale(x int64) int64 {
 	return unchecked(x * 3)
 }
 """)
+    # Relocate both kinds of composite literal inside argument lists.
+    # An element count must survive a change of node base unchanged.
     write(source / "grid.atl", """import world.scale
 from std.generics import Any
+from std.memory.layout import bit_cast
 struct Tile {
 	struct Value {
 		var count int64
@@ -157,7 +160,7 @@ func tile<T Any>(value T) T {
 @pure
 func step(x int64) int64 {
 	item := tile<Tile.Value>(Tile.Value{count: x})
-	return scale . scale(item.count)
+	return scale . scale(bit_cast<int64>(int64[1]{item.count}))
 }
 """)
     # Enough independent functions to exercise a large module. Calls span

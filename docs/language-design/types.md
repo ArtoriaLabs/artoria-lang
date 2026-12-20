@@ -25,6 +25,7 @@
   type can initialize, assign or mutably borrow these fields. A `@readonly`
   field stays fixed after construction.
 - Generics use `<T Any>` or a more specific bound, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
+  Calls can specify the first type arguments and infer the rest from values.
 - A struct, class or oneof can give trailing type parameters defaults.
   For `struct Pair<A Any = int32, B Any = A>`, `Pair` means `Pair<int32, int32>`
   and `Pair<byte>` means `Pair<byte, byte>`. Both spellings use the same
@@ -45,12 +46,35 @@
   no enclosing object reference. A private nested type is visible only within
   its enclosing type. No partial declarations.
 
+## Numeric representations
+
+`bit_cast<To>(value)` preserves all bits in the target's native byte order.
+The result is an independent value. Both types must satisfy `NumericLayout`
+from `std.generics` (integers, floats and fixed arrays of either, including
+nested arrays). Sizes must match at compile time. Records, booleans, enums,
+slices and owners are excluded.
+
+```atl
+from std.contracts import requires
+from std.generics import NumericLayout
+from std.memory.layout import bit_cast, size_of
+
+@requires(size_of<T>() == 16)
+@pure
+func lanes<T NumericLayout>(value T) uint32[4] {
+	return bit_cast<uint32[4]>(value)
+}
+```
+
+`bit_cast<uint32>(float32(1.0))` gives `0x3f800000`. Numeric conversions
+use the value instead. Use explicit byte order for files and protocols.
+
 ## Compile-time functions
 
 `@comptime @pure` requires a free function to run during compilation.
-Arguments must be constant. Integer and boolean parameters, locals and
-results support checked arithmetic, comparisons, conditionals and calls
-to other compile-time functions. A compile-time function has no runtime
+Arguments must be constant. Parameters, locals and results can be integers,
+floats or booleans. Scalar expressions support arithmetic, comparisons,
+conditionals, bit casts and calls to other compile-time functions. A compile-time function has no runtime
 address. Use its result in an ordinary expression, an array length or a
 contract. Fixed-array limits apply after specialization.
 
