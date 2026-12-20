@@ -54,12 +54,13 @@ def test(target, config):
     cache.mkdir(parents=True, exist_ok=True)
     os.utime(cache)
 
-    def atl(*args):
-        run([compiler, *args], timeout=180)
+    def atl(*args, timeout=180):
+        run([compiler, *args], timeout=timeout)
 
     def diagnostics(folder):
+        # Each pair compiles both variants in both modes for every hosted target.
         atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
-            "--", folder, WORK / "src/stdlib")
+            "--", folder, WORK / "src/stdlib", timeout=900)
 
     if config["cross"]:
         import cross

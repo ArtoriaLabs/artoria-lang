@@ -98,6 +98,30 @@ func score() int32 {
         compile_copy(9)
 
 
+def sdk_alias(compiler, root):
+    sdk = root / "stdlib"
+    shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", sdk)
+    app = root / "alias"
+    cache = root / "sdk-cache"
+    out = root / "size.exe"
+    write(app / "atl.mod", "module alias_test\nrequire ../stdlib\n")
+    write(app / "main.atl", """from std.memory.layout import size_of
+
+@pure
+func main() int32 {
+	return int32(size_of<bytes>())
+}
+""")
+    # The alias is global, so there is no explicit import of the file
+    # defining it. A change to the SDK must still invalidate this use.
+    original = build(compiler, app, cache, out, hit=False)
+    build(compiler, app, cache, out, hit=True)
+    write(sdk / "builtin.atl", "type bytes = uint32\n")
+    edited = build(compiler, app, cache, out, hit=False)
+    if edited == original or edited != reference(compiler, app, root, ()):
+        raise AssertionError("The global alias was not rebuilt from the selected SDK")
+
+
 def reference(compiler, source, root, flags):
     # The object command bypasses all layers of the application cache.
     obj = root / "reference.o"
@@ -204,6 +228,7 @@ def verify(compiler, work):
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         exercise(compiler, root)
+        sdk_alias(compiler, root)
         for level in ("-debug", "-O2", "-O3"):
             revisions(compiler, root, level, "-verify-ir")
     print("Verified relocated checkouts, cache recovery and incremental output")
