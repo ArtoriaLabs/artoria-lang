@@ -33,6 +33,9 @@
   one. Its value still has a distinct type. Lists of these values track
   length and capacity without allocating element storage. Classes and
   structs with explicit lifecycle methods retain addressable storage.
+  Import `size_of` from `std.memory.layout` for the byte size as a `usize`.
+  A generic `if size_of<T>() == 0` selects its branch at specialization,
+  so unused storage operations require no provider.
 - Declare methods inside the type they belong to.
 - Classes and structs can nest classes and structs. Classes can also contain
   enums. Enums cannot contain classes or structs. Nesting is lexical and adds
