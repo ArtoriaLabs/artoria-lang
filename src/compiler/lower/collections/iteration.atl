@@ -30,7 +30,10 @@ from compiler.lower.frozen.lookup import column
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 from compiler.frontend.syntax.scope import resolve_name
-from compiler.frontend.syntax.iteration import traversal
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.iteration import traversal, Iteration, iteration
+from compiler.frontend.types.iteration import Bindings, bindings, cursor_method
+from compiler.lower.collections.cursors import begin_cursor
 from compiler.lower.collections.views import project, slot_mode
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Mode, Form
@@ -55,12 +58,14 @@ struct Step {
 @private
 struct Selection {
 	var first, last Filter
+	var advance int64
+	var proof Bindings
 	var zipped, equal, write_first, write_last bool
 }
 
 @private
-func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair, mutable bool,
-			@borrow_mut left Value, @borrow_mut filter Filter, @borrow_mut context CallContext) Result<Value, Error> {
+func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair, first bool,
+			@borrow_mut left Value, @borrow_mut context CallContext, @borrow_mut selection Selection) Result<Value, Error> {
 	expr := m.tree.node(id)
 	var value Value
 	if expr.op == Op.call {
@@ -84,23 +89,49 @@ func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair, mutable boo
 	decl := m.typ(x.typ).decl
 	attr := traversal(m.tree, m.node(decl).attrs)
 	if attr == 0 && m.typ(x.typ).view != 0 {
-		return project(m, c, x, expr.token, mutable)
+		return project(m, c, x, expr.token, first ? selection.write_first : selection.write_last)
 	}
 	if attr == 0 {
-		return_err m.tree.error_at(m.tree.node(id).token, "expected a collection or type with a default iteration method")
+		if m.proving && m.typ(x.typ).parameter {
+			selection.proof = bindings(m, x.typ)
+		}
+		if selection.proof.value == 0 {
+			selection.advance = cursor_method(m, x.typ)
+		}
+		if selection.advance == 0 && selection.proof.value == 0 {
+			return_err m.tree.error_at(expr.token, "expected a collection or type with a default iteration method")
+		}
+		if selection.zipped {
+			return_err m.tree.issue(expr.token, Reason.iteration, "zip requires collection views with known lengths")
+		}
+		return x
 	}
-	view := m.tree.node(m.tree.node(attr).left)
+	method := m.tree.node(attr)
+	view := m.tree.node(method.left)
+	if iteration(m.tree.text(method.token)) == Iteration.cursor {
+		if selection.zipped {
+			return_err m.tree.issue(expr.token, Reason.iteration, "zip requires collection views with known lengths")
+		}
+		factory := m.field(x.typ, m.tree.text(view.token))
+		state := bound_call(m, c, factory, x, Arguments{iteration: true, site: expr.token})?
+		selection.advance = cursor_method(m, state.typ)
+		return state
+	}
 	if view.next != 0 {
 		if pair {
-			first := m.field(x.typ, m.tree.text(view.token))
-			left = bound_call(m, c, first, x, Arguments{iteration: true})?
+			keys := m.field(x.typ, m.tree.text(view.token))
+			left = bound_call(m, c, keys, x, Arguments{iteration: true})?
 		}
 		view = m.tree.node(view.next)
 	}
 	last := m.field(x.typ, m.tree.text(view.token))
 	if view.next != 0 {
-		filter.receiver = x
-		filter.method = m.field(x.typ, m.tree.text(m.tree.node(view.next).token))
+		mask := m.field(x.typ, m.tree.text(m.tree.node(view.next).token))
+		if first {
+			selection.first = Filter{receiver: x, method: mask}
+		} else {
+			selection.last = Filter{receiver: x, method: mask}
+		}
 	}
 	return bound_call(m, c, last, x, Arguments{iteration: true})
 }
@@ -132,19 +163,19 @@ func sources(@borrow_mut m Model, @borrow_mut c Code, id int64, pair bool,
 			arity(m, callee.token, expr.right, 2)?
 			var unused Value
 			selection.zipped = true
-			left = source(m, c, expr.right, false, selection.write_first, unused, selection.first, context)?
+			left = source(m, c, expr.right, false, true, unused, context, selection)?
 			if left.form == Form.text {
 				left = stable_text(m, c, left)
 			}
 			mark := c.flow.loans.len
 			reserve(m, c.flow, left, false, mark)?
-			right := source(m, c, m.tree.node(expr.right).next, false, selection.write_last, unused, selection.last, context)?
+			right := source(m, c, m.tree.node(expr.right).next, false, false, unused, context, selection)?
 			c.flow.loans.truncate(mark)?
 			return right
 		}
 	}
 	context.scan = Scan.sequence
-	return source(m, c, id, pair, selection.write_last, left, selection.last, context)
+	return source(m, c, id, pair, false, left, context, selection)
 }
 
 @private
@@ -219,7 +250,29 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	var selection Selection
 	selection.write_first = m.tree.has(item.left, "borrow_mut")
 	selection.write_last = m.tree.has(item.attrs, "borrow_mut")
+	before := c.next_slot
 	x := sources(m, c, n.left, item.third != 0, left, selection, context)?
+	if selection.advance != 0 {
+		begin_cursor(m, c, n, item, x, selection.advance, before, start, end)?
+		return Value{}
+	}
+	if selection.proof.value != 0 {
+		// A generic proof has no representation. Check the body with
+		// exactly the bindings its constraint promises.
+		if selection.write_first || selection.write_last || (item.third != 0 && selection.proof.key == 0) {
+			return_err m.tree.issue(item.token, Reason.iteration, "the iteration constraint does not guarantee these bindings")
+		}
+		release(c, 0)?
+		begin_loop(m, c.flow)?
+		c.begin_cycle(start)
+		if item.third != 0 {
+			key := c.temp(m, selection.proof.key)
+			bind_element(m, c, item.third, x, key, false)?
+		}
+		value := c.temp(m, selection.proof.value)
+		bind_element(m, c, item.token, x, value, false)?
+		return Value{}
+	}
 	if item.left != 0 && left.typ == 0 {
 		return_err m.tree.error_at(item.third, "an iteration index is read-only, put the borrow mode before the element")
 	}

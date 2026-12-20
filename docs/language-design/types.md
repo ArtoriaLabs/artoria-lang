@@ -33,9 +33,10 @@
   one. Its value still has a distinct type. Lists of these values track
   length and capacity without allocating element storage. Classes and
   structs with explicit lifecycle methods retain addressable storage.
-  Import `size_of` from `std.memory.layout` for the byte size as a `usize`.
-  `var encoded byte[size_of<T>()]` reserves that many bytes inline. The
-  ordinary fixed-array length limits apply after specialization.
+  Import `size_of` and `max_elements` from `std.memory.layout`.
+  `size_of<T>()` is the inline byte size. `max_elements<T>()` is the
+  largest count whose byte span fits `isize`. A zero-sized element has
+  the same logical count limit as a byte. Both return `usize`.
   A generic `if size_of<T>() == 0` selects its branch at specialization,
   so unused storage operations require no provider.
 - Declare methods inside the type they belong to.
@@ -43,6 +44,29 @@
   enums. Enums cannot contain classes or structs. Nesting is lexical and adds
   no enclosing object reference. A private nested type is visible only within
   its enclosing type. No partial declarations.
+
+## Compile-time functions
+
+`@comptime @pure` requires a free function to run during compilation.
+Arguments must be constant. Integer and boolean parameters, locals and
+results support checked arithmetic, comparisons, conditionals and calls
+to other compile-time functions. A compile-time function has no runtime
+address. Use its result in an ordinary expression, an array length or a
+contract. Fixed-array limits apply after specialization.
+
+```atl
+from std.generics import Any
+from std.memory.layout import size_of
+
+@comptime @pure
+func encoded_size<T Any>(count usize) usize {
+	return 4 + count * size_of<T>()
+}
+
+struct Packet {
+	var data byte[encoded_size<uint16>(8)]
+}
+```
 
 ## Type aliases
 
