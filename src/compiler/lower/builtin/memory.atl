@@ -27,19 +27,19 @@ from compiler.frontend.types.model import Model, Mode, Form
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.scope import resolve_name
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.resolve import resolve_type, layout_operand
+from compiler.frontend.types.resolve import resolve_type, layout_operand, layout_value
 
 // Layout is a compile-time property. An abstract parameter in a proof
 // has a placeholder representation that must never decide a branch.
-func size_of_type(@borrow_mut m Model, @borrow_mut c Code, token, types, args int64) Result<Value, Error> {
+func query_layout(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, token, types, args int64) Result<Value, Error> {
 	typ := layout_operand(m, token, types, args)?
 	t := m.typ(typ)
-	if t.parameter {
+	if t.parameter && operation == Intrinsic.size_of {
 		placeholder := c.temp(m, m.index_type)
 		placeholder.literal = true
 		return placeholder
 	}
-	result := integer_constant(m, m.index_type, uint64.wrap(t.size))
+	result := integer_constant(m, m.index_type, layout_value(m, operation, typ))
 	result.specialized = true
 	return result
 }
@@ -74,7 +74,8 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 	var target int64
 	ownership := operation == Intrinsic.put || operation == Intrinsic.take
 	view := operation == Intrinsic.borrow || operation == Intrinsic.borrow_mut
-	if ownership || view || operation.word_access() || operation == Intrinsic.load || operation == Intrinsic.slice_mut {
+	slice := operation == Intrinsic.slice || operation == Intrinsic.slice_mut
+	if ownership || view || slice || operation.word_access() || operation == Intrinsic.load {
 		if types == 0 || m.tree.node(types).next != 0 {
 			return_err m.tree.error_at(token, "expected one type argument")
 		}
@@ -84,7 +85,7 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			if (!t.plain() && !t.resource() && t.form != Form.result) || m.local_info(types).mode == Mode.read || m.local_info(types).mode == Mode.write {
 				return_err m.tree.error_at(token, "raw.put and raw.take require a plain value or owner")
 			}
-		} else if view && t.resource() {
+		} else if (view || slice) && t.resource() {
 			if operation == Intrinsic.borrow_mut && (t.form == Form.text || m.local_info(types).immutable) {
 				return_err m.tree.error_at(token, "cannot grant mutable access to immutable storage")
 			}
@@ -108,11 +109,13 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			return out
 		}
 	}
-	if operation == Intrinsic.slice_mut {
-		if m.local_info(types).immutable {
+	if slice {
+		mutable := operation == Intrinsic.slice_mut
+		immutable := m.local_info(types).immutable
+		if mutable && immutable {
 			return_err m.tree.error_at(token, "cannot lend immutable elements for mutation")
 		}
-		return backing_slice(m, c, target, token, args)
+		return backing_slice(m, c, target, token, args, mutable, immutable)
 	}
 	if operation == Intrinsic.release_borrows {
 		arity(m, token, args, 1)?
@@ -298,16 +301,18 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 
 // Binding the descriptor performs no access through the supplied
 // address. The unsafe caller vouches for the range and its ownership.
-// Keep the exclusive loan in the ordinary lifetime and effect analyses.
+// A returned descriptor has the same lifetime as the named owner.
 @private
-func backing_slice(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Result<Value, Error> {
+func backing_slice(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64,
+					mutable, immutable bool) Result<Value, Error> {
 	arity(m, token, args, 3)?
 	owner := eval(m, c, args, 0)?
 	mark := c.flow.loans.len
-	reserve(m, c.flow, owner, true, mark)?
-	view := m.compound(Form.slice, typ, 0, Mode.plain)?
+	reserve(m, c.flow, owner, mutable, mark)?
+	mode := m.typ(typ).resource() ? Mode.read : Mode.plain
+	view := m.qualified(Form.slice, typ, 0, mode, immutable)?
 	out := c.temp(m, view)
-	out.mode = Mode.write
+	out.mode = mutable ? Mode.write : Mode.read
 	out.derive(owner)
 	next := m.tree.node(args).next
 	ptr := exact(m, c, next, m.index_type)?
@@ -315,7 +320,12 @@ func backing_slice(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int
 	count := exact(m, c, m.tree.node(next).next, m.index_type)?
 	copy(c, out.part(8, 8), count)
 	c.flow.loans.truncate(mark)?
-	c.backing = true
+	// Returning the descriptor directly reads no elements and exposes
+	// the loan in the signature. Using raw backing storage in the body
+	// still prevents a purity claim.
+	if c.flow.returning == 0 || m.tree.node(c.flow.returning).right != args {
+		c.backing = true
+	}
 	return out
 }
 
