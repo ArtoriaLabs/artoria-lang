@@ -25,6 +25,11 @@ the current allocation.
   arguments still require an explicit writable view.
 - Read suffixes left to right. `T?[]` holds nullable elements, `T[]?` is a nullable
   view and `T?[]?` permits both. An empty view can still be present.
+- A struct can supply contiguous access with
+  `@operator(view) func view() @borrow(this) T[]` and
+  `@operator(view_mut) func view_mut() @borrow_mut(this) T[]`.
+  The first method must be readonly. Indexing, iteration and readonly slice
+  arguments use the returned view. Writes require the mutable operator.
 - `List<T>` is a small inline owner of separately allocated growable element
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@no_heap` code. It reports

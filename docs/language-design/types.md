@@ -127,11 +127,14 @@ struct Window {
 }
 ```
 
-Use `<=` or `>=` and join clauses with `&&`. Compare an integer field with
-another field of the same struct, a named constant, a constant parameter or
-an integer literal. Types must match. In `@always(len <= capacity && capacity <= LIMIT)`
-the compiler also knows `len <= LIMIT`. Bounds can be signed, as in
-`@always(delta >= -10 && delta <= 12)`.
+Use `<=` or `>=` and join clauses with `&&`. Compare a field with another
+field of the same integer type or with a constant expression. A bound can
+use literals, named constants, constant parameters, `size_of<T>()`, integer
+arithmetic and a parenthesized conditional. For example,
+`@always(used <= (PAGE_SIZE - 16) / size_of<T>())` requires a nonzero
+element size. Overflow and division by zero are compile errors.
+In `@always(len <= capacity && capacity <= LIMIT)` the compiler also
+knows `len <= LIMIT`.
 
 Defaults, composite literals and each assignment must satisfy every
 applicable relation at compile time.

@@ -1,0 +1,94 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.ranges import singleton
+from compiler.frontend.evaluation.context import Binding, Evaluation, Scalar, Scope
+from compiler.frontend.evaluation.expressions import expression
+from compiler.frontend.evaluation.functions import evaluate
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.intrinsics import Intrinsic
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.arguments import Arguments
+from compiler.frontend.types.generics import Evidence, explicit_types, instantiate
+from compiler.frontend.types.model import Model, Form
+from compiler.frontend.types.resolve import layout_query
+
+@private
+func target(@borrow_mut m Model, id int64) Result<int64, Error> {
+	callee := m.tree.node(id)
+	name := callee.op == Op.generic ? m.tree.node(callee.left) : callee
+	decl := resolve_type_name(m.tree, name.token)
+	fn := m.tree.node(decl)
+	if name.op != Op.name || fn.op != Op.function || !m.tree.has(fn.attrs, "comptime") {
+		return_err m.tree.issue(name.token, Reason.compile_time, "only @comptime functions can be called in a constant expression")
+	}
+	if m.tree.node(fn.left).op != Op.type_param {
+		if callee.op == Op.generic {
+			return_err m.tree.issue(name.token, Reason.compile_time, "unexpected type arguments")
+		}
+		return decl
+	}
+	if callee.op != Op.generic {
+		return_err m.tree.issue(name.token, Reason.compile_time, "specify the type arguments for this constant expression")
+	}
+	scoped types := List<Evidence>.new()?
+	explicit_types(m, callee.right, types, fn.left)?
+	return instantiate(m, decl, name.token, types.view())
+}
+
+func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id int64,
+		depth int32, active bool) Result<Scalar, Error> {
+	n := m.tree.node(id)
+	if n.intrinsic == Intrinsic.size_of {
+		input := layout_query(m, id)?
+		return Scalar{typ: m.index_type, bits: uint64.wrap(m.typ(input).size)}
+	}
+	callee := m.tree.node(n.left)
+	if callee.op == Op.name {
+		typ := m.builtin(m.tree.text(callee.token))
+		if m.typ(typ).numeric() && n.right != 0 && m.tree.node(n.right).next == 0 {
+			value := expression(m, session, scope, n.right, typ, depth, active)?
+			t := m.typ(value.typ)
+			if !t.numeric() || (active && !singleton(value.bits).fits(t.form == Form.signed_number, m.typ(typ))) {
+				return_err m.tree.issue(n.token, Reason.compile_time, "invalid constant integer conversion")
+			}
+			return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, value.bits).bits)}
+		}
+	}
+	fn := target(m, n.left)?
+	info := m.info(fn)
+	if !info.compile_time || info.unavailable {
+		return_err m.tree.issue(n.token, Reason.compile_time, "unavailable or circular compile-time declaration")
+	}
+	first := session.locals.len
+	inputs := Arguments{arg: n.right, param: m.first_param(fn)}
+	param := inputs.param
+	for param != 0 {
+		session.locals.append(Binding{token: m.tree.node(param).token})?
+		param = m.tree.node(param).next
+	}
+	for inputs.arg != 0 || inputs.param != 0 {
+		arg := inputs.next(m, n.token)?
+		if arg.param == 0 {
+			break
+		}
+		typ := m.param_info(fn, arg.param).typ
+		var value Scalar
+		if arg.defaulted {
+			value = Scalar{typ: typ, bits: uint64.wrap(m.param_info(fn, arg.expr).offset)}
+		} else {
+			value = expression(m, session, scope, arg.expr, typ, depth, active)?
+			if value.typ != typ {
+				return_err m.tree.issue(m.tree.node(arg.expr).token, Reason.compile_time, "constant argument has the wrong type")
+			}
+		}
+		(session.locals[unchecked(first + usize.wrap(arg.slot))]?).value = value
+	}
+	if !active {
+		session.locals.truncate(first)?
+		return Scalar{typ: info.typ}
+	}
+	return evaluate(m, session, fn, first, depth, true)
+}
