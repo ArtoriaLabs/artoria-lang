@@ -361,9 +361,11 @@ struct Buffer<T StoredValue, const CAP usize> {
 ```
 
 Name constant parameters in uppercase and declare their value type.
-`CAP` retains its declared type in expressions. `smallest_typeof(CAP)`
-requires a named alias and selects the smallest unsigned type that holds
-zero through the capacity, inclusive. A capacity of 256 requires `uint16`.
+`CAP` retains its declared type in expressions. The compile-time function
+`smallest_typeof(CAP)` requires a named alias. For a nonnegative integer
+it selects the smallest unsigned type holding zero through the value,
+inclusive. A capacity of 256 requires `uint16`. Negative integers select
+signed storage. Boolean and enum constants retain their declared type.
 
 Generic functions, structs and classes specialize for values and owners.
 A direct `if T is string` tests a concrete type at specialization time.

@@ -69,7 +69,7 @@ the current allocation.
   elements left. `.swap_remove(i)` fills the gap with the last element in constant
   time. Both return the removed element, including its ownership.
 
-Iteration:
+## Iteration
 
 - `for element in collection` iterates fixed arrays, slices, and lists;
   `for index, element in collection` also supplies the index. Evaluate the
@@ -102,6 +102,67 @@ func reset_positions(@borrow_mut positions Position[]) {
 }
 ```
 
+### Generic sources and cursors
+
+Import `Iterable` for a source and `KeyValueIterable` for pairs from
+`std.iter`. These are compile-time constraints. Arrays, slices, strings
+(bytes), lists, maps (values) and user-defined sources use their native
+loops. An index alone cannot satisfy a map constraint.
+
+```atl
+from std.iter import Iterable
+
+@pure
+func total<C Iterable<int32>>(@borrow source C) int32 {
+	var sum int32
+	for item in source {
+		sum = sum.wrap_add(item)
+	}
+	return sum
+}
+```
+
+A source marked `@iter_cursor(cursor)` creates a fresh cursor once per
+loop. Its readonly factory returns a record with a public `next() Step<T>`
+method. `for item in source` and `for item in source.cursor()` both
+request one item per test. A named cursor resumes at its current position.
+`break` leaves the next item untouched. The cursor holds its input loans
+while active. A copied record can advance its own position while its
+`@readonly` input slice stays borrowed.
+
+```atl
+from std.generics import Any
+from std.iter import Iterator, Step
+
+struct Countdown {
+	var left usize
+
+	@no_heap
+	func next() Step<usize> {
+		if this.left == 0 {
+			return Step<usize>.End
+		}
+		this.left -= 1
+		return Step<usize>.Item(this.left)
+	}
+}
+
+func remaining<T Any, I Iterator<T>>(@borrow_mut cursor I) usize {
+	var n usize
+	for cursor.next() is .Item(item) {
+		n = n.wrap_add(1)
+	}
+	return n
+}
+```
+
+`remaining(cursor)` infers `T` from `next`. `Step<int32?>.Item(null)`
+is an item. Only `.End` terminates the cursor. For `TryIterator<T>` use
+`for cursor.next()? is .Item(item)` inside a function returning `Result`.
+A loop pattern needs two variants and an empty exit variant. Use an
+exhaustive `switch` inside `for { ... }` for states such as `Item`,
+`Pending` and `Closed`.
+
 ## Maps
 
 Import `Map` from `std.collections.map`. Keys can be integers, enums, booleans
@@ -114,7 +175,9 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
   stay readonly. Finish using the borrow before mutating the map again.
 - `counts[key]` returns a result with `CommonError.NotFound` for missing keys.
   A returned string borrows the map. `counts.find(key)?` gives a nullable index.
-- `for key, value in counts` walks pairs. A single binding iterates values.
+- `for key, value in counts` and `for key, value in counts.entries()` walk
+  pairs. A single binding iterates values. Use `C KeyValueIterable<K, V>`
+  when a generic function requires both bindings.
   `@iter_map(keys, values)` names readonly methods returning slices borrowed from
   the receiver. `@iter_view(values)` uses integer indices for a two-binding loop.
   Sparse tables can use `@iter_sparse_map(keys, values, mask)`. A pure method such as
@@ -139,7 +202,9 @@ deleted slots that cannot be reused. Cloning keys or values may still allocate.
 `FlatMap` from `std.collections.maps.flat` keeps
 plain values in their hash slots. It favors lookup and repeated deletion
 over scanning sparse tables. Treat indices from `find` as valid until the
-next mutation. Neither hash order nor `hash.table(text)` is stable storage.
+next mutation. Its `keys()` and `values()` views skip vacant slots with
+`@iter_sparse_view(slots, mask)`. In `for slot, key in map.keys()` the
+index is the original slot. Neither hash order nor `hash.table(text)` is stable storage.
 
 `uint8[16].match_mask(byte)` and `.high_mask()` produce a `uint32` with
 bit i set for equal lanes or lanes with the high bit set, respectively.
