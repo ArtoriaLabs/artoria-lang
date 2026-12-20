@@ -1,0 +1,101 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.constants import scalar_constant
+from compiler.frontend.syntax.intrinsics import Intrinsic
+from compiler.frontend.syntax.scope import resolve_name
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.diagnostics import mismatch
+from compiler.frontend.types.model import Model, Form, Info
+from compiler.frontend.types.representations import cast_types, Cast
+from compiler.ir.code import Code
+from compiler.lower.value.aggregates import fill_data, write_scalar
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.names import aggregate_type
+
+// Encode directly in the destination. Reinterpreting a constant never
+// needs a machine instruction or a reference to the original global.
+func fill_cast(@borrow_mut m Model, @borrow_mut c Code, n Node, expected, start int64,
+		@borrow_mut buffer bytes) Result<int64, Error> {
+	cast := cast_types(m, n)?
+	if expected != 0 && expected != cast.destination {
+		return_err mismatch(m, cast.token, expected, cast.destination)?
+	}
+	if buffer.len == 0 {
+		buffer.resize(usize.try_from(m.typ(cast.destination).size)?)?
+	}
+	fill_source(m, c, cast, n.right, start, buffer)?
+	return cast.destination
+}
+
+@private
+func fill_source(@borrow_mut m Model, @borrow_mut c Code, cast Cast, id, start int64,
+		@borrow_mut buffer bytes) Result<void, Error> {
+	expr := m.tree.node(id)
+	if expr.op == Op.composite {
+		typ := aggregate_type(m, c, expr)?
+		cast.check(m, typ)?
+		return fill_data(m, c, expr, typ, start, buffer)
+	}
+	if expr.intrinsic == Intrinsic.bit_cast {
+		inner := cast_types(m, expr)?
+		cast.check(m, inner.destination)?
+		return fill_source(m, c, inner, expr.right, start, buffer)
+	}
+	if expr.op == Op.name {
+		ref := resolve_name(m.tree, c.file, m.tree.text(expr.token))
+		decl := m.tree.node(ref)
+		info := m.info(ref)
+		if decl.op == Op.variable && m.tree.has(decl.attrs, "const") && m.typ(info.typ).form == Form.array {
+			cast.check(m, info.typ)?
+			if m.tree.node(decl.right).intrinsic == Intrinsic.bit_cast {
+				// Prior casts have already been encoded. Reuse the bytes
+				// instead of recursively evaluating the declaration chain.
+				data := c.constants.data(info.offset)?
+				for i, octet in data {
+					buffer.set(unchecked(start + isize(i)), octet)?
+				}
+				return
+			}
+			file := c.file
+			c.file = m.tree.file_of(decl.token)
+			fill_source(m, c, cast, decl.right, start, buffer)?
+			c.file = file
+			return
+		}
+	}
+	value := eval(m, c, id, cast.source)?
+	cast.check(m, value.typ)?
+	if !value.immediate {
+		return_err m.tree.error_at(expr.token, "expected a constant numeric value or fixed array")
+	}
+	write_scalar(buffer, start, value)?
+}
+
+func static_cast(@borrow_mut m Model, @borrow_mut c Code, id int64, @borrow_mut info Info) Result<void, Error> {
+	decl := m.tree.node(id)
+	if !c.checking {
+		stored := m.info(id)
+		if !stored.immediate {
+			t := m.typ(stored.typ)
+			fixed := m.tree.has(decl.attrs, "const") || m.tree.has(decl.attrs, "readonly")
+			c.unit.data(id, t.size, t.align, c.constants.data(stored.offset)?, fixed)?
+		}
+		info = stored
+		return
+	}
+	scoped buffer := bytes.new()?
+	info.typ = fill_cast(m, c, m.tree.node(decl.right), info.typ, 0, buffer)?
+	t := m.typ(info.typ)
+	is_const := m.tree.has(decl.attrs, "const")
+	if is_const && t.form != Form.array {
+		var bits uint64
+		for buffer.len != 0 {
+			bits = (bits << 8) | uint64(buffer.pop()?)
+		}
+		info.immediate = true
+		info.offset = scalar_constant(m, info.typ, bits).bits
+	} else {
+		info.offset = c.constants.intern(buffer.text())?
+	}
+}
