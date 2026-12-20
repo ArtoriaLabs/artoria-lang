@@ -8,12 +8,12 @@ from compiler.frontend.analysis.ranges import Interval
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Mode
-from compiler.frontend.types.preconditions import Input, Source
+from compiler.frontend.types.contracts import Input, Source
 from compiler.ir.code import Code
 from compiler.ir.values.collections import length
 
 enum Context: byte {
-	@default direct, entry, deferred, constructing
+	@default direct, entry, deferred, constructing, success, promise
 }
 
 @private @no_heap
@@ -33,6 +33,18 @@ func project(m Model, @borrow_mut c Code, @borrow operand Input, value Value) Re
 	return value
 }
 
+// A value parameter denotes the value supplied by the caller in an
+// exit contract. A negative slot is a proof-only snapshot. No machine
+// storage is allocated and assigning to the local cannot change it.
+@private @pure
+func original(input Value) Value {
+	input.slot = unchecked(-input.slot)
+	input.local = 0
+	input.private_slot = true
+	input.bounds = Interval{}
+	return input
+}
+
 @private @no_heap
 func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @borrow receiver Value,
 			first int64, context Context) Result<Value, Error> {
@@ -46,9 +58,12 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	if operand.position != 0 {
 		i := unchecked(operand.position - 1)
 		switch context {
-			case Context.entry:
+			case Context.entry, Context.success:
 				argument = (c.flow.locals[i]?).value
-			case Context.direct:
+				if context == Context.success && argument.mode == Mode.plain && !argument.readonly {
+					argument = original(argument)
+				}
+			case Context.direct, Context.constructing, Context.promise:
 				argument = c.args[unchecked(first + i)]?
 			case Context.deferred:
 				argument = c.cleanup.saved[unchecked(first + i)]?
@@ -72,7 +87,7 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow source, saved Value) Result<void, Error> {
 	id := checks
 	for id != 0 {
-		@borrow rule := m.preconditions[unchecked(id - 1)]?
+		@borrow rule := m.clauses[unchecked(id - 1)]?
 		id = rule.previous
 		if rule.left.position == unchecked(slot + 1) {
 			x := project(m, c, rule.left, source)?
@@ -87,25 +102,63 @@ func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow so
 	}
 }
 
+@private
+func save_input(m Model, @borrow_mut c Code, @borrow operand Input) Result<void, Error> {
+	if operand.position == 0 {
+		return
+	}
+	input := (c.flow.locals[unchecked(operand.position - 1)]?).value
+	if input.mode == Mode.plain && !input.readonly {
+		value := project(m, c, operand, input)?
+		saved := project(m, c, operand, original(input))?
+		c.flow.relations.require(value, saved, Operator.equal)?
+	}
+}
+
+func save_inputs(m Model, @borrow_mut c Code, guarantees uint32) Result<void, Error> {
+	c.flow.guarantees = guarantees
+	id := guarantees
+	for id != 0 {
+		@borrow rule := m.clauses[unchecked(id - 1)]?
+		id = rule.previous
+		save_input(m, c, rule.left)?
+		save_input(m, c, rule.right)?
+	}
+}
+
+func verify_exit(m Model, @borrow_mut c Code, site int64) Result<void, Error> {
+	// An outstanding destructor or defer can still access a global
+	// through a different name before the caller observes success.
+	if c.cleanup.active.len != 0 || c.temps.len != 0 {
+		c.shared_write()
+	}
+	receiver := c.receiver
+	conditions(m, c, c.flow.fn, receiver, 0, site, Context.success)?
+}
+
 // No test or branch is emitted. The same declaration binds call arguments
 // at the use site and introduces their proven relation at function entry.
 func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, first, site int64, context Context) Result<void, Error> {
 	info := m.info(fn)
-	id := info.conditions
+	id := context == Context.success || context == Context.promise ? info.guarantees : info.conditions
 	for id != 0 {
-		@borrow rule := m.preconditions[unchecked(id - 1)]?
+		@borrow rule := m.clauses[unchecked(id - 1)]?
 		id = rule.previous
 		test := m.tree.node(rule.clause)
 		op := m.tree.token(test.token).operator
 		left := value_of(m, c, rule.left, rule.typ, receiver, first, context)?
 		right := value_of(m, c, rule.right, rule.typ, receiver, first, context)?
-		if context == Context.entry {
-			c.flow.relations.require(left, right, op)?
+		if context == Context.entry || context == Context.promise {
+			c.flow.relations.require(left, right, op, rule.maintained ? test.token : 0)?
 		} else if !c.flow.relations.proves(m, left, right, op)? {
 			name := m.tree.text(m.node(fn).token)
 			a := m.tree.text(m.tree.node(test.left).token)
 			b := m.tree.text(m.tree.node(test.right).token)
 			sign := m.tree.node(test.right).third != 0 ? "-" : ""
+			if context == Context.success {
+				return_err m.tree.issue(site, Reason.invariant,
+					f"cannot prove {a} {op.symbol()} {sign}{b} on successful return from {name}"?, test.token)
+			}
 			return_err m.tree.issue(site, Reason.invariant,
 				f"cannot prove {a} {op.symbol()} {sign}{b} for {name}"?, test.token)
 		}
@@ -120,7 +173,7 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, f
 		}
 		return
 	}
-	if context == Context.deferred {
+	if context != Context.direct && context != Context.constructing {
 		return
 	}
 	// The borrow starts during argument evaluation, but the callee has

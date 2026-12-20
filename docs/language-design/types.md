@@ -139,14 +139,43 @@ constrained field for mutation is an error. A whole struct may be lent.
 
 ### Functions and methods
 
-`@always` from `std.contracts` adds no runtime checks or metadata.
+Import contracts from `std.contracts`. They add no runtime checks or metadata.
+
+| Contract | What the compiler proves |
+| --- | --- |
+| `@requires` | The caller establishes the condition at entry. The body may consume it. |
+| `@always` | The caller establishes it at entry. Every change must preserve it, including on error paths. |
+| `@ensures` | Every successful exit establishes it, including fallthrough. A failing `Result` promises nothing. |
 
 ```atl
-@always(high >= low && low >= 0) @pure
-func distance(high, low int32) int32 {
-	return high - low
-}
+from std.contracts import always, requires, ensures
 
+@requires(available > 0)
+@always(available >= minimum)
+@ensures(available == minimum)
+@no_heap
+func drain(@borrow_mut available usize, @readonly minimum usize) {
+	for available > minimum {
+		available -= 1
+	}
+}
+```
+
+Compare integer parameters, stored fields such as `this.capacity`, lengths and
+constants of the same type. Use `<`, `<=`, `==`, `!=`, `>=` or `>` and join clauses
+with `&&`. A write that temporarily breaks `@always` is an error, even if the
+next statement restores it. An unprovable mutable alias is also an error.
+
+In `@ensures` a value parameter means its captured input. Borrowed storage
+means its contents at exit. After `items.reserve(n)?` the compiler knows
+`items.capacity >= n`. Ignoring the error establishes nothing. Writing to
+either operand invalidates that fact, even before inspecting the `Result`.
+A call that may change a global invalidates proofs about aliases of it.
+
+Wrap a restricted call in a function that proves its entry conditions before
+passing it as an unrestricted callback.
+
+```atl
 struct Operations<T Any> {
 	@always(T is Comparable) @pure
 	func same(a, b T) bool {
@@ -154,15 +183,6 @@ struct Operations<T Any> {
 	}
 }
 ```
-
-Callers must prove every value condition. Compare integer parameters, stored
-struct fields such as `this.position`, lengths and constants of the same type.
-Use `<`, `<=`, `==`, `!=`, `>=` or `>`. Arguments are evaluated in source order.
-A by-value argument keeps its captured value. Writes and mutable borrows
-invalidate facts about the original storage. If a borrow can refer to a
-mutable global, a call with access to that global can also invalidate the
-proof. Conditions hold at function entry. Wrap a restricted call in a function that proves its conditions
-before passing it as an unrestricted callback.
 
 `T is Bound` strengthens the bound only inside that function or method.
 Other methods of the same type remain available. Import `Any` and `Comparable`

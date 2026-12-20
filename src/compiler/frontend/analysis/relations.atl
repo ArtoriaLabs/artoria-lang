@@ -1,7 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.bindings import Value, shape
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.analysis.ranges import Interval, range_of, less
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Form
@@ -17,6 +19,14 @@ struct Place {
 	@pure
 	func same(other Place) bool {
 		return this.slot == other.slot && this.offset == other.offset && this.indirect == other.indirect
+	}
+
+	@pure
+	func value(m Model, typ int64) Value {
+		if this.slot == 0 {
+			return integer_constant(m, typ, uint64.wrap(this.offset))
+		}
+		return shape(m, Value{slot: this.slot, offset: this.offset, indirect: this.indirect, order_field: this.field}, typ)
 	}
 
 	@pure
@@ -78,6 +88,7 @@ struct Comparison {
 	var a, b Place
 	var typ, previous int64
 	var op Operator
+	var guard, gate uint32
 
 	@pure
 	func affected(@borrow v Value, shared bool) bool {
@@ -97,7 +108,10 @@ func covers(m Model, a, b Place) bool {
 // only needs the index of the active chain. No per-branch allocation.
 struct Relations {
 	@private var entries List<Comparison>
-	var head int64
+	// Function invariants form an immutable prefix. Loop headers and
+	// branch joins can discard all other facts without rechecking it.
+	var head, permanent int64
+	var shared_guard, conflict int64
 
 	@no_heap
 	func new() {
@@ -112,13 +126,18 @@ struct Relations {
 	@no_heap
 	func reset() {
 		this.head = 0
+		this.permanent = 0
+		this.shared_guard = 0
+		this.conflict = 0
 		this.entries.clear()
 	}
 
-	// Entries are immutable and parents always have smaller IDs. At a
-	// join, retain just the prefix shared by both incoming paths.
-	@no_heap
-	func join(other int64) Result {
+	// Most joins simply discard one suffix or a pair of opposite tests.
+	// A write or successful call can re-establish the other arm's guard
+	// by a different proof. Keep only consequences of both paths.
+	func join(m Model, other int64) Result {
+		left := this.head
+		right := other
 		for this.head != other {
 			if this.head > other {
 				this.head = (this.entries[unchecked(this.head - 1)]?).previous
@@ -126,17 +145,71 @@ struct Relations {
 				other = (this.entries[unchecked(other - 1)]?).previous
 			}
 		}
+		prefix := this.head
+		if left == prefix || right == prefix {
+			return
+		}
+		a := this.entries[unchecked(left - 1)]?
+		b := this.entries[unchecked(right - 1)]?
+		if a.previous == prefix && b.previous == prefix && a.typ == b.typ {
+			if a.a.same(b.b) && a.b.same(b.a) &&
+				((a.op == Operator.less && b.op == Operator.less_equal) ||
+				(a.op == Operator.less_equal && b.op == Operator.less)) {
+				return
+			}
+			if a.a.same(b.a) && a.b.same(b.b) && a.op == b.op.inverse() {
+				return
+			}
+		}
+		this.head = left
+		merged := this.common(m, right, prefix, prefix)?
+		this.head = right
+		this.head = this.common(m, left, prefix, merged)?
+	}
+
+	@private
+	func common(m Model, index, prefix, merged int64) Result<int64> {
+		for index != prefix {
+			fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			if fact.gate != 0 {
+				continue
+			}
+			a := fact.a.value(m, fact.typ)
+			b := fact.b.value(m, fact.typ)
+			if !this.proves(m, a, b, fact.op)? {
+				if fact.op != Operator.less || !this.ordered(m, a, b)? {
+					continue
+				}
+				fact.op = Operator.less_equal
+			}
+			previous := merged
+			for previous != prefix {
+				@borrow existing := this.entries[unchecked(previous - 1)]?
+				if existing.typ == fact.typ && existing.op == fact.op &&
+					existing.a.same(fact.a) && existing.b.same(fact.b) {
+					break
+				}
+				previous = existing.previous
+			}
+			if previous == prefix {
+				fact.previous = merged
+				this.entries.append(fact)?
+				merged = this.entries.len
+			}
+		}
+		return merged
 	}
 
 	// Copy only the part of the active chain above the oldest invalidated
 	// fact. A saved sibling branch still owns its original chain.
 	func forget(@borrow target Value, shared bool = false) Result {
-		if this.head == 0 {
+		if this.head == this.permanent {
 			return
 		}
 		root := target.origin()
 		if root.field < 0 {
-			this.head = 0
+			this.head = this.permanent
 			return
 		}
 		// An incoming reference can alias a mutable global even if the
@@ -144,7 +217,7 @@ struct Relations {
 		shared = shared || root.id < -1
 		index := this.head
 		prefix := index
-		for index != 0 {
+		for index != this.permanent {
 			@borrow fact := this.entries[unchecked(index - 1)]?
 			if fact.affected(target, shared) {
 				prefix = fact.previous
@@ -166,11 +239,25 @@ struct Relations {
 
 	// The new field and its source denote the same integer until either
 	// is changed. Do not retain a comparison to overwritten storage.
-	func assigned(@borrow target, value Value) Result {
+	func assigned(@borrow target, value Value, track bool = false) Result {
 		this.forget(target)?
-		if target.order_field > 0 && target.slot != 0 && value.typ == target.typ &&
+		if (target.order_field > 0 || (track && target.form.numeric())) && target.slot != 0 && value.typ == target.typ &&
 			(value.slot != 0 || value.immediate) && value.origin().field >= 0 && target.origin().field >= 0 {
 			src := place(value)
+			if track && src.slot != 0 {
+				// Prefer the immutable input to its current local alias.
+				// Reassigning the local must not change the saved result.
+				index := this.head
+				for index != 0 {
+					@borrow fact := this.entries[unchecked(index - 1)]?
+					index = fact.previous
+					if fact.gate == 0 && fact.op == Operator.equal && fact.b.slot < 0 &&
+						fact.typ == value.typ && fact.a.same(src) {
+						src = fact.b
+						break
+					}
+				}
+			}
 			if !src.overlaps(target) {
 				this.entries.append(Comparison{
 					a: place(target), b: src, typ: target.typ, previous: this.head, op: Operator.equal,
@@ -228,7 +315,7 @@ struct Relations {
 		for index != 0 {
 			if @borrow fact := this.entries.get(unchecked(index - 1)) {
 				index = fact.previous
-				if fact.typ != v.typ {
+				if fact.gate != 0 || fact.typ != v.typ {
 					continue
 				}
 				left := p.same(fact.a)
@@ -281,7 +368,7 @@ struct Relations {
 		for index != 0 {
 			fact := this.entries[unchecked(index - 1)]?
 			index = fact.previous
-			if fact.typ != x.typ {
+			if fact.gate != 0 || fact.typ != x.typ {
 				continue
 			}
 			if fact.op == Operator.unequal {
@@ -311,7 +398,7 @@ struct Relations {
 
 	// A checked call and a branch both introduce an order fact. Store
 	// direct assumptions once, without a separate pending test.
-	func require(@borrow a, b Value, op Operator) Result {
+	func require(@borrow a, b Value, op Operator, guard int64 = 0) Result {
 		if (a.slot == 0 && !a.immediate) || (b.slot == 0 && !b.immediate) ||
 			a.origin().field < 0 || b.origin().field < 0 {
 			return
@@ -322,8 +409,105 @@ struct Relations {
 			test.b = place(a)
 			test.op = op == Operator.greater ? Operator.less : Operator.less_equal
 		}
+		if guard != 0 {
+			test.guard = uint32.try_from(guard)?
+			if test.a.shared || test.b.shared {
+				this.shared_guard = guard
+			}
+		}
 		this.entries.append(test)?
 		this.head = this.entries.len
+		if guard != 0 {
+			this.permanent = this.head
+		}
+	}
+
+	// Save a call's conclusions separately while its arguments still
+	// exist. Publish only after invalidating the callee's write effects.
+	func publish(id uint32, fallible bool) Result {
+		index := int64(id)
+		for index != 0 {
+			fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			fact.previous = this.head
+			if fallible {
+				fact.gate = id
+			}
+			this.entries.append(fact)?
+			this.head = this.entries.len
+		}
+	}
+
+	// Revisit only facts still live on this path. Assigning either
+	// operand before inspecting the Result invalidates the pending fact.
+	func confirm(id uint32) Result {
+		if id == 0 {
+			return
+		}
+		index := this.head
+		for index > int64(id) {
+			fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			if fact.gate == id {
+				fact.gate = 0
+				fact.previous = this.head
+				this.entries.append(fact)?
+				this.head = this.entries.len
+			}
+		}
+	}
+
+	// Only an exact scalar write can be checked by substitution. A
+	// mutable alias, address escape or aggregate replacement could
+	// change the protected value without another observable write.
+	@readonly
+	func protect(m Model, @borrow target Value, assigning bool, token int64) Result<void, Error> {
+		root := target.origin()
+		written := place(target)
+		for i in int64(0)..this.permanent {
+			@borrow rule := this.entries[i]?
+			if root.field < 0 || (root.id < -1 && (rule.a.shared || rule.b.shared)) {
+				return_err m.tree.issue(token, Reason.invariant,
+					"cannot prove this access is disjoint from @always", int64(rule.guard))
+			}
+			if !rule.affected(target, false) {
+				continue
+			}
+			if assigning && target.typ == rule.typ && (rule.a.same(written) || rule.b.same(written)) {
+				continue
+			}
+			return_err m.tree.issue(token, Reason.invariant,
+				"cannot preserve @always through this mutable access", int64(rule.guard))
+		}
+	}
+
+	@private @pure
+	func operand(m Model, p, target Place, @borrow value Value) Value {
+		if p.same(target) {
+			return value
+		}
+		v := p.value(m, value.typ)
+		v.bounds = this.refined(m, v)
+		return v
+	}
+
+	// The old facts still hold while evaluating the right side. Replace
+	// both occurrences of the destination before proving the new state.
+	@readonly
+	func preserve(m Model, @borrow target, value Value, token int64) Result<void, Error> {
+		written := place(target)
+		for i in int64(0)..this.permanent {
+			@borrow rule := this.entries[i]?
+			if !rule.a.same(written) && !rule.b.same(written) {
+				continue
+			}
+			a := this.operand(m, rule.a, written, value)
+			b := this.operand(m, rule.b, written, value)
+			if !this.proves(m, a, b, rule.op)? {
+				return_err m.tree.issue(token, Reason.invariant,
+					"cannot prove @always after this write", int64(rule.guard))
+			}
+		}
 	}
 
 	@readonly
@@ -352,7 +536,7 @@ struct Relations {
 					index := this.head
 					for index != 0 {
 						@borrow fact := this.entries[unchecked(index - 1)]?
-						if fact.typ == a.typ && fact.op == Operator.unequal &&
+						if fact.gate == 0 && fact.typ == a.typ && fact.op == Operator.unequal &&
 							((x.same(fact.a) && y.same(fact.b)) || (x.same(fact.b) && y.same(fact.a))) {
 							return true
 						}
@@ -389,7 +573,7 @@ struct Relations {
 		for index != 0 {
 			@borrow fact := this.entries[unchecked(index - 1)]?
 			index = fact.previous
-			if fact.typ != x.typ {
+			if fact.gate != 0 || fact.typ != x.typ {
 				continue
 			}
 			if fact.op == Operator.unequal {
@@ -448,7 +632,7 @@ struct Relations {
 			for index != 0 {
 				@borrow fact := this.entries[unchecked(index - 1)]?
 				index = fact.previous
-				if fact.typ != typ || fact.op == Operator.unequal {
+				if fact.gate != 0 || fact.typ != typ || fact.op == Operator.unequal {
 					continue
 				}
 				if covers(m, current, fact.a) {
