@@ -366,14 +366,17 @@ requires a named alias and selects the smallest unsigned type that holds
 zero through the capacity, inclusive. A capacity of 256 requires `uint16`.
 
 Generic functions, structs and classes specialize for values and owners.
-A direct `if T is string` selects a branch at specialization time. In generic
+A direct `if T is string` tests a concrete type at specialization time.
+`if T is Plain` and `if T is Owned` use constraints imported from `std.generics`.
+A plain value can still forbid copying. Use an alias for `Plain & Copyable`
+when both are needed. In generic
 storage, `@owned T` owns strings and stores plain values inline. A return
 of `@borrow(this) T` borrows text and copies plain values.
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly.
 
 An `@immutable` type argument stays immutable through nested generic types.
-`if T is immutable` selects a branch at specialization time.
+Import `Immutable` from `std.generics` to test `if T is Immutable`.
 
 ```atl
 from std.generics import Any

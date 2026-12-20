@@ -26,6 +26,12 @@ explicit mechanisms for persistent references. Check functions against contracts
   payloads according to the return contract without requiring `move(...)`.
   This never acquires ownership from a borrow or cancels pending deferred cleanup.
   Local transfers such as `config := move(result.value)` remain explicit.
+- `@owned(this) func take_string() @owned string` consumes its receiver.
+  Call it with `move(buffer).take_string()`. The method must transfer or
+  destroy `this` on every exit. Evaluate fallible arguments before the move.
+- `from std.memory.ownership import swap_storage` exchanges two disjoint
+  writable values of the same type. Retained borrows follow their owners.
+  The compiler checks both new cleanup orders before allowing the swap.
 - `@borrow` parameter: temporary readonly access at the borrowed level.
   `@borrow_mut`: temporary exclusive write access at that level. Neither
   recursively qualifies descendants or transfers cleanup responsibility.
