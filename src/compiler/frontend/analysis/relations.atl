@@ -1,0 +1,272 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.ranges import Interval, range_of, less
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model, Form
+
+// Native list fields have no syntax IDs. All declared fields use the
+// positive ID of the field in the concrete layout.
+const (
+	list_length int64 = -1
+	list_capacity int64 = -2
+)
+
+// Slots are unique within a function. Offsets distinguish adjacent
+// records and nested fields. Constants have slot zero and carry bits.
+@private
+struct Place {
+	var slot, offset, field int64
+	var indirect bool
+
+	@pure
+	func same(other Place) bool {
+		return this.slot == other.slot && this.offset == other.offset && this.indirect == other.indirect
+	}
+}
+
+@private @pure
+func place(@borrow v Value) Place {
+	if v.immediate {
+		return Place{offset: v.bits}
+	}
+	return Place{slot: v.slot, offset: v.offset, field: v.order_field, indirect: v.indirect}
+}
+
+// A declaration relates fields of the same instance only. Never infer
+// order from two unrelated fields with matching names or layouts.
+@private @pure
+func declared(m Model, a, b Place) bool {
+	if a.slot == 0 || a.slot != b.slot || a.indirect != b.indirect {
+		return false
+	}
+	if a.field == list_length && b.field == list_capacity {
+		return unchecked(a.offset + 8) == b.offset
+	}
+	if a.field <= 0 || b.field <= 0 {
+		return false
+	}
+	lower := m.info(a.field)
+	upper := m.info(b.field)
+	if lower.receiver != upper.receiver || unchecked(a.offset - lower.offset) != unchecked(b.offset - upper.offset) {
+		return false
+	}
+	index := m.typ(lower.receiver).invariants
+	for index != 0 {
+		if @borrow edge := m.invariants.get(unchecked(index - 1)) {
+			if edge.lower == a.field && edge.upper == b.field {
+				return true
+			}
+			index = edge.next
+		} else {
+			break
+		}
+	}
+	return false
+}
+
+@private
+struct Comparison {
+	var a, b Place
+	var typ, previous int64
+	var op Operator
+}
+
+@private @pure
+func covers(m Model, a, b Place) bool {
+	return a.same(b) || declared(m, a, b)
+}
+
+// Both a saved test and its selected branch are immutable. A checkpoint
+// only needs the index of the active chain. No per-branch allocation.
+struct Relations {
+	@private var entries List<Comparison>
+	var head int64
+
+	@no_heap
+	func new() {
+		this.entries = List<Comparison>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.entries.destroy()
+	}
+
+	@no_heap
+	func reset() {
+		this.head = 0
+		this.entries.clear()
+	}
+
+	func remember(@borrow x, y Value, op Operator) Result<uint32> {
+		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
+			return 0
+		}
+		this.entries.append(Comparison{a: place(x), b: place(y), typ: x.typ, op: op})?
+		return uint32.try_from(this.entries.len)?
+	}
+
+	func assume(id uint32, yes bool) Result {
+		test := this.entries[unchecked(id - 1)]?
+		if !yes {
+			test.op = test.op.inverse()
+		}
+		if test.op == Operator.greater || test.op == Operator.greater_equal {
+			tmp := test.a
+			test.a = test.b
+			test.b = tmp
+			test.op = test.op == Operator.greater ? Operator.less : Operator.less_equal
+		}
+		test.previous = this.head
+		this.entries.append(test)?
+		this.head = this.entries.len
+	}
+
+	// Read a bound from a direct comparison. A strict comparison
+	// against another variable excludes one endpoint of the type.
+	@pure
+	func refined(m Model, @borrow v Value) Interval {
+		if this.head == 0 || v.slot == 0 {
+			return v.bounds
+		}
+		p := place(v)
+		t := m.typ(v.typ)
+		signed := t.form == Form.signed_number
+		result := range_of(v.bounds, t)
+		index := this.head
+		for index != 0 {
+			if @borrow fact := this.entries.get(unchecked(index - 1)) {
+				index = fact.previous
+				if fact.typ != v.typ {
+					continue
+				}
+				left := p.same(fact.a)
+				if !left && !p.same(fact.b) {
+					continue
+				}
+				other := left ? fact.b : fact.a
+				op := fact.op
+				if op == Operator.unequal && other.slot != 0 {
+					if declared(m, p, other) {
+						op = Operator.less
+					} else if declared(m, other, p) {
+						op = Operator.greater
+					}
+				} else if !left {
+					if op == Operator.less {
+						op = Operator.greater
+					} else if op == Operator.less_equal {
+						op = Operator.greater_equal
+					}
+				}
+				if other.slot == 0 {
+					result = result.narrow(uint64.wrap(other.offset), signed, op)
+				} else {
+					domain := range_of(Interval{}, t)
+					result = result.constrain(domain.lo, domain.hi, signed, op)
+				}
+			} else {
+				break
+			}
+		}
+		return result
+	}
+
+	// Integer order is discrete. From x < y we can conclude x + 1 <= y
+	// and x <= y - 1. Never infer monotonicity across a possible wrap.
+	func step(m Model, @borrow x, result Value, up bool) Result {
+		if x.slot == 0 || result.slot == 0 {
+			return
+		}
+		p := place(x)
+		dst := place(result)
+		index := this.head
+		if x.order_field > 0 {
+			this.entries.append(Comparison{
+				a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
+			})?
+			this.head = this.entries.len
+		}
+		for index != 0 {
+			fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			if fact.typ != x.typ {
+				continue
+			}
+			if fact.op == Operator.unequal {
+				if declared(m, fact.b, fact.a) {
+					tmp := fact.a
+					fact.a = fact.b
+					fact.b = tmp
+				} else if !declared(m, fact.a, fact.b) {
+					continue
+				}
+			} else if fact.op != Operator.less {
+				continue
+			}
+			if up && p.same(fact.a) {
+				fact.a = dst
+			} else if !up && p.same(fact.b) {
+				fact.b = dst
+			} else {
+				continue
+			}
+			fact.op = Operator.less_equal
+			fact.previous = this.head
+			this.entries.append(fact)?
+			this.head = this.entries.len
+		}
+	}
+
+	@pure
+	func ordered(m Model, @borrow x, y Value, strict bool = false) bool {
+		if x.typ != y.typ || !x.form.numeric() {
+			return false
+		}
+		typ := m.typ(x.typ)
+		hi := range_of(x.bounds, typ).hi
+		lo := range_of(y.bounds, typ).lo
+		if (!strict && hi == lo) || less(hi, lo, x.form == Form.signed_number) {
+			return true
+		}
+		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
+			return false
+		}
+		a := place(x)
+		b := place(y)
+		known := covers(m, a, b)
+		if known && !strict {
+			return true
+		}
+		var distinct bool
+		index := this.head
+		for index != 0 {
+			if @borrow fact := this.entries.get(unchecked(index - 1)) {
+				index = fact.previous
+				if fact.typ != x.typ {
+					continue
+				}
+				if fact.op == Operator.unequal {
+					if (a.same(fact.a) && b.same(fact.b)) || (a.same(fact.b) && b.same(fact.a)) {
+						distinct = true
+					}
+				} else if covers(m, a, fact.a) && covers(m, fact.b, b) {
+					if fact.op == Operator.less {
+						return true
+					}
+					known = true
+				} else if fact.op == Operator.equal && covers(m, a, fact.b) && covers(m, fact.a, b) {
+					known = true
+				}
+				if known && (!strict || distinct) {
+					return true
+				}
+			} else {
+				break
+			}
+		}
+		return false
+	}
+}
