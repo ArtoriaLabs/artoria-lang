@@ -3,8 +3,8 @@
 
 import std.raw
 from std.errors import CommonError
-from std.abi.storage import Text, Buffer, offset
-from std.internal.memory.dynamic import reserve_buffer, next_capacity
+from std.abi.storage import Text, Buffer, offset, max_length
+from std.internal.memory.dynamic import growth, replace_storage
 from std.platform.heap import alloc, free
 from std.internal.memory.lifetime import drop_string
 
@@ -71,43 +71,39 @@ struct Input {
 	}
 
 	// Charge capacity, including growth slack, before requesting storage.
-	// Near the limit, use only the remaining budget for spare elements.
+	// A zero-width record still counts towards the decoding budget.
 	@private
-	func reserve(@borrow_mut list Buffer, required, width usize) Result {
-		unsafe {
-			next := next_capacity(list.capacity, required, width)
-			// Empty records allocate no bytes but still count towards
-			// the limit on the number of decoded elements.
-			charge := width != 0 ? width : usize(1)
-			allowed := this.budget.try_div(charge)?
-			if next.wrap_sub(list.capacity) > allowed {
-				if required.wrap_sub(list.capacity) > allowed {
-					return_err CommonError.CapacityExceeded
-				}
-				next = list.capacity.wrap_add(allowed)
-			}
-			previous := list.capacity
-			if reserve_buffer(list, next, width) != 0 {
-				return_err CommonError.OutOfMemory
-			}
-			this.budget = this.budget.wrap_sub(next.wrap_sub(previous).wrap_mul(charge))
+	func resize(@borrow_mut list Buffer, required, width usize) Result {
+		if likely(required <= list.capacity) {
+			list.len = required
+			return
 		}
+		charge := width != 0 ? width : usize(1)
+		allowed := this.budget.try_div(charge)?
+		if required - list.capacity > allowed {
+			return_err CommonError.CapacityExceeded
+		}
+		previous := list.capacity
+		limit := previous.try_add(allowed)?
+		next := growth(previous, required, width, limit)
+		if replace_storage(list, next, width) != 0 {
+			return_err CommonError.OutOfMemory
+		}
+		this.budget = unchecked(this.budget - (next.capacity - previous) * charge)
 	}
 
 	// Publish a zeroed owner before decoding it so cleanup can always
 	// reclaim partial records. Scalars get overwritten in full.
 	@thread_safe
-	func append(ptr uint64, width usize, clear bool = true) Result<uint64> {
+	func append(ptr usize, width usize, clear bool = true) Result<usize> {
 		unsafe {
 			list := raw.load<Buffer>(ptr)
-			if unlikely(list.len == list.capacity) {
-				this.reserve(list, list.len.wrap_add(1), width)?
-			}
-			dst := list.element(list.len, width)
+			at := list.len
+			this.resize(list, at.try_add(1)?, width)?
+			dst := list.element(at, width)
 			if clear {
 				raw.zero_bytes(dst, width)
 			}
-			list.len = list.len.wrap_add(1)
 			raw.store(ptr, list)
 			return dst
 		}
@@ -116,17 +112,13 @@ struct Input {
 	// Reserve one contiguous run. Only scalars may be published before
 	// decoding finishes. On failure their list needs no element cleanup.
 	@thread_safe
-	func append_scalars(ptr uint64, count, width usize) Result<uint64> {
+	func append_scalars(ptr usize, count, width usize) Result<usize> {
 		unsafe {
 			list := raw.load<Buffer>(ptr)
-			required := list.len.try_add(count)?
-			if required > list.capacity {
-				this.reserve(list, required, width)?
-			}
-			dst := list.element(list.len, width)
-			list.len = required
+			at := list.len
+			this.resize(list, at.try_add(count)?, width)?
 			raw.store(ptr, list)
-			return dst
+			return list.element(at, width)
 		}
 	}
 
@@ -149,8 +141,12 @@ struct Input {
 @thread_safe @no_heap
 func input(text string) Input {
 	// Account for expansion of tiny encodings into large sparse records.
+	budget := max_length
+	if text.len <= (max_length - 16777216) / 64 {
+		budget = text.len * 64 + 16777216
+	}
 	unsafe {
-		return Input{data: raw.data(text), end: text.len, budget: text.len.wrap_mul(64).wrap_add(16777216)}
+		return Input{data: raw.data(text), end: text.len, budget: budget}
 	}
 }
 

@@ -31,8 +31,10 @@ Mutable globals and direct console output are excluded. `std.os` provides
 ## Library schedulers
 
 ```atl
+from std.generics import ResultType
+
 @worker_start
-func schedule<R>(entry, input uint64, copy_size int64) Result<Task<R>> {
+func schedule<R ResultType>(entry, input, copy_size usize) Result<Task<R>> {
 	return Task<R>.new(entry, input, copy_size)
 }
 

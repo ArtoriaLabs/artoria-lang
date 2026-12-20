@@ -1,7 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.analysis.ranges import less
+from compiler.frontend.analysis.ranges import less, limits
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.types.integers import integer_bits
+from compiler.frontend.types.resolve import constant_argument
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
 from compiler.frontend.syntax.tree import Op
@@ -10,7 +13,16 @@ from compiler.frontend.types.model import Model, Form
 // Each concrete layout names its own fields. Only the compiler keeps
 // this list. Instances carry no flags or extra storage.
 struct FieldOrder {
+	// A zero endpoint denotes the constant value. Named constants are
+	// resolved after global declarations, before any function is checked.
 	var lower, upper, token, next int64
+	var constant, operand int64
+	var bits uint64
+
+	@pure
+	func field() int64 {
+		return this.lower != 0 ? this.lower : this.upper
+	}
 }
 
 @pure
@@ -24,57 +36,164 @@ func initial_bits(m Model, field int64) uint64 {
 }
 
 @private
-func endpoint(m Model, typ, name int64) Result<int64, Error> {
-	token := m.tree.node(name).token
-	field := m.field(typ, m.tree.text(token))
-	if field == 0 || m.node(field).op != Op.field || m.info(field).receiver != typ || !m.typ(m.info(field).typ).numeric() {
-		return_err m.tree.issue(token, Reason.invariant, "expected an integer field of this struct")
+func register(@borrow_mut m Model, field int64) Result {
+	info := m.info(field)
+	if info.field_range == 0 {
+		m.field_ranges.append(limits(m.typ(info.typ)))?
+		info.field_range = uint32.try_from(m.field_ranges.len)?
+		m.details.set(field, info)?
 	}
-	return field
+}
+
+@private
+func comparison(m Model, typ, clause int64) Result<FieldOrder, Error> {
+	relation := m.tree.node(clause)
+	left := m.tree.node(relation.left)
+	right := m.tree.node(relation.right)
+	field := m.field(typ, m.tree.text(left.token))
+	info := m.info(field)
+	if field == 0 || m.node(field).op != Op.field || info.receiver != typ || !m.typ(info.typ).numeric() {
+		return_err m.tree.issue(left.token, Reason.invariant, "expected an integer field of this struct")
+	}
+	edge := FieldOrder{lower: field, token: relation.token, operand: right.token}
+	if right.op == Op.literal {
+		edge.bits = integer_bits(m.tree, right.token, m.typ(info.typ), right.third != 0)?
+	} else {
+		peer := m.field(typ, m.tree.text(right.token))
+		if peer != 0 {
+			other := m.info(peer)
+			if peer == field || m.node(peer).op != Op.field || other.receiver != typ || info.typ != other.typ {
+				return_err m.tree.issue(right.token, Reason.invariant, "expected distinct fields of the same integer type")
+			}
+			edge.upper = peer
+		} else {
+			arg := constant_argument(m, right.token)
+			if arg.immediate {
+				if arg.typ != info.typ {
+					return_err m.tree.issue(right.token, Reason.invariant, "the constant and field must have the same integer type")
+				}
+				edge.bits = uint64.wrap(arg.size)
+			} else {
+				decl := resolve_type_name(m.tree, right.token)
+				n := m.tree.node(decl)
+				if n.op != Op.variable || !m.tree.has(n.attrs, "const") {
+					return_err m.tree.issue(right.token, Reason.invariant, "expected an integer field or a constant of the same type")
+				}
+				edge.constant = decl
+			}
+		}
+	}
+	if m.tree.text(relation.token) == ">=" {
+		edge.lower = edge.upper
+		edge.upper = field
+	}
+	return edge
+}
+
+// Propagate bounds in both directions. Each endpoint moves only towards
+// a declared limit, including when a group contains cycles.
+@private @no_heap
+func propagate(@borrow_mut m Model, start usize) Result {
+	var changed bool = true
+	for changed {
+		changed = false
+		for i in start..m.invariants.len {
+			edge := m.invariants[i]?
+			if edge.lower == 0 || edge.upper == 0 {
+				continue
+			}
+			a := m.info(edge.lower)
+			b := m.info(edge.upper)
+			x := unchecked(a.field_range - 1)
+			y := unchecked(b.field_range - 1)
+			lower := m.field_ranges[x]?
+			upper := m.field_ranges[y]?
+			signed := m.typ(a.typ).form == Form.signed_number
+			if less(upper.hi, lower.hi, signed) {
+				(m.field_ranges[x]?).hi = upper.hi
+				changed = true
+			}
+			if less(upper.lo, lower.lo, signed) {
+				(m.field_ranges[y]?).lo = lower.lo
+				changed = true
+			}
+		}
+	}
+}
+
+@private
+func validate(@borrow_mut m Model, start usize) Result<void, Error> {
+	var bounded bool
+	for i in start..m.invariants.len {
+		edge := m.invariants[i]?
+		field := m.info(edge.field())
+		signed := m.typ(field.typ).form == Form.signed_number
+		if edge.constant != 0 {
+			value := m.info(edge.constant)
+			if !value.immediate || value.typ != field.typ {
+				return_err m.tree.issue(edge.operand, Reason.invariant, "the constant and field must have the same integer type")
+			}
+			edge.bits = uint64.wrap(value.offset)
+			(m.invariants[i]?).bits = edge.bits
+		}
+		lo := edge.lower == 0 ? edge.bits : initial_bits(m, edge.lower)
+		hi := edge.upper == 0 ? edge.bits : initial_bits(m, edge.upper)
+		if less(hi, lo, signed) {
+			return_err m.tree.issue(edge.token, Reason.invariant, "default field values violate the declared relation")
+		}
+		if edge.lower == 0 || edge.upper == 0 {
+			bounded = true
+			@borrow_mut domain := m.field_ranges[unchecked(field.field_range - 1)]?
+			if edge.lower == 0 && less(domain.lo, lo, signed) {
+				domain.lo = lo
+			}
+			if edge.upper == 0 && less(hi, domain.hi, signed) {
+				domain.hi = hi
+			}
+		}
+	}
+	if bounded {
+		propagate(m, start)?
+	}
+}
+
+func resolve_limits(@borrow_mut m Model) Result<void, Error> {
+	m.constants_ready = true
+	return validate(m, 0)
 }
 
 func field_orders(@borrow_mut m Model, typ, attrs int64) Result<int64, Error> {
 	id := applied(m.tree, attrs, m.tree.always_marker)
-	var first, clause int64
+	start := m.invariants.len
+	var first int64
 	for id != 0 {
 		item := m.tree.node(id)
-		if clause == 0 {
-			clause = item.left
-		}
-		relation := m.tree.node(clause)
-		lo := endpoint(m, typ, relation.left)?
-		hi := endpoint(m, typ, relation.right)?
-		if m.tree.text(relation.token) == ">=" {
-			tmp := lo
-			lo = hi
-			hi = tmp
-		}
-		a := m.info(lo)
-		b := m.info(hi)
-		if lo == hi || a.typ != b.typ {
-			return_err m.tree.issue(item.token, Reason.invariant, "expected distinct fields of the same integer type")
-		}
-		if less(initial_bits(m, hi), initial_bits(m, lo), m.typ(a.typ).form == Form.signed_number) {
-			return_err m.tree.issue(relation.token, Reason.invariant, "default field values violate the declared relation")
-		}
-		at := first
-		for at != 0 {
-			previous := m.invariants[unchecked(at - 1)]?
-			if previous.lower == lo && previous.upper == hi {
-				return_err m.tree.issue(item.token, Reason.invariant, "duplicate field relation", previous.token)
+		clause := item.left
+		for clause != 0 {
+			edge := comparison(m, typ, clause)?
+			at := first
+			for at != 0 {
+				previous := m.invariants[unchecked(at - 1)]?
+				if previous.lower == edge.lower && previous.upper == edge.upper {
+					return_err m.tree.issue(item.token, Reason.invariant, "duplicate field relation", previous.token)
+				}
+				at = previous.next
 			}
-			at = previous.next
+			if edge.lower != 0 {
+				register(m, edge.lower)?
+			}
+			if edge.upper != 0 {
+				register(m, edge.upper)?
+			}
+			edge.next = first
+			m.invariants.append(edge)?
+			first = m.invariants.len
+			clause = m.tree.node(clause).next
 		}
-		a.ordered_field = true
-		b.ordered_field = true
-		m.details.set(lo, a)?
-		m.details.set(hi, b)?
-		m.invariants.append(FieldOrder{lower: lo, upper: hi, token: relation.token, next: first})?
-		first = m.invariants.len
-		clause = relation.next
-		if clause == 0 {
-			id = applied(m.tree, item.next, m.tree.always_marker)
-		}
+		id = applied(m.tree, item.next, m.tree.always_marker)
+	}
+	if first != 0 && m.constants_ready {
+		validate(m, start)?
 	}
 	return first
 }

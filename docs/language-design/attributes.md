@@ -35,6 +35,7 @@ rules apply to `decode_into`, dynamic records and `wire.read_value`.
 
 ```atl
 import std.attributes as meta
+from std.generics import Any
 
 @meta.attribute(usage: meta.AttributeUsage.structure)
 struct pair {}
@@ -67,7 +68,7 @@ func pack(view meta.RecordView<word>) Result<uint64> {
 }
 
 @inline
-func encode<T>(@borrow value T) Result<uint64> {
+func encode<T Any>(@borrow value T) Result<uint64> {
 	return meta.read<word>(value, pack)
 }
 ```

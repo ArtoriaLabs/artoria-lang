@@ -39,7 +39,7 @@ done := DownloadState.Finished("game.pak")
   `DownloadState?` starts as `null`, distinct from `DownloadState.Pending`.
 
 Construction and matching may omit trailing payloads resolved to `void`.
-For `oneof Mutation<T = void> { Add(id uint64, extra T) }`, use
+For `oneof Mutation<T Any = void> { Add(id uint64, extra T) }`, use
 `Mutation.Add(42)` and `if m is Mutation.Add(id)`. With `Mutation<int32>`
 both fields are required. A zero-sized struct remains a distinct payload.
 

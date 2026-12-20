@@ -7,6 +7,10 @@ share type identity, layout, specializations and optimized byte operations.
 
 ## Arrays, slices, and lists
 
+Lengths, capacities and iteration indices have type `usize`. A contiguous
+allocation must fit the target's signed address range. A list always has
+`len <= capacity`, so `items.capacity - items.len` is safe.
+
 - `T[N]` is a fixed-length array with inline element slots, following struct storage
   placement. Its length cannot change.
 - `T[]` is a borrowed view of existing contiguous elements, represented by a storage
@@ -94,18 +98,23 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - `counts[key]` returns a result with `CommonError.NotFound` for missing keys.
   A returned string borrows the map. `counts.find(key)?` gives a nullable index.
 - `for key, value in counts` walks pairs. A single binding iterates values.
-  `@iter(keys, values)` names readonly methods returning slices borrowed from
-  the receiver. `@iter(values)` uses integer indices for a two-binding loop.
-  Sparse tables can use `@iter(keys, values, mask)`. A pure method such as
-  `func mask(first int64) uint16` selects the next 16 slots, low bit first.
+  `@iter_map(keys, values)` names readonly methods returning slices borrowed from
+  the receiver. `@iter_view(values)` uses integer indices for a two-binding loop.
+  Sparse tables can use `@iter_sparse_map(keys, values, mask)`. A pure method such as
+  `func mask(first usize) uint16` selects the next 16 slots, low bit first.
   The unsigned result width sets the stride. Bits beyond either selected
   view are ignored. The methods may be private.
 - `keys()` and `values()` borrow dense views in matching order. `remove(key)?`
   reports whether a key existed and can move the last pair into the gap.
 - Other structs and classes can opt into brackets with `@operator(index)`
   on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
-  Both return results. An `@operator(len) @pure func len() int64` method
+  Both return results. An `@operator(len) @pure func len() usize` method
   also supplies `x.len` and `len(x)`. Test `x.len != 0` explicitly.
+
+Use `SparseTable<T, Row>` from `std.collections.maps.sparse` for a growing
+range of integer IDs. `Row` defaults to `usize`. A `uint8` row saves space
+and allows 255 live entries at any valid IDs. A new entry beyond that
+limit returns `Overflow` without changing the table.
 
 Use `GroupedMap` from `std.collections.maps.grouped` for grouped probing
 with dense iteration. `reserve(n)` budgets for `n` live rows including any

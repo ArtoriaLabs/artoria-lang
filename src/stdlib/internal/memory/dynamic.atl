@@ -7,33 +7,61 @@ from std.abi.storage import Buffer, offset, max_length
 from std.platform.heap import free
 from std.internal.memory.blocks import grow_block
 
-func reserve_buffer(@borrow_mut list Buffer, capacity, stride usize) uint8 {
-	if unlikely(capacity > max_length) {
+// A growth plan describes the complete replacement. Allocation failure
+// leaves the old length, capacity and initialized prefix intact.
+@pure
+func growth(capacity, required, stride, limit usize) Buffer {
+	// Double small buffers. Larger buffers leave less slack after growth.
+	step := capacity.wrap_mul(stride) < 4096 ? capacity : capacity / 2
+	next := capacity.wrap_add(step)
+	if next < 8 {
+		next = 8
+	}
+	// Spare capacity must fit the target even when the request itself
+	// is just below the maximum number of addressable elements.
+	if stride > 1 {
+		available := max_length / stride
+		if available < limit {
+			limit = available
+		}
+	}
+	if next > limit {
+		next = limit
+	}
+	if next > required && next <= max_length {
+		return Buffer{len: required, capacity: next}
+	}
+	return Buffer{len: required, capacity: required}
+}
+
+func replace_storage(@borrow_mut list Buffer, next Buffer, stride usize) uint8 {
+	if unlikely(next.capacity < list.len || next.capacity > max_length) {
 		return uint8(Code.bounds)
 	}
+	if stride != 0 {
+		byte_count := next.capacity.try_mul(stride)
+		if unlikely(byte_count is Result.Err) {
+			byte_count.ignore_error()
+			return uint8(Code.bounds)
+		}
+		if unlikely(byte_count.value > max_length) {
+			return uint8(Code.bounds)
+		}
+		next.data = grow_block(list.data, unchecked(list.len * stride), byte_count.value)
+		if unlikely(next.data == 0) {
+			return uint8(Code.memory)
+		}
+	}
+	list = next
+	return 0
+}
+
+func reserve_buffer(@borrow_mut list Buffer, capacity, stride usize) uint8 {
 	if capacity <= list.capacity {
 		return 0
 	}
-	if stride == 0 {
-		// Unit elements only consume logical capacity.
-		list.capacity = capacity
-		return 0
-	}
-	byte_count := capacity.try_mul(stride)
-	if unlikely(byte_count is Result.Err) {
-		byte_count.ignore_error()
-		return uint8(Code.bounds)
-	}
-	if unlikely(byte_count.value > max_length) {
-		return uint8(Code.bounds)
-	}
-	data := grow_block(list.data, unchecked(list.len * stride), byte_count.value)
-	if unlikely(data == 0) {
-		return uint8(Code.memory)
-	}
-	list.data = data
-	list.capacity = capacity
-	return 0
+	next := Buffer{len: list.len, capacity: capacity}
+	return replace_storage(list, next, stride)
 }
 
 func new_buffer(@borrow_mut list Buffer, capacity, stride usize) uint8 {
@@ -55,19 +83,12 @@ func reserve_units(@borrow_mut list Buffer, capacity usize) uint8 {
 }
 
 @no_heap
-func grow_units(@borrow_mut list Buffer, required usize) uint8 {
-	if required > max_length {
+func grow_unit(@borrow_mut list Buffer) uint8 {
+	if list.len >= max_length {
 		return uint8(Code.memory)
 	}
-	if required > list.capacity {
-		list.capacity = next_capacity(list.capacity, required, 0)
-	}
-	return 0
-}
-
-@no_heap
-func grow_unit(@borrow_mut list Buffer) uint8 {
-	return grow_units(list, unchecked(list.len + 1))
+	next := growth(list.capacity, list.len + 1, 0, max_length)
+	return reserve_units(list, next.capacity)
 }
 
 @no_heap
@@ -75,19 +96,21 @@ func resize_units(@borrow_mut list Buffer, length usize) uint8 {
 	if length > max_length {
 		return uint8(Code.bounds)
 	}
-	_ = grow_units(list, length)
-	list.len = length
+	if length > list.capacity {
+		list = growth(list.capacity, length, 0, max_length)
+	} else {
+		list.len = length
+	}
 	return 0
 }
 
 @no_heap
 func extend_units(@borrow_mut list Buffer, count usize) uint8 {
 	size := unchecked(list.len + count)
-	status := grow_units(list, size)
-	if status == 0 {
-		list.len = size
+	if size > max_length {
+		return uint8(Code.memory)
 	}
-	return status
+	return resize_units(list, size)
 }
 
 @no_heap
@@ -98,79 +121,68 @@ func insert_unit(@borrow_mut list Buffer, index usize) uint8 {
 	return extend_units(list, 1)
 }
 
-@pure
-func next_capacity(capacity, required, stride usize) usize {
-	// Double small buffers to avoid repeated resizes within the same
-	// size class. Larger buffers leave less slack after growth.
-	step := capacity.wrap_mul(stride) < 4096 ? capacity : capacity / 2
-	next := capacity.wrap_add(step)
-	if next < 8 {
-		next = 8
-	}
-	return next < required || next > max_length ? required : next
-}
-
-func grow(@borrow_mut list Buffer, required, stride usize) uint8 {
-	if unlikely(required > max_length) {
+func grow_one(@borrow_mut list Buffer, stride usize) uint8 {
+	if unlikely(list.len >= max_length) {
 		return uint8(Code.memory)
 	}
-	return reserve_buffer(list, next_capacity(list.capacity, required, stride), stride)
+	next := growth(list.capacity, list.len + 1, stride, max_length)
+	return reserve_buffer(list, next.capacity, stride)
 }
 
-func grow_one(@borrow_mut list Buffer, stride usize) uint8 {
-	return grow(list, list.len.wrap_add(1), stride)
+// The caller initializes newly visible elements before publishing the list.
+// No operation after successful growth may fail until that work is complete.
+func resize_uninitialized(@borrow_mut list Buffer, length, stride usize) uint8 {
+	if likely(length <= list.capacity) {
+		list.len = length
+		return 0
+	}
+	return replace_storage(list, growth(list.capacity, length, stride, max_length), stride)
 }
 
 @thread_safe
-func append(@borrow_mut list Buffer, item uint64, stride usize) uint8 {
-	required := list.len.wrap_add(1)
-	if list.len == list.capacity {
-		failure := grow(list, required, stride)
-		if failure != 0 {
-			return failure
-		}
+func append(@borrow_mut list Buffer, item usize, stride usize) uint8 {
+	at := list.len
+	failure := resize_uninitialized(list, unchecked(at + 1), stride)
+	if unlikely(failure != 0) {
+		return failure
 	}
 	unsafe {
-		raw.move_bytes(offset(list.data, list.len.wrap_mul(stride)), item, stride)
+		raw.move_bytes(list.element(at, stride), item, stride)
 	}
-	list.len = required
 	return 0
 }
 
 @thread_safe
-func insert(@borrow_mut list Buffer, index usize, item uint64, stride usize) uint8 {
+func insert(@borrow_mut list Buffer, index usize, item usize, stride usize) uint8 {
 	if unlikely(index > list.len) {
 		return uint8(Code.bounds)
 	}
-	if list.len == list.capacity {
-		failure := grow_one(list, stride)
-		if failure != 0 {
-			return failure
-		}
+	remaining := list.len - index
+	failure := resize_uninitialized(list, unchecked(list.len + 1), stride)
+	if unlikely(failure != 0) {
+		return failure
 	}
-	at := offset(list.data, index.wrap_mul(stride))
-	remaining := list.len.wrap_sub(index)
+	at := list.element(index, stride)
 	unsafe {
 		if remaining != 0 {
-			raw.move_bytes(offset(at, stride), at, remaining.wrap_mul(stride))
+			raw.move_bytes(offset(at, stride), at, unchecked(remaining * stride))
 		}
 		raw.move_bytes(at, item, stride)
 	}
-	list.len = list.len.wrap_add(1)
 	return 0
 }
 
 // The removed slot moves to the caller. Only the surviving prefix owns
 // elements, so neither a shift nor a swap runs an element destructor.
 @thread_safe @no_heap
-func take(out uint64, @borrow_mut list Buffer, index, stride usize, swap bool) uint8 {
+func take(out usize, @borrow_mut list Buffer, index, stride usize, swap bool) uint8 {
 	if unlikely(index >= list.len) {
 		return uint8(Code.bounds)
 	}
 	at := offset(list.data, index.wrap_mul(stride))
 	unsafe {
 		raw.move_bytes(out, at, stride)
-		list.len = list.len.wrap_sub(1)
+		list.len -= 1
 		if index < list.len {
 			if swap {
 				raw.move_bytes(at, offset(list.data, list.len.wrap_mul(stride)), stride)
@@ -183,21 +195,19 @@ func take(out uint64, @borrow_mut list Buffer, index, stride usize, swap bool) u
 }
 
 @thread_safe
-func extend_buffer(@borrow_mut list Buffer, data uint64, count, stride usize) uint8 {
+func extend_buffer(@borrow_mut list Buffer, data usize, count, stride usize) uint8 {
 	if count == 0 {
 		return 0
 	}
-	required := list.len.wrap_add(count)
-	if unlikely(required > list.capacity) {
-		failure := grow(list, required, stride)
-		if failure != 0 {
-			return failure
-		}
+	// Both lengths fit the signed displacement range.
+	at := list.len
+	failure := resize_uninitialized(list, unchecked(at + count), stride)
+	if unlikely(failure != 0) {
+		return failure
 	}
 	unsafe {
-		raw.move_bytes(offset(list.data, list.len.wrap_mul(stride)), data, count.wrap_mul(stride))
+		raw.move_bytes(list.element(at, stride), data, unchecked(count * stride))
 	}
-	list.len = required
 	return 0
 }
 
@@ -212,7 +222,7 @@ func resize_strings(@borrow_mut list Buffer, length, stride usize) uint8 {
 	unsafe {
 		if length < list.len {
 			for i in length..list.len {
-				free(raw.load<uint64>(offset(list.data, i.wrap_mul(stride))))
+				free(raw.load<usize>(list.element(i, stride)))
 			}
 		}
 	}
@@ -220,20 +230,16 @@ func resize_strings(@borrow_mut list Buffer, length, stride usize) uint8 {
 }
 
 @thread_safe
-func resize_fill(@borrow_mut list Buffer, length, stride usize, image uint64) uint8 {
-	if unlikely(length > max_length) {
-		return uint8(Code.bounds)
-	}
-	if length > list.capacity {
-		failure := grow(list, length, stride)
-		if failure != 0 {
-			return failure
-		}
+func resize_fill(@borrow_mut list Buffer, length, stride usize, image usize) uint8 {
+	previous := list.len
+	failure := resize_uninitialized(list, length, stride)
+	if unlikely(failure != 0) {
+		return failure
 	}
 	unsafe {
-		if length > list.len && stride != 0 {
-			first := offset(list.data, list.len.wrap_mul(stride))
-			byte_count := length.wrap_sub(list.len).wrap_mul(stride)
+		if length > previous && stride != 0 {
+			first := list.element(previous, stride)
+			byte_count := unchecked((length - previous) * stride)
 			if image == 0 {
 				raw.zero_bytes(first, byte_count)
 			} else {
@@ -248,7 +254,6 @@ func resize_fill(@borrow_mut list Buffer, length, stride usize, image uint64) ui
 			}
 		}
 	}
-	list.len = length
 	return 0
 }
 

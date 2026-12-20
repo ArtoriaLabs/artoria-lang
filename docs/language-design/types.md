@@ -13,7 +13,9 @@
 - `.new()` and `.destroy()` authorize underlying allocation/deallocation without
   separate low-level calls. Support a replaceable default allocator and per-object
   overrides, including user-written allocators. See allocation rules below.
-- Integer types have explicit widths, such as `int32` and `int64`; no `int` type.
+- Use `usize` for lengths, capacities and indices, and `isize` for signed
+  displacements. Their width follows the target address size. Use a fixed
+  width such as `uint32` when a file format or protocol specifies it.
 - Immutable strings, inspired by Go; one `string` type with ownership/access modes
   for static text, dynamically owned storage, and borrowed views.
 - Analyzer-enforced attributes such as `@immutable` and `@data_class`.
@@ -21,7 +23,7 @@
   such as `@immutable` apply at one level, not recursively to an object graph.
 - Generics use `<T Any>` or a more specific bound, leaving `[]` for arrays/indexing. Concrete type arguments specialize functions and records at build time.
 - A struct, class or oneof can give trailing type parameters defaults.
-  For `struct Pair<A = int32, B = A>`, `Pair` means `Pair<int32, int32>`
+  For `struct Pair<A Any = int32, B Any = A>`, `Pair` means `Pair<int32, int32>`
   and `Pair<byte>` means `Pair<byte, byte>`. Both spellings use the same
   specialization as their fully explicit forms.
 - A plain struct with no storage-bearing fields has size zero and alignment
@@ -60,9 +62,11 @@ Use `byte[]` for a borrowed slice.
 - Use `Type(value)` for explicit numeric conversion. A widening conversion such
   as `int64(uint8_value)` produces `int64` without an error path; the compiler
   recognizes that every source value is representable.
-- Allow an ordinary conversion when the compiler proves it preserves the value,
-  including proofs about the current value rather than only its full source-type
-  range. Reject unproven conversions instead of silently losing information.
+- ATL converts integer values implicitly only when their proven range fits.
+  For example, after `if n < 0 { return }` an `isize` can supply a `usize`.
+  Borrowed storage still needs the exact type. Mixed integer operands use
+  one of their existing types, preferring the wider type and then signed
+  when both operands fit. A shift keeps the left operand's type.
 - `Type.try_from(value)` performs a checked conversion and returns `Result<Type>`.
   `Type.wrap(value)` explicitly selects integer wrapping to the destination width;
   e.g. converting a `uint32` value of 300 with `uint8.wrap(...)` yields 44.
@@ -87,6 +91,40 @@ var distance float32 = 0.5
 var my_uint8 uint8 = 10
 something := int64(my_uint8)
 ```
+
+## Field relations
+
+```atl
+from std.contracts import always
+
+@always(read <= write && limit >= write)
+struct Window {
+	var read, write, limit usize
+
+	@pure
+	func remaining() usize {
+		return this.limit - this.write
+	}
+
+	@no_heap
+	func push() bool {
+		if this.write == this.limit {
+			return false
+		}
+		this.write += 1
+		return true
+	}
+}
+```
+
+`@always` relates distinct integer fields of the same type on one struct.
+Use `<=` or `>=` and join clauses with `&&`. Defaults, composite literals
+and each assignment must satisfy every applicable relation at compile time.
+Give the compiler a guard when it cannot prove a write. `unchecked` only
+changes arithmetic. It cannot waive the contract. Lending an individual
+constrained field for mutation is an error. A whole struct may be lent.
+
+The attribute adds no runtime checks, instance data or reflection metadata.
 
 ## Integer arithmetic
 

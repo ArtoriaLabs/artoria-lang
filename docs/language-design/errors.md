@@ -47,7 +47,9 @@ func collect(size int64) Result<bytes> {
 ## Typed results
 
 ```atl
-oneof Result<T = void, E = CommonError> {
+from std.generics import Any
+
+oneof Result<T Any = void, E Any = CommonError> {
 	Success(T)
 	Err(E)
 }

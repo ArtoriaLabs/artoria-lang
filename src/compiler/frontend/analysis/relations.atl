@@ -17,12 +17,26 @@ const (
 // records and nested fields. Constants have slot zero and carry bits.
 @private
 struct Place {
-	var slot, offset, field int64
+	var slot, offset, field, root int64
 	var indirect bool
+	var width byte
 
 	@pure
 	func same(other Place) bool {
 		return this.slot == other.slot && this.offset == other.offset && this.indirect == other.indirect
+	}
+
+	@pure
+	func overlaps(@borrow v Value) bool {
+		if this.slot == 0 {
+			return false
+		}
+		if this.slot == v.slot && this.indirect == v.indirect {
+			return this.offset < unchecked(v.offset + v.size) && v.offset < unchecked(this.offset + int64(this.width))
+		}
+		// An exclusive reborrow can reach the same storage through a
+		// different pointer. Its offset is relative to the new base.
+		return this.root != 0 && this.root == v.origin().id
 	}
 }
 
@@ -31,7 +45,10 @@ func place(@borrow v Value) Place {
 	if v.immediate {
 		return Place{offset: v.bits}
 	}
-	return Place{slot: v.slot, offset: v.offset, field: v.order_field, indirect: v.indirect}
+	return Place{
+		slot: v.slot, offset: v.offset, field: v.order_field, indirect: v.indirect,
+		root: v.origin().id, width: byte.wrap(v.size),
+	}
 }
 
 // A declaration relates fields of the same instance only. Never infer
@@ -71,6 +88,11 @@ struct Comparison {
 	var a, b Place
 	var typ, previous int64
 	var op Operator
+
+	@pure
+	func affected(@borrow v Value) bool {
+		return this.a.overlaps(v) || this.b.overlaps(v)
+	}
 }
 
 @private @pure
@@ -100,8 +122,70 @@ struct Relations {
 		this.entries.clear()
 	}
 
+	// Entries are immutable and parents always have smaller IDs. At a
+	// join, retain just the prefix shared by both incoming paths.
+	@no_heap
+	func join(other int64) Result {
+		for this.head != other {
+			if this.head > other {
+				this.head = (this.entries[unchecked(this.head - 1)]?).previous
+			} else {
+				other = (this.entries[unchecked(other - 1)]?).previous
+			}
+		}
+	}
+
+	// Copy only the part of the active chain above the oldest invalidated
+	// fact. A saved sibling branch still owns its original chain.
+	func forget(@borrow target Value) Result {
+		if this.head == 0 {
+			return
+		}
+		if target.origin().field < 0 {
+			this.head = 0
+			return
+		}
+		index := this.head
+		prefix := index
+		for index != 0 {
+			@borrow fact := this.entries[unchecked(index - 1)]?
+			if fact.affected(target) {
+				prefix = fact.previous
+			}
+			index = fact.previous
+		}
+		index = this.head
+		this.head = prefix
+		for index != prefix {
+			fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			if !fact.affected(target) {
+				fact.previous = this.head
+				this.entries.append(fact)?
+				this.head = this.entries.len
+			}
+		}
+	}
+
+	// The new field and its source denote the same integer until either
+	// is changed. Do not retain a comparison to overwritten storage.
+	func assigned(@borrow target, value Value) Result {
+		this.forget(target)?
+		if target.order_field > 0 && target.slot != 0 && value.typ == target.typ &&
+			(value.slot != 0 || value.immediate) && value.origin().field >= 0 && target.origin().field >= 0 {
+			src := place(value)
+			if !src.overlaps(target) {
+				this.entries.append(Comparison{
+					a: place(target), b: src, typ: target.typ, previous: this.head, op: Operator.equal,
+				})?
+				this.head = this.entries.len
+			}
+		}
+	}
+
 	func remember(@borrow x, y Value, op Operator) Result<uint32> {
-		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
+		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) ||
+			x.origin().field < 0 || y.origin().field < 0 {
 			return 0
 		}
 		this.entries.append(Comparison{a: place(x), b: place(y), typ: x.typ, op: op})?
@@ -128,13 +212,18 @@ struct Relations {
 	// against another variable excludes one endpoint of the type.
 	@pure
 	func refined(m Model, @borrow v Value) Interval {
+		result := v.bounds
+		if !result.known && v.order_field > 0 {
+			index := m.info(v.order_field).field_range
+			result = m.field_ranges.get(unchecked(index - 1)) ?? Interval{}
+		}
 		if this.head == 0 || v.slot == 0 {
-			return v.bounds
+			return result
 		}
 		p := place(v)
 		t := m.typ(v.typ)
 		signed := t.form == Form.signed_number
-		result := range_of(v.bounds, t)
+		result = range_of(result, t)
 		index := this.head
 		for index != 0 {
 			if @borrow fact := this.entries.get(unchecked(index - 1)) {
@@ -220,15 +309,17 @@ struct Relations {
 		}
 	}
 
-	@pure
-	func ordered(m Model, @borrow x, y Value, strict bool = false) bool {
+	// Most queries have a direct interval proof, a field declaration or
+	// one controlling guard. Visit longer chains only if those fail.
+	@readonly
+	func ordered(m Model, @borrow x, y Value) Result<bool> {
 		if x.typ != y.typ || !x.form.numeric() {
 			return false
 		}
 		typ := m.typ(x.typ)
 		hi := range_of(x.bounds, typ).hi
 		lo := range_of(y.bounds, typ).lo
-		if (!strict && hi == lo) || less(hi, lo, x.form == Form.signed_number) {
+		if hi == lo || less(hi, lo, x.form == Form.signed_number) {
 			return true
 		}
 		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
@@ -236,37 +327,88 @@ struct Relations {
 		}
 		a := place(x)
 		b := place(y)
-		known := covers(m, a, b)
-		if known && !strict {
+		if covers(m, a, b) {
 			return true
 		}
-		var distinct bool
+		var indirect bool
 		index := this.head
 		for index != 0 {
-			if @borrow fact := this.entries.get(unchecked(index - 1)) {
-				index = fact.previous
-				if fact.typ != x.typ {
-					continue
-				}
-				if fact.op == Operator.unequal {
-					if (a.same(fact.a) && b.same(fact.b)) || (a.same(fact.b) && b.same(fact.a)) {
-						distinct = true
-					}
-				} else if covers(m, a, fact.a) && covers(m, fact.b, b) {
-					if fact.op == Operator.less {
-						return true
-					}
-					known = true
-				} else if fact.op == Operator.equal && covers(m, a, fact.b) && covers(m, fact.a, b) {
-					known = true
-				}
-				if known && (!strict || distinct) {
+			@borrow fact := this.entries[unchecked(index - 1)]?
+			index = fact.previous
+			if fact.typ != x.typ || fact.op == Operator.unequal {
+				continue
+			}
+			if covers(m, a, fact.a) {
+				if covers(m, fact.b, b) {
 					return true
 				}
-			} else {
-				break
+				indirect = true
+			}
+			if fact.op == Operator.equal && covers(m, a, fact.b) {
+				if covers(m, fact.a, b) {
+					return true
+				}
+				indirect = true
+			}
+		}
+		if !indirect && a.field <= 0 {
+			return false
+		}
+		return this.follow(m, a, b, x.typ)
+	}
+
+	// Follow only edges that still hold on this path. Each place is
+	// visited once, even for cycles such as a <= b && b <= a.
+	@private @readonly
+	func follow(m Model, start, end Place, typ int64) Result<bool> {
+		scoped queue := List<Place>.new()?
+		queue.append(start)?
+		var cursor usize
+		for cursor < queue.len {
+			current := queue[cursor]?
+			unchecked(cursor++)
+			if covers(m, current, end) {
+				return true
+			}
+			if current.field > 0 {
+				info := m.info(current.field)
+				link := m.typ(info.receiver).invariants
+				for link != 0 {
+					edge := m.invariants[unchecked(link - 1)]?
+					link = edge.next
+					if edge.lower == current.field && edge.upper != 0 {
+						peer := current
+						peer.offset = unchecked(current.offset - info.offset + m.info(edge.upper).offset)
+						peer.field = edge.upper
+						enqueue(queue, peer)?
+					}
+				}
+			}
+			index := this.head
+			for index != 0 {
+				@borrow fact := this.entries[unchecked(index - 1)]?
+				index = fact.previous
+				if fact.typ != typ || fact.op == Operator.unequal {
+					continue
+				}
+				if covers(m, current, fact.a) {
+					enqueue(queue, fact.b)?
+				}
+				if fact.op == Operator.equal && covers(m, current, fact.b) {
+					enqueue(queue, fact.a)?
+				}
 			}
 		}
 		return false
 	}
+}
+
+@private
+func enqueue(@borrow_mut queue List<Place>, candidate Place) Result {
+	for @borrow known in queue {
+		if candidate.same(known) {
+			return
+		}
+	}
+	queue.append(candidate)?
 }
