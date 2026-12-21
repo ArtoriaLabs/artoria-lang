@@ -7,7 +7,7 @@ from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.constraints import require_argument, queue_proofs
 from compiler.frontend.types.dependent import bind_dependent
 from compiler.frontend.types.model import Model, Info, Mode, Form, Specialization
-from compiler.frontend.types.specializations import reserve_specialization
+from compiler.frontend.types.specializations import bindings, template_bindings, argument_limit, reserve_specialization
 from compiler.frontend.types.records import prepare_records, record_type
 from compiler.frontend.types.resolve import resolve_type
 from compiler.frontend.types.integers import integer_bits, maximum
@@ -38,7 +38,7 @@ func bind_constant(m Model, param, token int64, arg Evidence, args Evidence[]) R
 	slot := m.info(param)
 	typ := slot.typ
 	if slot.dependency != 0 {
-		typ = (args[slot.offset]?).typ
+		typ = (args[m.info(slot.dependency).offset]?).typ
 	}
 	t := m.typ(typ)
 	if !t.form.numeric() && typ != m.boolean && t.form != Form.enumeration {
@@ -77,10 +77,10 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 	for m.tree.node(last).next != 0 {
 		last = m.tree.node(last).next
 	}
-	outer := m.enter_scope(record, unchecked(m.details.limit() - first))
+	region := bindings(m, first, unchecked(m.tree.node(last).right + 1))
+	outer := m.enter_scope(record, region.shift)
 	unchecked(m.layout_depth++)
-	limit := unchecked(m.tree.node(last).right + 1)
-	m.details.grow(unchecked(limit + m.shift))?
+	m.details.grow(region.end())?
 	param = first
 	var index int64
 	for param != 0 {
@@ -91,7 +91,7 @@ func complete_arguments(@borrow_mut m Model, record, token int64, @borrow_mut ty
 		}
 		arg := types[index]?
 		binding := arg.constant ? bind_constant(m, param, token, arg, types.view())? : Info{typ: arg.typ, immutable: arg.immutable}
-		m.details.set(unchecked(param + m.shift), binding)?
+		m.details.set(region.slot(param)?, binding)?
 		unchecked(index++)
 		param = m.tree.node(param).next
 	}
@@ -159,33 +159,18 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	if m.tree.node(param).op == Op.type_param {
 		return_err m.tree.error_at(token, "missing type arguments")
 	}
-	// Layout and type constraints can refer to the parameters before
-	// their declarations. Reserve their specialization slots too.
-	start := first
-	if decl.attrs != 0 {
-		attr := decl.attrs
-		for attr != 0 {
-			item := m.tree.node(attr)
-			if item.op == Op.annotation && (item.right == m.tree.always_marker || m.tree.contract_marker(item.right)) {
-				clause := m.tree.node(item.left)
-				if clause.left < start {
-					start = clause.left
-				}
-				break
-			}
-			attr = item.next
-		}
-	}
-	shift := unchecked(m.details.limit() - start)
-	id := unchecked(fn + shift)
+	region := template_bindings(m, fn, first, decl.attrs)
+	shift := region.shift
+	id := region.end()
 	key := instance_key(m, fn, id, view, token, types)?
 	entry := m.instances.value(key)?
 	if entry.id != id {
 		return entry.id
 	}
 
+	meta := m.info(fn)
 	var layout int64
-	if decl.op == Op.record && m.info(fn).share_layout {
+	if decl.op == Op.record && meta.share_layout {
 		// The semantic key above always includes every argument. Only the
 		// layout key omits phantom slots. Real parameters and extents stay.
 		m.instance_key.clear()
@@ -204,16 +189,16 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			t := m.typ(m.info(canonical).typ)
 			if t.form == Form.record && t.align != 0 && !t.pending_lifetime {
 				layout = canonical
-				// Reserve argument records only, never a second method body.
-				id = unchecked(last + shift + 1)
+				region.limit = argument_limit(m, last)
+				id = region.end()
 				entry.id = id
 				m.instances.set(key, entry)?
 			}
 		}
 	}
-	context := reserve_specialization(m, key, fn, id, token)?
+	context := reserve_specialization(m, key, fn, token, region)?
 	m.details.set(id, context)?
-	if m.info(fn).open_parameters && !m.proving {
+	if meta.open_parameters && !m.proving {
 		queue_proofs(m, fn, id, token)?
 	}
 	param = first
@@ -223,8 +208,16 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			slot := m.info(param)
 			typ := slot.dependency == 0 ? slot.typ : m.info(unchecked(slot.dependency + shift)).typ
 			binding = Info{typ: typ, immediate: true, size: arg.extent}
+		} else if m.proving && meta.open_parameters {
+			// The same abstract argument can be checked at many constant
+			// values. Binding a structural witness changes its declaration.
+			// Keep the original as the key and bind a fresh receiver per proof.
+			t := m.typ(arg.typ)
+			if t.parameter && t.proof_name == param && m.info(t.decl).structural {
+				binding.typ = m.define(t)?
+			}
 		}
-		m.details.set(unchecked(param + shift), binding)?
+		m.details.set(region.slot(param)?, binding)?
 		param = m.tree.node(param).next
 	}
 	// Bind every parameter before resolving constraints. A contract may
@@ -232,12 +225,13 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	// Shared layouts reserve only the arguments. Their instance ID can
 	// differ from fn + shift, while the arguments keep the original shift.
 	caller := m.enter_scope(fn, shift, instance: id)
-	deferred := m.info(fn).dependent_bound
+	deferred := meta.dependent_bound
 	param = first
 	for arg in types {
 		p := m.tree.node(param)
 		if !arg.constant && (!deferred || !m.info(param).dependent_bound) {
-			require_argument(m, arg.typ, p.third, token, arg.immutable)?
+			typ := m.proving && meta.open_parameters ? m.local_info(param).typ : arg.typ
+			require_argument(m, typ, p.third, token, arg.immutable)?
 		}
 		param = p.next
 	}

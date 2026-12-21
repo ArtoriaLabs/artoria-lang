@@ -1,5 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// See LLVM and GCC on replacing dense tables with linear functions.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/SimplifyCFG.cpp#L6930-L6989
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-switch-conversion.cc#L823-L878
 
 from compiler.ir.code import Code
 from compiler.ir.dispatch.storage import append_value, indexed, read_op, storage_width, table_address
@@ -12,7 +16,13 @@ from compiler.ir.lanes import Lane
 struct Dense {
 	var low, size, width, data int64
 	var mask uint64
+	var first, stride int32
 	var holes bool
+
+	@pure
+	func ordinal() bool {
+		return this.size != 0 && this.data == 0 && this.first == 1 && this.stride == 1
+	}
 
 	@readonly
 	func position(@borrow_mut c Code, missing int64) {
@@ -37,7 +47,18 @@ struct Dense {
 	func lookup(@borrow_mut c Code, missing int64) {
 		this.position(c, missing)
 		if this.data == 0 {
-			c.unary(Operation.inc, Lane.result, 8)
+			if this.stride == 0 {
+				c.immediate(Operation.copy, Lane.result, int64(this.first), 8)
+				return
+			}
+			if this.stride != 1 {
+				c.immediate(Operation.multiply, Lane.result, int64(this.stride), 8)
+			}
+			if this.first == 1 {
+				c.unary(Operation.inc, Lane.result, 8)
+			} else if this.first != 0 {
+				c.immediate(Operation.add, Lane.result, int64(this.first), 8)
+			}
 			return
 		}
 		table_address(c, this.data)
@@ -58,6 +79,32 @@ struct Label {
 	}
 }
 
+// A full interval can sometimes compute the exact result from the checked
+// index. Verify in key order, using the same first occurrence as the lookup.
+// Limit both coefficients to immediates supported by the machine IR.
+@private @no_heap
+func linear(@borrow_mut table Dense, labels Label[], positions uint16[], select bool) Result<bool> {
+	var first int64
+	var stride int64 = 1
+	for i in int64(0)..table.size {
+		row := positions[i]?
+		value := (labels[unchecked(int64(row) - 1)]?).target(select)
+		if i == 0 {
+			first = value
+		} else if i == 1 {
+			stride = unchecked(value - first)
+		} else if value != unchecked(first + stride * i) {
+			return false
+		}
+	}
+	if !fits_imm32(first) || !fits_imm32(stride) {
+		return false
+	}
+	table.first = int32.wrap(first)
+	table.stride = int32.wrap(stride)
+	return true
+}
+
 // Index a small interval directly. Keep the first occurrence of each key
 // so a repeated label cannot overwrite a previous arm.
 func dense_table(@borrow_mut data bytes, @borrow_mut constants Constants, labels Label[], low, size int64, select bool) Result<Dense> {
@@ -76,9 +123,11 @@ func dense_table(@borrow_mut data bytes, @borrow_mut constants Constants, labels
 		return Dense{}
 	}
 	table := Dense{low: low, size: size, width: storage_width(bits), holes: count != size}
+	if !table.holes && linear(table, labels, positions, select)? {
+		return table
+	}
 	data.clear()
 	data.reserve(usize.try_from(unchecked(size * table.width))?)?
-	var ordinal bool = true
 	for i in int64(0)..size {
 		row := positions[i]?
 		var value int64
@@ -90,13 +139,8 @@ func dense_table(@borrow_mut data bytes, @borrow_mut constants Constants, labels
 				table.mask = table.mask | (uint64(1) << (uint64.wrap(i) & 63))
 			}
 		}
-		if value != unchecked(i + 1) {
-			ordinal = false
-		}
 		append_value(data, table.width, uint64.wrap(value))?
 	}
-	if !ordinal {
-		table.data = constants.intern(data.text())?
-	}
+	table.data = constants.intern(data.text())?
 	return table
 }

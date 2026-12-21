@@ -1,0 +1,142 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A compare can be reused only if its other outputs are dead at the join.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Target/X86/X86InstrInfo.cpp#L5814-L5820
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/LivePhysRegs.cpp#L220-L245
+
+from compiler.ir.analysis.liveness import LiveSet, Liveness
+from compiler.ir.graph import Control
+from compiler.ir.lanes import Lane, input_bit
+from compiler.ir.steps import Args, Cond, Operation, Step
+from std.codegen.program import Output
+
+@private const value uint32 = 1
+@private const predicate uint32 = 2
+@private const both uint32 = value | predicate
+
+// Storage forwarding can leave more than one byte extension between
+// the original boolean and the test. Never match across a block entry.
+@pure
+func boolean_start(steps List<Step>, first, at int64, cc Cond) Result<int64> {
+	if unchecked(at - first) < 3 || (cc != Cond.equal && cc != Cond.unequal) {
+		return -1
+	}
+	test := steps[unchecked(at - 1)]?
+	if test.op != Operation.test || test.args != Args.pair || test.src != Lane.result || test.dst != Lane.result {
+		return -1
+	}
+	i := unchecked(at - 2)
+	for i > first {
+		@borrow extend := steps[i]?
+		if extend.op != Operation.zero_extend || extend.args != Args.pair || extend.width != 1 ||
+				extend.dst != Lane.result || extend.src != Lane.result {
+			break
+		}
+		unchecked(i--)
+	}
+	set := steps[i]?
+	if i == unchecked(at - 2) || set.op != Operation.set_if || set.dst != Lane.result {
+		return -1
+	}
+	return i
+}
+
+// This pass needs only two bits per block. Stop at the first use or
+// full definition of each. Unknown implicit operands keep both live.
+@private @no_heap
+func summarize(@borrow_mut state LiveSet, steps Step[], output Output) {
+	for @borrow step in steps {
+		var reads, writes uint32
+		switch step.op {
+			case .omit, .label, .location, .jump, .pause:
+				continue
+			case .direct, .call, .import_call, .dispatch:
+				// Calls clobber the predicate and return lane. An indirect
+				// callee still reads its address before the call.
+				if (step.target & input_bit(Lane.result)) != 0 {
+					reads = value
+				}
+				writes = both
+			case .ret:
+				if output == Output.integer || output == Output.pair {
+					state.record(value, 0)
+				}
+				return
+			case .jump_table, .wide_product, .wide_divide:
+				reads = value
+			case .branch, .set_if, .move_if:
+				reads = predicate
+			case .test, .compare, .compare_values, .compare_float:
+				writes = predicate
+			case .read, .read_signed, .reference, .call_buffer, .parameter, .sign_extend, .zero_extend:
+				if step.dst == Lane.result {
+					writes = value
+				}
+			case .copy:
+				if step.dst == Lane.result && step.width >= 4 && step.args != Args.store && step.args != Args.memory_immediate {
+					writes = value
+				}
+			case .bit_xor:
+				if step.dst == Lane.result && step.src == Lane.result && step.args == Args.pair && step.width >= 4 {
+					state.record(0, value)
+					continue
+				}
+			case .add, .sub, .multiply, .neg:
+				// Checked arithmetic produces the predicate for its guard.
+				if step.cc != Cond.none {
+					writes = predicate
+				}
+			case .write, .argument, .address, .inc, .dec, .invert,
+					.bit_and, .bit_or, .test_bit, .toggle_bit, .shl, .shr, .sar, .rol, .ror, .swap_bytes,
+					.copy_vector, .bit_cast, .zero_fp, .vector_xor, .equal_words, .equal_bytes, .high_bits,
+					.shuffle, .vector_and, .vector_or, .shift_vector, .shift_vector_left, .rotate_vector_right,
+					.vector_add, .vector_sub, .vector_mul, .vector_fadd, .vector_fsub, .vector_fmul, .vector_fdiv,
+					.fadd, .fsub, .fmul, .fdiv, .fsqrt, .convert_float, .int_to_float, .float_to_int:
+				// Only explicit operands can read the result lane.
+			default:
+				state.record(both, 0)
+				return
+		}
+		if step.src == Lane.result || step.index == Lane.result || (step.dst == Lane.result && (writes & value) == 0) {
+			reads |= value
+		}
+		state.record(reads, writes)
+		if (state.incoming | state.writes) == both {
+			return
+		}
+	}
+}
+
+// Keep the original boolean if a successor uses it, or if the test's
+// predicate reaches another consumer. This includes loop back edges.
+func fold_conditions(@borrow_mut steps List<Step>, cfg Control, @borrow_mut live Liveness, output Output) Result {
+	live.begin(cfg)?
+	for id in cfg.graph.order {
+		block := cfg.graph.blocks[id]?
+		summarize(live.blocks[id]?, steps.slice(block.first, block.end)?, output)
+	}
+	live.solve(cfg)?
+	for id in cfg.graph.order {
+		if (live.blocks[id]?).outgoing != 0 {
+			continue
+		}
+		block := cfg.graph.blocks[id]?
+		if unchecked(block.end - block.first) < 4 {
+			continue
+		}
+		at := unchecked(block.end - 1)
+		branch := steps[at]?
+		if branch.op != Operation.branch {
+			continue
+		}
+		first := boolean_start(steps, block.first, at, branch.cc)?
+		if first >= 0 {
+			cc := (steps[first]?).cc
+			(steps[at]?).cc = branch.cc == Cond.equal ? cc.inverse() : cc
+			for i in first..at {
+				steps.set(i, Step{})?
+			}
+		}
+	}
+}

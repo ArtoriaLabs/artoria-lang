@@ -424,8 +424,13 @@ def live(graphs, function, kind):
     return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
 
 
-def check_sparse_switches(compiler, listing):
+def check_switch_values(compiler, listing):
     graphs = inspect(compiler, listing, "switch_values_test.atl")
+    if live(graphs, "uniform", "branch") or live(graphs, "uniform", "address"):
+        raise AssertionError("identical arms still dispatch on the key")
+    if live(graphs, "descending", "address") or len(live(graphs, "descending", "compare")) > 1:
+        raise AssertionError("linear results still require a table or a search")
+
     for name, expected in (("channel", None), ("indexed", "zero_extend"), ("chained", "phi")):
         # The key comparison probes a candidate row. A direct lookup gets
         # its row from the index, a chain joins the head and the next link.
@@ -929,7 +934,7 @@ def verify(compiler, work):
     ):
         expect_status([compiler, *args, "-o", listing, source], 1)
     checks = Path(__file__).parent / "fixtures" / "verify"
-    for suite in ("checks.atl", "amd64.atl"):
+    for suite in ("checks.atl", "amd64.atl", "conditions.atl"):
         run([compiler, "test", "-force", "-O3", "-verify-ir", checks / suite])
     check_composition(compiler, listing)
     check_mutable_reuse(compiler, listing)
@@ -943,7 +948,7 @@ def verify(compiler, work):
     check_memory(compiler, listing)
     check_packing(compiler, listing)
     check_arguments(compiler, listing)
-    check_sparse_switches(compiler, listing)
+    check_switch_values(compiler, listing)
     run([compiler, "ssa", "-O3", "-stage", "scalar", "-verify-ir", "-o", listing, source])
     graphs = {re.sub(r"^atl_\d+_", "", s.splitlines()[0]): s
               for s in listing.read_text(encoding="utf-8").split("func ")[1:]}
