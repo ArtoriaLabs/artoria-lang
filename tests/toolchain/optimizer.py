@@ -893,7 +893,8 @@ func main() int32 {
     profile.write_bytes(data[:-1])
     expect_status(build, 1)
     profile.write_bytes(data)
-    expect_status([compiler, "obj", "-O3", *use, "-D", "DIFFERENT", "-o", directory / "bad.o", source], 1)
+    for options in (("-D", "DIFFERENT"), ("-cpu", "amd64-v2")):
+        expect_status([compiler, "obj", "-O3", *use, *options, "-o", directory / "bad.o", source], 1)
     source.write_text(source.read_text(encoding="utf-8").replace("4094", "4093"), encoding="utf-8", newline="\n")
     expect_status(build, 1)
 
@@ -904,8 +905,15 @@ def verify(compiler, work):
     source = directory / "program.atl"
     source.write_text("".join(fixture(131)), encoding="utf-8", newline="\n")
     listing = directory / "program.ssa"
-    for args in (("ssa", "-stage", "unknown"), ("ssa", "-stage", "initial", "-stage", "final"),
-                 ("obj", "-stage", "final")):
+    for args in (
+        ("ssa", "-stage", "unknown"),
+        ("ssa", "-stage", "initial", "-stage", "final"),
+        ("obj", "-stage", "final"),
+        ("obj", "-target", "linux-arm64", "-cpu", "amd64-v2"),
+        ("obj", "-cpu", "unknown"),
+        ("obj", "-cpu", "baseline", "-cpu", "baseline"),
+        ("ir", "-cpu", "amd64-v2"),
+    ):
         expect_status([compiler, *args, "-o", listing, source], 1)
     checks = Path(__file__).parent / "fixtures" / "verify" / "checks.atl"
     run([compiler, "test", "-force", "-O3", "-verify-ir", checks])

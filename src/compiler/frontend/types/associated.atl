@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Resolve associated types before checking the methods that use them.
+// https://github.com/swiftlang/swift/blob/3b1978d364dc9e86f73c322aa17a3f4bf3736037/lib/Sema/TypeCheckProtocol.cpp#L2933-L2943
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/check/compare_impl_item.rs#L2604-L2639
+
+from std.encoding.endian import append_le
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.capabilities import Ability, Domain, abstract_shape, supported
+from compiler.frontend.types.constraints import bind, proof_type, resolve_bound, satisfies
+from compiler.frontend.types.model import Model, Info, Specialization
+from compiler.frontend.types.records import method_signatures
+from compiler.frontend.types.resolve import member_binding
+
+// Each abstract receiver gets independent types. Reuse those same
+// identities when the receiver is passed to another generic function.
+@private
+func binding(@borrow_mut m Model, owner, member int64, assuming bool) Result<Info, Error> {
+	n := m.tree.node(member)
+	requirement := resolve_bound(m, n.left)?
+	typ := assuming ? proof_type(m, n.left, requirement, unchecked(member + m.shift))? : member_binding(m, owner, n.token)?
+	info := Info{origin: member, typ: typ, receiver: owner}
+	if typ != 0 {
+		info.dependency = bind(m, n.left, typ, assuming)?
+		if assuming && info.dependency != n.left {
+			t := m.typ(typ)
+			if t.parameter {
+				t.decl = info.dependency
+				m.types.set(typ, t)?
+			}
+		}
+	}
+	return info
+}
+
+// Check a declaration even if no program type uses it.
+func check_declaration(@borrow_mut m Model, contract int64) Result<void, Error> {
+	owner := m.define(abstract_shape(m.typ(contract).decl, Ability.none, Domain.all))?
+	_ = associate(m, contract, owner, true)?
+}
+
+// The contract and receiver together determine every type and signature.
+// Negative declaration keys are disjoint from ordinary specializations.
+func associate(@borrow_mut m Model, contract, owner int64, assuming bool) Result<int64, Error> {
+	t := m.typ(contract)
+	template := t.decl
+	decl := m.original(template)
+	n := m.tree.node(decl)
+	first := n.left
+	for first != 0 && m.tree.node(first).op != Op.associated {
+		first = m.tree.node(first).next
+	}
+	shift := unchecked(m.details.limit() - m.tree.node(first).right)
+	instance := unchecked(decl + shift)
+	m.instance_key.clear()
+	append_le(m.instance_key, unchecked(-template))?
+	append_le(m.instance_key, owner)?
+	key := m.instances.intern(m.instance_key.text(), Specialization{id: instance})?
+	existing := m.instances.value(key)?
+	if existing.id != instance {
+		prev := m.info(existing.id)
+		if prev.stale {
+			return_err m.tree.issue(n.token, Reason.recursive_layout, "cycle in associated type requirements")
+		}
+		return prev.typ
+	}
+	if m.layout_depth >= 128 {
+		return_err m.tree.issue(n.token, Reason.recursive_layout, "excessively deep associated type requirements")
+	}
+	unchecked(m.layout_depth++)
+	m.details.grow(unchecked(instance + 1))?
+	t.decl = instance
+	typ := m.define(t)?
+	entry := Info{typ: typ, origin: decl, receiver: owner, stale: true}
+	m.details.set(instance, entry)?
+	active := m.active
+	previous := m.shift
+	m.active = decl
+	m.shift = shift
+	param := n.right
+	for param != 0 {
+		m.details.set(unchecked(param + shift), m.param_info(template, param))?
+		param = m.tree.node(param).next
+	}
+	var missing bool
+	member := n.left
+	for member != 0 {
+		item := m.tree.node(member)
+		if item.op == Op.associated {
+			value := binding(m, owner, member, assuming)?
+			missing = missing || value.typ == 0
+			m.details.set(unchecked(member + shift), value)?
+		}
+		member = item.next
+	}
+	// A missing witness can still be valid on the other side of a
+	// union or a type test. Let matching decide whether to report it.
+	if !missing {
+		method_signatures(m, decl, typ)?
+	}
+	m.active = active
+	m.shift = previous
+	unchecked(m.layout_depth--)
+	entry.stale = false
+	m.details.set(instance, entry)?
+	return typ
+}
+
+func matches_types(m Model, target, token int64) Result<bool, Error> {
+	member := m.node(target).left
+	shift := unchecked(target - m.original(target))
+	for member != 0 {
+		item := m.tree.node(member)
+		if item.op == Op.associated {
+			value := m.info(unchecked(member + shift))
+			if value.typ == 0 || !satisfies(m, value.typ, value.dependency, supported(m, value.typ))? {
+				if token == 0 {
+					return false
+				}
+				name := m.tree.text(item.token)
+				contract := m.tree.text(m.node(target).token)
+				return_err m.tree.issue(token, Reason.generic_bound,
+					f"{contract} requires a public type {name} satisfying its declared constraint"?, item.token)
+			}
+		}
+		member = item.next
+	}
+	return true
+}

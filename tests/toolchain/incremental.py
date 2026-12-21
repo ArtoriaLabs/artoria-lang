@@ -146,8 +146,9 @@ from lanes.config import seed
 func sample(input U32x4) int32 {
 	a := rotate(input, 8)
 	b := rotate(input, 16)
-	value := a[1] ^ b[3]
-	return int32.wrap(value)
+	x := a.get(1) ?? 0
+	y := b.get(3) ?? 0
+	return int32.wrap(x ^ y)
 }
 
 @pure
@@ -174,13 +175,13 @@ func seed() U32x4 {
 const offsets = U32x4{7, 8, 9, 10}
 
 @pure
-func base() U32x4 {
+func initial() U32x4 {
 	return U32x4{1, 2, 3, 4}
 }
 
 @pure
 func seed() U32x4 {
-	return add(base(), offsets)
+	return add(initial(), offsets)
 }
 """)
     edited = build(compiler, source, cache, image, *profile, hit=False)

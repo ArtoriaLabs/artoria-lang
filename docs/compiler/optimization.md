@@ -6,6 +6,13 @@ benchmarking. Build mode is independent. `-debug` retains source
 locations and error traces even with `-O3`. `-release -O0` still uses the
 release ABI. The level is part of the build and test cache keys.
 
+The default `-cpu baseline` uses SSE2 on AMD64. For machines supporting
+x86-64-v2, `atl build -O3 -cpu amd64-v2 app.atl` enables SSSE3 byte
+shuffles and SSE4.1 packed integer multiplication. The compiler defines
+`CPU_AMD64_V2` for that target. The executable does no CPU detection.
+Use the same CPU profile when collecting and applying profile data.
+Build and test caches keep the profiles separate.
+
 | Flag | Work performed |
 | --- | --- |
 | `-O0` | Debug default. Lower directly from the typed schedule. |

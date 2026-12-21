@@ -9,7 +9,7 @@ from compiler.frontend.evaluation.expressions import expression
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.scope import resolve_type_name, lookup
-from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.capabilities import Ability, named
 from compiler.frontend.types.constraints import special
 from compiler.frontend.types.generics import Evidence, explicit_argument, explicit_types, instantiate, complete_arguments
@@ -181,9 +181,13 @@ func bound_name(m Model, token int64) int64 {
 			return bound
 		}
 		if m.tree.node(m.active).op == Op.record {
-			alias := m.tree.node(lookup(m.tree, m.active, name))
-			if alias.op == Op.alias {
-				return storage_type(m, m.local_info(alias.left))
+			if name == "Self" && m.local_info(m.active).receiver != 0 {
+				return m.local_info(m.active).receiver
+			}
+			id := lookup(m.tree, m.active, name)
+			kind := m.tree.node(id).op
+			if kind == Op.alias || kind == Op.associated {
+				return m.local_info(id).typ
 			}
 		}
 	}
@@ -212,6 +216,12 @@ func bare_type(@borrow_mut m Model, token int64) Result<int64, Error> {
 	if t != 0 {
 		return t
 	}
+	if m.active != 0 && m.tree.node(m.active).op == Op.record {
+		member := lookup(m.tree, m.active, m.tree.text(token))
+		if m.tree.node(member).op == Op.alias {
+			return resolve_alias(m, member, unchecked(m.active + m.shift))
+		}
+	}
 	decl := resolve_type_name(m.tree, token)
 	n := m.tree.node(decl)
 	if special(m, decl) || (n.op == Op.alias && m.info(decl).constrained) {
@@ -237,10 +247,12 @@ func bare_type(@borrow_mut m Model, token int64) Result<int64, Error> {
 	return 0
 }
 
-// Resolve in the defining file, independent of the using specialization.
-// The alias caches the original type ID. It owns no layout or methods.
-func resolve_alias(@borrow_mut m Model, id int64) Result<int64, Error> {
-	info := m.info(id)
+// Alias bindings belong to their declaring specialization. A file-level
+// alias always resolves outside the scope of the using function.
+func resolve_alias(@borrow_mut m Model, id int64, owner int64 = 0) Result<int64, Error> {
+	origin := m.original(owner)
+	instance := unchecked(id + owner - origin)
+	info := m.info(instance)
 	if info.typ != 0 {
 		return info.typ
 	}
@@ -252,23 +264,73 @@ func resolve_alias(@borrow_mut m Model, id int64) Result<int64, Error> {
 		return_err m.tree.issue(decl.token, Reason.recursive_layout, "cyclic or excessively deep type alias")
 	}
 	if (decl.attrs != 0 && (!m.tree.has(decl.attrs, "private") || m.tree.node(decl.attrs).next != 0)) ||
-		m.tree.node(decl.left).attrs != 0 {
+		(decl.right == 0 && m.tree.node(decl.left).attrs != 0) {
 		return_err m.tree.issue(decl.token, Reason.wrong_type, "an alias names a type, apply ownership and borrowing at the use site")
 	}
 	active := m.active
 	shift := m.shift
-	m.active = 0
-	m.shift = 0
+	m.active = origin
+	m.shift = unchecked(owner - origin)
 	unchecked(m.layout_depth++)
 	info.stale = true
-	m.details.set(id, info)?
-	info.typ = resolve_type(m, decl.left)?
+	info.origin = id
+	m.details.set(instance, info)?
+	if decl.right != 0 {
+		info.typ = storage_type(m, m.local_info(decl.left))
+	} else {
+		info.typ = resolve_type(m, decl.left, evidence: owner != 0)?
+	}
 	info.stale = false
-	m.details.set(id, info)?
+	m.details.set(instance, info)?
 	unchecked(m.layout_depth--)
 	m.shift = shift
 	m.active = active
 	return info.typ
+}
+
+func member_aliases(@borrow_mut m Model, owner int64) Result<void, Error> {
+	member := m.node(owner).left
+	for member != 0 {
+		n := m.tree.node(member)
+		if n.op == Op.alias {
+			_ = resolve_alias(m, member, owner)?
+		}
+		member = n.next
+	}
+}
+
+// A type requirement is always public. Missing and private aliases
+// fail a structural match without making other alternatives invalid.
+func member_binding(@borrow_mut m Model, owner, token int64, local bool = false) Result<int64, Error> {
+	t := m.typ(owner)
+	if t.parameter {
+		member := m.field(owner, m.tree.text(token))
+		if m.node(member).op == Op.associated {
+			return m.info(member).typ
+		}
+	} else if t.decl != 0 {
+		decl := m.original(t.decl)
+		member := lookup(m.tree, decl, m.tree.text(token))
+		item := m.tree.node(member)
+		if item.op == Op.alias {
+			if m.tree.restricted(item.attrs) && (!local || m.active != decl) {
+				if local {
+					return_err m.tree.issue(token, Reason.unexported, "private type alias is inaccessible here", item.token)
+				}
+				return 0
+			}
+			return resolve_alias(m, member, t.decl)
+		}
+	}
+	return 0
+}
+
+func type_member(@borrow_mut m Model, owner, token int64) Result<int64, Error> {
+	member := member_binding(m, owner, token, local: true)?
+	if member == 0 {
+		return_err m.tree.issue(token, Reason.wrong_type, f"expected a nested or associated type named {m.tree.text(token)}"?)
+	}
+	return member
 }
 
 func concrete(@borrow_mut m Model, token, args int64) Result<int64, Error> {
@@ -328,6 +390,13 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 		return known.typ
 	}
 	n := m.tree.node(id)
+	// A composite literal becomes a type expression only after the
+	// opening brace distinguishes it from an index or a field read.
+	if n.op == Op.member && n.left != 0 && m.tree.text(n.third) == "." {
+		n = Node{op: Op.type_name, token: n.token, third: n.left}
+	} else if n.op == Op.name {
+		n.op = Op.type_name
+	}
 	validate(m.tree, n.attrs, Site.type_use)?
 	var t int64
 	if n.op == Op.generic {
@@ -338,7 +407,12 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 			t = concrete(m, name, n.right)?
 		}
 	} else if n.op == Op.type_name {
-		t = n.left != 0 ? named_type(m, n.token) : bare_type(m, n.token)?
+		if n.third != 0 && !m.tree.token(n.token).nested {
+			owner := resolve_type(m, n.third, evidence: true)?
+			t = type_member(m, owner, n.token)?
+		} else {
+			t = n.left != 0 ? named_type(m, n.token) : bare_type(m, n.token)?
+		}
 		if t != 0 {
 			shape := m.typ(t)
 			if shape.form == Form.attribute && (n.attrs != 0 || !m.tree.phantom_parameter(m.tree.node(formal))) {
