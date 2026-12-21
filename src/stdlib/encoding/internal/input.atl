@@ -1,46 +1,35 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-import std.raw
+// Retain the input span and the absolute offset as in the Go and .NET readers.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/encoding/json/decode.go#L220-L229
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Text.Json/src/System/Text/Json/Reader/Utf8JsonReader.cs#L23-L34
+
 from std.errors import CommonError
-from std.abi.storage import Text, Buffer, offset
-from std.memory.layout import max_length
-from std.internal.memory.dynamic import growth, replace_storage
-from std.platform.heap import alloc
+from std.encoding.internal.storage import Budget, store_scalar
 
 const depth_limit int64 = 96
 
 // Submessages narrow end temporarily. Position always refers to the
 // original input, so nested errors have an absolute byte offset.
 struct Input {
-	var data uint64
+	@readonly @required @borrow var data string
 	var pos, end usize
-	var budget usize
+	var budget Budget
 
 	@pure @inline
-	func remaining() usize => this.end.wrap_sub(this.pos)
+	func remaining() usize => this.pos < this.end ? this.end - this.pos : 0
 
-	@readonly @inline @thread_safe @no_heap
-	func peek() uint8 {
-		if this.pos >= this.end {
-			return 0
-		}
-		unsafe {
-			return raw.load<uint8>(offset(this.data, this.pos))
-		}
-	}
+	@pure @inline
+	func peek() uint8 => this.pos < this.end ? (this.data.get(this.pos) ?? 0) : 0
 
-	@readonly @inline @thread_safe @no_heap
-	func span(start usize) string {
-		unsafe {
-			return raw.view(offset(this.data, start), this.pos.wrap_sub(start))
-		}
-	}
+	@pure @inline
+	func span(start usize) @borrow(this) string => this.data.prefix(this.pos).drop(start)
 
 	@inline @no_heap
 	func accept(c uint8) bool {
 		if this.pos < this.end && this.peek() == c {
-			this.pos = this.pos.wrap_add(1)
+			this.pos++
 			return true
 		}
 		return false
@@ -52,134 +41,47 @@ struct Input {
 			return_err CommonError.InvalidValue
 		}
 		at := this.pos
-		this.pos = at.wrap_add(1)
-		unsafe {
-			return raw.load<uint8>(offset(this.data, at))
-		}
+		this.pos++
+		return this.data[at]?
 	}
 
 	@inline @no_heap
-	func take(count usize) Result<uint64> {
+	func advance(count usize) Result {
 		if unlikely(count > this.remaining()) {
 			return_err CommonError.InvalidValue
 		}
-		ptr := offset(this.data, this.pos)
-		this.pos = this.pos.wrap_add(count)
-		return ptr
+		this.pos = unchecked(this.pos + count)
 	}
 
-	// Charge capacity, including growth slack, before requesting storage.
-	// A zero-width record still counts towards the decoding budget.
-	@private
-	func resize(@borrow_mut list Buffer, required, width usize) Result {
-		if likely(required <= list.capacity) {
-			list.len = required
-			return
-		}
-		charge := width != 0 ? width : usize(1)
-		allowed := this.budget.try_div(charge)?
-		if required - list.capacity > allowed {
-			return_err CommonError.CapacityExceeded
-		}
-		previous := list.capacity
-		limit := previous.try_add(allowed)?
-		next := growth(list, required, width, limit)
-		if next == null {
-			return_err CommonError.CapacityExceeded
-		}
-		if replace_storage(list, next, width) != 0 {
-			return_err CommonError.OutOfMemory
-		}
-		this.budget = unchecked(this.budget - (next.capacity - previous) * charge)
+	@inline @no_heap
+	func take(count usize) Result<@borrow(this) string> {
+		start := this.pos
+		this.advance(count)?
+		return this.data.slice(start, this.pos)
 	}
 
-	// Publish a zeroed owner before decoding it so cleanup can always
-	// reclaim partial records. Scalars get overwritten in full.
+	// Validate the entire wire span before allocating from a count.
 	@thread_safe
-	func append(ptr usize, width usize, clear bool = true) Result<usize> {
-		unsafe {
-			list := raw.load<Buffer>(ptr)
-			at := list.len
-			this.resize(list, at + 1, width)?
-			dst := list.element(at, width)
-			if clear {
-				raw.zero_bytes(dst, width)
-			}
-			raw.store(ptr, list)
-			return dst
-		}
-	}
-
-	// Reserve one contiguous run. Only scalars may be published before
-	// decoding finishes. On failure their list needs no element cleanup.
-	@thread_safe
-	func append_scalars(ptr usize, count, width usize) Result<usize> {
-		unsafe {
-			list := raw.load<Buffer>(ptr)
-			at := list.len
-			this.resize(list, at.try_add(count)?, width)?
-			raw.store(ptr, list)
-			return list.element(at, width)
-		}
-	}
-
-	// The caller has verified that the wire representation matches the
-	// native array. Validate the entire span before allocating from a count.
-	@thread_safe
-	func fixed(ptr uint64, count, width usize) Result {
+	func fixed(ptr usize, count, width usize) Result {
 		if count == 0 {
 			return
 		}
-		size := count.try_mul(width)?
-		source := this.take(size)?
-		dst := this.append_scalars(ptr, count, width)?
-		unsafe {
-			raw.move_bytes(dst, source, size)
-		}
+		size := checked(count * width)?
+		start := this.pos
+		this.advance(size)?
+		dst := this.budget.append_scalars(ptr, count, width)?
+		store_scalar(dst, this.span(start))
 	}
 }
 
-@thread_safe @no_heap
-func input(text string) Input {
-	// Account for expansion of tiny encodings into large sparse records.
-	budget := max_length
-	if text.len <= (max_length - 16777216) / 64 {
-		budget = text.len * 64 + 16777216
-	}
-	unsafe {
-		return Input{data: raw.data(text), end: text.len, budget: budget}
-	}
-}
+@pure
+func input(text string) @borrow(text) Input =>
+	Input{data: text, end: text.len, budget: Budget.for_input(text.len)}
 
-@inline @no_heap @thread_safe
-func input_at(text string, pos usize) Result<Input> {
+@inline @pure
+func input_at(text string, pos usize) Result<@borrow(text) Input> {
 	if pos > text.len {
 		return_err CommonError.Bounds
 	}
-	unsafe {
-		return Input{data: raw.data(text), pos: pos, end: text.len}
-	}
-}
-
-@thread_safe
-func store_bytes(ptr uint64, value string, blob bool) Result {
-	var data uint64
-	unsafe {
-		if value.len != 0 {
-			data = alloc(value.len)
-			if data == 0 {
-				return_err CommonError.OutOfMemory
-			}
-			raw.move_bytes(data, raw.data(value), value.len)
-		}
-		if blob {
-			old := raw.take<bytes>(ptr)
-			old.destroy()
-			raw.store(ptr, Buffer{data: data, len: value.len, capacity: value.len})
-		} else {
-			old := raw.take<string>(ptr)
-			old.destroy()
-			raw.store(ptr, Text{data: data, len: value.len})
-		}
-	}
+	return Input{data: text, pos: pos, end: text.len}
 }

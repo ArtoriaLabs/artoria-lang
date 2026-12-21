@@ -758,9 +758,10 @@ def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
     unproven = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "initial")
     windows = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "scalar")
-    if not live(unproven, "blocks", "bounds") or live(windows, "blocks", "bounds"):
-        raise AssertionError("a guarded complete block still tests individual words")
-    for function in ("guarded", "overhang", "wrap_index"):
+    for function in ("blocks", "unsigned_pair"):
+        if not live(unproven, function, "bounds") or live(windows, function, "bounds"):
+            raise AssertionError(f"{function} still tests individual words inside a guarded block")
+    for function in ("guarded", "overhang", "wrap_index", "wrapped_bound", "joined"):
         if not live(windows, function, "bounds"):
             raise AssertionError(f"lost a necessary range check in {function}")
 
