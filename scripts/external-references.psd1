@@ -21,6 +21,39 @@
             'mlir/include', 'mlir/lib'
         )
     }
+    'cpp/abseil-cpp' = @{
+        Repository = 'abseil/abseil-cpp'
+        Paths = 'absl'
+    }
+    'cpp/highway' = @{
+        Repository = 'google/highway'
+        Paths = 'hwy'
+    }
+    'gnu/gcc' = @{
+        Repository = 'gcc-mirror/gcc'
+        Paths = @(
+            'gcc', 'include', 'libcpp', 'libiberty', 'libgcc', 'libatomic', 'libgomp'
+            'libquadmath', 'libdecnumber', 'libstdc++-v3/include', 'libstdc++-v3/libsupc++'
+            'libstdc++-v3/src'
+        )
+        Exclude = 'testsuite/', 'ChangeLog*', 'po/', 'doc/', '*.texi'
+        # GCC machine descriptions use the Markdown extension.
+        Include = 'gcc/common.md', 'gcc/config/**/*.md'
+    }
+    'compilers/xla' = @{
+        Repository = 'openxla/xla'
+        Paths = 'xla'
+        Exclude = 'benchmarks/', 'examples/', 'docs/'
+    }
+    'os/linux' = @{
+        Repository = 'torvalds/linux'
+        Paths = @(
+            'arch', 'block', 'crypto', 'drivers', 'fs', 'include', 'init', 'io_uring'
+            'ipc', 'kernel', 'lib', 'mm', 'net', 'rust', 'security', 'sound', 'usr', 'virt'
+        )
+        Exclude = '/drivers/video/logo/', '/net/wireless/certs/', '/drivers/gpu/drm/ci/', 'Documentation/'
+        Include = 'kernel/time/timeconst.bc'
+    }
     'csharp/roslyn' = @{
         Repository = 'dotnet/roslyn'
         Paths = @(
@@ -46,6 +79,59 @@
             'Grammar', 'Include', 'Lib', 'Modules', 'Objects', 'Parser', 'PC', 'Programs', 'Python'
             'Tools/cases_generator', 'Tools/jit', 'Tools/peg_generator'
         )
+    }
+    'python/numpy' = @{
+        Repository = 'numpy/numpy'
+        Paths = 'numpy'
+        Exclude = 'doc/', 'testing/'
+    }
+    'python/pandas' = @{
+        Repository = 'pandas-dev/pandas'
+        Paths = 'pandas', 'LICENSES'
+        Exclude = '_testing/'
+    }
+    'python/pytorch' = @{
+        Repository = 'pytorch/pytorch'
+        Paths = 'aten', 'c10', 'torch', 'torchgen', 'functorch'
+        Exclude = 'benchmarks/', 'examples/', 'docs/', 'testing/'
+    }
+    'python/scipy' = @{
+        Repository = 'scipy/scipy'
+        Paths = @(
+            'scipy', 'LICENSES', 'subprojects/duccfft', 'subprojects/qhull_r'
+            'subprojects/superlu', 'subprojects/cobyqa', 'subprojects/pyprima'
+        )
+    }
+    'math/openblas' = @{
+        Repository = 'OpenMathLib/OpenBLAS'
+        Paths = @(
+            '*.h', '*.c', 'GotoBLAS_00License.txt', 'driver', 'interface', 'kernel'
+            'lapack', 'lapack-netlib/SRC', 'reference', 'relapack/inc', 'relapack/src'
+        )
+    }
+    'math/sleef' = @{
+        Repository = 'shibatch/sleef'
+        Paths = 'include', 'src/arch', 'src/common', 'src/dft', 'src/gencoef', 'src/libm', 'src/quad'
+    }
+    'math/igraph' = @{
+        Repository = 'igraph/igraph'
+        Paths = 'include', 'src'
+    }
+    'math/xsf' = @{
+        Repository = 'scipy/xsf'
+        Paths = 'include'
+    }
+    'math/x86-simd-sort' = @{
+        Repository = 'numpy/x86-simd-sort'
+        Paths = 'src', 'lib'
+    }
+    'hashing/blake3' = @{
+        Repository = 'BLAKE3-team/BLAKE3'
+        Paths = 'c', 'src', 'reference_impl', 'build.rs'
+    }
+    'hashing/openssl' = @{
+        Repository = 'openssl/openssl'
+        Paths = 'crypto/sha', 'crypto/perlasm', 'include/openssl/sha.h', 'providers/implementations/digests/sha*.c'
     }
     'swift/swift' = @{
         Repository = 'swiftlang/swift'

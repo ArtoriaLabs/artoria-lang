@@ -27,13 +27,77 @@ function Invoke-ReferenceGit {
     }
 }
 
-function Set-ReferenceSources($Directory, $Paths) {
-    # Include top-level files (licenses, build metadata) and the selected source trees.
+$deviceName = '(^|/)(CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]) *(?=\.|/|$)'
+$invalidName = '[<>:"\\|?*\x00-\x1f]|[ .](?=/|$)'
+
+function Get-ConflictingPaths($Directory, $Revision, $Patterns) {
+    $ignoreCase = (git -C $Directory config --bool --default false core.ignorecase) -eq 'true'
+    if (!$IsWindows -and !$ignoreCase) {
+        return
+    }
+
+    # Match Git's actual sparse selection before it tries to write the incoming tree.
+    $rules = Join-Path $Directory '.git/info/atl-sparse-rules'
+    try {
+        Set-Content -LiteralPath $rules -Value $Patterns
+        $selected = git -C $Directory ls-tree -r -z --name-only $Revision |
+            git -C $Directory sparse-checkout check-rules --no-cone -z --rules-file $rules
+    } finally {
+        Remove-Item -LiteralPath $rules
+    }
+
+    $seen = @{}
+    foreach ($path in $selected -split "`0") {
+        if (!$path) {
+            continue
+        }
+        if ($IsWindows -and ($path -match $deviceName -or $path -match $invalidName)) {
+            $path
+        } elseif ($ignoreCase) {
+            # PowerShell hashtable keys are case-insensitive. Export both spellings.
+            if (!$seen.ContainsKey($path)) {
+                $seen[$path] = $path
+                continue
+            }
+            if ($seen[$path]) {
+                $seen[$path]
+                $seen[$path] = $null
+            }
+            $path
+        }
+    }
+}
+
+function Export-ConflictingSources($Directory, $Paths) {
+    if (!$Paths) {
+        return
+    }
+    # Partial clones otherwise fetch each skipped blob in a separate connection.
+    $objects = git -C $Directory --literal-pathspecs ls-tree --format='%(objectname)' HEAD -- @Paths
+    $local = @($objects | git -C $Directory --no-lazy-fetch cat-file --batch-check='%(objectname)')
+    $missing = @($local -like '* missing' -replace ' missing$', '')
+    if ($missing) {
+        # Request the objects directly, without negotiating commit history for blob IDs.
+        Invoke-ReferenceGit -C $Directory -c fetch.negotiationAlgorithm=noop fetch origin `
+            --no-tags --no-write-fetch-head --recurse-submodules=no --filter=blob:none @missing
+    }
+
+    $variants = @{}
+    foreach ($path in $Paths) {
+        $safe = $path -replace $deviceName, '$1_$2' -replace $invalidName, '_'
+        $variants[$safe]++
+        $destination = Join-Path "$Directory.portable/$($variants[$safe])" $safe
+        $null = New-Item -ItemType Directory -Force -Path (Split-Path $destination -Parent)
+        # PowerShell 7.4 redirects native output byte-for-byte.
+        git -C $Directory cat-file blob "HEAD:$path" > $destination
+    }
+    Write-Host "  Preserved $($Paths.Count) conflicting paths in $Directory.portable"
+}
+
+function Set-ReferenceSources($Directory, $Reference, $Revision) {
     $patterns = @(
-        '/*'
-        '!/*/'
-        foreach ($path in $Paths) {
-            "/$path/"
+        foreach ($path in $Reference.Paths) {
+            "/$path"
         }
         '!testdata/', '!test_data/', '!tests/', '!test/', '!unittests/', '!*_corpus/'
         '!*.a', '!*.bc', '!*.bin', '!*.dll', '!*.dylib', '!*.exe', '!*.jar', '!*.lib'
@@ -41,8 +105,23 @@ function Set-ReferenceSources($Directory, $Paths) {
         '!*.bz2', '!*.gz', '!*.tar', '!*.xz', '!*.zip', '!*.zst'
         '!*.bmp', '!*.gif', '!*.icns', '!*.ico', '!*.jpg', '!*.png', '!*.ttf', '!*.woff*'
         '!*.docx', '!*.pdf', '!*.vsd', '!*.pgo', '!*.icu', '!*.nrm', '!*.spp', '!*.nlp'
+        '!*.npy', '!*.npz', '!*.ipynb', '!*.pkl', '!*.onnx', '!*.pt', '!*.txtpb'
+        '!*.md', '!*.rst', '!*.doc', '!*.svg', '!*.html', '!README*'
+        foreach ($path in $Reference.Exclude) {
+            "!$path"
+        }
+        foreach ($file in $Reference.Include) {
+            "/$file"
+        }
+        '/LICENSE*', '/COPYING*', '/NOTICE*', '/COPYRIGHT*', '/AUTHORS*'
     )
+    $conflicts = @(Get-ConflictingPaths $Directory $Revision $patterns)
+    foreach ($path in $conflicts) {
+        $literal = $path -replace '([\\*?\[])', '\$1'
+        $patterns += "!/$literal"
+    }
     $patterns | git -C $Directory sparse-checkout set --no-cone --stdin
+    return $conflicts
 }
 
 function Confirm-ReferenceOrigin($Directory, $Url) {
@@ -68,7 +147,8 @@ function New-ReferenceClone($Directory, $Reference, $Url) {
         if (!$metadata.size) {
             throw "GitHub did not report a size for $Url"
         }
-        $options = @('--no-checkout', '-c', 'core.longpaths=true', '-c', 'core.autocrlf=false')
+        # Fetch file contents only for sparse paths, even when keeping every commit.
+        $options = @('--no-checkout', '--filter=blob:none', '-c', 'core.longpaths=true', '-c', 'core.autocrlf=false')
         if ($metadata.size * 1KB -lt $limit) {
             Write-Host "  GitHub reports $($metadata.size) KiB. Cloning full history."
             Invoke-ReferenceGit clone @options $Url $partial
@@ -81,12 +161,12 @@ function New-ReferenceClone($Directory, $Reference, $Url) {
         }
         if (!(Test-Path -LiteralPath $partial)) {
             Write-Host "  GitHub reports $($metadata.size) KiB. Fetching selected sources at depth 1."
-            Invoke-ReferenceGit clone @options --depth=1 --filter=blob:none $Url $partial
+            Invoke-ReferenceGit clone @options --depth=1 $Url $partial
         }
     }
 
     Confirm-ReferenceOrigin $partial $Url
-    Set-ReferenceSources $partial $Reference.Paths
+    $conflicts = @(Set-ReferenceSources $partial $Reference HEAD)
     Invoke-ReferenceGit -C $partial checkout --quiet
 
     $bytes = Get-ReferencePackSize $partial
@@ -95,6 +175,7 @@ function New-ReferenceClone($Directory, $Reference, $Url) {
     }
     Write-Host "  Downloaded $bytes bytes of Git packs."
     Rename-Item -LiteralPath $partial -NewName (Split-Path $Directory -Leaf)
+    Export-ConflictingSources $Directory $conflicts
 }
 
 function Update-ReferenceClone($Directory, $Reference, $Url) {
@@ -107,8 +188,11 @@ function Update-ReferenceClone($Directory, $Reference, $Url) {
     if (git -C $Directory status --porcelain) {
         throw "Local changes in $Directory. Skipping update."
     }
-    Invoke-ReferenceGit -C $Directory pull --ff-only --no-rebase origin $branch
-    Set-ReferenceSources $Directory $Reference.Paths
+    Invoke-ReferenceGit -C $Directory fetch --no-recurse-submodules origin $branch
+    $incoming = git -C $Directory rev-parse FETCH_HEAD
+    $conflicts = @(Set-ReferenceSources $Directory $Reference $incoming)
+    Invoke-ReferenceGit -C $Directory merge --ff-only $incoming
+    Export-ConflictingSources $Directory $conflicts
 }
 
 if (!$Only) {
