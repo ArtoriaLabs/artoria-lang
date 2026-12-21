@@ -1,0 +1,142 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A dependent member is named by the receiver and member name.
+// https://github.com/swiftlang/swift/blob/3b1978d364dc9e86f73c322aa17a3f4bf3736037/lib/Sema/TypeCheckType.cpp#L974-L997
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.associated import prepare_signatures
+from compiler.frontend.types.capabilities import Ability, Domain
+from compiler.frontend.types.constraints import bind_tree, combine_bounds, proof_type
+from compiler.frontend.types.model import Model, Form
+
+@private
+func merge(@borrow_mut m Model, expr, left, right, name int64) Result<int64, Error> {
+	all := m.node(expr).op == Op.require_all
+	if left == 0 || right == 0 {
+		if !all {
+			return 0
+		}
+		return left != 0 ? left : right
+	}
+	if left == right {
+		return left
+	}
+	a := m.info(left)
+	b := m.info(right)
+	if a.typ != 0 && a.typ == b.typ && a.promises == b.promises {
+		return left
+	}
+	combined := combine_bounds(m, expr, left, right)
+	if all {
+		first := a.typ != 0 && m.typ(a.typ).form != Form.contract
+		second := b.typ != 0 && m.typ(b.typ).form != Form.contract
+		if combined.choices == Domain.none || combined.promises.has(Ability.signed_word | Ability.unsigned_word) ||
+				combined.promises.has(Ability.owned | Ability.plain) || (first && second && a.typ != b.typ) {
+			return_err m.tree.issue(m.node(expr).token, Reason.generic_bound,
+				f"incompatible requirements for associated type {m.tree.text(name)}"?, m.node(right).token)
+		}
+		if first || second {
+			combined.typ = first ? a.typ : b.typ
+		}
+	}
+	combined.origin = m.original(expr)
+	combined.constrained = true
+	id := m.details.allocate()?
+	m.details.set(id, combined)?
+	return id
+}
+
+// First gather the guarantees for this member across the expression.
+// Then install one identity in every occurrence, binding any nested
+// constraints in the declaring interface's own parameter environment.
+@private
+func project(@borrow_mut m Model, expr, name, typ int64) Result<int64, Error> {
+	n := m.node(expr)
+	bound := m.info(expr)
+	if n.op == Op.require_all || n.op == Op.require_one {
+		left := project(m, bound.dependency, name, typ)?
+		right := project(m, bound.offset, name, typ)?
+		return merge(m, expr, left, right, name)
+	}
+	contract := m.typ(bound.typ)
+	if !contract.associated {
+		return 0
+	}
+	member := m.field(bound.typ, m.tree.text(name))
+	if m.node(member).op != Op.associated {
+		return 0
+	}
+	info := m.info(member)
+	if typ == 0 || info.typ != 0 {
+		return info.dependency
+	}
+	info.typ = typ
+	if m.info(info.dependency).structural {
+		scope := m.active
+		previous := m.shift
+		m.active = m.original(contract.decl)
+		m.shift = unchecked(contract.decl - m.active)
+		info.dependency = bind_tree(m, info.dependency, typ, true)?
+		m.active = scope
+		m.shift = previous
+	}
+	m.details.set(member, info)?
+	return info.dependency
+}
+
+@private
+func introduce(@borrow_mut m Model, root, target, member int64) Result<void, Error> {
+	name := m.node(member).token
+	required := project(m, root, name, 0)?
+	if required == 0 {
+		// A union may mention a type in only one alternative. Its own
+		// signatures still need a type, local to that contract.
+		root = target
+		required = m.info(member).dependency
+	}
+	bound := m.info(required)
+	typ := proof_type(m, required, bound, member)?
+	applied := project(m, root, name, typ)?
+	if bound.structural {
+		t := m.typ(typ)
+		if t.parameter {
+			t.decl = applied
+			m.types.set(typ, t)?
+		}
+		prepare_projections(m, applied, applied)?
+	}
+}
+
+// Resolve all occurrences of T.Item before any signature on T uses it.
+// A separate receiver has its own instantiated tree and distinct members.
+func prepare_projections(@borrow_mut m Model, root, expr int64) Result<void, Error> {
+	n := m.node(expr)
+	bound := m.info(expr)
+	if n.op == Op.require_all || n.op == Op.require_one {
+		prepare_projections(m, root, bound.dependency)?
+		return prepare_projections(m, root, bound.offset)
+	}
+	t := m.typ(bound.typ)
+	if !t.associated || m.info(t.decl).signatures_ready {
+		return
+	}
+	decl := m.original(t.decl)
+	template := m.info(decl)
+	template.stale = true
+	m.details.set(decl, template)?
+	shift := unchecked(t.decl - decl)
+	member := m.node(decl).left
+	for member != 0 {
+		item := m.tree.node(member)
+		slot := unchecked(member + shift)
+		if item.op == Op.associated && m.info(slot).typ == 0 {
+			introduce(m, root, t.decl, slot)?
+		}
+		member = item.next
+	}
+	template.stale = false
+	m.details.set(decl, template)?
+	prepare_signatures(m, t.decl)?
+}

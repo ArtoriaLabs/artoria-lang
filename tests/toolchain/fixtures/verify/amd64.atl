@@ -1,0 +1,117 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Clobbered source and destination registers need separate cases.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/test/CodeGen/X86/machine-copy-prop.mir#L175-L311
+
+from compiler.backend.amd64.ir.instructions import Inst, Asm, Args
+from compiler.backend.amd64.ir.registers import Reg
+from compiler.backend.amd64.optimize.loads import reuse_load
+from compiler.backend.amd64.optimize.vectors import VectorCopies
+from compiler.ir.graph import Control
+from std.codegen.program import Function, Program
+from std.codegen.steps import Operation, Step
+
+@pure
+func read_vector(dst Reg) Inst {
+	return Inst{
+		op: Asm.movdqu, args: Args.load, dst: dst, src: Reg.rax,
+		index: Reg.rdx, scale: 4, value: 12, width: 16,
+	}
+}
+
+@private
+func loads_around(@borrow_mut code List<Inst>, middle, second Inst) Result {
+	code.clear()
+	first := read_vector(Reg.xmm0)
+	code.append(first)?
+	code.append(middle)?
+	code.append(second)?
+	reuse_load(code, 0, code.len, first)?
+}
+
+@test
+func reusing_a_load_preserves_its_address_and_inputs() Result {
+	scoped code := List<Inst>.new()?
+	second := read_vector(Reg.xmm1)
+	independent := Inst{op: Asm.pshufd, dst: Reg.xmm3, src: Reg.xmm0, width: 16}
+	loads_around(code, independent, second)?
+	copy := code[2]?
+	assert(copy.op == Asm.movaps && copy.src == Reg.xmm0 && copy.dst == Reg.xmm1)?
+	loads_around(code, independent, read_vector(Reg.xmm0))?
+	assert((code[2]?).op == Asm.omit)?
+
+	// A tied instruction changes the first result. Preserve the original
+	// in the second destination only if that register really is free.
+	add := Inst{op: Asm.padd, dst: Reg.xmm0, src: Reg.xmm3, width: 4}
+	loads_around(code, add, second)?
+	assert((code[0]?).dst == Reg.xmm1 && (code[2]?).op == Asm.padd)?
+	copy = code[1]?
+	assert(copy.op == Asm.movaps && copy.src == Reg.xmm1 && copy.dst == Reg.xmm0)?
+	add.src = Reg.xmm1
+	loads_around(code, add, second)?
+	assert((code[0]?).dst == Reg.xmm0 && (code[2]?).op == Asm.movdqu)?
+
+	barriers := Inst[10]{
+		Inst{op: Asm.movdqu, args: Args.store, dst: Reg.xmm2, src: Reg.rax, width: 16},
+		Inst{op: Asm.mov_float, args: Args.store, dst: Reg.xmm2, src: Reg.rdx, width: 8},
+		Inst{op: Asm.mov_bits, dst: Reg.rax, src: Reg.xmm2, width: 8},
+		Inst{op: Asm.pmovmskb, dst: Reg.rdx, src: Reg.xmm2, width: 4},
+		Inst{op: Asm.add, dst: Reg.rax, src: Reg.rcx, width: 8},
+		Inst{op: Asm.acquire, args: Args.load, dst: Reg.r8, src: Reg.r9, width: 8},
+		Inst{op: Asm.release, args: Args.store, dst: Reg.r8, src: Reg.r9, width: 8},
+		Inst{op: Asm.call}, Inst{op: Asm.branch}, Inst{op: Asm.label},
+	}
+	for barrier in barriers {
+		loads_around(code, barrier, second)?
+		assert((code[2]?).op == Asm.movdqu)?
+	}
+	second.index = Reg.rcx
+	loads_around(code, independent, second)?
+	assert((code[2]?).op == Asm.movdqu)?
+}
+
+@test
+func vector_liveness_on_a_self_edge() Result {
+	scoped program := Program.new()?
+	program.labels = 1
+	program.steps.append(Step{op: Operation.label, value: 1})?
+	program.steps.append(Step{op: Operation.jump, value: 1})?
+	scoped cfg := Control.new()?
+	cfg.build(program, Function{end: program.steps.len})?
+	scoped code := List<Inst>.new()?
+	code.append(Inst{op: Asm.label, value: 1})?
+	code.append(Inst{op: Asm.movdqu, args: Args.store, src: Reg.rax, dst: Reg.xmm2, width: 16})?
+	code.append(Inst{op: Asm.movaps, dst: Reg.xmm2, src: Reg.xmm3, width: 16})?
+	code.append(Inst{op: Asm.movaps, dst: Reg.xmm5, src: Reg.xmm3, width: 16})?
+	code.append(Inst{op: Asm.jump, value: 1})?
+
+	scoped copies := VectorCopies.new()?
+	copies.begin(cfg)?
+	copies.mark(0)?
+	copies.run(code, cfg)?
+	// Only the first copy is read on the next iteration.
+	assert((code[2]?).op == Asm.movaps && (code[3]?).op == Asm.omit)?
+}
+
+@test
+func scalar_moves_and_preserved_lanes() Result {
+	scoped program := Program.new()?
+	program.steps.append(Step{op: Operation.ret})?
+	scoped cfg := Control.new()?
+	cfg.build(program, Function{end: program.steps.len})?
+	scoped copies := VectorCopies.new()?
+	scoped code := List<Inst>.new()?
+	forms := Args[2]{Args.pair, Args.load}
+	for args in forms {
+		code.clear()
+		code.append(Inst{op: Asm.movaps, dst: Reg.xmm0, src: Reg.xmm2, width: 16})?
+		src := args == Args.pair ? Reg.xmm3 : Reg.rax
+		code.append(Inst{op: Asm.mov_float, args: args, dst: Reg.xmm0, src: src, width: 4})?
+		code.append(Inst{op: Asm.ret})?
+		copies.begin(cfg)?
+		copies.mark(0)?
+		copies.run(code, cfg)?
+		assert(((code[0]?).op == Asm.movaps) == (args == Args.pair))?
+	}
+}

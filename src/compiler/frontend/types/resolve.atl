@@ -15,6 +15,7 @@ from compiler.frontend.types.constraints import special
 from compiler.frontend.types.generics import Evidence, explicit_argument, explicit_types, instantiate, complete_arguments
 from compiler.frontend.types.model import Model, Info, Form, Mode, access
 from compiler.frontend.types.records import layout
+from compiler.frontend.types.references import ReferenceKind, TypeReference, reference, parameter
 
 @private @pure
 func constraint_hint(name string) @borrow(name) string {
@@ -27,20 +28,6 @@ func constraint_hint(name string) @borrow(name) string {
 			return "Immutable"
 	}
 	return name
-}
-
-@private @pure
-func parameter(m Model, token int64) int64 {
-	name := m.tree.text(token)
-	scope := m.tree.node(m.active)
-	param := scope.op == Op.record ? scope.right : scope.left
-	for m.tree.node(param).op == Op.type_param {
-		if name == m.tree.text(m.tree.node(param).token) {
-			return param
-		}
-		param = m.tree.node(param).next
-	}
-	return 0
 }
 
 @pure
@@ -60,8 +47,11 @@ func stored_mode(m Model, id int64, value Info) Mode {
 		return value.mode
 	}
 	n := m.tree.node(id)
-	if n.op == Op.type_name && n.left == 0 && m.tree.has(m.tree.node(parameter(m, n.token)).attrs, "owned") {
-		return Mode.owner
+	if n.op == Op.type_name && n.left == 0 {
+		ref := reference(m, n.token, n.third, m.active)
+		if ref.kind == ReferenceKind.parameter && m.tree.has(m.tree.node(ref.id).attrs, "owned") {
+			return Mode.owner
+		}
 	}
 	return value.mode
 }
@@ -168,61 +158,46 @@ func storage_type(m Model, value Info) int64 {
 }
 
 @private @pure
-func bound_name(m Model, token int64) int64 {
-	// Type parameters cannot shadow primitive names.
-	name := m.tree.text(token)
-	primitive := m.builtin(name)
-	if primitive != 0 {
-		return primitive
-	}
-	if m.active != 0 {
-		bound := type_argument(m, token)
-		if bound != 0 {
-			return bound
-		}
-		if m.tree.node(m.active).op == Op.record {
-			if name == "Self" && m.local_info(m.active).receiver != 0 {
-				return m.local_info(m.active).receiver
+func known_type(m Model, ref TypeReference) int64 {
+	switch ref.kind {
+		case .known:
+			return ref.id
+		case .parameter, .member:
+			binding := m.local_info(ref.id)
+			return binding.immediate ? int64(0) : binding.typ
+		case .declaration:
+			kind := m.tree.node(ref.id).op
+			if kind == Op.record || kind == Op.enumeration || kind == Op.prototype || kind == Op.alias {
+				return m.info(ref.id).typ
 			}
-			id := lookup(m.tree, m.active, name)
-			kind := m.tree.node(id).op
-			if kind == Op.alias || kind == Op.associated {
-				return m.local_info(id).typ
-			}
-		}
 	}
 	return 0
 }
 
 @pure
 func named_type(m Model, token int64) int64 {
-	t := bound_name(m, token)
-	if t != 0 {
-		return t
-	}
-	decl := resolve_type_name(m.tree, token)
-	kind := m.tree.node(decl).op
-	if kind == Op.record || kind == Op.enumeration || kind == Op.prototype || kind == Op.alias {
-		return m.info(decl).typ
-	}
-	return 0
+	return known_type(m, reference(m, token, 0, m.active))
+}
+
+func bare_type(@borrow_mut m Model, token int64) Result<int64, Error> {
+	return resolve_reference(m, reference(m, token, 0, m.active), token)
 }
 
 // A name without angle brackets requests an instance only if every
 // parameter has a default. Keep the concrete ID off the template's type
 // slot so an explicit specialization still takes the ordinary path.
-func bare_type(@borrow_mut m Model, token int64) Result<int64, Error> {
-	t := bound_name(m, token)
-	if t != 0 {
-		return t
+func resolve_reference(@borrow_mut m Model, ref TypeReference, token int64) Result<int64, Error> {
+	if ref.kind == ReferenceKind.projection {
+		owner := resolve_type(m, ref.id, evidence: true)?
+		return type_member(m, owner, token)
 	}
-	if m.active != 0 && m.tree.node(m.active).op == Op.record {
-		member := lookup(m.tree, m.active, m.tree.text(token))
-		if m.tree.node(member).op == Op.alias {
-			return resolve_alias(m, member, unchecked(m.active + m.shift))
-		}
+	if ref.kind == ReferenceKind.member && m.tree.node(ref.id).op == Op.alias {
+		return resolve_alias(m, ref.id, unchecked(m.active + m.shift))
 	}
-	decl := resolve_type_name(m.tree, token)
+	if ref.kind != ReferenceKind.declaration {
+		return known_type(m, ref)
+	}
+	decl := ref.id
 	n := m.tree.node(decl)
 	if special(m, decl) || (n.op == Op.alias && m.info(decl).constrained) {
 		return_err m.tree.issue(token, Reason.generic_bound, "a constraint can only be used as a generic bound or in a type test")
@@ -398,7 +373,7 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 		n.op = Op.type_name
 	}
 	validate(m.tree, n.attrs, Site.type_use)?
-	var t int64
+	var t, argument int64
 	if n.op == Op.generic {
 		name := m.tree.node(n.left).token
 		if m.tree.text(name) == "Result" {
@@ -407,11 +382,14 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 			t = concrete(m, name, n.right)?
 		}
 	} else if n.op == Op.type_name {
-		if n.third != 0 && !m.tree.token(n.token).nested {
-			owner := resolve_type(m, n.third, evidence: true)?
-			t = type_member(m, owner, n.token)?
+		ref := reference(m, n.token, n.third, m.active)
+		if n.left == 0 || ref.kind == ReferenceKind.projection {
+			t = resolve_reference(m, ref, n.token)?
 		} else {
-			t = n.left != 0 ? named_type(m, n.token) : bare_type(m, n.token)?
+			t = known_type(m, ref)
+		}
+		if ref.kind == ReferenceKind.parameter {
+			argument = ref.id
 		}
 		if t != 0 {
 			shape := m.typ(t)
@@ -496,20 +474,17 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 	form := resolved.form
 	// A generic container can own its stored T and return a view of T.
 	// For value specializations those contracts reduce to ordinary copies.
-	if n.attrs != 0 && m.active != 0 && n.op == Op.type_name && resolved.plain() && type_argument(m, n.token) != 0 {
+	if argument != 0 && n.attrs != 0 && resolved.plain() {
 		if mode == Mode.owner || (mode == Mode.read && !resolved.no_copy && m.tree.node(m.tree.attr(n.attrs, "borrow")).left != 0) {
 			mode = Mode.plain
 		}
 	}
 	immutable := m.tree.has(n.attrs, "immutable")
-	if m.active != 0 && n.op == Op.type_name && n.left == 0 && m.builtin(m.tree.text(n.token)) == 0 {
-		argument := parameter(m, n.token)
-		if argument != 0 {
-			immutable = immutable || m.local_info(argument).immutable
-			// An exclusive borrow of a frozen argument is still readonly.
-			if mode == Mode.write && (form == Form.text || immutable) && m.tree.node(m.tree.attr(n.attrs, "borrow_mut")).left != 0 {
-				mode = Mode.read
-			}
+	if argument != 0 {
+		immutable = immutable || m.local_info(argument).immutable
+		// An exclusive borrow of a frozen argument is still readonly.
+		if mode == Mode.write && (form == Form.text || immutable) && m.tree.node(m.tree.attr(n.attrs, "borrow_mut")).left != 0 {
+			mode = Mode.read
 		}
 	}
 	// A storage parameter checks ownership against the completed layout,

@@ -1,19 +1,17 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
-//
-// Bounding chains of new specializations is inspired by rustc's recursion check.
-// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_monomorphize/src/collector.rs#L655-L689
 
 from std.encoding.endian import append_le
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.constraints import require_argument, queue_proofs
 from compiler.frontend.types.model import Model, Info, Mode, Form, Specialization
+from compiler.frontend.types.specializations import reserve_specialization
 from compiler.frontend.types.records import prepare_records, record_type
-from compiler.frontend.types.resolve import resolve_type, constant_argument
+from compiler.frontend.types.resolve import resolve_type
 from compiler.frontend.types.integers import integer_bits, maximum
 from compiler.frontend.syntax.lexer import Kind
-from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.types.references import reference, ReferenceKind
 from compiler.frontend.types.signatures import signature
 from compiler.frontend.types.storage import require_storage
 
@@ -189,30 +187,6 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 		return entry.id
 	}
 
-	var root uint32
-	var depth uint8 = 1
-	if m.active != 0 && m.shift != 0 {
-		parent := m.info(unchecked(m.active + m.shift))
-		root = parent.specialization_root
-		depth = unchecked(parent.specialization_depth + 1)
-	}
-	if depth > 128 {
-		// A layout bound can be the last request in a runaway chain.
-		// Diagnose the use of the type that triggered its evaluation.
-		if m.tree.node(m.active).op == Op.record && m.tree.has(decl.attrs, "comptime") {
-			owner := unchecked(m.active + m.shift)
-			index := m.instances.len()
-			for index != 0 {
-				item := m.instances.value(index)?
-				if item.id == owner {
-					token = int64(item.token)
-					break
-				}
-				index -= 1
-			}
-		}
-		return_err m.tree.issue(token, Reason.specialization_limit, "generic specialization depth exceeds 128")
-	}
 	var layout int64
 	if decl.op == Op.record && m.info(fn).share_layout {
 		// The semantic key above always includes every argument. Only the
@@ -240,23 +214,8 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			}
 		}
 	}
-	// A branching recursion can exhaust memory well before the depth limit.
-	// Charge only new descendants, after layout sharing. A million sparse
-	// slots cost 4 MiB in indices alone, plus all populated Info records.
-	if root != 0 {
-		origin := m.instances.value(usize(root))?
-		slots := unchecked(int64(origin.slots) + (id + 1 - m.details.limit()))
-		if slots > 1048576 {
-			return_err m.tree.issue(token, Reason.specialization_limit,
-				"generic expansion exceeds 1048576 analysis slots for one request", int64(origin.token))
-		}
-		origin.slots = uint32.try_from(slots)?
-		m.instances.set(usize(root), origin)?
-	} else {
-		root = uint32.try_from(key)?
-	}
-
-	m.details.grow(unchecked(id + 1))?
+	context := reserve_specialization(m, key, fn, id, token)?
+	m.details.set(id, context)?
 	if m.info(fn).open_parameters && !m.proving {
 		queue_proofs(m, fn, id, token)?
 	}
@@ -291,7 +250,8 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 		t := m.typ(m.info(layout).typ)
 		t.argument_shift = uint32.try_from(shift)?
 		index := m.define(t)?
-		m.details.set(id, Info{typ: index, origin: fn, proof: m.proving, specialization_root: root, specialization_depth: depth})?
+		context.typ = index
+		m.details.set(id, context)?
 		unchecked(m.shared_records++)
 		return id
 	}
@@ -311,23 +271,22 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			}
 		}
 		index := m.define(t)?
-		m.details.set(id, Info{typ: index, origin: fn, proof: m.proving, specialization_root: root, specialization_depth: depth})?
+		context.typ = index
+		m.details.set(id, context)?
 		m.records.append(id)?
 		prepare_records(m)?
 		return id
 	}
 	active := m.active
 	previous := m.shift
-	// Resolving the signature can itself request record specializations.
-	m.details.set(id, Info{origin: fn, specialization_root: root, specialization_depth: depth})?
 	m.active = fn
 	m.shift = shift
 	signature(m, fn, 0)?
 	m.active = active
 	m.shift = previous
 	info := m.info(id)
-	info.specialization_root = root
-	info.specialization_depth = depth
+	info.specialization_root = context.specialization_root
+	info.specialization_depth = context.specialization_depth
 	if view != 0 {
 		info.projection = m.info(fn).projection
 	}
@@ -356,18 +315,16 @@ func explicit_argument(@borrow_mut m Model, arg, param int64) Result<Evidence, E
 		bits := integer_bits(m.tree, n.token, m.typ(negative ? m.i64 : m.u64), negative)?
 		return Evidence{constant: true, extent: int64.wrap(bits), negative: negative}
 	}
-	if n.op == Op.type_name && n.attrs == 0 && n.left == 0 {
-		value := constant_argument(m, n.token)
-		if n.third != 0 {
-			member := resolve_type_name(m.tree, n.token)
-			if m.tree.node(member).op == Op.enum_member {
-				value = m.info(member)
-				value.size = value.offset
-				value.immediate = true
+	if n.op == Op.type_name && n.attrs == 0 && n.left == 0 && (m.active != 0 || n.third != 0) {
+		ref := reference(m, n.token, n.third, m.active)
+		if ref.kind == ReferenceKind.parameter {
+			value := m.local_info(ref.id)
+			if value.immediate {
+				return Evidence{typ: value.typ, constant: true, extent: value.size}
 			}
-		}
-		if value.immediate {
-			return Evidence{typ: value.typ, constant: true, extent: value.size}
+		} else if n.third != 0 && m.tree.node(ref.declaration()).op == Op.enum_member {
+			value := m.info(ref.id)
+			return Evidence{typ: value.typ, constant: true, extent: value.offset}
 		}
 	}
 	// Passing a type to a template does not imply storing it inline.

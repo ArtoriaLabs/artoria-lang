@@ -3,15 +3,16 @@
 
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
-from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.types.references import reference, parameter_reference
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
 from compiler.frontend.types.diagnostics import describe
 from compiler.frontend.types.interfaces import matches, require_methods
 from compiler.frontend.types.storage import check_storage
 from compiler.frontend.types.associated import associate
+from compiler.frontend.types.projections import prepare_projections
 from compiler.frontend.types.model import Form, Info, Mode, Model, Requirement, Template
-from compiler.frontend.types.resolve import resolve_alias, concrete
+from compiler.frontend.types.resolve import resolve_reference, concrete
 
 @pure
 func special(m Model, decl int64) bool {
@@ -31,8 +32,8 @@ func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> 
 	}
 	body := m.tree.node(m.tree.node(id).left)
 	if body.op == Op.type_name {
-		decl := resolve_type_name(m.tree, body.token)
-		if !special(m, decl) && !m.tree.iteration_contract(decl) &&
+		decl := reference(m, body.token, body.third, 0).declaration()
+		if !special(m, decl) && !m.tree.iteration_contract(decl) && !m.typ(m.info(decl).typ).static_contract &&
 			!(m.tree.node(decl).op == Op.alias && constraint_alias(m, decl, unchecked(depth + 1))?) {
 			return false
 		}
@@ -42,6 +43,21 @@ func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> 
 	info.constrained = true
 	m.details.set(id, info)?
 	return true
+}
+
+@pure
+func combine_bounds(m Model, expr, first, second int64) Info {
+	left := m.info(first)
+	right := m.info(second)
+	info := Info{dependency: first, offset: second, structural: left.structural || right.structural}
+	if m.node(expr).op == Op.require_all {
+		info.promises = left.promises | right.promises
+		info.choices = left.choices & right.choices
+	} else {
+		info.promises = left.promises & right.promises
+		info.choices = left.choices | right.choices
+	}
+	return info
 }
 
 // Resolve the expression once. Aliases remain shared nodes, and neither
@@ -58,26 +74,18 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 	m.details.set(id, Info{stale: true})?
 	level := unchecked(depth + 1)
 	if bound.op == Op.require_all || bound.op == Op.require_one {
-		left := resolve_bound(m, bound.left, level)?
-		right := resolve_bound(m, bound.right, level)?
-		info.dependency = bound.left
-		info.offset = bound.right
-		info.structural = left.structural || right.structural
-		if bound.op == Op.require_all {
-			info.promises = left.promises | right.promises
-			info.choices = left.choices & right.choices
-		} else {
-			info.promises = left.promises & right.promises
-			info.choices = left.choices | right.choices
-		}
+		_ = resolve_bound(m, bound.left, level)?
+		_ = resolve_bound(m, bound.right, level)?
+		info = combine_bounds(m, id, bound.left, bound.right)
 	} else if bound.op == Op.type_name && bound.attrs == 0 && bound.left != 0 {
-		decl := m.tree.node(resolve_type_name(m.tree, bound.token))
+		decl := m.tree.node(reference(m, bound.token, bound.third, 0).declaration())
 		if decl.op != Op.record || m.tree.text(decl.third) != "interface" || decl.right == 0 {
 			return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic interface")
 		}
 		info.structural = true
 	} else if bound.op == Op.type_name && bound.attrs == 0 {
-		decl := resolve_type_name(m.tree, bound.token)
+		ref := reference(m, bound.token, bound.third, 0)
+		decl := ref.declaration()
 		if special(m, decl) {
 			name := m.tree.text(m.tree.node(decl).token)
 			ability := named(name)
@@ -93,10 +101,7 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 			info.choices = aliased.choices
 			info.structural = aliased.structural
 		} else {
-			info.typ = m.builtin(m.tree.text(bound.token))
-			if info.typ == 0 {
-				info.typ = m.tree.node(decl).op == Op.alias ? resolve_alias(m, decl)? : m.info(decl).typ
-			}
+			info.typ = resolve_reference(m, ref, bound.token)?
 			if info.typ == 0 {
 				return_err m.tree.issue(bound.token, Reason.interface_method, "expected a type or an imported generic constraint")
 			}
@@ -143,7 +148,7 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 		if p.left != 0 {
 			open = true
 			type_node := m.tree.node(p.third)
-			previous := m.tree.find(first, m.tree.text(type_node.token))
+			previous := parameter_reference(m.tree, first, type_node)
 			if previous != 0 && previous < param && m.tree.node(previous).left == 0 {
 				source := m.info(previous)
 				kind := m.typ(source.typ)
@@ -152,10 +157,10 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 				}
 				m.details.set(param, Info{dependency: previous, offset: source.offset, typ: source.typ})?
 			} else {
-				decl := resolve_type_name(m.tree, type_node.token)
-				typ := m.builtin(m.tree.text(type_node.token))
-				if typ == 0 {
-					typ = m.tree.node(decl).op == Op.alias ? resolve_alias(m, decl)? : m.info(decl).typ
+				var typ int64
+				if type_node.op == Op.type_name && type_node.left == 0 && type_node.attrs == 0 {
+					ref := reference(m, type_node.token, type_node.third, 0)
+					typ = resolve_reference(m, ref, type_node.token)?
 				}
 				kind := m.typ(typ).form
 				if !kind.numeric() && typ != m.boolean && kind != Form.enumeration {
@@ -330,7 +335,7 @@ func prepare_conditions(@borrow_mut m Model, method int64) Result<void, Error> {
 	}
 }
 
-func excluded_condition(m Model, method, shift int64, at_call bool = false) Result<int64, Error> {
+func excluded_condition(@borrow_mut m Model, method, shift int64, at_call bool = false) Result<int64, Error> {
 	attr := applied(m.tree, m.tree.node(method).attrs, m.tree.always_marker)
 	for attr != 0 {
 		item := m.tree.node(attr)
@@ -361,7 +366,7 @@ func tested_constraint(@borrow_mut m Model, id, owner int64) Result<int64, Error
 	if n.op != Op.type_name {
 		return 0
 	}
-	decl := resolve_type_name(m.tree, n.token)
+	decl := reference(m, n.token, n.third, m.active).declaration()
 	item := m.tree.node(decl)
 	contract := item.op == Op.record && m.tree.text(item.third) == "interface"
 	if !contract && !special(m, decl) && !(item.op == Op.alias && m.info(decl).constrained) {
@@ -371,7 +376,7 @@ func tested_constraint(@borrow_mut m Model, id, owner int64) Result<int64, Error
 	return bind(m, id, owner)
 }
 
-func satisfies(m Model, typ, bound int64, abilities Ability) Result<bool, Error> {
+func satisfies(@borrow_mut m Model, typ, bound int64, abilities Ability) Result<bool, Error> {
 	if m.typ(typ).parameter && entails(m, m.typ(typ).decl, bound) {
 		return true
 	}
@@ -396,7 +401,7 @@ func satisfies(m Model, typ, bound int64, abilities Ability) Result<bool, Error>
 }
 
 @private
-func check(m Model, typ, bound, token int64, immutable bool) Result<void, Error> {
+func check(@borrow_mut m Model, typ, bound, token int64, immutable bool) Result<void, Error> {
 	t := m.typ(typ)
 	if t.parameter {
 		declared := t.decl
@@ -426,14 +431,22 @@ func check(m Model, typ, bound, token int64, immutable bool) Result<void, Error>
 // Only interface applications depend on the arguments of a template.
 // Share every other subtree across all its specializations.
 func bind(@borrow_mut m Model, id, owner int64, assuming bool = false) Result<int64, Error> {
+	instance := bind_tree(m, id, owner, assuming)?
+	if assuming && instance != id {
+		prepare_projections(m, instance, instance)?
+	}
+	return instance
+}
+
+func bind_tree(@borrow_mut m Model, id, owner int64, assuming bool) Result<int64, Error> {
 	bound := m.info(id)
 	if !bound.structural {
 		return id
 	}
 	n := m.tree.node(id)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		bound.dependency = bind(m, n.left, owner, assuming)?
-		bound.offset = bind(m, n.right, owner, assuming)?
+		bound.dependency = bind_tree(m, n.left, owner, assuming)?
+		bound.offset = bind_tree(m, n.right, owner, assuming)?
 	} else if bound.dependency != 0 {
 		// An alias resolves its arguments at the definition, even when
 		// the using scope has a parameter of the same name.
@@ -441,7 +454,7 @@ func bind(@borrow_mut m Model, id, owner int64, assuming bool = false) Result<in
 		shift := m.shift
 		m.active = 0
 		m.shift = 0
-		resolved := bind(m, bound.dependency, owner, assuming)?
+		resolved := bind_tree(m, bound.dependency, owner, assuming)?
 		m.active = scope
 		m.shift = shift
 		return resolved
@@ -482,7 +495,10 @@ func require_argument(@borrow_mut m Model, arg, constraint, token int64, immutab
 }
 
 func check_arguments(@borrow_mut m Model) Result<void, Error> {
-	for item in m.requirements {
+	var index usize
+	for index < m.requirements.len {
+		item := m.requirements[index]?
+		index += 1
 		if item.storage {
 			check_storage(m, item)?
 		} else {
