@@ -10,8 +10,8 @@ from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.statements import block, expression_body
 from compiler.frontend.syntax.scope import bind_parsed
-from compiler.frontend.syntax.features import MethodUse
-from compiler.frontend.syntax.tree import Syntax, Node, Chain, Op, Nested
+from compiler.frontend.syntax.features import Feature, MethodUse
+from compiler.frontend.syntax.tree import Syntax, Node, Chain, Op, Nested, ReceiverContract
 
 func attributes(@borrow_mut s Syntax) Result<int64, Error> {
 	return extra_attributes(s, 0)
@@ -254,36 +254,55 @@ func fields(@borrow_mut s Syntax, @borrow_mut items Chain, attrs int64, site Sit
 	}
 }
 
-// Intersection binds more tightly than union. Keep a shared expression
-// tree for aliases and parameters instead of expanding unions to products.
-func constraint_expression(@borrow_mut s Syntax, intersection bool = false) Result<int64, Error> {
-	var left int64
-	if s.accept("(") {
-		s.enter()?
-		s.lines()
-		left = constraint_expression(s)?
-		s.lines()
-		s.expect(")")?
-		s.leave()
-	} else {
-		left = parse_type(s)?
+// Intersection binds more tightly than union. Parentheses always begin
+// a fresh group. A single constraint needs no temporary storage.
+func constraint_expression(@borrow_mut s Syntax) Result<int64, Error> {
+	left := conjunction(s)?
+	if s.at("|") {
+		return chain(s, left, Op.require_one, s.tokens.len)
 	}
-	for s.at("&") || (!intersection && s.at("|")) {
-		op := s.at("&") ? Op.require_all : Op.require_one
+	return left
+}
+
+@private
+func conjunction(@borrow_mut s Syntax) Result<int64, Error> {
+	left := constraint_atom(s)?
+	if s.at("&") {
+		return chain(s, left, Op.require_all, s.tokens.len)
+	}
+	return left
+}
+
+@private
+func constraint_atom(@borrow_mut s Syntax) Result<int64, Error> {
+	if !s.accept("(") {
+		return parse_type(s)
+	}
+	s.enter()?
+	s.lines()
+	group := constraint_expression(s)?
+	s.lines()
+	s.expect(")")?
+	s.leave()
+	return group
+}
+
+// Grow the right-hand groups in powers of two, preserving source order
+// and postorder node IDs. Each operator creates one node. An unparenthesized
+// chain has logarithmic depth without a second scan or an operand array.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp#L26826-L26854
+@private
+func chain(@borrow_mut s Syntax, left int64, op Op, limit usize) Result<int64, Error> {
+	var level usize
+	for level < limit && s.at(op == Op.require_all ? "&" : "|") {
 		token := s.take()
 		s.lines()
-		var right int64
-		if op == Op.require_one {
-			right = constraint_expression(s, true)?
-		} else if s.accept("(") {
-			s.enter()?
-			right = constraint_expression(s)?
-			s.expect(")")?
-			s.leave()
-		} else {
-			right = parse_type(s)?
+		right := op == Op.require_all ? constraint_atom(s)? : conjunction(s)?
+		if level != 0 {
+			right = chain(s, right, op, level)?
 		}
 		left = s.add(Node{op: op, token: token, left: left, right: right})?
+		level++
 	}
 	return left
 }
@@ -417,7 +436,7 @@ func member_attributes(@borrow_mut s Syntax) Result<int64, Error> {
 }
 
 @private
-func member_type(@borrow_mut s Syntax, record Node, attrs, first int64) Result<int64, Error> {
+func member_type(@borrow_mut s Syntax, record Node, attrs int64) Result<int64, Error> {
 	name := s.name()?
 	required := s.text(record.third) == "interface"
 	if s.find(record.right, s.text(name)) != 0 || (required && s.text(name) == "Self") {
@@ -428,11 +447,9 @@ func member_type(@borrow_mut s Syntax, record Node, attrs, first int64) Result<i
 		if attrs != 0 || s.at("=") {
 			return_err s.error_at(name, "expected an associated type requirement, for example type Item Any")
 		}
-		// Reserve the entire signature range when binding a receiver,
-		// including any methods declared before this requirement.
 		bound := constraint_expression(s)?
 		s.has_constraints = true
-		return s.add(Node{op: Op.associated, token: name, left: bound, right: first})
+		return s.add(Node{op: Op.associated, token: name, left: bound})
 	}
 	if attrs != 0 && (!s.has(attrs, "private") || s.node(attrs).next != 0) {
 		return_err s.error_at(name, "a type alias only accepts @private")
@@ -508,7 +525,7 @@ func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int
 			}
 			s.link(items, fn)?
 		} else if s.accept("type") {
-			id := member_type(s, record, a, first)?
+			id := member_type(s, record, a)?
 			s.link(items, id)?
 		} else if (s.at("struct") || s.at("class")) && (s.text(keyword) == "class" || s.text(keyword) == "struct") ||
 			(s.at("enum") && s.text(keyword) == "class") {
@@ -534,6 +551,26 @@ func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int
 	s.close_names(outer)?
 	record.left = items.head
 	id := s.add(record)?
+	if s.text(keyword) == "interface" {
+		// Self binds like an implicit type parameter even when the
+		// interface has no named associated types.
+		// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/collect/generics_of.rs#L242-L260
+		dynamic := record.left != 0
+		for cursor in first..id {
+			n := s.node(cursor)
+			if n.op == Op.associated || (n.op == Op.type_name && n.third == 0 && s.text(n.token) == "Self") {
+				s.receiver_contracts.append(ReceiverContract{decl: id, first: first})?
+				dynamic = false
+				break
+			}
+			if n.op == Op.function && s.has(n.attrs, "static") {
+				dynamic = false
+			}
+		}
+		if dynamic {
+			s.features |= Feature.interfaces
+		}
+	}
 	for nested != 0 {
 		@borrow_mut child := s.nested[unchecked(nested - 1)]?
 		child.owner = id

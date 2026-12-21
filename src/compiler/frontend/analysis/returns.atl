@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Keep a small, typed description of how a callee computes its result.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/ipa-prop.cc#L2323-L2360
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ValueTracking.cpp#L9176-L9204
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.proofs import prove, success_range
+from compiler.frontend.analysis.ranges import Interval, singleton
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.integers import integer_bits
+from compiler.frontend.types.model import Form, Info, Mode, Model
+
+@private
+enum Source: byte {
+	@default argument, receiver, literal
+}
+
+@private
+struct Input {
+	var source Source
+	var slot usize
+	var bits uint64
+
+	@pure
+	func bounds(@borrow receiver Value, args Value[], first usize) Result<Interval> {
+		switch this.source {
+			case Source.receiver:
+				return receiver.bounds
+			case Source.literal:
+				return singleton(this.bits)
+		}
+		return (args[unchecked(first + this.slot)]?).bounds
+	}
+}
+
+struct ArithmeticRule {
+	var left, right Input
+	var op Operator
+	var typ int64
+	var checked_result bool
+
+	// Arguments have already been evaluated and saved in parameter order.
+	// A later argument may have overwritten an earlier argument's source.
+	@pure
+	func apply(m Model, @borrow receiver Value, args Value[], first usize) Result<Interval> {
+		a := this.left.bounds(receiver, args, first)?
+		b := this.right.bounds(receiver, args, first)?
+		t := m.typ(this.typ)
+		if this.checked_result {
+			return success_range(t, a, b, this.op)
+		}
+		// Even in unchecked, a non-wrapping range is a valid guarantee.
+		return prove(t, a, b, this.op) ?? Interval{}
+	}
+}
+
+@private
+func input(m Model, @borrow info Info, first, id, typ int64) Result<Input?, Error> {
+	n := m.tree.node(id)
+	if n.op == Op.literal && m.tree.token(n.token).kind == Kind.integer {
+		bits := integer_bits(m.tree, n.token, m.typ(typ), false)
+		if bits is Result.Err {
+			// Diagnosing literals belongs to normal body checking.
+			bits.ignore_error()
+			return null
+		}
+		return Input{source: Source.literal, bits: bits.value}
+	}
+	if n.op != Op.name {
+		return null
+	}
+	name := m.tree.text(n.token)
+	if name == "this" && info.receiver == typ {
+		return Input{source: Source.receiver}
+	}
+	param := first
+	var slot usize
+	for param != 0 {
+		p := m.tree.node(param)
+		if m.tree.text(p.token) == name {
+			t := m.local_info(param)
+			if t.typ != typ || t.mode != Mode.plain || m.tree.has(p.attrs, "vararg") {
+				return null
+			}
+			return Input{slot: slot}
+		}
+		param = p.next
+		unchecked(slot++)
+	}
+	return null
+}
+
+// Recognize one expression over by-value inputs at signature preparation.
+// This is independent of inlining, so debug and release accept the same calls.
+func summarize(@borrow_mut m Model, id int64, @borrow_mut info Info) Result<void, Error> {
+	fn := m.tree.node(id)
+	stmt := m.tree.node(m.tree.node(fn.third).left)
+	if stmt.op != Op.returned || stmt.next != 0 {
+		return
+	}
+	typ := info.typ
+	result := m.typ(typ)
+	value := m.tree.node(stmt.left)
+	fallible := result.form == Form.result
+	if fallible {
+		if value.op != Op.math_region || m.tree.text(value.token) != "checked" || result.mode != Mode.plain {
+			return
+		}
+		typ = result.elem
+	} else if info.mode != Mode.plain || (value.op == Op.math_region && m.tree.text(value.token) != "unchecked") {
+		return
+	}
+	if !m.typ(typ).numeric() || m.typ(typ).parameter {
+		return
+	}
+	if value.op == Op.math_region {
+		value = m.tree.node(value.left)
+	}
+	if value.op != Op.binary {
+		return
+	}
+	op := m.tree.token(value.token).operator
+	if op != Operator.add && op != Operator.sub && op != Operator.mul && op != Operator.div && op != Operator.mod {
+		return
+	}
+	first := m.first_param(id)
+	if left := input(m, info, first, value.left, typ)? {
+		if right := input(m, info, first, value.right, typ)? {
+			m.arithmetic_rules.append(ArithmeticRule{left: left, right: right, op: op, typ: typ, checked_result: fallible})?
+			info.arithmetic_rule = uint32.try_from(m.arithmetic_rules.len)?
+		}
+	}
+}
