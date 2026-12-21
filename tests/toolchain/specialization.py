@@ -1,7 +1,7 @@
 # Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 # SPDX-License-Identifier: MIT
 
-"""A finite Cartesian product may have more instances than source nodes."""
+"""Allow independent specializations and bound recursive expansion per request."""
 import sys
 from pathlib import Path
 
@@ -35,11 +35,27 @@ from std.generics import Any
     yield f"\treturn total == {count} ? 0 : 1\n}}\n"
 
 
+def requirements(depth):
+    # Lexical scope changes at each alias. All the associated types still
+    # descend from one specialization request.
+    yield "from std.generics import Any\n"
+    for level in range(depth):
+        yield f"interface Layer{level} {{\n\ttype Item Next{level}\n}}\n"
+        yield f"type Next{level} = Layer{level + 1}\n"
+    yield f"interface Layer{depth} {{\n\ttype Item Any\n}}\n"
+
+
 def verify(compiler, work):
     source = work / "cartesian.atl"
     source.write_text("".join(program(100)), encoding="utf-8")
     run([compiler, "check", source])
     run([compiler, "run", "-release", "-cache", work / "matrix-cache", source])
+
+    nested = work / "requirements.atl"
+    nested.write_text("".join(requirements(16)), encoding="utf-8")
+    run([compiler, "check", nested])
+    nested.write_text("".join(requirements(130)), encoding="utf-8")
+    expect_status([compiler, "check", nested], 1)
 
     # Both specializations return in the conditional. Its successor
     # must still be diagnosed even though the condition depends on T.

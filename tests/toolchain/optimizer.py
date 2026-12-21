@@ -424,6 +424,19 @@ def live(graphs, function, kind):
     return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
 
 
+def check_sparse_switches(compiler, listing):
+    graphs = inspect(compiler, listing, "switch_values_test.atl")
+    for name, expected in (("channel", None), ("indexed", "zero_extend"), ("chained", "phi")):
+        # The key comparison probes a candidate row. A direct lookup gets
+        # its row from the index, a chain joins the head and the next link.
+        definitions = dict(graphs[name])
+        rows = [definitions[arg.removeprefix("index=")][0]
+                for comparison in live(graphs, name, "compare")
+                for arg in comparison if arg.startswith("index=")]
+        if rows != ([] if expected is None else [expected]):
+            raise AssertionError(f"Unexpected sparse lookup in {name}: {rows}")
+
+
 def check_arguments(compiler, listing):
     initial = inspect(compiler, listing, "calls_test.atl", stage="initial")
 
@@ -930,6 +943,7 @@ def verify(compiler, work):
     check_memory(compiler, listing)
     check_packing(compiler, listing)
     check_arguments(compiler, listing)
+    check_sparse_switches(compiler, listing)
     run([compiler, "ssa", "-O3", "-stage", "scalar", "-verify-ir", "-o", listing, source])
     graphs = {re.sub(r"^atl_\d+_", "", s.splitlines()[0]): s
               for s in listing.read_text(encoding="utf-8").split("func ")[1:]}

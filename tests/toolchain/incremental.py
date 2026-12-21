@@ -5,6 +5,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -18,7 +19,7 @@ def write(file, source):
     file.write_text(source, encoding="utf-8")
 
 
-def build(compiler, source, cache, destination, *flags, hit=None):
+def build(compiler, source, cache, destination, *flags, hit=None, native=None):
     command = [compiler, "build", "-timings", "-cache", cache, *flags, "-o", destination, source]
     try:
         result = run(command, capture=True)
@@ -27,6 +28,10 @@ def build(compiler, source, cache, destination, *flags, hit=None):
     log = result.stdout + result.stderr
     if hit is not None and (b"cache hit" in log) != hit:
         raise AssertionError(f"Expected cache hit={hit} for {source} {flags}, got {log!r}")
+    if native is not None:
+        reuse = re.search(rb"reused native functions (\d+) of (\d+)\b", log)
+        if not reuse or tuple(map(int, reuse.groups())) != native:
+            raise AssertionError(f"Expected native hits/total {native} for {source}, got {log!r}")
     return destination.read_bytes()
 
 
@@ -131,6 +136,20 @@ def reference(compiler, source, root, flags):
     return image.read_bytes()
 
 
+def shuffle_masks(compiler, source, root, flags):
+    assembly = root / "lanes.s"
+    run([compiler, "asm", *flags, "-o", assembly, source])
+    masks = set()
+    for line in assembly.read_text(encoding="utf-8").splitlines():
+        parts = line.split(None, 1)
+        if parts and parts[0] == "pshufb":
+            symbol = re.search(r"\[rip\+(\.Lg\d+)(?:[+-]\d+)?\]", parts[1])
+            if not symbol:
+                raise AssertionError(f"Expected a relocatable shuffle mask in {line}")
+            masks.add(symbol[1])
+    return masks
+
+
 def cpu_profiles(compiler, root):
     # Cross-compile without assuming the test host supports the selected ISA.
     source = root / "lanes"
@@ -139,8 +158,7 @@ def cpu_profiles(compiler, root):
     flags = ("-target", "linux-amd64", "-verify-ir", "-O2")
     profile = ("-cpu", "amd64-v2", *flags)
     write(source / "atl.mod", "module lanes\n")
-    write(source / "main.atl", """from std.simd import U32x4, rotate_right_u32x4 as rotate
-from lanes.config import seed
+    write(source / "sample.atl", """from std.simd import U32x4, rotate_right_u32x4 as rotate
 
 @pure
 func sample(input U32x4) int32 {
@@ -150,8 +168,10 @@ func sample(input U32x4) int32 {
 	y := b.get(3) ?? 0
 	return int32.wrap(x ^ y)
 }
-
-@pure
+""")
+    main = source / "main.atl"
+    imports = "from lanes.config import seed\nfrom lanes.sample import sample\n"
+    write(main, imports + """@pure
 func main() int32 {
 	return sample(seed())
 }
@@ -165,18 +185,29 @@ func seed() U32x4 {
 """)
     baseline = build(compiler, source, cache, image, *flags, hit=False)
     build(compiler, source, cache, image, *flags, "-cpu", "baseline", hit=True)
+    if shuffle_masks(compiler, source, root, flags):
+        raise AssertionError("The baseline requires SSSE3")
     selected = build(compiler, source, cache, image, *profile, hit=False)
+    masks = shuffle_masks(compiler, source, root, profile)
+    if len(masks) != 2:
+        raise AssertionError(f"Expected two distinct AMD64-v2 shuffle masks, got {masks}")
     if selected == baseline or selected != reference(compiler, source, root, profile):
         raise AssertionError("The selected AMD64 profile did not produce its own program")
     if build(compiler, source, cache, image, *flags, hit=True) != baseline:
         raise AssertionError("A specialized build replaced the baseline")
-    # Move the shuffle masks by adding an earlier constant and another function.
+    # Move both masks. Only sample may hit the native cache, so the reuse
+    # count also identifies which function supplied the cached relocations.
+    write(main, imports + """@pure
+func main() int32 {
+	return sample(seed()) ^ 1
+}
+""")
     write(data, """from std.simd import U32x4, add_u32x4 as add
 const offsets = U32x4{7, 8, 9, 10}
 
 @pure
 func initial() U32x4 {
-	return U32x4{1, 2, 3, 4}
+	return U32x4{11, 12, 13, 14}
 }
 
 @pure
@@ -184,7 +215,10 @@ func seed() U32x4 {
 	return add(initial(), offsets)
 }
 """)
-    edited = build(compiler, source, cache, image, *profile, hit=False)
+    edited = build(compiler, source, cache, image, *profile, hit=False, native=(1, 4))
+    moved = shuffle_masks(compiler, source, root, profile)
+    if len(moved) != 2 or not masks.isdisjoint(moved):
+        raise AssertionError(f"Expected both shuffle symbols to move, got {masks} -> {moved}")
     if edited == selected or edited != reference(compiler, source, root, profile):
         raise AssertionError("Failed to relocate a cached vector permutation")
 

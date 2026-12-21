@@ -5,13 +5,14 @@ from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
 from compiler.frontend.types.references import reference, parameter_reference
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
+from compiler.frontend.types.capabilities import Ability, Domain, abstract_shape, domain, implied, named, supported
+from compiler.frontend.types.dependent import dependent_bound
 from compiler.frontend.types.diagnostics import describe
 from compiler.frontend.types.interfaces import matches, require_methods
 from compiler.frontend.types.storage import check_storage
 from compiler.frontend.types.associated import associate
 from compiler.frontend.types.projections import prepare_projections
-from compiler.frontend.types.model import Form, Info, Mode, Model, Requirement, Template
+from compiler.frontend.types.model import Form, Info, Mode, Model, RecordFeatures, Requirement, Template
 from compiler.frontend.types.resolve import resolve_reference, concrete
 
 @pure
@@ -33,7 +34,8 @@ func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> 
 	body := m.tree.node(m.tree.node(id).left)
 	if body.op == Op.type_name {
 		decl := reference(m, body.token, body.third, 0).declaration()
-		if !special(m, decl) && !m.tree.iteration_contract(decl) && !m.typ(m.info(decl).typ).static_contract &&
+		static_only := m.info(decl).features.has_any(RecordFeatures.associated | RecordFeatures.static_methods)
+		if !special(m, decl) && !m.tree.iteration_contract(decl) && !static_only &&
 			!(m.tree.node(decl).op == Op.alias && constraint_alias(m, decl, unchecked(depth + 1))?) {
 			return false
 		}
@@ -60,23 +62,25 @@ func combine_bounds(m Model, expr, first, second int64) Info {
 	return info
 }
 
-// Resolve the expression once. Aliases remain shared nodes, and neither
-// validation nor method lookup needs to expand a product of unions.
-func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, Error> {
+// A generic interface can require a type such as Format<N>.Word. Cache
+// the resolved requirement with that specialization, before binding a
+// receiver. File-level aliases have their own independent environment.
+func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0, shift int64 = 0) Result<Info, Error> {
 	bound := m.tree.node(id)
-	info := m.info(id)
+	slot := unchecked(id + shift)
+	info := m.info(slot)
 	if info.stale || depth > 128 {
 		return_err m.tree.issue(bound.token, Reason.recursive_layout, "cyclic or excessively deep constraint")
 	}
 	if info.constrained {
 		return info
 	}
-	m.details.set(id, Info{stale: true})?
+	m.details.set(slot, Info{origin: id, stale: true})?
 	level := unchecked(depth + 1)
 	if bound.op == Op.require_all || bound.op == Op.require_one {
-		_ = resolve_bound(m, bound.left, level)?
-		_ = resolve_bound(m, bound.right, level)?
-		info = combine_bounds(m, id, bound.left, bound.right)
+		_ = resolve_bound(m, bound.left, level, shift)?
+		_ = resolve_bound(m, bound.right, level, shift)?
+		info = combine_bounds(m, id, unchecked(bound.left + shift), unchecked(bound.right + shift))
 	} else if bound.op == Op.type_name && bound.attrs == 0 && bound.left != 0 {
 		decl := m.tree.node(reference(m, bound.token, bound.third, 0).declaration())
 		if decl.op != Op.record || m.tree.text(decl.third) != "interface" || decl.right == 0 {
@@ -84,7 +88,7 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 		}
 		info.structural = true
 	} else if bound.op == Op.type_name && bound.attrs == 0 {
-		ref := reference(m, bound.token, bound.third, 0)
+		ref := reference(m, bound.token, bound.third, shift == 0 ? int64(0) : m.active)
 		decl := ref.declaration()
 		if special(m, decl) {
 			name := m.tree.text(m.tree.node(decl).token)
@@ -96,7 +100,9 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 			info.typ = m.info(decl).typ
 		} else if m.tree.node(decl).op == Op.alias && constraint_alias(m, decl, level)? {
 			info.dependency = m.tree.node(decl).left
+			outer := m.enter_scope()
 			aliased := resolve_bound(m, info.dependency, level)?
+			m.restore_context(outer)
 			info.promises = aliased.promises
 			info.choices = aliased.choices
 			info.structural = aliased.structural
@@ -113,11 +119,12 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0) Result<Info, 
 		return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic constraint")
 	}
 	if info.dependency == 0 {
-		info.structural = info.structural || m.typ(info.typ).associated
+		info.structural = info.structural || m.typ(info.typ).associated_template != 0
 		info.choices = domain(m, info.typ, info.promises)
 	}
+	info.origin = id
 	info.constrained = true
-	m.details.set(id, info)?
+	m.details.set(slot, info)?
 	return info
 }
 
@@ -126,7 +133,7 @@ func proof_type(@borrow_mut m Model, expr int64, bound Info, name int64) Result<
 	if bound.typ != 0 && shape.form != Form.contract {
 		return bound.typ
 	}
-	owner := shape.form == Form.contract && !shape.associated ? shape.decl : expr
+	owner := shape.form == Form.contract && shape.associated_template == 0 ? shape.decl : expr
 	t := abstract_shape(owner, bound.promises, bound.choices)
 	if bound.promises.has(Ability.result_type) {
 		result := m.result(0, Mode.plain)?
@@ -140,7 +147,7 @@ func proof_type(@borrow_mut m Model, expr int64, bound Info, name int64) Result<
 
 @private
 func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
-	var constrained, open, structural bool
+	var constrained, open, structural, deferred bool
 	var position int64
 	param := first
 	for m.tree.node(param).op == Op.type_param {
@@ -169,9 +176,11 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 				m.details.set(param, Info{typ: typ})?
 			}
 		} else {
-			bound := resolve_bound(m, p.third)?
+			delayed := m.tree.has_paths && dependent_bound(m.tree, first, param)
+			bound := delayed ? Info{choices: Domain.all} : resolve_bound(m, p.third)?
 			abstract_type := proof_type(m, p.third, bound, param)?
-			m.details.set(param, Info{typ: abstract_type, offset: position})?
+			m.details.set(param, Info{typ: abstract_type, offset: position, dependent_bound: delayed})?
+			deferred = deferred || delayed
 			constrained = true
 			structural = structural || bound.structural || bound.typ != 0 || bound.promises != Ability.none
 		}
@@ -180,7 +189,8 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 	}
 	if constrained {
 		meta := m.info(id)
-		meta.constrained = structural
+		meta.constrained = structural || deferred
+		meta.dependent_bound = deferred
 		meta.open_parameters = open
 		m.details.set(id, meta)?
 		if m.tree.node(id).op == Op.record {
@@ -279,6 +289,33 @@ func proof_argument(m Model, method, param int64) int64 {
 	return typ
 }
 
+// Two bindings of the same requirement may use different receiver
+// witnesses. Compare the interfaces with their actual type and constant
+// arguments, including every alternative of a named union.
+@private @pure
+func same_requirement(m Model, a, b int64) bool {
+	if a == b {
+		return true
+	}
+	left := m.info(a)
+	right := m.info(b)
+	op := m.node(a).op
+	if op != m.node(b).op {
+		return false
+	}
+	if op == Op.require_all || op == Op.require_one {
+		return same_requirement(m, left.dependency, right.dependency) && same_requirement(m, left.offset, right.offset)
+	}
+	if op != Op.type_name || left.dependency != 0 || right.dependency != 0 {
+		return false
+	}
+	if left.typ == right.typ {
+		return left.promises == right.promises
+	}
+	template := m.typ(left.typ).associated_template
+	return template != 0 && template == m.typ(right.typ).associated_template
+}
+
 // A promised intersection provides either constituent. A union promises
 // only what every alternative supplies. Preserve a named union as a whole
 // when passing it to a method with that same requirement.
@@ -303,6 +340,9 @@ func entails(m Model, given, needed int64) bool {
 		case Op.require_all:
 			return entails(m, x.dependency, needed) || entails(m, x.offset, needed)
 		case Op.require_one:
+			if m.node(needed).op == Op.require_one && same_requirement(m, given, needed) {
+				return true
+			}
 			return entails(m, x.dependency, needed) && entails(m, x.offset, needed)
 	}
 	return false
@@ -443,32 +483,28 @@ func bind_tree(@borrow_mut m Model, id, owner int64, assuming bool) Result<int64
 	if !bound.structural {
 		return id
 	}
-	n := m.tree.node(id)
+	n := m.node(id)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		bound.dependency = bind_tree(m, n.left, owner, assuming)?
-		bound.offset = bind_tree(m, n.right, owner, assuming)?
+		bound.dependency = bind_tree(m, bound.dependency, owner, assuming)?
+		bound.offset = bind_tree(m, bound.offset, owner, assuming)?
 	} else if bound.dependency != 0 {
 		// An alias resolves its arguments at the definition, even when
 		// the using scope has a parameter of the same name.
-		scope := m.active
-		shift := m.shift
-		m.active = 0
-		m.shift = 0
+		outer := m.enter_scope()
 		resolved := bind_tree(m, bound.dependency, owner, assuming)?
-		m.active = scope
-		m.shift = shift
+		m.restore_context(outer)
 		return resolved
 	} else {
 		if bound.typ == 0 {
 			bound.typ = concrete(m, n.token, n.left)?
 		}
-		if m.typ(bound.typ).associated {
+		if m.typ(bound.typ).associated_template != 0 {
 			bound.typ = associate(m, bound.typ, owner, assuming)?
 		}
 	}
 	// A constraint alias may be used with several independent receivers.
 	// Keep its original expression immutable.
-	bound.origin = id
+	bound.origin = m.original(id)
 	bound.structural = false
 	instance := m.details.allocate()?
 	m.details.set(instance, bound)?

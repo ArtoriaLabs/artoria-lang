@@ -15,9 +15,9 @@ from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.inheritance import check_inheritance
 from compiler.frontend.types.interfaces import implement
 from compiler.frontend.types.initializers import constructs_field
-from compiler.frontend.types.model import Type, Mode, Model, Info, Form, access
+from compiler.frontend.types.model import Type, Mode, Model, Info, Form, RecordFeatures, access
 from compiler.frontend.types.operators import check_iteration
-from compiler.frontend.types.resolve import stored_mode, resolve_type, concrete, bare_type, resolve_alias
+from compiler.frontend.types.resolve import stored_mode, resolve_type, resolve_alias
 from compiler.frontend.types.signatures import signature
 from compiler.frontend.types.unions import layout_union
 
@@ -33,9 +33,9 @@ func lifecycle(m Model, origin int64) Lifecycle {
 	return Lifecycle{constructor: lookup(m.tree, origin, "new"), destructor: lookup(m.tree, origin, "destroy")}
 }
 
-func record_type(m Model, id, origin int64) Result<Type, Error> {
+func record_type(m Model, id, origin int64, features RecordFeatures) Result<Type, Error> {
 	decl := m.tree.node(origin)
-	t := Type{decl: id, form: Form.record}
+	t := Type{decl: id, form: Form.record, has_aliases: features.has(RecordFeatures.aliases)}
 	t.no_copy = m.tree.has(decl.attrs, "no_copy")
 	t.thread_safe = m.tree.has(decl.attrs, "thread_safe")
 	t.transferable = applied(m.tree, decl.attrs, m.tree.transferable_marker) != 0
@@ -49,20 +49,12 @@ func record_type(m Model, id, origin int64) Result<Type, Error> {
 	}
 	if m.tree.text(decl.third) == "interface" {
 		t.form = Form.contract
-		t.static_contract = m.tree.iteration_contract(origin)
+		if features.has(RecordFeatures.associated) {
+			t.associated_template = uint32.try_from(id)?
+		}
+		t.static_contract = t.associated_template != 0 || features.has(RecordFeatures.static_methods) || m.tree.iteration_contract(origin)
 		t.size = 16
 		t.align = 8
-		member := decl.left
-		for member != 0 {
-			child := m.tree.node(member)
-			if child.op == Op.associated {
-				t.static_contract = true
-				t.associated = true
-			} else if m.tree.has(child.attrs, "static") {
-				t.static_contract = true
-			}
-			member = child.next
-		}
 		return t
 	}
 	if m.tree.text(decl.third) == "oneof" {
@@ -197,10 +189,7 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
 		return_err m.tree.error_at(decl.token, "record nesting limit exceeded")
 	}
 	unchecked(m.layout_depth++)
-	active := m.active
-	previous := m.shift
-	m.active = m.original(id)
-	m.shift = unchecked(id - m.active)
+	outer := m.enter_instance(id)
 	meta.size = -1
 	m.details.set(id, meta)?
 	member := decl.left
@@ -208,8 +197,7 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
 	var alignment int64 = 1
 	if t.form == Form.union {
 		layout_union(m, id, meta, t)?
-		m.active = active
-		m.shift = previous
+		m.restore_context(outer)
 		unchecked(m.layout_depth--)
 		m.finish_lifetimes()?
 		return
@@ -221,20 +209,23 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
 		provisional.form = Form.resource
 		m.types.set(meta.typ, provisional)?
 	}
-	ancestor := m.tree.node(member)
-	if t.form == Form.object && t.parent == 0 && ancestor.op == Op.base_type && ancestor.left == 0 {
-		parent := bare_type(m, ancestor.token)?
-		if m.typ(parent).form == Form.object {
-			t.parent = parent
+	// Resolve bases in the declaring specialization. Dispatch and inherited
+	// interface views must use the same identities as layout.
+	base_id := member
+	for m.tree.node(base_id).op == Op.base_type {
+		link := m.tree.node(base_id)
+		if base_id == member && t.parent != 0 {
+			base_id = link.next
+			continue
+		}
+		target := resolve_type(m, base_id, evidence: true)?
+		if base_id == member && t.form == Form.object && m.typ(target).form == Form.object {
+			t.parent = target
 			m.types.set(meta.typ, t)?
+		} else if link.left != 0 || m.typ(target).form != Form.contract {
+			return_err m.tree.error_at(link.token, "expected an interface name")
 		}
-	}
-	if t.form == Form.object && ancestor.op == Op.base_type && ancestor.left != 0 {
-		t.parent = concrete(m, ancestor.token, ancestor.left)?
-		if m.typ(t.parent).form != Form.object {
-			return_err m.tree.error_at(ancestor.token, "expected a generic class parent")
-		}
-		m.types.set(meta.typ, t)?
+		base_id = link.next
 	}
 	if t.parent != 0 {
 		layout(m, m.typ(t.parent).decl)?
@@ -365,8 +356,7 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
 		t.invariants = field_orders(m, meta.typ, decl.attrs)?
 	}
 	m.types.set(meta.typ, t)?
-	m.active = active
-	m.shift = previous
+	m.restore_context(outer)
 	unchecked(m.layout_depth--)
 	if t.automatic {
 		m.functions.append(id)?
@@ -379,7 +369,7 @@ func layout(@borrow_mut m Model, id int64) Result<void, Error> {
 func method_signatures(@borrow_mut m Model, decl, receiver int64) Result<void, Error> {
 	t := m.typ(receiver)
 	// Associated signatures depend on the implementing receiver.
-	if t.associated && m.info(t.decl).receiver == 0 {
+	if t.associated_template != 0 && m.info(t.decl).receiver == 0 {
 		return check_declaration(m, receiver)
 	}
 	dynamic := t.form == Form.contract && !t.static_contract
@@ -417,8 +407,7 @@ func prepare_records(@borrow_mut m Model, bindings bool = true) Result<void, Err
 		return
 	}
 	m.preparing = true
-	active := m.active
-	previous := m.shift
+	outer := m.context()
 	start := m.prepared
 	var next usize
 	for {
@@ -426,8 +415,7 @@ func prepare_records(@borrow_mut m Model, bindings bool = true) Result<void, Err
 			id := m.records[m.prepared]?
 			unchecked(m.prepared++)
 			layout(m, id)?
-			m.active = m.original(id)
-			m.shift = unchecked(id - m.active)
+			_ = m.enter_instance(id)
 			method_signatures(m, m.active, m.info(id).typ)?
 		}
 		if next >= m.conditional_methods.len {
@@ -436,8 +424,7 @@ func prepare_records(@borrow_mut m Model, bindings bool = true) Result<void, Err
 		instance := m.conditional_methods[next]?
 		next += 1
 		method := m.info(instance)
-		m.active = m.original(m.typ(method.receiver).decl)
-		m.shift = unchecked(instance - method.origin)
+		_ = m.enter_instance(m.typ(method.receiver).decl)
 		signature(m, method.origin, method.receiver)?
 	}
 	m.conditional_methods.clear()
@@ -452,7 +439,6 @@ func prepare_records(@borrow_mut m Model, bindings bool = true) Result<void, Err
 			implement(m, id)?
 		}
 	}
-	m.active = active
-	m.shift = previous
+	m.restore_context(outer)
 	m.preparing = false
 }
