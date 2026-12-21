@@ -131,9 +131,14 @@ A source marked `@iter_cursor(cursor)` creates a fresh cursor once per
 loop. Its readonly factory returns a record with a public `next() Step<T>`
 method. `for item in source` and `for item in source.cursor()` both
 request one item per test. A named cursor resumes at its current position.
-`break` leaves the next item untouched. The cursor holds its input loans
-while active. A copied record can advance its own position while its
-`@readonly` input slice stays borrowed.
+`break` leaves the next item untouched. In `for i, item in cursor` the
+`usize` ordinal starts at zero for each loop and advances on `continue`.
+Maps still yield a key and a value.
+
+`Step<T>.Item(@borrow T)` copies plain values. For a view, declare
+`func next() @borrow(this) Step<string>`. The step and its extracted string
+borrow the cursor. Finish using them before advancing it. An inline cursor
+can update its own position while its `@readonly` input stays borrowed.
 
 ```atl
 from std.generics import Any
@@ -236,7 +241,7 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
-  These loops borrow slices and accept an optional leading ordinal binding.
+  Each method returns a reusable cursor implementing `Iterator<string>`.
 
 ### Interpolation
 

@@ -472,7 +472,12 @@ func first<S Source>(source S) S.Item {
 implementing type.
 
 Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
-`U` to be that type. On a single method, `@always(U is S.Item)` applies
+`U` to be that type, including its immutable qualification. If `S.Item`
+is itself an interface, another type implementing it does not have that
+identity. A bound such as `C Source & ReaderOf<C.Item>` can use `C.Item`
+because `Source` independently guarantees it.
+
+On a single method, `@always(U is S.Item)` applies
 the same restriction without restricting the enclosing type. With
 `@always(S is Source && U is S.Item)`, the promise about `S` is also
 available in the parameter and return types. Splitting the clauses across

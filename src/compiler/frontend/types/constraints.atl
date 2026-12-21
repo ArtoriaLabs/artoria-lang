@@ -1,17 +1,24 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Cache normalization separately from satisfaction. A proof may depend
+// on substitutions and branch-local evidence, even for a shared alias.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/Sema/SemaConcept.cpp#L554-L595
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/cp/constraint.cc#L462-L503
+
+from std.collections.map import Map
+from compiler.frontend.syntax.contracts import type_test
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
-from compiler.frontend.types.requirements.environment import assumes
-from compiler.frontend.types.requirements.order import next_test, order_tests
+from compiler.frontend.types.requirements.environment import Match, ProofContext, assumes
+from compiler.frontend.types.requirements.order import order_tests
 from compiler.frontend.types.references import ReferenceKind, reference, parameter_reference
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
 from compiler.frontend.types.dependent import template_bound
 from compiler.frontend.types.diagnostics import describe
 from compiler.frontend.types.implication import entails, unalias
-from compiler.frontend.types.interfaces import matches, require_methods
+from compiler.frontend.types.interfaces import query_methods, require_methods
 from compiler.frontend.types.storage import check_storage
 from compiler.frontend.types.associated import associate
 from compiler.frontend.types.projections import prepare_projections
@@ -58,6 +65,11 @@ func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> 
 func alias_body(@borrow_mut m Model, decl, depth int64) Result<int64, Error> {
 	info := m.info(decl)
 	if info.dependency != 0 {
+		body := m.info(info.dependency)
+		if !body.shared_bound {
+			body.shared_bound = true
+			m.details.set(info.dependency, body)?
+		}
 		return info.dependency
 	}
 	expr := m.tree.node(decl).left
@@ -83,9 +95,21 @@ func combine_bounds(m Model, expr, first, second int64) Info {
 	if m.node(expr).op == Op.require_all {
 		info.promises = left.promises | right.promises
 		info.choices = left.choices & right.choices
+		// An exact operand fixes the proof identity. Keep both children
+		// so every obligation is still checked against that identity.
+		if left.bound_kind == BoundKind.exact || right.bound_kind == BoundKind.exact {
+			info.bound_kind = BoundKind.exact
+			info.typ = left.bound_kind == BoundKind.exact ? left.typ : right.typ
+			info.immutable = left.immutable || right.immutable
+		}
 	} else {
 		info.promises = left.promises & right.promises
 		info.choices = left.choices | right.choices
+		if left.bound_kind == BoundKind.exact && right.bound_kind == BoundKind.exact && left.typ == right.typ {
+			info.bound_kind = BoundKind.exact
+			info.typ = left.typ
+			info.immutable = left.immutable && right.immutable
+		}
 	}
 	return info
 }
@@ -133,6 +157,11 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0, shift int64 =
 			info.promises = aliased.promises
 			info.choices = aliased.choices
 			info.structural = aliased.structural
+			if aliased.bound_kind == BoundKind.exact {
+				info.bound_kind = BoundKind.exact
+				info.typ = aliased.typ
+				info.immutable = aliased.immutable
+			}
 		} else {
 			target := resolve_reference(m, ref, bound.token)?
 			info.typ = target.typ
@@ -212,7 +241,7 @@ func register(@borrow_mut m Model, id, first int64) Result<void, Error> {
 			bound := template_bound(m, first, p.third)?
 			delayed := bound.dependent_bound
 			abstract_type := proof_type(m, p.third, bound, param)?
-			m.details.set(param, Info{typ: abstract_type, offset: position, dependent_bound: delayed})?
+			m.details.set(param, Info{typ: abstract_type, immutable: bound.immutable, offset: position, dependent_bound: delayed})?
 			deferred = deferred || delayed
 			constrained = true
 			structural = structural || bound.structural || bound.typ != 0 || bound.promises != Ability.none
@@ -276,12 +305,18 @@ func register_methods(@borrow_mut m Model, decl int64) Result<void, Error> {
 				id := item.left
 				for id != 0 {
 					clause := m.tree.node(id)
-					if clause.third != 0 {
-						bound := template_bound(m, first, clause.third)?
-						dependent = dependent || bound.dependent_bound
+					if type_test(m.tree, clause) {
 						param := m.tree.node(clause.left).left
-						typ := proof_type(m, clause.third, bound, param)?
-						m.details.set(id, Info{typ: typ, dependency: param})?
+						test := template_bound(m, first, clause.right)?
+						dependent = dependent || test.dependent_bound
+						proof := Info{dependency: param}
+						if clause.third != 0 {
+							bound := template_bound(m, first, clause.third)?
+							dependent = dependent || bound.dependent_bound
+							proof.typ = proof_type(m, clause.third, bound, param)?
+							proof.immutable = bound.immutable
+						}
+						m.details.set(id, proof)?
 						tests.append(id)?
 					}
 					id = clause.next
@@ -290,7 +325,6 @@ func register_methods(@borrow_mut m Model, decl int64) Result<void, Error> {
 			}
 			if tests.len != 0 {
 				meta := m.info(decl)
-				meta.features |= RecordFeatures.conditional_methods
 				meta.dependent_bound = meta.dependent_bound || dependent
 				m.details.set(decl, meta)?
 				status := m.info(method)
@@ -319,20 +353,6 @@ func queue_proofs(@borrow_mut m Model, decl, instance, token int64) Result {
 	}
 }
 
-@pure
-func proof_argument(m Model, method, param int64) int64 {
-	typ := m.info(param).typ
-	id := next_test(m, method)
-	for id != 0 {
-		refinement := m.info(id)
-		if refinement.dependency == param {
-			typ = refinement.typ
-		}
-		id = next_test(m, id)
-	}
-	return typ
-}
-
 // A type test uses the same declarations, aliases and capability rules as
 // a generic bound. Ordinary concrete types still use type identity.
 func tested_constraint(@borrow_mut m Model, id, owner int64) Result<int64, Error> {
@@ -350,31 +370,78 @@ func tested_constraint(@borrow_mut m Model, id, owner int64) Result<int64, Error
 	return bind(m, id, owner)
 }
 
-func satisfies(@borrow_mut m Model, typ, bound int64, abilities Ability, scope int64 = 0) Result<bool, Error> {
-	t := m.typ(typ)
-	if t.parameter && (entails(m, t.decl, bound)? || (scope != 0 && assumes(m, scope, typ, bound)?)) {
-		return true
+func satisfies(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext) Result<bool, Error> {
+	answer := query(m, typ, bound, abilities, proof)?
+	return answer.decided(m)
+}
+
+@private type Answers = Map<int64, Match>
+
+func query(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext) Result<Match, Error> {
+	scoped answers := Answers.new()?
+	return evaluate(m, typ, bound, abilities, proof, answers)
+}
+
+// A single evaluation fixes the receiver, qualifications, proof context
+// and current signature readiness. Only forks in the graph need storage.
+@private
+func evaluate(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext,
+		@borrow_mut answers Answers) Result<Match, Error> {
+	if !m.info(bound).shared_bound {
+		return decide(m, typ, bound, abilities, proof, answers)
 	}
-	expr := m.node(bound)
-	requirement := m.info(bound)
-	if expr.op == Op.require_one {
-		return satisfies(m, typ, requirement.dependency, abilities, scope)? || satisfies(m, typ, requirement.offset, abilities, scope)?
+	if index := answers.find(bound)? {
+		return answers.values()[index]?
 	}
-	if expr.op == Op.require_all {
-		return satisfies(m, typ, requirement.dependency, abilities, scope)? && satisfies(m, typ, requirement.offset, abilities, scope)?
-	}
-	if requirement.dependency != 0 {
-		return satisfies(m, typ, requirement.dependency, abilities, scope)
-	}
-	if requirement.bound_kind == BoundKind.exact {
-		return typ == requirement.typ && (!requirement.immutable || abilities.has(Ability.immutable))
-	}
-	return abilities.has(requirement.promises) &&
-		(requirement.bound_kind == BoundKind.capability || matches(m, typ, requirement.typ)?)
+	answer := decide(m, typ, bound, abilities, proof, answers)?
+	answers.set(bound, answer)?
+	return answer
 }
 
 @private
-func check(@borrow_mut m Model, typ, bound, token, scope int64, immutable bool, refinements Ability) Result<void, Error> {
+func decide(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext,
+		@borrow_mut answers Answers) Result<Match, Error> {
+	t := m.typ(typ)
+	if t.parameter && (entails(m, t.decl, bound)? || (proof.scope != 0 && assumes(m, proof.scope, typ, bound)?)) {
+		return Match.Accepted
+	}
+	expr := m.node(bound)
+	requirement := m.info(bound)
+	if expr.op == Op.require_one || expr.op == Op.require_all {
+		either := expr.op == Op.require_one
+		left := evaluate(m, typ, requirement.dependency, abilities, proof, answers)?
+		if (either && left is Match.Accepted) || (!either && left is Match.Rejected) {
+			return left
+		}
+		right := evaluate(m, typ, requirement.offset, abilities, proof, answers)?
+		// A successful alternative or a failed conjunct can decide the
+		// result even when the first operand needs another signature.
+		if left is Match.Waiting {
+			if (either && right is Match.Accepted) || (!either && right is Match.Rejected) {
+				return right
+			}
+			return left
+		}
+		return right
+	}
+	if requirement.dependency != 0 {
+		return evaluate(m, typ, requirement.dependency, abilities, proof, answers)
+	}
+	if requirement.bound_kind == BoundKind.exact {
+		same := typ == requirement.typ && (!requirement.immutable || abilities.has(Ability.immutable))
+		return same ? Match.Accepted : Match.Rejected
+	}
+	if !abilities.has(requirement.promises) {
+		return Match.Rejected
+	}
+	if requirement.bound_kind == BoundKind.capability {
+		return Match.Accepted
+	}
+	return query_methods(m, typ, requirement.typ, proof)
+}
+
+@private
+func check(@borrow_mut m Model, typ, bound, token int64, immutable bool, proof ProofContext) Result<void, Error> {
 	t := m.typ(typ)
 	if t.parameter {
 		bound = unalias(m, bound)
@@ -383,11 +450,11 @@ func check(@borrow_mut m Model, typ, bound, token, scope int64, immutable bool, 
 		}
 	}
 	requirement := m.info(bound)
-	abilities := supported(m, typ, immutable) | refinements
+	abilities := proof.abilities(m, typ, immutable)?
 	if requirement.bound_kind == BoundKind.methods && abilities.has(requirement.promises) {
-		return require_methods(m, typ, requirement.typ, token, effects: true, site: m.node(bound).token)
+		return require_methods(m, typ, requirement.typ, token, proof, effects: true, site: m.node(bound).token)
 	}
-	if !satisfies(m, typ, bound, abilities, scope)? {
+	if !satisfies(m, typ, bound, abilities, proof)? {
 		scoped actual := bytes.new()?
 		describe(m, typ, 0, actual)?
 		name := m.node(bound).token
@@ -401,25 +468,42 @@ func check(@borrow_mut m Model, typ, bound, token, scope int64, immutable bool, 
 func bind(@borrow_mut m Model, id, owner int64, assuming bool = false) Result<int64, Error> {
 	instance := bind_tree(m, id, owner, assuming)?
 	if assuming && instance != id {
-		prepare_projections(m, instance, instance)?
+		prepare_projections(m, instance)?
 	}
 	return instance
 }
 
+@private type Substitutions = Map<int64, int64>
+
 func bind_tree(@borrow_mut m Model, id, owner int64, assuming bool) Result<int64, Error> {
+	if !m.info(id).structural {
+		return id
+	}
+	scoped known := Substitutions.new()?
+	return substitute(m, id, owner, assuming, known)
+}
+
+@private
+func substitute(@borrow_mut m Model, id, owner int64, assuming bool,
+		@borrow_mut known Substitutions) Result<int64, Error> {
 	bound := m.info(id)
 	if !bound.structural {
 		return id
 	}
+	if bound.shared_bound {
+		if index := known.find(id)? {
+			return known.values()[index]?
+		}
+	}
 	n := m.node(id)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		bound.dependency = bind_tree(m, bound.dependency, owner, assuming)?
-		bound.offset = bind_tree(m, bound.offset, owner, assuming)?
+		bound.dependency = substitute(m, bound.dependency, owner, assuming, known)?
+		bound.offset = substitute(m, bound.offset, owner, assuming, known)?
 	} else if bound.dependency != 0 {
 		// An alias resolves its arguments at the definition, even when
 		// the using scope has a parameter of the same name.
 		outer := m.enter_scope()
-		resolved := bind_tree(m, bound.dependency, owner, assuming)?
+		resolved := substitute(m, bound.dependency, owner, assuming, known)?
 		m.restore_context(outer)
 		return resolved
 	} else {
@@ -436,6 +520,9 @@ func bind_tree(@borrow_mut m Model, id, owner int64, assuming bool) Result<int64
 	bound.structural = false
 	instance := m.details.allocate()?
 	m.details.set(instance, bound)?
+	if bound.shared_bound {
+		known.set(id, instance)?
+	}
 	return instance
 }
 
@@ -452,7 +539,7 @@ func require_argument(@borrow_mut m Model, param, arg, constraint, token int64, 
 	// A refinement is part of the proof environment, not type identity.
 	// Remember the resolved obligation, never the branch's authorization.
 	// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_next_trait_solver/src/canonical/mod.rs#L52-L79
-	if m.proving && contextual(m, arg) {
+	if m.proof.active() {
 		binding := m.local_info(param)
 		binding.conditions = uint32.try_from(instance)?
 		m.details.set(unchecked(param + m.shift), binding)?
@@ -460,28 +547,16 @@ func require_argument(@borrow_mut m Model, param, arg, constraint, token int64, 
 	authorize(m, arg, instance, token, immutable)?
 }
 
-// Box<T> has its own identity, but whether it implements a contract can
-// still depend on a refinement of T in the caller.
-@private @pure
-func contextual(m Model, arg int64) bool {
-	t := m.typ(arg)
-	if t.parameter {
-		return t.refinements != Ability.none || m.proof_scope != 0
-	}
-	return t.decl != 0 && m.info(m.original(t.decl)).features.has(RecordFeatures.conditional_methods)
-}
-
 @private
 func authorize(@borrow_mut m Model, typ, bound, token int64, immutable bool) Result<void, Error> {
-	facts := m.proving ? m.typ(typ).refinements : Ability.none
 	if m.preparing || m.layout_depth != 0 {
 		// Method signatures may still be pending. Capture the facts at the
 		// call, since its branch may have ended when the queue is drained.
 		m.requirements.append(Requirement{
-			typ: typ, contract: bound, token: token, immutable: immutable, refinements: facts, proof_scope: m.proof_scope,
+			typ: typ, contract: bound, token: token, immutable: immutable, proof: m.proof,
 		})?
 	} else {
-		check(m, typ, bound, token, m.proof_scope, immutable, facts)?
+		check(m, typ, bound, token, immutable, m.proof)?
 	}
 }
 
@@ -504,7 +579,7 @@ func check_arguments(@borrow_mut m Model) Result<void, Error> {
 		if item.storage {
 			check_storage(m, item)?
 		} else {
-			check(m, item.typ, item.contract, item.token, item.proof_scope, item.immutable, item.refinements)?
+			check(m, item.typ, item.contract, item.token, item.immutable, item.proof)?
 		}
 	}
 	m.requirements.clear()

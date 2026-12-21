@@ -7,32 +7,35 @@
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_trait_selection/src/traits/project.rs#L257-L286
 
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/constrained_generic_params.rs#L119-L164
+// https://github.com/igraph/igraph/blob/4936580c091b47ec4d6c5c91c1d6d212b709fe66/src/graph/visitors.c#L595-L640
 
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.parameters import projection_start, projection_input
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Domain, abstract_shape
-from compiler.frontend.types.constraints import proof_type, resolve_bound, require_argument
-from compiler.frontend.types.model import BoundKind, Model, Info, QualifiedType
+from compiler.frontend.types.constraints import bind, combine_bounds, proof_type, resolve_bound, require_argument
+from compiler.frontend.types.model import BoundInput, BoundKind, Model, Info
 from compiler.frontend.types.references import parameter
+from compiler.frontend.types.requirements.order import Inputs, inputs
 
 // Collect dependencies once from the expression, including the operands of
 // a synthesized @always intersection. C.Item needs C's witness. A plain use
 // of U in ComparableTo<U> needs only its identity and creates no such edge.
 @private
-func collect(@borrow_mut m Model, first, id, depth int64) Result<bool, Error> {
+func collect(@borrow_mut m Model, first, id, conjunct, depth int64) Result<bool, Error> {
 	n := m.tree.node(id)
 	if depth >= 128 {
 		return_err m.tree.issue(n.token, Reason.recursive_layout, "excessively deep constraint")
 	}
 	next := unchecked(depth + 1)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		left := collect(m, first, n.left, next)?
-		right := collect(m, first, n.right, next)?
+		split := n.op == Op.require_all && id == conjunct
+		left := collect(m, first, n.left, split ? n.left : conjunct, next)?
+		right := collect(m, first, n.right, split ? n.right : conjunct, next)?
 		return left || right
 	}
 	if n.op == Op.slice_type || n.op == Op.array_type || n.op == Op.nullable_type {
-		return collect(m, first, n.left, next)
+		return collect(m, first, n.left, conjunct, next)
 	}
 	if n.op != Op.type_name {
 		return false
@@ -44,7 +47,7 @@ func collect(@borrow_mut m Model, first, id, depth int64) Result<bool, Error> {
 			input := m.tree.node(part)
 			param := projection_input(m.tree, first, input)
 			if param != 0 {
-				m.bound_owners.append(param)?
+				m.bound_inputs.append(BoundInput{parameter: param, conjunct: conjunct})?
 				delayed = true
 			} else if input.op == Op.type_name && input.left != 0 {
 				// A closed application still needs its specialization.
@@ -54,7 +57,7 @@ func collect(@borrow_mut m Model, first, id, depth int64) Result<bool, Error> {
 	}
 	arg := n.left
 	for arg != 0 {
-		if collect(m, first, arg, next)? {
+		if collect(m, first, arg, conjunct, next)? {
 			delayed = true
 		}
 		arg = m.tree.node(arg).next
@@ -63,25 +66,15 @@ func collect(@borrow_mut m Model, first, id, depth int64) Result<bool, Error> {
 }
 
 func template_bound(@borrow_mut m Model, first, expr int64) Result<Info, Error> {
-	start := m.bound_owners.len
-	if !m.tree.has_paths || !collect(m, first, expr, 0)? {
+	start := m.bound_inputs.len
+	if !m.tree.has_paths || !collect(m, first, expr, expr, 0)? {
 		return resolve_bound(m, expr)
 	}
 	// Only the unshifted declaration stores the dependency span. Each
 	// specialization owns its resolved requirement at expr + shift.
-	plan := Info{dependent_bound: true, choices: Domain.all, offset: start, limit: m.bound_owners.len}
+	plan := Info{dependent_bound: true, choices: Domain.all, offset: start, limit: m.bound_inputs.len}
 	m.details.set(expr, plan)?
 	return plan
-}
-
-@private @pure
-func exact_type(m Model, expr int64) QualifiedType {
-	bound := m.info(expr)
-	if m.node(expr).op == Op.require_all {
-		left := exact_type(m, bound.dependency)
-		return left.typ != 0 ? left : exact_type(m, bound.offset)
-	}
-	return bound.bound_kind == BoundKind.exact ? bound.qualified() : QualifiedType{}
 }
 
 // Only strengthen a placeholder owned by this proof. Following the
@@ -121,53 +114,151 @@ func strengthen(@borrow_mut m Model, expr, typ, previous int64) Result<int64, Er
 	}
 	item.dependency = left
 	item.offset = right
+	// The identity is now the receiver, not another lookup target.
+	item.typ = 0
+	item.bound_kind = BoundKind.capability
 	combined := m.details.allocate()?
 	m.details.set(combined, item)?
 	return combined
 }
 
-// Bind a receiver before selecting its members. Only actual dependencies
-// participate in cycle detection. A completed slot is reusable immediately.
-func bind_dependent(@borrow_mut m Model, param, token int64, depth int64 = 0) Result<void, Error> {
+// Source & ReaderOf<C.Item> can introduce Item from Source alone.
+// Collect only independent conjuncts, in the same order as the input
+// spans. An alternative cannot promise a member on behalf of its union.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_trait_selection/src/traits/project.rs#L791-L815
+@private
+func independent(@borrow_mut m Model, expr, param, limit int64, @borrow_mut cursor int64) Result<int64, Error> {
+	n := m.tree.node(expr)
+	if n.op == Op.require_all {
+		left := independent(m, n.left, param, limit, cursor)?
+		right := independent(m, n.right, param, limit, cursor)?
+		if left == 0 || right == 0 {
+			return left != 0 ? left : right
+		}
+		info := combine_bounds(m, expr, left, right)
+		info.origin = expr
+		info.constrained = true
+		id := m.details.allocate()?
+		m.details.set(id, info)?
+		return id
+	}
+	var consumes bool
+	for cursor < limit {
+		input := m.bound_inputs[cursor]?
+		if input.conjunct != expr {
+			break
+		}
+		consumes = consumes || input.parameter == param
+		unchecked(cursor++)
+	}
+	if consumes {
+		return 0
+	}
+	_ = resolve_bound(m, expr, shift: m.shift)?
+	return unchecked(expr + m.shift)
+}
+
+@private
+func introduce_receiver(@borrow_mut m Model, expr, param int64, @borrow_mut actual Info) Result<void, Error> {
+	plan := m.info(expr)
+	cursor := plan.offset
+	initial := independent(m, expr, param, plan.limit, cursor)?
+	if initial == 0 {
+		return_err m.tree.issue(m.tree.node(param).token, Reason.generic_bound,
+			"a self projection needs an independent type requirement")
+	}
+	bound := m.info(initial)
+	actual.typ = proof_type(m, initial, bound, param)?
+	actual.immutable = bound.immutable
+	actual.proof = bound.bound_kind != BoundKind.exact
+	slot := unchecked(param + m.shift)
+	m.details.set(slot, actual)?
+	if actual.proof {
+		witness := bind(m, initial, actual.typ, true)?
+		t := m.typ(actual.typ)
+		t.decl = witness
+		m.types.set(actual.typ, t)?
+	}
+}
+
+// The method proof can strengthen a parameter's bound, so visit the
+// dependency spans selected by this specialization. Each edge is read
+// once. An already ordered declaration never allocates a stack buffer.
+func bind_dependents(@borrow_mut m Model, first, token int64) Result<void, Error> {
+	scoped stack := List<Inputs>.new()?
+	param := first
+	for m.tree.node(param).op == Op.type_param {
+		if m.local_info(param).dependency != 0 {
+			current := enter(m, param)?
+			for {
+				other := current.next(m)?
+				if other != 0 {
+					if m.local_info(other).dependency != 0 {
+						stack.append(current)?
+						current = enter(m, other)?
+					}
+					continue
+				}
+				finish(m, current.parameter, token, current.projects_self)?
+				if stack.len == 0 {
+					break
+				}
+				current = stack.pop()?
+			}
+		}
+		param = m.tree.node(param).next
+	}
+}
+
+@private
+func enter(@borrow_mut m Model, param int64) Result<Inputs, Error> {
+	actual := m.local_info(param)
+	if actual.stale {
+		return_err m.tree.issue(m.tree.node(param).token, Reason.generic_bound, "cyclic dependent type bound")
+	}
+	actual.stale = true
+	m.details.set(unchecked(param + m.shift), actual)?
+	return inputs(m, param, actual.dependency)
+}
+
+@private
+func finish(@borrow_mut m Model, param, token int64, projects_self bool) Result<void, Error> {
 	actual := m.local_info(param)
 	expr := actual.dependency
-	if expr == 0 {
-		return
-	}
-	if actual.stale || depth >= 128 {
-		return_err m.tree.issue(m.tree.node(param).token, Reason.generic_bound, "cyclic or excessively deep dependent type bound")
-	}
-	slot := unchecked(param + m.shift)
-	actual.stale = true
-	m.details.set(slot, actual)?
-	plan := m.info(expr)
-	for i in plan.offset..plan.limit {
-		other := m.bound_owners[i]?
-		bind_dependent(m, other, token, unchecked(depth + 1))?
+	introducing := m.proving && m.typ(actual.typ).decl == expr
+	if introducing && projects_self {
+		introduce_receiver(m, expr, param, actual)?
 	}
 	bound := resolve_bound(m, expr, shift: m.shift)?
 	requirement := unchecked(expr + m.shift)
-	if m.proving && m.typ(actual.typ).decl == expr {
-		exact := exact_type(m, requirement)
-		if exact.typ == 0 {
+	if introducing {
+		if projects_self && actual.proof {
+			if bound.bound_kind == BoundKind.exact {
+				return_err m.tree.issue(m.tree.node(param).token, Reason.generic_bound, "cyclic dependent type identity")
+			}
+			requirement = bind(m, requirement, actual.typ, true)?
+			t := abstract_shape(requirement, bound.promises, bound.choices)
+			t.proof_name = uint32.try_from(param)?
+			m.types.set(actual.typ, t)?
+		} else if bound.bound_kind != BoundKind.exact {
 			// This placeholder is as local to the proof as a fresh receiver
 			// in instantiate. A later clause can strengthen its projections.
 			actual.typ = proof_type(m, requirement, bound, param)?
 			actual.proof = true
 		} else {
-			actual.typ = exact.typ
-			actual.immutable = actual.immutable || exact.immutable
+			actual.typ = bound.typ
+			actual.immutable = actual.immutable || bound.immutable
 		}
-		if exact.typ != 0 && m.node(requirement).op == Op.require_all && local_proof(m, exact.typ) {
-			t := m.typ(exact.typ)
-			requirement = strengthen(m, requirement, exact.typ, t.decl)?
+		if bound.bound_kind == BoundKind.exact && m.node(requirement).op == Op.require_all && local_proof(m, bound.typ) {
+			t := m.typ(bound.typ)
+			requirement = strengthen(m, requirement, bound.typ, t.decl)?
 			narrowed := abstract_shape(requirement, t.promises | bound.promises, t.choices & bound.choices)
 			narrowed.proof_name = t.proof_name
-			m.types.set(exact.typ, narrowed)?
+			m.types.set(bound.typ, narrowed)?
 		}
 	}
 	actual.stale = false
 	actual.dependency = 0
-	m.details.set(slot, actual)?
+	m.details.set(unchecked(param + m.shift), actual)?
 	require_argument(m, param, actual.typ, requirement, token, actual.immutable)?
 }

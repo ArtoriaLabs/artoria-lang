@@ -4,6 +4,7 @@
 // A dependent member is named by the receiver and member name.
 // https://github.com/swiftlang/swift/blob/3b1978d364dc9e86f73c322aa17a3f4bf3736037/lib/Sema/TypeCheckType.cpp#L974-L997
 
+from std.collections.map import Map
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.associated import prepare_signatures
@@ -25,7 +26,8 @@ func merge(@borrow_mut m Model, expr, left, right, name int64) Result<int64, Err
 	}
 	a := m.info(left)
 	b := m.info(right)
-	if a.typ != 0 && a.typ == b.typ && a.bound_kind == b.bound_kind && a.promises == b.promises {
+	if a.dependency == 0 && b.dependency == 0 && a.typ != 0 && a.typ == b.typ &&
+			a.bound_kind == b.bound_kind && a.promises == b.promises && a.immutable == b.immutable {
 		return left
 	}
 	combined := combine_bounds(m, expr, left, right)
@@ -37,11 +39,6 @@ func merge(@borrow_mut m Model, expr, left, right, name int64) Result<int64, Err
 			return_err m.tree.issue(m.node(expr).token, Reason.generic_bound,
 				f"incompatible requirements for associated type {m.tree.text(name)}"?, m.node(right).token)
 		}
-		if first || second {
-			combined.bound_kind = BoundKind.exact
-			combined.typ = first ? a.typ : b.typ
-			combined.immutable = a.immutable || b.immutable
-		}
 	}
 	combined.origin = m.original(expr)
 	combined.constrained = true
@@ -50,20 +47,34 @@ func merge(@borrow_mut m Model, expr, left, right, name int64) Result<int64, Err
 	return id
 }
 
-// First gather the guarantees for this member across the expression.
-// Then install one identity in every occurrence, binding any nested
-// constraints in the declaring interface's own parameter environment.
+@private type Projections = Map<int64, int64>
+
 @private
-func project(@borrow_mut m Model, expr, name, typ int64, collect bool) Result<int64, Error> {
+func project(@borrow_mut m Model, expr, name, typ int64, collect bool,
+		@borrow_mut results Projections) Result<int64, Error> {
 	n := m.node(expr)
 	bound := m.info(expr)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		left := project(m, bound.dependency, name, typ, collect)?
-		right := project(m, bound.offset, name, typ, collect)?
-		if !collect {
-			return 0
+		if bound.shared_bound {
+			if index := results.find(expr)? {
+				return results.values()[index]?
+			}
 		}
-		return merge(m, expr, left, right, name)
+		left := project(m, bound.dependency, name, typ, collect, results)?
+		right := project(m, bound.offset, name, typ, collect, results)?
+		var result int64
+		if collect {
+			result = merge(m, expr, left, right, name)?
+		}
+		if bound.shared_bound {
+			results.set(expr, result)?
+			if result != 0 {
+				combined := m.info(result)
+				combined.shared_bound = true
+				m.details.set(result, combined)?
+			}
+		}
+		return result
 	}
 	contract := m.typ(bound.typ)
 	if contract.associated_template == 0 {
@@ -91,7 +102,10 @@ func project(@borrow_mut m Model, expr, name, typ int64, collect bool) Result<in
 @private
 func introduce(@borrow_mut m Model, root, target, member int64) Result<void, Error> {
 	name := m.node(member).token
-	required := project(m, root, name, 0, true)?
+	// Gather guarantees for this name before installing one identity
+	// throughout the expression. The two passes have different results.
+	scoped results := Projections.new()?
+	required := project(m, root, name, 0, true, results)?
 	if required == 0 {
 		// A union may mention a type in only one alternative. Its own
 		// signatures still need a type, local to that contract.
@@ -100,25 +114,38 @@ func introduce(@borrow_mut m Model, root, target, member int64) Result<void, Err
 	}
 	bound := m.info(required)
 	typ := proof_type(m, required, bound, member)?
-	applied := project(m, root, name, typ, bound.structural)?
+	results.clear()
+	applied := project(m, root, name, typ, bound.structural, results)?
 	if bound.structural {
 		t := m.typ(typ)
 		if t.parameter && t.decl == required {
 			t.decl = applied
 			m.types.set(typ, t)?
 		}
-		prepare_projections(m, applied, applied)?
+		prepare_projections(m, applied)?
 	}
 }
 
 // Resolve all occurrences of T.Item before any signature on T uses it.
 // A separate receiver has its own instantiated tree and distinct members.
-func prepare_projections(@borrow_mut m Model, root, expr int64) Result<void, Error> {
+func prepare_projections(@borrow_mut m Model, root int64) Result<void, Error> {
+	scoped seen := Map<int64, bool>.new()?
+	prepare(m, root, root, seen)?
+}
+
+@private
+func prepare(@borrow_mut m Model, root, expr int64, @borrow_mut seen Map<int64, bool>) Result<void, Error> {
 	n := m.node(expr)
 	bound := m.info(expr)
 	if n.op == Op.require_all || n.op == Op.require_one {
-		prepare_projections(m, root, bound.dependency)?
-		return prepare_projections(m, root, bound.offset)
+		if bound.shared_bound {
+			if seen.find(expr)? != null {
+				return
+			}
+			seen.set(expr, true)?
+		}
+		prepare(m, root, bound.dependency, seen)?
+		return prepare(m, root, bound.offset, seen)
 	}
 	t := m.typ(bound.typ)
 	if t.associated_template == 0 || m.info(t.decl).signatures_ready {

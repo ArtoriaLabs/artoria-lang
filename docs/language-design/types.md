@@ -316,6 +316,9 @@ value := checked(a / b * c + d * f)?
 dot := checked(a[0] * b[0] + a[1] * b[1] + a[2] * b[2])?
 size := checked(uint32(width * height * channels))?
 checked(all_tries++)?
+if counter < 255 {
+    counter++ // proven safe for a byte
+}
 delta := offsets[index]?
 position = unchecked(position * stride + delta)
 old := unchecked(counter++) // for a byte at 255, old is 255 and counter becomes 0

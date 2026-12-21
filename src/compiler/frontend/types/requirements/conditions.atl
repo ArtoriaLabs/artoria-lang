@@ -5,30 +5,45 @@
 // Stop at an unsatisfied requirement, as in constraint conjunction checking.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/Sema/SemaConcept.cpp#L1140-L1159
 
+from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.types.requirements.order import next_test
-from compiler.frontend.types.constraints import bind, resolve_bound, satisfies
-from compiler.frontend.types.capabilities import Ability, supported
+from compiler.frontend.types.constraints import bind, resolve_bound, query
 from compiler.frontend.types.model import Info, Model
-from compiler.frontend.types.requirements.environment import assumes_method
+from compiler.frontend.types.requirements.environment import Match, ProofContext, assumes
 
-struct Availability {
-	var excluded int64
-	var waiting, refinable bool
+// A suspended job resumes at the unresolved clause. A job index is
+// one-based, with parent zero denoting the current root of the traversal.
+struct SignatureJob {
+	var instance, clause, excluded int64
+	var parent usize
+	var refinable bool
+}
+
+func available(@borrow_mut m Model, method int64, proof ProofContext) Result<bool, Error> {
+	info := m.info(method)
+	if !info.unavailable || proof.potential {
+		return !info.unavailable || info.signatures_ready
+	}
+	return info.excluded_by != 0 && exclusion(m, method, proof)? == 0
 }
 
 // Only a conditional method with a fully prepared signature can become
 // available in a proof. Never change the shared specialization.
-func exclusion(@borrow_mut m Model, method int64) Result<int64, Error> {
+func exclusion(@borrow_mut m Model, method int64, proof ProofContext) Result<int64, Error> {
 	info := m.info(method)
-	if !m.proving || !info.signatures_ready {
+	if !proof.active() || !info.signatures_ready {
 		return int64(info.excluded_by)
 	}
-	if assumes_method(m, method) {
+	if assumes(m, proof.scope, info.receiver, 0, method)? {
 		return 0
 	}
 	decl := m.original(method)
-	status := availability(m, decl, unchecked(method - decl), at_call: true)?
-	return status.excluded
+	job := SignatureJob{instance: method, clause: next_test(m, decl)}
+	waiting := advance(m, job, proof)?
+	if waiting != 0 {
+		return_err m.tree.issue(m.node(waiting).token, Reason.generic_bound, "unresolved conditional method signature")
+	}
+	return job.excluded
 }
 
 @private
@@ -39,9 +54,7 @@ func prepare(@borrow_mut m Model, id, expr int64) Result<Info, Error> {
 		expr = unchecked(expr + m.shift)
 	}
 	bound := bind(m, expr, arg.typ)?
-	// Each method condition is the intersection of the previous
-	// promises and this test. Only the new right operand is required.
-	test := Info{typ: arg.typ, immutable: arg.immutable, dependency: m.info(bound).offset}
+	test := Info{typ: arg.typ, immutable: arg.immutable, dependency: bound}
 	m.details.set(unchecked(id + m.shift), test)?
 	return test
 }
@@ -49,33 +62,43 @@ func prepare(@borrow_mut m Model, id, expr int64) Result<Info, Error> {
 // C is Feed must hold before resolving T is C.Item, even if the clauses
 // are written in the other order. A new generic interface can queue more
 // records. Let the caller finish their signatures before comparing them.
-func availability(@borrow_mut m Model, method, shift int64, at_call bool = false) Result<Availability, Error> {
-	var result Availability
-	id := next_test(m, method)
-	for id != 0 {
+func advance(@borrow_mut m Model, @borrow_mut job SignatureJob, proof ProofContext) Result<int64, Error> {
+	at_call := proof.active()
+	shift := unchecked(job.instance - m.original(job.instance))
+	for job.clause != 0 {
+		id := job.clause
 		test := m.info(unchecked(id + shift))
 		if !at_call && test.dependency == 0 {
-			test = prepare(m, id, m.tree.node(id).third)?
+			test = prepare(m, id, m.tree.node(id).right)?
 			if m.prepared < m.records.len {
-				return Availability{waiting: true}
+				return 0
 			}
 		}
-		t := m.typ(test.typ)
-		known := supported(m, test.typ, test.immutable)
-		if at_call {
-			known |= t.refinements
+		known := proof.abilities(m, test.typ, test.immutable)?
+		answer := query(m, test.typ, test.dependency, known, proof)?
+		if answer is Match.Waiting(method) {
+			return method
 		}
-		if !satisfies(m, test.typ, test.dependency, known, at_call ? m.proof_scope : 0)? {
+		if answer is Match.Rejected {
 			// Only a branch that can supply the missing guarantees
 			// needs a signature on this abstract receiver.
-			possible := known | Ability.plain | Ability.copyable
-			if at_call || !m.proving || !t.parameter || !t.plain() ||
-					!satisfies(m, test.typ, test.dependency, possible)? {
-				return Availability{excluded: id}
+			job.excluded = id
+			job.refinable = false
+			if !at_call && m.proving {
+				probe := ProofContext{potential: true}
+				possible := probe.abilities(m, test.typ, test.immutable)?
+				refined := query(m, test.typ, test.dependency, possible, probe)?
+				if refined is Match.Waiting(method) {
+					return method
+				}
+				job.refinable = refined is Match.Accepted
 			}
-			result = Availability{excluded: id, refinable: true}
+			if !job.refinable {
+				job.clause = 0
+				return 0
+			}
 		}
-		id = next_test(m, id)
+		job.clause = next_test(m, id)
 	}
-	return result
+	return 0
 }

@@ -6,9 +6,64 @@
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_ty_utils/src/ty.rs#L153-L171
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/instantiate.go#L219-L230
 
+from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.model import BoundKind, Model
+from compiler.frontend.types.capabilities import Ability, supported
 from compiler.frontend.types.implication import entails
+
+// An incomplete signature is neither evidence for nor against a
+// requirement. Only the signature scheduler may suspend a query.
+oneof Match {
+	Accepted
+	Rejected
+	Waiting(method int64)
+
+	func decided(m Model) Result<bool, Error> {
+		if this is Match.Waiting(method) {
+			return_err m.tree.issue(m.node(method).token, Reason.generic_bound, "unresolved conditional method signature")
+		}
+		return this is Match.Accepted
+	}
+}
+
+// A queued obligation may outlive several nested branches. Save just the
+// head of their immutable fact list, never a mutation on the shared type.
+struct Refinement {
+	var previous usize
+	var typ int64
+	var extra Ability
+}
+
+struct ProofContext {
+	var scope int64
+	var facts usize
+	// Used only to decide whether a signature might be needed. A call
+	// always needs a second check with real evidence.
+	var potential bool
+
+	@pure @inline
+	func active() bool {
+		return this.facts != 0 || this.scope != 0
+	}
+
+	@pure
+	func abilities(m Model, typ int64, immutable bool) Result<Ability> {
+		known := supported(m, typ, immutable)
+		if this.potential && m.typ(typ).parameter && m.typ(typ).plain() {
+			known |= Ability.plain | Ability.copyable
+		}
+		current := this.facts
+		for current != 0 {
+			fact := m.refinements[unchecked(current - 1)]?
+			if fact.typ == typ {
+				known |= fact.extra
+			}
+			current = fact.previous
+		}
+		return known
+	}
+}
 
 // Most proofs already carry all their guarantees on the parameter type.
 // Retain the enclosing specialization only for additional obligations.
@@ -31,49 +86,71 @@ func proof_scope(m Model, id int64) int64 {
 	return 0
 }
 
-func assumes(m Model, scope, typ, bound int64) Result<bool> {
+// A callee can use the guarantees of its own type parameters, including
+// the declared requirements on their associated types. A union must prove
+// the same fact along every alternative. No caller branch is inherited.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_next_trait_solver/src/solve/trait_goals.rs#L143-L180
+@private
+struct Goal {
+	var typ, bound, method int64
+
+	func promised(m Model, owner, expr int64) Result<bool> {
+		if owner == this.typ && this.bound != 0 && entails(m, expr, this.bound)? {
+			return true
+		}
+		return this.witness(m, owner, expr)
+	}
+
+	@private
+	func witness(m Model, owner, expr int64) Result<bool> {
+		bound := m.info(expr)
+		if bound.dependency != 0 {
+			left := this.witness(m, owner, bound.dependency)?
+			if bound.offset == 0 {
+				return left
+			}
+			if m.node(expr).op == Op.require_all {
+				return left || this.witness(m, owner, bound.offset)?
+			}
+			return left && this.witness(m, owner, bound.offset)?
+		}
+		if bound.bound_kind != BoundKind.methods {
+			return false
+		}
+		if owner == this.typ && this.method != 0 {
+			name := m.tree.text(m.node(this.method).token)
+			if m.node(m.field(bound.typ, name)).op == Op.function {
+				return true
+			}
+		}
+		contract := m.typ(bound.typ)
+		if contract.associated_template != 0 {
+			member := m.node(contract.decl).left
+			for member != 0 {
+				n := m.tree.node(member)
+				if n.op == Op.associated {
+					value := m.param_info(contract.decl, member)
+					if value.typ != 0 && this.promised(m, value.typ, value.dependency)? {
+						return true
+					}
+				}
+				member = n.next
+			}
+		}
+		return false
+	}
+}
+
+func assumes(m Model, scope, typ, bound int64, method int64 = 0) Result<bool> {
+	if scope == 0 {
+		return false
+	}
+	goal := Goal{typ: typ, bound: bound, method: method}
 	decl := m.node(scope)
 	param := decl.op == Op.record ? decl.right : decl.left
 	for m.tree.node(param).op == Op.type_param {
 		binding := m.param_info(scope, param)
-		if binding.typ == typ && binding.conditions != 0 && entails(m, int64(binding.conditions), bound)? {
-			return true
-		}
-		param = m.tree.node(param).next
-	}
-	return false
-}
-
-// The callee may use methods promised by its own interface bound. Do not
-// inherit the branch that happened to establish conformance in the caller.
-// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_next_trait_solver/src/solve/trait_goals.rs#L143-L180
-@private @pure
-func promises_method(m Model, expr int64, name string) bool {
-	bound := m.info(expr)
-	if bound.dependency == 0 {
-		return bound.bound_kind == BoundKind.methods && m.node(m.field(bound.typ, name)).op == Op.function
-	}
-	left := promises_method(m, bound.dependency, name)
-	if bound.offset == 0 {
-		return left
-	}
-	if m.node(expr).op == Op.require_all {
-		return left || promises_method(m, bound.offset, name)
-	}
-	return left && promises_method(m, bound.offset, name)
-}
-
-@pure
-func assumes_method(m Model, method int64) bool {
-	if m.proof_scope == 0 {
-		return false
-	}
-	decl := m.node(m.proof_scope)
-	param := decl.op == Op.record ? decl.right : decl.left
-	for m.tree.node(param).op == Op.type_param {
-		binding := m.param_info(m.proof_scope, param)
-		if binding.conditions != 0 && binding.typ == m.info(method).receiver &&
-				promises_method(m, int64(binding.conditions), m.tree.text(m.node(method).token)) {
+		if binding.conditions != 0 && goal.promised(m, binding.typ, int64(binding.conditions))? {
 			return true
 		}
 		param = m.tree.node(param).next

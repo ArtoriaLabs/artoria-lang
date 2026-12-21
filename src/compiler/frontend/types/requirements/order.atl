@@ -1,11 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
-//
-// Order projections once at declaration time. Keep the unready suffix
-// compact as in rustc's constrained parameter pass. Count prerequisites
-// by parameter so each lookup is constant time.
-// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/constrained_generic_params.rs#L166-L222
-// https://github.com/igraph/igraph/blob/4936580c091b47ec4d6c5c91c1d6d212b709fe66/src/properties/dag.c#L82-L109
+
+// Iterative postorder over the dependency spans already built by the
+// binder. A stack frame remembers the next edge, so a reversed chain
+// takes the same O(parameters + clauses + references) work as a forward one.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/PostOrderIterator.h#L107-L135
 
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.types.model import Model
@@ -18,62 +17,131 @@ func next_test(m Model, id int64) int64 {
 	return int64(m.info(id).conditions)
 }
 
-@private @pure
-func ready(m Model, id int64, remaining List<usize>) Result<bool> {
-	plan := m.info(m.tree.node(id).third)
-	if !plan.dependent_bound {
-		return true
-	}
-	for i in plan.offset..plan.limit {
-		owner := m.bound_owners[i]?
-		if owner != m.info(id).dependency && remaining[m.info(owner).offset]? != 0 {
-			return false
-		}
-	}
-	return true
+@private
+enum State: byte {
+	@default unseen, visiting, finished
 }
 
-// Multiple clauses for one parameter refine it cumulatively. Keep their
-// source order, and publish that parameter only after its last clause.
-func order_tests(@borrow_mut m Model, method, first int64, @borrow_mut tests List<int64>) Result<void, Error> {
-	scoped remaining := List<usize>.new()?
-	if tests.len > 1 && m.info(method).dependent_bound {
-		param := first
-		for param != 0 {
-			remaining.append(0)?
-			param = m.tree.node(param).next
+// Resume the original span after each prerequisite has been bound.
+// A self projection needs an independent witness on this parameter,
+// rather than an edge back to the same frame.
+struct Inputs {
+	var parameter int64
+	var cursor, limit int64
+	var projects_self bool
+
+	@no_heap
+	func next(m Model) Result<int64> {
+		for this.cursor < this.limit {
+			owner := (m.bound_inputs[this.cursor]?).parameter
+			this.cursor++
+			if owner != this.parameter {
+				return owner
+			}
+			this.projects_self = true
 		}
-		for id in tests {
-			position := m.info(m.info(id).dependency).offset
-			@borrow_mut count := remaining[position]?
-			unchecked(count++)
+		return 0
+	}
+}
+
+@pure
+func inputs(m Model, parameter, expr int64) Inputs {
+	plan := m.info(expr)
+	if plan.dependent_bound {
+		return Inputs{parameter: parameter, cursor: plan.offset, limit: plan.limit}
+	}
+	return Inputs{parameter: parameter}
+}
+
+@private
+struct Clause {
+	var id int64
+	var dependencies Inputs
+	var previous, parent usize
+	var state State
+
+	// A clause follows the preceding test on its own parameter. A
+	// projection on another parameter waits for that parameter's last test.
+	@no_heap
+	func prerequisite(m Model, last usize[]) Result<usize> {
+		if this.previous != 0 {
+			prior := this.previous
+			this.previous = 0
+			return prior
+		}
+		for {
+			owner := this.dependencies.next(m)?
+			if owner == 0 {
+				return 0
+			}
+			index := last[m.info(owner).offset]?
+			if index != 0 {
+				return index
+			}
 		}
 	}
-	tail := method
-	count := tests.len
-	for count != 0 {
-		var waiting usize
-		for i in usize(0)..count {
-			id := tests[i]?
-			if remaining.len != 0 {
-				if !ready(m, id, remaining)? {
-					tests.set(waiting, id)?
-					unchecked(waiting++)
-					continue
-				}
-				position := m.info(m.info(id).dependency).offset
-				@borrow_mut left := remaining[position]?
-				unchecked(left--)
+}
+
+@private
+func schedule(@borrow_mut m Model, first int64, @borrow_mut tests List<int64>) Result<void, Error> {
+	scoped last := List<usize>.new()?
+	param := first
+	for param != 0 {
+		last.append(0)?
+		param = m.tree.node(param).next
+	}
+
+	// Slot zero ends a dependency path. Each clause is its own stack
+	// frame, with no recursion and no copy of the edge list.
+	scoped clauses := List<Clause>.new(tests.len + 1)?
+	clauses.append(Clause{})?
+	for id in tests {
+		owner := m.info(id).dependency
+		position := m.info(owner).offset
+		step := Clause{id: id, dependencies: inputs(m, owner, m.tree.node(id).right), previous: last[position]?}
+		last.set(position, clauses.len)?
+		clauses.append(step)?
+	}
+	tests.clear()
+	for root in usize(1)..clauses.len {
+		if (clauses[root]?).state == State.finished {
+			continue
+		}
+		current := root
+		for current != 0 {
+			@borrow_mut step := clauses[current]?
+			step.state = State.visiting
+			other := step.prerequisite(m, last)?
+			if other == 0 {
+				tests.append(step.id)?
+				step.state = State.finished
+				current = step.parent
+				continue
 			}
-			link := m.info(tail)
-			link.conditions = uint32.try_from(id)?
-			m.details.set(tail, link)?
-			tail = id
+			@borrow_mut dependency := clauses[other]?
+			switch dependency.state {
+				case State.unseen:
+					dependency.parent = current
+					current = other
+				case State.visiting:
+					return_err m.tree.issue(m.tree.node(dependency.id).token, Reason.generic_bound, "cyclic method type requirements")
+				case State.finished:
+					continue
+			}
 		}
-		if waiting == count {
-			return_err m.tree.issue(m.tree.node(tests[0]?).token, Reason.generic_bound, "cyclic method type requirements")
-		}
-		count = waiting
+	}
+}
+
+func order_tests(@borrow_mut m Model, method, first int64, @borrow_mut tests List<int64>) Result<void, Error> {
+	if tests.len > 1 && m.info(method).dependent_bound {
+		schedule(m, first, tests)?
+	}
+	tail := method
+	for id in tests {
+		link := m.info(tail)
+		link.conditions = uint32.try_from(id)?
+		m.details.set(tail, link)?
+		tail = id
 	}
 	tests.clear()
 }
