@@ -6,7 +6,7 @@ from std.errors import CommonError
 from std.internal.metadata.views import MutableDynamicView, destination, layout
 from std.encoding.internal.base64 import base64_read
 from std.encoding.internal.input import Input, input, depth_limit
-from std.encoding.internal.storage import store_bytes
+from std.encoding.internal.storage import Budget, store_bytes
 from std.encoding.internal.json.integer import integer, integer_list
 from std.encoding.internal.json.fragment import read_fragment
 from std.encoding.internal.json.tokens import spaces, literal, number, colon, next, skip, initial_depth
@@ -27,8 +27,8 @@ func read_number(@borrow_mut src Input, ptr uint64, @borrow field Field) Result 
 }
 
 @private @thread_safe
-func read_item(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
-				ptr uint64, @borrow field Field, depth int64) Result {
+func read_item(@borrow_mut src Input, @borrow_mut budget Budget, @borrow_mut scratch bytes,
+		schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	unsafe {
 		switch field.shape.kind {
 			case Kind.record:
@@ -36,7 +36,7 @@ func read_item(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 				if field.shape.options.has_any(Option.nullable | Option.repeated) {
 					child.apply_defaults(ptr)
 				}
-				read_record(src, scratch, child, ptr, depth)?
+				read_record(src, budget, scratch, child, ptr, depth)?
 			case Kind.text:
 				if raw.attribute<json_field>(field.args()).raw {
 					return read_fragment(src, ptr, depth)
@@ -68,8 +68,8 @@ func read_item(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 }
 
 @private @thread_safe
-func read_field(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
-				ptr uint64, @borrow field Field, depth int64) Result {
+func read_field(@borrow_mut src Input, @borrow_mut budget Budget, @borrow_mut scratch bytes,
+		schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	unsafe {
 		if src.peek() == 'n' {
 			if raw.attribute<json_field>(field.args()).raw && !field.shape.options.has_any(Option.nullable | Option.repeated) {
@@ -82,7 +82,7 @@ func read_field(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 		}
 		mark(ptr, field)
 		if !field.shape.options.has(Option.repeated) {
-			return read_item(src, scratch, schema, ptr, field, depth)
+			return read_item(src, budget, scratch, schema, ptr, field, depth)
 		}
 		if depth >= depth_limit {
 			return_err CommonError.CapacityExceeded
@@ -93,12 +93,12 @@ func read_field(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 		spaces(src)
 		if !src.accept(']') {
 			if field.shape.integer() && !raw.attribute<json_field>(field.args()).quoted && !field.shape.options.has(Option.enumeration) {
-				return integer_list(src, ptr, field)
+				return integer_list(src, budget, ptr, field)
 			}
 			zero := !field.shape.scalar()
 			for {
-				item := src.budget.append(ptr, usize(field.shape.width), zero)?
-				read_item(src, scratch, schema, item, field, unchecked(depth + 1))?
+				item := budget.append(ptr, usize(field.shape.width), zero)?
+				read_item(src, budget, scratch, schema, item, field, unchecked(depth + 1))?
 				if !next(src, ']')? {
 					break
 				}
@@ -136,17 +136,14 @@ func member(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema, hin
 		if hint < schema.count() {
 			@borrow field := schema.field(hint)
 			name := raw.attribute<json_field>(field.args()).name
-			if plain_key(name) {
-				width := name.len + 3
-				if src.remaining() >= width && src.peek() == '"' {
-					key_bytes := src.data.drop(src.pos).drop(1)
-					if (key_bytes.get_le<uint16>(name.len) ?? 0) == 0x3a22 && key_bytes.prefix(name.len) == name {
-						src.pos = unchecked(src.pos + width)
-						if src.peek() <= 32 {
-							spaces(src)
-						}
-						return hint
+			if src.peek() == '"' && plain_key(name) {
+				key_bytes := src.data.drop(unchecked(src.pos + 1))
+				if (key_bytes.get_le<uint16>(name.len) ?? 0) == 0x3a22 && key_bytes.prefix(name.len) == name {
+					src.pos = unchecked(src.pos + name.len + 3)
+					if src.peek() <= 32 {
+						spaces(src)
 					}
+					return hint
 				}
 			}
 		}
@@ -158,7 +155,8 @@ func member(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema, hin
 }
 
 @private
-func read_array(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema, dst uint64, depth int64) Result {
+func read_array(@borrow_mut src Input, @borrow_mut budget Budget, @borrow_mut scratch bytes,
+		schema Schema, dst uint64, depth int64) Result {
 	if !src.accept('[') {
 		return_err CommonError.InvalidValue
 	}
@@ -172,7 +170,7 @@ func read_array(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 			}
 			spaces(src)
 		}
-		read_field(src, scratch, schema, location(dst, field), field, depth)?
+		read_field(src, budget, scratch, schema, location(dst, field), field, depth)?
 		spaces(src)
 		comma = true
 	}
@@ -182,10 +180,11 @@ func read_array(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema,
 }
 
 @private @thread_safe
-func read_record(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema, dst uint64, depth int64) Result {
+func read_record(@borrow_mut src Input, @borrow_mut budget Budget, @borrow_mut scratch bytes,
+		schema Schema, dst uint64, depth int64) Result {
 	@borrow header := schema.header()
 	if header.value {
-		return read_field(src, scratch, schema, dst, schema.field(0), depth)
+		return read_field(src, budget, scratch, schema, dst, schema.field(0), depth)
 	}
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
@@ -193,7 +192,7 @@ func read_record(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema
 	inside := depth + 1
 	unsafe {
 		if raw.attribute<json_serializable>(schema.options()).array {
-			return read_array(src, scratch, schema, dst, inside)
+			return read_array(src, budget, scratch, schema, dst, inside)
 		}
 		if !src.accept('{') {
 			return_err CommonError.InvalidValue
@@ -209,7 +208,7 @@ func read_record(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema
 					if !seen.add(at)? {
 						return_err CommonError.AlreadyExists
 					}
-					read_field(src, scratch, schema, location(dst, field), field, inside)?
+					read_field(src, budget, scratch, schema, location(dst, field), field, inside)?
 					hint = unchecked(at + 1)
 				} else if raw.attribute<json_serializable>(schema.options()).allow_unknown_fields {
 					skip(src, inside)?
@@ -232,9 +231,10 @@ func read_record(@borrow_mut src Input, @borrow_mut scratch bytes, schema Schema
 
 @private
 func parse(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+	budget := Budget.for_input(src.data.len)
 	scoped scratch := bytes.new()?
 	spaces(src)
-	read_record(src, scratch, schema, dst, depth)?
+	read_record(src, budget, scratch, schema, dst, depth)?
 	spaces(src)
 	if src.remaining() != 0 {
 		return_err CommonError.InvalidValue

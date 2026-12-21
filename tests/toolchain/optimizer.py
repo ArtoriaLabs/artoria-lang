@@ -758,6 +758,8 @@ def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
     unproven = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "initial")
     windows = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "scalar")
+    if live(unproven, "guarded_index", "bounds") or not live(unproven, "changed_index", "bounds"):
+        raise AssertionError("a guard must authorize only the original index, even before SSA optimization")
     for function in ("blocks", "unsigned_pair"):
         if not live(unproven, function, "bounds") or live(windows, function, "bounds"):
             raise AssertionError(f"{function} still tests individual words inside a guarded block")

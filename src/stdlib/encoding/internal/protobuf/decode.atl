@@ -9,7 +9,8 @@ from std.errors import CommonError
 from std.encoding.protobuf.wire import unzigzag
 from std.internal.metadata.views import MutableDynamicView, destination, layout
 from std.abi.storage import offset
-from std.encoding.internal.input import Input, input, store_bytes, depth_limit
+from std.encoding.internal.input import Input, input, depth_limit
+from std.encoding.internal.storage import Budget, store_bytes, store_scalar
 from std.internal.metadata.integers import store_signed, store_unsigned
 from std.encoding.internal.protobuf.maps import normalize
 from std.encoding.internal.protobuf.wire import varint, delimited, wire_type, read_tag, read_varint, length, skip
@@ -20,13 +21,9 @@ from std.text.utf8 import validate
 
 @private @thread_safe @no_heap
 func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field, wire uint32) Result {
-	unsafe {
-		if wire != varint {
-			size := usize(field.shape.width)
-			data := src.take(size)?
-			raw.move_bytes(ptr, data, size)
-			return
-		}
+	if wire != varint {
+		store_scalar(ptr, src.take(usize(field.shape.width))?)
+		return
 	}
 	value := read_varint(src)?
 	if field.shape.options.has(Option.enumeration) {
@@ -59,28 +56,30 @@ func read_scalar(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field
 // Each complete varint has one terminal byte. Count the continuation
 // bits eight bytes at a time to reserve exactly once, including mixed
 // widths. The scalar reader still validates lengths and overflow.
-@private @thread_safe @no_heap
-func count_values(data uint64, size usize) Result<usize> {
-	unsafe {
-		if raw.load<uint8>(offset(data, unchecked(size - 1))) >= 128 {
-			return_err CommonError.InvalidValue
-		}
-		var i, extra usize
-		for unchecked(size - i) >= 8 {
-			mask := (raw.load<uint64>(offset(data, i)) >> 7) & 0x0101010101010101
-			extra = unchecked(extra + usize.wrap(unchecked(mask * 0x0101010101010101) >> 56))
-			i = unchecked(i + 8)
-		}
-		for i < size {
-			extra = unchecked(extra + usize(raw.load<uint8>(offset(data, i)) >> 7))
-			i++
-		}
-		return unchecked(size - extra)
+@private @pure
+func count_values(data string) Result<usize> {
+	if data.len == 0 || data[data.len - 1]? >= 128 {
+		return_err CommonError.InvalidValue
 	}
+	var i, extra usize
+	if data.len >= 8 {
+		@readonly last := data.len - 8
+		for i <= last {
+			mask := (data.read_le<uint64>(i)? >> 7) & 0x0101010101010101
+			high := unchecked(mask * 0x0101010101010101) >> 56
+			extra = unchecked(extra + usize.wrap(high))
+			i += 8
+		}
+	}
+	for c in data.drop(i) {
+		extra = unchecked(extra + usize(c >> 7))
+	}
+	return unchecked(data.len - extra)
 }
 
 @private @thread_safe
-func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field) Result {
+func packed(@borrow_mut src Input, @borrow_mut budget Budget,
+		schema Schema, ptr uint64, @borrow field Field) Result {
 	size := length(src)?
 	wire := wire_type(field)
 	width := usize(field.shape.width)
@@ -88,19 +87,18 @@ func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Fiel
 		if (size & unchecked(width - 1)) != 0 {
 			return_err CommonError.InvalidValue
 		}
-		return src.fixed(ptr, checked(size / width)?, width)
+		return budget.fixed(src, ptr, checked(size / width)?, width)
 	}
 	if size == 0 {
 		return
 	}
-	data := offset(src.data, src.pos)
-	count := count_values(data, size)?
-	item := src.append_scalars(ptr, count, width)?
+	nested := input(src.take(size)?)
+	count := count_values(nested.data)?
+	item := budget.append_scalars(ptr, count, width)?
 	unsafe {
 		if count == size && (width == 4 || width == 8) &&
 			!field.shape.options.has(Option.enumeration) && raw.attribute<protobuf_field>(field.args()).wire == Wire.standard {
-			for i in usize(0)..size {
-				value := raw.load<uint8>(offset(data, i))
+			for value in nested.data {
 				if width == 4 {
 					raw.store(item, uint32(value))
 				} else {
@@ -108,25 +106,22 @@ func packed(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Fiel
 				}
 				item = offset(item, width)
 			}
-			src.pos = unchecked(src.pos + size)
-			return
+		} else {
+			for i in usize(0)..count {
+				read_scalar(nested, schema, item, field, wire)?
+				item = offset(item, width)
+			}
 		}
 	}
-	end := src.end
-	src.end = unchecked(src.pos + size)
-	for i in usize(0)..count {
-		read_scalar(src, schema, item, field, wire)?
-		item = offset(item, width)
-	}
-	src.end = end
 }
 
 @private @thread_safe
-func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field Field, tag uint32, depth int64) Result {
+func read_field(@borrow_mut src Input, @borrow_mut budget Budget,
+		schema Schema, dst uint64, @borrow field Field, tag uint32, depth int64) Result {
 	wire := tag & 7
 	ptr := location(dst, field)
 	if field.shape.options.has(Option.repeated) && field.shape.scalar() && wire == delimited {
-		return packed(src, schema, ptr, field)
+		return packed(src, budget, schema, ptr, field)
 	}
 	if wire != wire_type(field) {
 		return skip(src, tag, depth)
@@ -135,7 +130,7 @@ func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field 
 	if field.shape.group != 0 {
 		fresh = schema.select_member(ptr, field)
 	} else if field.shape.options.has(Option.repeated) {
-		ptr = src.append(ptr, usize(field.shape.width), wire == delimited)?
+		ptr = budget.append(ptr, usize(field.shape.width), wire == delimited)?
 		fresh = true
 	} else if field.shape.options.has(Option.nullable) {
 		fresh = !present(ptr, field)
@@ -145,25 +140,21 @@ func read_field(@borrow_mut src Input, schema Schema, dst uint64, @borrow field 
 		return read_scalar(src, schema, ptr, field, wire)
 	}
 	size := length(src)?
-	unsafe {
-		if field.shape.kind == Kind.record {
-			// Repeated occurrences of a singular message merge into its
-			// current contents, while a fresh list element starts zeroed.
-			end := src.end
-			src.end = unchecked(src.pos + size)
-			child := schema.child(field)
-			if fresh {
-				child.apply_defaults(ptr)
-			}
-			read_record(src, child, ptr, unchecked(depth + 1))?
-			src.end = end
-		} else {
-			text := raw.view(src.take(size)?, size)
-			if field.shape.kind == Kind.text {
-				validate(text)?
-			}
-			store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
+	if field.shape.kind == Kind.record {
+		// Repeated occurrences of a singular message merge into its
+		// current contents, while a fresh list element starts zeroed.
+		nested := input(src.take(size)?)
+		child := schema.child(field)
+		if fresh {
+			child.apply_defaults(ptr)
 		}
+		read_record(nested, budget, child, ptr, unchecked(depth + 1))?
+	} else {
+		text := src.take(size)?
+		if field.shape.kind == Kind.text {
+			validate(text)?
+		}
+		store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
 	}
 }
 
@@ -186,7 +177,7 @@ func find(schema Schema, number uint32) int64 {
 }
 
 @private @thread_safe
-func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+func read_record(@borrow_mut src Input, @borrow_mut budget Budget, schema Schema, dst uint64, depth int64) Result {
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
 	}
@@ -199,7 +190,7 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
 				skip(src, tag, depth)?
 			} else {
 				@borrow field := schema.field(at)
-				read_field(src, schema, dst, field, tag, depth)?
+				read_field(src, budget, schema, dst, field, tag, depth)?
 				maps = maps || raw.attribute<protobuf_field>(field.args()).map_entries
 			}
 		}
@@ -217,6 +208,7 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
 func read_protobuf(@borrow_mut view MutableDynamicView, data string) Result {
 	out := destination(view)
 	schema := Schema{ptr: layout(view)}
+	budget := Budget.for_input(data.len)
 	src := input(data)
-	return read_record(src, schema, out, 0)
+	return read_record(src, budget, schema, out, 0)
 }

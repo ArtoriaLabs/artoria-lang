@@ -1,57 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.analysis.bindings import Value, shape
-from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.relations.facts import Place, Comparison, place
+from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.analysis.ranges import Interval, range_of, less
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Form
-
-// Slots are unique within a function. Offsets distinguish adjacent
-// records and nested fields. Constants have slot zero and carry bits.
-@private
-struct Place {
-	var slot, offset, field, root int64
-	var indirect, shared, strict bool
-	var width byte
-
-	@pure
-	func same(other Place) bool =>
-		this.slot == other.slot && this.offset == other.offset && this.indirect == other.indirect
-
-	@pure
-	func value(m Model, typ int64) Value {
-		if this.slot == 0 {
-			return integer_constant(m, typ, uint64.wrap(this.offset))
-		}
-		return shape(m, Value{slot: this.slot, offset: this.offset, indirect: this.indirect, order_field: this.field}, typ)
-	}
-
-	@pure
-	func overlaps(@borrow v Value) bool {
-		if this.slot == 0 {
-			return false
-		}
-		if this.slot == v.slot && this.indirect == v.indirect {
-			return this.offset < unchecked(v.offset + v.size) && v.offset < unchecked(this.offset + int64(this.width))
-		}
-		// An exclusive reborrow can reach the same storage through a
-		// different pointer. Its offset is relative to the new base.
-		return this.root != 0 && this.root == v.origin().id
-	}
-}
-
-@private @pure
-func place(@borrow v Value) Place {
-	if v.immediate {
-		return Place{offset: v.bits}
-	}
-	return Place{
-		slot: v.slot, offset: v.offset, field: v.order_field, indirect: v.indirect,
-		root: v.origin().id, width: byte.wrap(v.size), shared: v.may_alias_global(),
-	}
-}
 
 // A declaration relates fields of the same instance only. Never infer
 // order from two unrelated fields with matching names or layouts.
@@ -68,13 +25,19 @@ func declared(m Model, a, b Place) bool {
 	if lower.receiver != upper.receiver || unchecked(a.offset - lower.offset) != unchecked(b.offset - upper.offset) {
 		return false
 	}
-	index := m.typ(lower.receiver).invariants
+	if lower.field_range == 0 {
+		return false
+	}
+	var index int64
+	if @borrow domain := m.field_ranges.get(unchecked(lower.field_range - 1)) {
+		index = domain.outgoing
+	}
 	for index != 0 {
 		if @borrow edge := m.invariants.get(unchecked(index - 1)) {
-			if edge.lower == a.field && edge.upper == b.field {
+			if edge.upper == b.field {
 				return true
 			}
-			index = edge.next
+			index = edge.next_out
 		} else {
 			break
 		}
@@ -82,43 +45,30 @@ func declared(m Model, a, b Place) bool {
 	return false
 }
 
-@private
-struct Comparison {
-	var a, b Place
-	var typ, previous int64
-	var op Operator
-	var guard, gate uint32
-
-	@pure
-	func affected(@borrow v Value, shared bool) bool {
-		if shared && (this.a.shared || this.b.shared) {
-			return true
-		}
-		return this.a.overlaps(v) || this.b.overlaps(v)
-	}
-}
-
 @private @pure
 func covers(m Model, a, b Place) bool => a.same(b) || declared(m, a, b)
 
-// Both a saved test and its selected branch are immutable. A checkpoint
-// only needs the index of the active chain. No per-branch allocation.
+// A checkpoint saves just the head of the active comparison chain.
 struct Relations {
 	@private var entries List<Comparison>
 	@private var enclosing List<int64>
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
-	var head, permanent int64
+	@private var links Index
+	@private_set var head int64
+	var permanent int64
 	var shared_guard, conflict int64
 
 	@no_heap
 	func new() {
 		pending this.entries = List<Comparison>.new()?
-		this.enclosing = List<int64>.new()?
+		pending this.enclosing = List<int64>.new()?
+		this.links = Index.new()?
 	}
 
 	@no_heap
 	func destroy() {
+		this.links.destroy()
 		this.enclosing.destroy()
 		this.entries.destroy()
 	}
@@ -129,8 +79,14 @@ struct Relations {
 		this.permanent = 0
 		this.shared_guard = 0
 		this.conflict = 0
+		this.links.reset()
 		this.enclosing.clear()
 		this.entries.clear()
+	}
+
+	func restore(target int64) Result {
+		this.links.restore(this.entries, this.head, target)?
+		this.head = target
 	}
 
 	// Most joins simply discard one suffix or a pair of opposite tests.
@@ -139,16 +95,16 @@ struct Relations {
 	func join(m Model, other int64) Result {
 		left := this.head
 		right := other
-		for this.head != other {
-			if this.head > other {
-				this.head = (this.entries[unchecked(this.head - 1)]?).previous
+		prefix := left
+		for prefix != other {
+			if prefix > other {
+				prefix = (this.entries[unchecked(prefix - 1)]?).previous
 			} else {
 				other = (this.entries[unchecked(other - 1)]?).previous
 			}
 		}
-		prefix := this.head
 		if left == prefix || right == prefix {
-			return
+			return this.restore(prefix)
 		}
 		a := this.entries[unchecked(left - 1)]?
 		b := this.entries[unchecked(right - 1)]?
@@ -156,16 +112,16 @@ struct Relations {
 			if a.a.same(b.b) && a.b.same(b.a) &&
 				((a.op == Operator.less && b.op == Operator.less_equal) ||
 				(a.op == Operator.less_equal && b.op == Operator.less)) {
-				return
+				return this.restore(prefix)
 			}
 			if a.a.same(b.a) && a.b.same(b.b) && a.op == b.op.inverse() {
-				return
+				return this.restore(prefix)
 			}
 		}
-		this.head = left
 		merged := this.common(m, right, prefix, prefix)?
-		this.head = right
-		this.head = this.common(m, left, prefix, merged)?
+		this.restore(right)?
+		result := this.common(m, left, prefix, merged)?
+		this.restore(result)?
 	}
 
 	@private
@@ -210,15 +166,15 @@ struct Relations {
 	func enter_loop() Result {
 		if this.head != this.permanent {
 			this.enclosing.append(this.head)?
-			this.head = this.permanent
+			this.restore(this.permanent)?
 		}
 	}
 
-	@no_heap
 	func exit_loop(depth usize) Result {
-		this.head = this.permanent
+		this.restore(this.permanent)?
 		if this.enclosing.len > depth {
-			this.head = this.enclosing.pop()?
+			target := this.enclosing.pop()?
+			this.restore(target)?
 		}
 	}
 
@@ -232,7 +188,8 @@ struct Relations {
 		// An incoming reference can alias a global even if the write is
 		// in a different function. Include all pending loop exits.
 		shared = shared || target.origin().id < -1
-		this.head = this.surviving(this.head, target, shared)?
+		remaining := this.surviving(this.head, target, shared)?
+		this.restore(remaining)?
 		for i in 0..this.enclosing.len {
 			current := this.enclosing[i]?
 			if current != this.permanent {
@@ -282,10 +239,10 @@ struct Relations {
 			if track && src.slot != 0 {
 				// Prefer the immutable input to its current local alias.
 				// Reassigning the local must not change the saved result.
-				index := this.head
-				for index != 0 {
-					@borrow fact := this.entries[unchecked(index - 1)]?
-					index = fact.previous
+				links := this.links.incident(this.head, src)
+				for links.at != 0 {
+					@borrow fact := this.entries[unchecked(links.at - 1)]?
+					links.advance(fact)
 					if fact.gate == 0 && fact.op == Operator.equal && fact.b.slot < 0 &&
 						fact.typ == value.typ && fact.a.same(src) {
 						src = fact.b
@@ -297,7 +254,7 @@ struct Relations {
 				this.entries.append(Comparison{
 					a: place(target), b: src, typ: target.typ, previous: this.head, op: Operator.equal,
 				})?
-				this.head = this.entries.len
+				this.restore(this.entries.len)?
 			}
 		}
 	}
@@ -327,7 +284,7 @@ struct Relations {
 		}
 		test.previous = this.head
 		this.entries.append(test)?
-		this.head = this.entries.len
+		this.restore(this.entries.len)?
 	}
 
 	// Read a bound from a direct comparison. A strict comparison
@@ -337,7 +294,9 @@ struct Relations {
 		result := v.bounds
 		if !result.known && v.order_field > 0 {
 			index := m.info(v.order_field).field_range
-			result = m.field_ranges.get(unchecked(index - 1)) ?? Interval{}
+			if @borrow field := m.field_ranges.get(unchecked(index - 1)) {
+				result = field.bounds
+			}
 		}
 		if this.head == 0 || v.slot == 0 {
 			return result
@@ -346,10 +305,10 @@ struct Relations {
 		t := m.typ(v.typ)
 		signed := t.form == Form.signed_number
 		result = range_of(result, t)
-		index := this.head
-		for index != 0 {
-			if @borrow fact := this.entries.get(unchecked(index - 1)) {
-				index = fact.previous
+		links := this.links.incident(this.head, p)
+		for links.at != 0 {
+			if @borrow fact := this.entries.get(unchecked(links.at - 1)) {
+				links.advance(fact)
 				if fact.gate != 0 || fact.typ != v.typ {
 					continue
 				}
@@ -398,7 +357,7 @@ struct Relations {
 			this.entries.append(Comparison{
 				a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
 			})?
-			this.head = this.entries.len
+			this.restore(this.entries.len)?
 		}
 		for index != 0 {
 			fact := this.entries[unchecked(index - 1)]?
@@ -427,7 +386,7 @@ struct Relations {
 			fact.op = Operator.less_equal
 			fact.previous = this.head
 			this.entries.append(fact)?
-			this.head = this.entries.len
+			this.restore(this.entries.len)?
 		}
 	}
 
@@ -451,7 +410,7 @@ struct Relations {
 			}
 		}
 		this.entries.append(test)?
-		this.head = this.entries.len
+		this.restore(this.entries.len)?
 		if guard != 0 {
 			this.permanent = this.head
 		}
@@ -469,7 +428,7 @@ struct Relations {
 				fact.gate = id
 			}
 			this.entries.append(fact)?
-			this.head = this.entries.len
+			this.restore(this.entries.len)?
 		}
 	}
 
@@ -487,7 +446,7 @@ struct Relations {
 				fact.gate = 0
 				fact.previous = this.head
 				this.entries.append(fact)?
-				this.head = this.entries.len
+				this.restore(this.entries.len)?
 			}
 		}
 	}
@@ -568,14 +527,14 @@ struct Relations {
 				if (a.slot != 0 || a.immediate) && (b.slot != 0 || b.immediate) {
 					x := place(a)
 					y := place(b)
-					index := this.head
-					for index != 0 {
-						@borrow fact := this.entries[unchecked(index - 1)]?
+					links := this.links.incident(this.head, x)
+					for links.at != 0 {
+						@borrow fact := this.entries[unchecked(links.at - 1)]?
 						if fact.gate == 0 && fact.typ == a.typ && fact.op == Operator.unequal &&
 							((x.same(fact.a) && y.same(fact.b)) || (x.same(fact.b) && y.same(fact.a))) {
 							return true
 						}
-						index = fact.previous
+						links.advance(fact)
 					}
 				}
 		}
@@ -604,10 +563,10 @@ struct Relations {
 			return true
 		}
 		var indirect bool
-		index := this.head
-		for index != 0 {
-			@borrow fact := this.entries[unchecked(index - 1)]?
-			index = fact.previous
+		links := this.links.incident(this.head, a)
+		for links.at != 0 {
+			@borrow fact := this.entries[unchecked(links.at - 1)]?
+			links.advance(fact)
 			if fact.gate != 0 || fact.typ != x.typ {
 				continue
 			}
@@ -617,13 +576,13 @@ struct Relations {
 				}
 				continue
 			}
-			if covers(m, a, fact.a) {
+			if a.same(fact.a) {
 				if (!strict || fact.op == Operator.less) && covers(m, fact.b, b) {
 					return true
 				}
 				indirect = true
 			}
-			if fact.op == Operator.equal && covers(m, a, fact.b) {
+			if fact.op == Operator.equal && a.same(fact.b) {
 				if !strict && covers(m, fact.a, b) {
 					return true
 				}
@@ -640,58 +599,46 @@ struct Relations {
 	// visited at most once per strength, even on a <= b && b <= a.
 	@private @readonly
 	func follow(m Model, start, end Place, typ int64, strict bool) Result<bool> {
-		scoped queue := List<Place>.new()?
-		queue.append(start)?
-		var cursor usize
-		for cursor < queue.len {
-			current := queue[cursor]?
-			unchecked(cursor++)
-			if (!strict || current.strict) && covers(m, current, end) {
+		scoped queue := Worklist.new()?
+		queue.add(start)?
+		for !queue.empty() {
+			current := queue.next()?
+			if (!strict || current.strict) && current.same(end) {
 				return true
 			}
 			if current.field > 0 {
 				info := m.info(current.field)
-				link := m.typ(info.receiver).invariants
+				link := (m.field_ranges[unchecked(info.field_range - 1)]?).outgoing
 				for link != 0 {
 					edge := m.invariants[unchecked(link - 1)]?
-					link = edge.next
-					if edge.lower == current.field && edge.upper != 0 {
+					link = edge.next_out
+					if edge.upper != 0 {
 						peer := current
 						peer.offset = unchecked(current.offset - info.offset + m.info(edge.upper).offset)
 						peer.field = edge.upper
-						enqueue(queue, peer)?
+						queue.add(peer)?
 					}
 				}
 			}
-			index := this.head
-			for index != 0 {
-				@borrow fact := this.entries[unchecked(index - 1)]?
-				index = fact.previous
+			links := this.links.incident(this.head, current)
+			for links.at != 0 {
+				@borrow fact := this.entries[unchecked(links.at - 1)]?
+				links.advance(fact)
 				if fact.gate != 0 || fact.typ != typ || fact.op == Operator.unequal {
 					continue
 				}
-				if covers(m, current, fact.a) {
+				if current.same(fact.a) {
 					next := fact.b
 					next.strict = current.strict || (strict && fact.op == Operator.less)
-					enqueue(queue, next)?
+					queue.add(next)?
 				}
-				if fact.op == Operator.equal && covers(m, current, fact.b) {
+				if fact.op == Operator.equal && current.same(fact.b) {
 					next := fact.a
 					next.strict = current.strict
-					enqueue(queue, next)?
+					queue.add(next)?
 				}
 			}
 		}
 		return false
 	}
-}
-
-@private
-func enqueue(@borrow_mut queue List<Place>, candidate Place) Result {
-	for @borrow known in queue {
-		if candidate.same(known) && (!candidate.strict || known.strict) {
-			return
-		}
-	}
-	queue.append(candidate)?
 }

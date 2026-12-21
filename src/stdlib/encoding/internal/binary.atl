@@ -11,7 +11,7 @@ from std.internal.metadata.views import MutableDynamicView, destination, layout,
 from std.abi.storage import Text, Buffer
 from std.abi.writer import Writer
 from std.encoding.internal.input import Input, input, depth_limit
-from std.encoding.internal.storage import store_bytes, store_scalar
+from std.encoding.internal.storage import Budget, store_bytes, store_scalar
 from std.encoding.internal.output import write, begin, write_byte, encoded, mark_size, patch_size
 from std.internal.metadata.records import Schema, location, element, present, mark, Field
 from std.attributes.layout import Kind, Option
@@ -92,10 +92,17 @@ func write_binary(view DynamicView) Result<@owned string> {
 }
 
 @private @thread_safe @no_heap
-func length(@borrow_mut src Input) Result<usize> => usize((src.take(4)?).read_le<uint32>(0)?)
+func length(@borrow_mut src Input) Result<usize> {
+	if value := src.data.get_le<uint32>(src.pos) {
+		src.pos = unchecked(src.pos + 4)
+		return usize(value)
+	}
+	return_err CommonError.InvalidValue
+}
 
 @private @thread_safe
-func read_one(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+func read_one(@borrow_mut src Input, @borrow_mut budget Budget,
+		schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	if field.shape.kind == Kind.record || field.shape.options.has(Option.nullable) {
 		marker := src.byte()?
 		if marker == 0 && field.shape.options.has(Option.nullable) {
@@ -106,46 +113,41 @@ func read_one(@borrow_mut src Input, schema Schema, ptr uint64, @borrow field Fi
 		}
 		mark(ptr, field)
 	}
-	unsafe {
-		switch field.shape.kind {
-			case Kind.record:
-				size := length(src)?
-				if size > src.remaining() {
-					return_err CommonError.InvalidValue
-				}
-				end := src.end
-				src.end = unchecked(src.pos + size)
-				child := schema.child(field)
-				if field.shape.options.has_any(Option.nullable | Option.repeated) {
-					child.apply_defaults(ptr)
-				}
-				read_record(src, child, ptr, unchecked(depth + 1))?
-				src.end = end
-			case Kind.text, Kind.bytes:
-				size := length(src)?
-				text := src.take(size)?
-				if field.shape.kind == Kind.text {
-					validate(text)?
-				}
-				store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
-			case Kind.boolean:
-				value := src.byte()?
-				if value > 1 {
-					return_err CommonError.InvalidValue
-				}
+	switch field.shape.kind {
+		case Kind.record:
+			size := length(src)?
+			nested := input(src.take(size)?)
+			child := schema.child(field)
+			if field.shape.options.has_any(Option.nullable | Option.repeated) {
+				child.apply_defaults(ptr)
+			}
+			read_record(nested, budget, child, ptr, unchecked(depth + 1))?
+		case Kind.text, Kind.bytes:
+			size := length(src)?
+			text := src.take(size)?
+			if field.shape.kind == Kind.text {
+				validate(text)?
+			}
+			store_bytes(ptr, text, field.shape.kind == Kind.bytes)?
+		case Kind.boolean:
+			value := src.byte()?
+			if value > 1 {
+				return_err CommonError.InvalidValue
+			}
+			unsafe {
 				raw.store(ptr, value)
-			default:
-				size := usize(field.shape.width)
-				store_scalar(ptr, src.take(size)?)
-				if field.shape.options.has(Option.enumeration) {
-					schema.validate_stored(ptr, field)?
-				}
-		}
+			}
+		default:
+			size := usize(field.shape.width)
+			store_scalar(ptr, src.take(size)?)
+			if field.shape.options.has(Option.enumeration) {
+				schema.validate_stored(ptr, field)?
+			}
 	}
 }
 
 @private
-func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) Result {
+func read_record(@borrow_mut src Input, @borrow_mut budget Budget, schema Schema, dst uint64, depth int64) Result {
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
 	}
@@ -155,18 +157,18 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
 		if field.shape.options.has(Option.repeated) {
 			n := length(src)?
 			if (field.shape.scalar() && field.shape.kind != Kind.boolean && !field.shape.options.has(Option.enumeration)) || field.shape.kind == Kind.decimal {
-				src.fixed(ptr, n, usize(field.shape.width))?
+				budget.fixed(src, ptr, n, usize(field.shape.width))?
 				continue
 			}
 			if n > src.remaining() {
 				return_err CommonError.InvalidValue
 			}
 			for j in usize(0)..n {
-				item := src.budget.append(ptr, usize(field.shape.width))?
-				read_one(src, schema, item, field, depth)?
+				item := budget.append(ptr, usize(field.shape.width))?
+				read_one(src, budget, schema, item, field, depth)?
 			}
 		} else {
-			read_one(src, schema, ptr, field, depth)?
+			read_one(src, budget, schema, ptr, field, depth)?
 		}
 	}
 	if src.remaining() != 0 {
@@ -177,6 +179,7 @@ func read_record(@borrow_mut src Input, schema Schema, dst uint64, depth int64) 
 func read_binary(@borrow_mut view MutableDynamicView, data string) Result {
 	out := destination(view)
 	schema := Schema{ptr: layout(view)}
+	budget := Budget.for_input(data.len)
 	src := input(data)
-	return read_record(src, schema, out, 0)
+	return read_record(src, budget, schema, out, 0)
 }
