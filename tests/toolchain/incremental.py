@@ -131,6 +131,63 @@ def reference(compiler, source, root, flags):
     return image.read_bytes()
 
 
+def cpu_profiles(compiler, root):
+    # Cross-compile without assuming the test host supports the selected ISA.
+    source = root / "lanes"
+    cache = root / "cpu-cache"
+    image = root / "lanes.bin"
+    flags = ("-target", "linux-amd64", "-verify-ir", "-O2")
+    profile = ("-cpu", "amd64-v2", *flags)
+    write(source / "atl.mod", "module lanes\n")
+    write(source / "main.atl", """from std.simd import U32x4, rotate_right_u32x4 as rotate
+from lanes.config import seed
+
+@pure
+func sample(input U32x4) int32 {
+	a := rotate(input, 8)
+	b := rotate(input, 16)
+	value := a[1] ^ b[3]
+	return int32.wrap(value)
+}
+
+@pure
+func main() int32 {
+	return sample(seed())
+}
+""")
+    data = source / "config.atl"
+    write(data, """from std.simd import U32x4
+@pure
+func seed() U32x4 {
+	return U32x4{1, 2, 3, 4}
+}
+""")
+    baseline = build(compiler, source, cache, image, *flags, hit=False)
+    build(compiler, source, cache, image, *flags, "-cpu", "baseline", hit=True)
+    selected = build(compiler, source, cache, image, *profile, hit=False)
+    if selected == baseline or selected != reference(compiler, source, root, profile):
+        raise AssertionError("The selected AMD64 profile did not produce its own program")
+    if build(compiler, source, cache, image, *flags, hit=True) != baseline:
+        raise AssertionError("A specialized build replaced the baseline")
+    # Move the shuffle masks by adding an earlier constant and another function.
+    write(data, """from std.simd import U32x4, add_u32x4 as add
+const offsets = U32x4{7, 8, 9, 10}
+
+@pure
+func base() U32x4 {
+	return U32x4{1, 2, 3, 4}
+}
+
+@pure
+func seed() U32x4 {
+	return add(base(), offsets)
+}
+""")
+    edited = build(compiler, source, cache, image, *profile, hit=False)
+    if edited == selected or edited != reference(compiler, source, root, profile):
+        raise AssertionError("Failed to relocate a cached vector permutation")
+
+
 def revisions(compiler, root, *flags):
     source = root / "world"
     cache = root / ("revisions" + flags[0])
@@ -232,6 +289,7 @@ def verify(compiler, work):
         root = Path(directory)
         exercise(compiler, root)
         sdk_alias(compiler, root)
+        cpu_profiles(compiler, root)
         for level in ("-debug", "-O2", "-O3"):
             revisions(compiler, root, level, "-verify-ir")
     print("Verified relocated checkouts, cache recovery and incremental output")
