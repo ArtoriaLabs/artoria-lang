@@ -121,7 +121,7 @@ from std.iter import Iterable
 func total<C Iterable<int32>>(@borrow source C) int32 {
 	var sum int32
 	for item in source {
-		sum = sum.wrap_add(item)
+		sum = unchecked(sum + item)
 	}
 	return sum
 }
@@ -160,7 +160,7 @@ struct Countdown {
 func remaining<T Any, I Iterator<T>>(@borrow_mut cursor I) usize {
 	var n usize
 	for cursor.next() is .Item(item) {
-		n = n.wrap_add(1)
+		unchecked(n++)
 	}
 	return n
 }

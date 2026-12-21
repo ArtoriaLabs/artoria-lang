@@ -266,7 +266,12 @@ for a nonzero divisor.
   constants and small sets of ranges from local conditions. Bound analysis
   cost. Widen or discard facts when wrapping or merging paths becomes complex.
   Invalidate facts on mutation or writable aliasing. Acceptance is independent
-  of optimization settings.
+  of optimization settings. For a direct call to a pure function returning
+  one integer operation, the compiler can infer a range from the captured
+  inputs. A virtual override may compute a different result.
+- `checked` and `unchecked` are global compiler expressions. Integer methods
+  such as `wrap_mul` and `try_div` are ordinary inline ATL. Prefer expressions
+  for arithmetic, especially when combining operations.
 - `checked(expr)` checks each integer operation and produces one
   `Result<T, CommonError>`. Stop at the first overflow, underflow or division
   by zero, even if a later operation could bring the value back into range. Signed

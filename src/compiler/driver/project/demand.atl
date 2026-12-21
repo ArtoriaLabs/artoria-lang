@@ -1,0 +1,231 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Delay body-only imports of implicit source definitions until a method
+// is referenced. Go likewise separates imported signatures from body work.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/noder/reader.go#L1341-L1386
+
+from compiler.frontend.syntax.features import Feature
+from compiler.frontend.syntax.references import name_bit
+from compiler.frontend.syntax.tree import Syntax, Node, Op
+from std.collections.string_table import StringTable
+
+// An import only has a unit ID once requested. The entry unit is zero.
+const dormant int64 = -1
+
+@private
+struct Candidate {
+	var decl int64
+	var referenced, eager bool
+}
+
+@private
+struct Reference {
+	var first usize
+	var features Feature
+	var used bool
+}
+
+@private
+struct ImportUse {
+	var next usize
+	var decl int64
+}
+
+// Keep only names with SDK dependencies. Adding a new group of definitions
+// revisits earlier uses once, regardless of the number of methods in it.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/include/clang/Basic/IdentifierTable.h#L703-L713
+struct Demand {
+	@private var names StringTable<Reference>
+	@private var uses List<ImportUse>
+	@private var members, methods, unresolved usize
+	@private var candidates uint64
+	@private var added Feature
+	var ready List<int64>
+
+	@no_heap
+	func new() {
+		pending this.names = StringTable<Reference>.new()?
+		pending this.uses = List<ImportUse>.new()?
+		pending this.ready = List<int64>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.ready.destroy()
+		this.uses.destroy()
+		this.names.destroy()
+	}
+
+	@private
+	func request(name string, features Feature, decl int64) Result {
+		id := this.names.intern(name, Reference{})?
+		ref := this.names.value(id)?
+		if ref.used {
+			this.added |= features
+			if decl != 0 {
+				this.ready.append(decl)?
+			}
+			return
+		}
+		if ref.first == 0 && ref.features == Feature.none {
+			this.members = 0
+			this.candidates |= name_bit(name)
+			unchecked(this.unresolved++)
+		}
+		ref.features |= features
+		if decl != 0 {
+			this.uses.append(ImportUse{next: ref.first, decl: decl})?
+			ref.first = this.uses.len
+		}
+		this.names.set(id, ref)?
+	}
+
+	func collect(s Syntax) Result<Feature> {
+		for method in s.methods.slice(this.methods, s.methods.len)? {
+			if !s.features.has(method.features) {
+				this.request(s.text(method.token), method.features, 0)?
+			}
+		}
+		this.methods = s.methods.len
+		for this.unresolved != 0 && this.members < s.members.len {
+			member := s.members[this.members]?
+			unchecked(this.members++)
+			name := s.text(s.node(member).token)
+			if (this.candidates & name_bit(name)) == 0 {
+				continue
+			}
+			id := this.names.find(name)?
+			if id == 0 {
+				continue
+			}
+			ref := this.names.value(id)?
+			if ref.used {
+				continue
+			}
+			this.added |= ref.features
+			for ref.first != 0 {
+				edge := this.uses[ref.first - 1]?
+				this.ready.append(edge.decl)?
+				ref.first = edge.next
+			}
+			this.names.set(id, Reference{used: true})?
+			unchecked(this.unresolved--)
+		}
+		return this.added
+	}
+
+	// Keep signatures, operators and implicit lifecycle calls unconditional.
+	// Only named, private imports qualify. Grouped imports stay together.
+	func plan(@borrow_mut s Syntax, file int64) Result {
+		root := s.unit(file).root
+		scoped imports := StringTable<Candidate>.new()?
+		id := s.node(root).left
+		for id != 0 {
+			decl := s.node(id)
+			if decl.op != Op.import_decl {
+				break
+			}
+			item := decl.left
+			if decl.attrs == 0 && s.node(item).third == 0 {
+				for item != 0 {
+					n := s.node(item)
+					_ = imports.intern(s.text(n.left), Candidate{decl: id})?
+					item = n.next
+				}
+			}
+			id = decl.next
+		}
+		// Nodes are in postorder. Walking backwards visits each method
+		// before its body, then crosses the signature at block.right.
+		var method, start int64
+		cursor := root
+		first := file == 0 ? int64(1) : unchecked(s.unit(file - 1).root + 1)
+		for cursor > first {
+			cursor--
+			n := s.node(cursor)
+			if n.op == Op.import_decl || n.op == Op.import_name || n.op == Op.module_name {
+				break
+			}
+			if n.op == Op.function && n.third != 0 && explicit_method(s, n) {
+				method = n.token
+				start = s.node(n.third).right
+				continue
+			}
+			if cursor < start {
+				method = 0
+			}
+			if n.op != Op.name && n.op != Op.type_name && n.op != Op.base_type && n.op != Op.annotation && n.op != Op.array_type {
+				continue
+			}
+			index := imports.find(s.text(n.token))?
+			if index == 0 {
+				continue
+			}
+			ref := imports.value(index)?
+			if method == 0 {
+				ref.eager = true
+			} else if !ref.eager {
+				this.request(s.text(method), Feature.none, ref.decl)?
+			}
+			ref.referenced = true
+			imports.set(index, ref)?
+		}
+		id = s.node(root).left
+		for id != 0 {
+			decl := s.node(id)
+			if decl.op != Op.import_decl {
+				break
+			}
+			if deferrable(s, imports, id, decl)? {
+				(s.nodes[id]?).third = dormant
+			}
+			id = decl.next
+		}
+	}
+}
+
+@private @pure
+func explicit_method(s Syntax, fn Node) bool {
+	name := s.text(fn.token)
+	return name != "new" && name != "destroy" && !s.has(fn.attrs, "operator") && !s.has(fn.attrs, "from_err")
+}
+
+@private @pure
+func deferrable(s Syntax, imports StringTable<Candidate>, id int64, decl Node) Result<bool> {
+	if decl.attrs != 0 || decl.left == 0 || s.node(decl.left).third != 0 {
+		return false
+	}
+	item := decl.left
+	for item != 0 {
+		n := s.node(item)
+		ref := imports.value(imports.find(s.text(n.left))?)?
+		if ref.decl != id || ref.eager || !ref.referenced {
+			return false
+		}
+		item = n.next
+	}
+	return true
+}
+
+// Keep the original import order through discovery. Remove unused edges
+// before normal binding, once providers and generated code are known.
+@no_heap
+func finish_imports(@borrow_mut s Syntax, root int64) Result {
+	var previous int64
+	id := s.node(root).left
+	for id != 0 {
+		decl := s.node(id)
+		if decl.op != Op.import_decl {
+			break
+		}
+		if decl.third != dormant {
+			previous = id
+		} else if previous == 0 {
+			(s.nodes[root]?).left = decl.next
+		} else {
+			(s.nodes[previous]?).next = decl.next
+		}
+		id = decl.next
+	}
+}

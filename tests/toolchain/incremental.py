@@ -233,26 +233,34 @@ func scale(x int64) int64 {
 	return unchecked(x * 3)
 }
 """)
-    # Relocate both kinds of composite literal inside argument lists.
-    # An element count must survive a change of node base unchanged.
+    # Relocate nested types, Self and an associated type declared after
+    # its uses. The element count of each composite stays unchanged.
     write(source / "grid.atl", """import world.scale
 from std.generics import Any
 from std.memory.layout import bit_cast
+interface Cell {
+	@pure func normalized() Self
+	@pure func read() Item
+	type Item Any
+}
+
 struct Tile {
 	struct Value {
+		type Item = int64
 		var count int64
+
+		@pure func normalized() Tile.Value => this
+		@pure func read() Item => this.count
 	}
 }
 
 @pure
-func tile<T Any>(value T) T {
-	return value
-}
+func tile<T Cell>(value T) T.Item => value.normalized().read()
 
 @pure
 func step(x int64) int64 {
 	item := tile<Tile.Value>(Tile.Value{count: x})
-	return scale . scale(bit_cast<int64>(int64[1]{item.count}))
+	return scale . scale(bit_cast<int64>(int64[1]{item}))
 }
 """)
     # Enough independent functions to exercise a large module. Calls span

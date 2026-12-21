@@ -91,7 +91,7 @@ class MyClass {
 func sum(@vararg values int32[]) int32 {
 	var result int32
 	for value in values {
-		result = result.wrap_add(value)
+		result = unchecked(result + value)
 	}
 	return result
 }
@@ -473,7 +473,9 @@ func first<S Source>(source S) S.Item {
 `type Item UnsignedInteger` requires a public type alias satisfying
 `UnsignedInteger`. Each implementation chooses its own type.
 `first(Packet{})` returns `uint16`. Inside the interface, `Self` means the
-implementing type.
+implementing type. It also works without associated types. For example,
+`Integer` declares `func try_add(other Self) Result<Self>` so both operands
+and the successful result share the exact same type.
 
 Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
 `U` to be that type, including its immutable qualification. If `S.Item`
@@ -485,8 +487,8 @@ On a single method, `@always(U is S.Item)` applies
 the same restriction without restricting the enclosing type. With
 `@always(S is Source && U is S.Item)`, the promise about `S` is also
 available in the parameter and return types. Splitting the clauses across
-two `@always` attributes has the same effect. An interface with associated
-types is a compile-time constraint and cannot be used as a dynamic view.
+two `@always` attributes has the same effect. An interface using `Self` or
+associated types is a compile-time constraint and cannot be used as a dynamic view.
 
 ### Explicit phantom parameters
 
