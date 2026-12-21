@@ -48,6 +48,11 @@ Another important thing is: **Make optimization available without making optimiz
 
 There is lots of things that we can learn from mature projects, the important thing is that we should not blindly copy paste from them, we should understand their reasonings behind their decisions and decide things for ourselves. E.g. a specific mechanism in C++/UE/Go/etc may be because of legacy features that we may never need, so we shouldn't add it.
 
+**IMPORTANT**: Instead of wasting massive amount of development time on "trial and errors" for complex things such as optimizations, prefer studying [external-references](./external-references/) and see how those projects are doing it. Both our compiler **AND** our stdlib has to be optimized:
+  - compiler: have proper optimization passes.
+  - stdlib: have proper optimized algorithms (while avoiding using `unsafe`; if you feel the need to use unsafe in stdlib, it means the compiler lacks the ability to properly optimize that place, so you should instead make the compiler be able to optimize that place).
+e.g. imagine you want to optimize a part of the stdlib/compiler code, you can write a similar code in C/C++ and see how other compilers such as GCC/LLVM/Go/etc generate output for it, study their behavior and passes and take inspiration from them. They are much more mature and have years of experiences. This is very very **IMPORTANT**.
+
 In case you want to inspect UE source code: `E:\Games\UE5.8_Source`. Or if you want to check their newest code (UE6) on GitHub, you can use: `E:\woto\projects\my-wuwa\.local-private\gh-tokens\epic-token.txt`. Or you can also inspect Linux Kernel or other mature projects/languages code.
 
 

@@ -1,20 +1,49 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Backward copy propagation after register allocation. Related approach
-// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineCopyPropagation.cpp#L1182
+// Physical copy propagation after register allocation.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineCopyPropagation.cpp#L1114-L1242
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/regcprop.cc#L41-L65
 
 from compiler.backend.amd64.ir.instructions import Asm, Args, Inst
-from compiler.backend.amd64.ir.registers import Reg
+from compiler.backend.amd64.ir.registers import Reg, xmm_bit
+from compiler.backend.amd64.optimize.loads import reuse_load
+from compiler.ir.analysis.liveness import Liveness
+from compiler.ir.graph import Control
 
-@private @pure @inline
-func bit(reg Reg) uint64 {
-	return uint64(1) << (uint64(reg) & 63)
+@pure @inline
+func shuffle(op Asm) bool {
+	return op == Asm.pshufd || op == Asm.pshuflw || op == Asm.pshufhw
 }
 
 @private @pure @inline
 func defines(@borrow ins Inst) bool {
-	return (ins.op == Asm.movaps || ins.op == Asm.movdqu) && ins.args != Args.store
+	return shuffle(ins.op) || ((ins.op == Asm.movaps || ins.op == Asm.movdqu) && ins.args != Args.store)
+}
+
+@private
+struct Access {
+	var reads, writes uint32
+}
+
+// Include the return bank and nonvolatile registers at exits. Calls
+// hide their arguments, and scalar SSE writes can preserve upper lanes.
+@private @pure @inline
+func operands(@borrow ins Inst) Access {
+	switch ins.op {
+		case .call, .import_call, .dispatch, .syscall:
+			return Access{reads: 0xffff}
+		case .ret:
+			return Access{reads: 0xffc3}
+	}
+	if uint8(ins.op) < uint8(Asm.movaps) {
+		return Access{}
+	}
+	dst := xmm_bit(ins.dst)
+	if defines(ins) {
+		return Access{reads: xmm_bit(ins.src), writes: dst}
+	}
+	return Access{reads: dst | xmm_bit(ins.src)}
 }
 
 // A full copy from a dead scratch register can be folded into the chain
@@ -30,11 +59,11 @@ func redirect(@borrow_mut code List<Inst>, first, end int64, src, dst Reg) Resul
 		if ins.op == Asm.omit {
 			continue
 		}
-		if ins.dst == src && defines(ins) {
-			if ins.src == src || (ins.op == Asm.movaps && ins.args == Args.load) {
+		if ins.dst == src && ins.src != src && defines(ins) {
+			if ins.op == Asm.movaps && ins.args == Args.load {
 				return false
 			}
-			if ins.args == Args.pair && ins.src == dst {
+			if ins.op == Asm.movaps && ins.args == Args.pair && ins.src == dst {
 				code.set(at, Inst{})?
 			} else {
 				(code[at]?).dst = dst
@@ -57,40 +86,72 @@ func redirect(@borrow_mut code List<Inst>, first, end int64, src, dst Reg) Resul
 	return false
 }
 
-// Track only registers proved dead by a later complete overwrite.
-// Branches and calls discard the proof. Scalar SSE writes can leave
-// upper lanes live, so treat both operands as reads in uncertain cases.
-@no_heap
-func vector_copies(@borrow_mut code List<Inst>, first, end int64) Result {
-	var dead uint64
+@private @no_heap
+func propagate(@borrow_mut code List<Inst>, first, end int64, after uint32) Result {
+	live := after
 	at := end
 	for at > first {
 		unchecked(at--)
 		ins := code[at]?
-		if uint8(ins.op) < uint8(Asm.movaps) {
-			switch ins.op {
-				case .ret:
-					// Volatile scratch registers outside either return bank.
-					dead = bit(Reg.xmm2) | bit(Reg.xmm3) | bit(Reg.xmm4) | bit(Reg.xmm5)
-				case .jump, .branch, .jump_table, .call, .import_call, .dispatch, .syscall:
-					dead = 0
-			}
-			continue
-		}
-		dst := bit(ins.dst)
-		src := bit(ins.src)
 		if ins.op == Asm.movaps && ins.args == Args.pair {
-			if ins.dst == ins.src || (dead & dst) != 0 ||
-					((dead & src) != 0 && redirect(code, first, at, ins.src, ins.dst)?) {
+			if ins.dst == ins.src || (live & xmm_bit(ins.dst)) == 0 ||
+					((live & xmm_bit(ins.src)) == 0 && redirect(code, first, at, ins.src, ins.dst)?) {
 				code.set(at, Inst{})?
 				continue
 			}
+		} else if ins.op == Asm.movdqu && ins.args == Args.load {
+			reuse_load(code, at, end, ins)?
 		}
-		if defines(ins) {
-			dead |= dst
-		} else {
-			dead &= ~dst
+		use := operands(ins)
+		live = (live & ~use.writes) | use.reads
+	}
+}
+
+// Each selected block has the same outgoing edges as its portable
+// counterpart. Only its instruction range changes during selection.
+@no_copy
+struct VectorCopies {
+	@private var live Liveness
+	@private var starts List<int64>
+
+	@no_heap
+	func new() {
+		pending this.live = Liveness.new()?
+		pending this.starts = List<int64>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.starts.destroy()
+		this.live.destroy()
+	}
+
+	func begin(cfg Control) Result {
+		this.starts.clear()
+		this.starts.reserve(cfg.graph.blocks.len + 1)?
+	}
+
+	@no_heap
+	func mark(at int64) Result {
+		this.starts.append_reserved(at)?
+	}
+
+	func run(@borrow_mut code List<Inst>, cfg Control) Result {
+		this.mark(isize(code.len))?
+		if cfg.graph.blocks.len == 1 {
+			return propagate(code, this.starts[0]?, this.starts[1]?, 0)
 		}
-		dead &= ~src
+		this.live.begin(cfg)?
+		for id in cfg.graph.order {
+			@borrow_mut state := this.live.blocks[id]?
+			for @borrow ins in code.slice(this.starts[id]?, this.starts[unchecked(id + 1)]?)? {
+				use := operands(ins)
+				state.record(use.reads, use.writes)
+			}
+		}
+		this.live.solve(cfg)?
+		for id in cfg.graph.order {
+			propagate(code, this.starts[id]?, this.starts[unchecked(id + 1)]?, (this.live.blocks[id]?).outgoing)?
+		}
 	}
 }

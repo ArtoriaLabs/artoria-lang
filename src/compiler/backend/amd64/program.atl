@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.target.abi.layout import aligned
+from compiler.target.platform import Cpu
+from compiler.backend.amd64.frame.rotate import bind_masks
 from compiler.backend.unit import Unit
 from compiler.backend.program import verify_rewritten
 from compiler.backend.amd64.assembler import Assembler, Procedure
-from compiler.backend.amd64.optimize.vectors import vector_copies
+from compiler.backend.amd64.optimize.vectors import VectorCopies
 from compiler.backend.amd64.optimize.peephole import optimize, optimize_procedure
 from compiler.backend.amd64.platform.adapters import adapters
 from compiler.backend.amd64.assembly.program import assembly as listing
@@ -14,7 +16,7 @@ from compiler.ir.policy import Level
 from compiler.timing import Timer
 import std.os.clock as clock
 from std.codegen.program import Function
-from compiler.ir.steps import Operation
+from compiler.ir.steps import Operation, Step
 from compiler.ir.lanes import Lane, input_bit
 from compiler.link.object import Part
 from compiler.backend.amd64.frame.encoding import select
@@ -73,10 +75,26 @@ func epilogue(@borrow_mut out List<Inst>, frame Frame, size, vector_base int64) 
 	out.append(Inst{op: Asm.ret})?
 }
 
+@private
+func body(@borrow_mut out List<Inst>, frame Frame, steps Step[], stack bool, size, vector_base int64) Result {
+	for @borrow step in steps {
+		if step.op == Operation.ret {
+			if stack {
+				epilogue(out, frame, size, vector_base)?
+			} else {
+				out.append(Inst{op: Asm.ret})?
+			}
+		} else {
+			select(out, frame, step)?
+		}
+	}
+}
+
 // Selection sees the same local reads, writes, branches and resolved
 // symbols as every other backend. No source expression is lowered here.
 @private
-func function(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, fn Function, index int64, debug bool) Result<void, Error> {
+func function(@borrow_mut unit Unit, @borrow_mut out Assembler, @borrow_mut copies VectorCopies,
+		frame Frame, fn Function, index int64, debug bool) Result<void, Error> {
 	outgoing := unchecked(fn.outgoing * 8)
 	pushed := unchecked(frame.saved * 8)
 	size := unchecked(aligned((frame.stack_size + outgoing + pushed), 16) - pushed)
@@ -89,20 +107,16 @@ func function(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, fn 
 	if stack {
 		prologue(unit, out, frame, size, vector_base)?
 	}
-	first := isize(out.instructions.len)
-	for @borrow step in unit.program.steps.slice(fn.first, fn.end)? {
-		if step.op == Operation.ret {
-			if stack {
-				epilogue(out.instructions, frame, size, vector_base)?
-			} else {
-				out.instructions.append(Inst{op: Asm.ret})?
-			}
-		} else {
-			select(out.instructions, frame, step)?
-		}
-	}
 	if unit.settings.level != Level.off && (frame.live.fixed & input_bit(Lane.fp0)) != 0 {
-		vector_copies(out.instructions, first, isize(out.instructions.len))?
+		@borrow cfg := frame.live.rewrite.control
+		copies.begin(cfg)?
+		for @borrow block in cfg.graph.blocks {
+			copies.mark(isize(out.instructions.len))?
+			body(out.instructions, frame, unit.program.steps.slice(block.first, block.end)?, stack, size, vector_base)?
+		}
+		copies.run(out.instructions, cfg)?
+	} else {
+		body(out.instructions, frame, unit.program.steps.slice(fn.first, fn.end)?, stack, size, vector_base)?
 	}
 	(unit.obj.symbols[fn.symbol]?).part = Part.absent
 	out.finish(fn.symbol, unchecked(index + 1), fn.cold)?
@@ -110,7 +124,11 @@ func function(@borrow_mut unit Unit, @borrow_mut out Assembler, frame Frame, fn 
 
 @private
 func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, @borrow_mut watch Timer, listing_only bool) Result<void, Error> {
-	scoped frame := Frame.new()?
+	if unit.settings.target.cpu == Cpu.amd64_v2 {
+		bind_masks(unit)?
+	}
+	scoped frame := Frame.new(unit.settings.target.cpu)?
+	scoped copies := VectorCopies.new()?
 	scoped writer := Encoder.new()?
 	if listing_only {
 		out.instructions.reserve(unit.program.steps.len)?
@@ -163,7 +181,7 @@ func select_program(@borrow_mut out Assembler, @borrow_mut unit Unit, @borrow_mu
 		if watch.start != 0 {
 			watch.allocated = unchecked(watch.allocated + (clock.monotonic_ns() - start))
 		}
-		function(unit, out, frame, fn, index, unit.settings.debug)?
+		function(unit, out, copies, frame, fn, index, unit.settings.debug)?
 		if stream {
 			proc := out.procedures[unchecked(out.procedures.len - 1)]?
 			if watch.start != 0 {
