@@ -435,7 +435,9 @@ result.
 
 For `Reader | Writer`, a call must be valid for every alternative.
 Omit an argument only when they agree on its default value.
-`Reader & Writer` promises the members of both.
+`Reader & Writer` promises the members of both. If two interfaces agree
+on the signature of `read` and only one promises `@pure`, their intersection
+allows a pure call. Their union needs both to promise purity.
 
 ### Associated types
 
@@ -471,9 +473,11 @@ implementing type.
 
 Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
 `U` to be that type. On a single method, `@always(U is S.Item)` applies
-the same restriction without restricting the enclosing type. An
-interface with associated types is a compile-time constraint and cannot
-be used as a dynamic view.
+the same restriction without restricting the enclosing type. With
+`@always(S is Source && U is S.Item)`, the promise about `S` is also
+available in the parameter and return types. Splitting the clauses across
+two `@always` attributes has the same effect. An interface with associated
+types is a compile-time constraint and cannot be used as a dynamic view.
 
 ### Explicit phantom parameters
 

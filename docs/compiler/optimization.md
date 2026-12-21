@@ -118,6 +118,11 @@ repeated writes to disjoint ranges in batches of 64. A private by-value
 copy also supplies independent storage for its own fields.
 Pointers stored inside a record do not inherit exclusivity.
 
+When only disjoint fields of a private record are observed, a copy can
+load those fields at the original copy site, even across a branch with a
+default value. For `lookup(i).tag` this can mean a single load from the
+record. Exposing the destination address keeps the full snapshot.
+
 Within a block, neighboring array accesses can share one scaled address.
 The base, stride and index definition must agree. Each access keeps its
 bounds check and memory dependencies. Narrow index arithmetic can wrap

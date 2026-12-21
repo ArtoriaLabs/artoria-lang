@@ -14,7 +14,7 @@ from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.capabilities import Ability, named
 from compiler.frontend.types.constraints import special
 from compiler.frontend.types.generics import Evidence, explicit_argument, explicit_types, instantiate, complete_arguments
-from compiler.frontend.types.model import Model, Info, Form, Mode, access
+from compiler.frontend.types.model import Model, Info, Form, Mode, QualifiedType, access
 from compiler.frontend.types.records import layout
 from compiler.frontend.types.references import ReferenceKind, TypeReference, reference, parameter
 
@@ -159,35 +159,37 @@ func storage_type(m Model, value Info) int64 {
 }
 
 @private @pure
-func known_type(m Model, ref TypeReference) int64 {
+func known_type(m Model, ref TypeReference) QualifiedType {
 	switch ref.kind {
 		case .known:
-			return ref.id
+			return QualifiedType{typ: ref.id}
 		case .parameter, .member:
 			binding := m.local_info(ref.id)
-			return binding.immediate ? int64(0) : binding.typ
+			if !binding.immediate {
+				return binding.qualified()
+			}
 		case .declaration:
 			kind := m.tree.node(ref.id).op
 			if kind == Op.record || kind == Op.enumeration || kind == Op.prototype || kind == Op.alias {
-				return m.info(ref.id).typ
+				return m.info(ref.id).qualified()
 			}
 	}
-	return 0
+	return QualifiedType{}
 }
 
 @pure
 func named_type(m Model, token int64) int64 {
-	return known_type(m, reference(m, token, 0, m.active))
+	return known_type(m, reference(m, token, 0, m.active)).typ
 }
 
 func bare_type(@borrow_mut m Model, token int64) Result<int64, Error> {
-	return resolve_reference(m, reference(m, token, 0, m.active), token)
+	return (resolve_reference(m, reference(m, token, 0, m.active), token)?).typ
 }
 
 // A name without angle brackets requests an instance only if every
 // parameter has a default. Keep the concrete ID off the template's type
 // slot so an explicit specialization still takes the ordinary path.
-func resolve_reference(@borrow_mut m Model, ref TypeReference, token int64) Result<int64, Error> {
+func resolve_reference(@borrow_mut m Model, ref TypeReference, token int64) Result<QualifiedType, Error> {
 	if ref.kind == ReferenceKind.projection {
 		owner := resolve_type(m, ref.id, evidence: true)?
 		return type_member(m, owner, token)
@@ -209,28 +211,28 @@ func resolve_reference(@borrow_mut m Model, ref TypeReference, token int64) Resu
 	if n.op == Op.record && n.right != 0 && m.tree.node(n.right).right != 0 {
 		cached := m.info(decl).default_type
 		if cached != 0 {
-			return int64(cached)
+			return QualifiedType{typ: int64(cached)}
 		}
 		typ := specialize(m, decl, token, 0)?
 		info := m.info(decl)
 		info.default_type = uint32.try_from(typ)?
 		m.details.set(decl, info)?
-		return typ
+		return QualifiedType{typ: typ}
 	}
 	if n.op == Op.record || n.op == Op.enumeration || n.op == Op.prototype {
-		return m.info(decl).typ
+		return m.info(decl).qualified()
 	}
-	return 0
+	return QualifiedType{}
 }
 
 // Alias bindings belong to their declaring specialization. A file-level
 // alias always resolves outside the scope of the using function.
-func resolve_alias(@borrow_mut m Model, id int64, owner int64 = 0) Result<int64, Error> {
+func resolve_alias(@borrow_mut m Model, id int64, owner int64 = 0) Result<QualifiedType, Error> {
 	origin := m.original(owner)
 	instance := unchecked(id + owner - origin)
 	info := m.info(instance)
 	if info.typ != 0 {
-		return info.typ
+		return info.qualified()
 	}
 	decl := m.tree.node(id)
 	if info.constrained {
@@ -252,12 +254,13 @@ func resolve_alias(@borrow_mut m Model, id int64, owner int64 = 0) Result<int64,
 		info.typ = storage_type(m, m.local_info(decl.left))
 	} else {
 		info.typ = resolve_type(m, decl.left, evidence: owner != 0)?
+		info.immutable = m.local_info(decl.left).immutable
 	}
 	info.stale = false
 	m.details.set(instance, info)?
 	unchecked(m.layout_depth--)
 	m.restore_context(outer)
-	return info.typ
+	return info.qualified()
 }
 
 func member_aliases(@borrow_mut m Model, owner int64) Result<void, Error> {
@@ -273,14 +276,17 @@ func member_aliases(@borrow_mut m Model, owner int64) Result<void, Error> {
 
 // A requirement matches only a public alias. A source-level selection
 // can also name a nested declaration or an accessible private alias.
-// Keep declarations distinct from types until applying any arguments.
-@private
-func project_member(@borrow_mut m Model, owner, token int64, local bool) Result<TypeReference, Error> {
+// Only nested declarations can accept new arguments. An alias has
+// already fixed the arguments, including their qualifications.
+func member_binding(@borrow_mut m Model, owner, token int64, local bool = false, args int64 = 0) Result<QualifiedType, Error> {
 	t := m.typ(owner)
 	if t.parameter {
 		member := m.field(owner, m.tree.text(token))
 		if m.node(member).op == Op.associated {
-			return TypeReference{kind: ReferenceKind.known, id: m.info(member).typ}
+			if args != 0 {
+				return_err m.tree.error_at(token, "this type does not accept arguments")
+			}
+			return m.info(member).qualified()
 		}
 	} else if t.decl != 0 {
 		decl := m.original(t.decl)
@@ -291,38 +297,30 @@ func project_member(@borrow_mut m Model, owner, token int64, local bool) Result<
 				if local {
 					return_err m.tree.issue(token, Reason.unexported, "private type alias is inaccessible here", item.token)
 				}
-				return TypeReference{}
+				return QualifiedType{}
 			}
-			return TypeReference{kind: ReferenceKind.known, id: resolve_alias(m, member, t.decl)?}
+			if args != 0 {
+				return_err m.tree.error_at(token, "this type does not accept arguments")
+			}
+			return resolve_alias(m, member, t.decl)
 		}
 		if local && (item.op == Op.record || item.op == Op.enumeration) {
 			check_access(m.tree, token, member)?
-			return TypeReference{id: member}
+			if args != 0 {
+				return QualifiedType{typ: specialize(m, member, token, args)?}
+			}
+			return resolve_reference(m, TypeReference{id: member}, token)
 		}
 	}
-	return TypeReference{}
+	return QualifiedType{}
 }
 
-func member_binding(@borrow_mut m Model, owner, token int64, local bool = false) Result<int64, Error> {
-	ref := project_member(m, owner, token, local)?
-	if ref.kind == ReferenceKind.known || ref.id == 0 {
-		return ref.id
-	}
-	return resolve_reference(m, ref, token)
-}
-
-func type_member(@borrow_mut m Model, owner, token int64, args int64 = 0) Result<int64, Error> {
-	ref := project_member(m, owner, token, true)?
-	if ref.id == 0 {
+func type_member(@borrow_mut m Model, owner, token int64, args int64 = 0) Result<QualifiedType, Error> {
+	binding := member_binding(m, owner, token, true, args)?
+	if binding.typ == 0 {
 		return_err m.tree.issue(token, Reason.wrong_type, f"expected a nested or associated type named {m.tree.text(token)}"?)
 	}
-	if args != 0 {
-		if ref.kind != ReferenceKind.declaration {
-			return_err m.tree.error_at(token, "this type does not accept arguments")
-		}
-		return specialize(m, ref.id, token, args)
-	}
-	return resolve_reference(m, ref, token)
+	return binding
 }
 
 func concrete(@borrow_mut m Model, token, args int64) Result<int64, Error> {
@@ -399,7 +397,8 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 		n = Node{op: Op.type_name, token: selected.token, third: selected.left, left: n.right}
 	}
 	validate(m.tree, n.attrs, Site.type_use)?
-	var t, argument int64
+	var t int64
+	var argument, inherited_immutable bool
 	if n.op == Op.generic {
 		name := m.tree.node(n.left).token
 		if m.tree.text(name) == "Result" {
@@ -409,17 +408,18 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 		}
 	} else if n.op == Op.type_name || n.op == Op.base_type {
 		ref := reference(m, n.token, n.third, m.active)
+		var binding QualifiedType
 		if ref.kind == ReferenceKind.projection && n.left != 0 {
 			owner := resolve_type(m, ref.id, evidence: true)?
-			t = type_member(m, owner, n.token, n.left)?
+			binding = type_member(m, owner, n.token, n.left)?
 		} else if n.left == 0 {
-			t = resolve_reference(m, ref, n.token)?
+			binding = resolve_reference(m, ref, n.token)?
 		} else {
-			t = known_type(m, ref)
+			binding = known_type(m, ref)
 		}
-		if ref.kind == ReferenceKind.parameter {
-			argument = ref.id
-		}
+		t = binding.typ
+		argument = ref.kind == ReferenceKind.parameter
+		inherited_immutable = binding.immutable
 		if t != 0 {
 			shape := m.typ(t)
 			if shape.form == Form.attribute && (n.attrs != 0 || !m.tree.phantom_parameter(m.tree.node(formal))) {
@@ -503,18 +503,16 @@ func resolve_type(@borrow_mut m Model, id int64, evidence bool = false, formal i
 	form := resolved.form
 	// A generic container can own its stored T and return a view of T.
 	// For value specializations those contracts reduce to ordinary copies.
-	if argument != 0 && n.attrs != 0 && resolved.plain() {
+	if argument && n.attrs != 0 && resolved.plain() {
 		if mode == Mode.owner || (mode == Mode.read && !resolved.no_copy && m.tree.node(m.tree.attr(n.attrs, "borrow")).left != 0) {
 			mode = Mode.plain
 		}
 	}
-	immutable := m.tree.has(n.attrs, "immutable")
-	if argument != 0 {
-		immutable = immutable || m.local_info(argument).immutable
-		// An exclusive borrow of a frozen argument is still readonly.
-		if mode == Mode.write && (form == Form.text || immutable) && m.tree.node(m.tree.attr(n.attrs, "borrow_mut")).left != 0 {
-			mode = Mode.read
-		}
+	immutable := inherited_immutable || m.tree.has(n.attrs, "immutable")
+	// An exclusive borrow of a frozen argument is still readonly.
+	if mode == Mode.write && (immutable || (argument && form == Form.text)) &&
+		m.tree.node(m.tree.attr(n.attrs, "borrow_mut")).left != 0 {
+		mode = Mode.read
 	}
 	// A storage parameter checks ownership against the completed layout,
 	// including arguments which refer to a still incomplete record.

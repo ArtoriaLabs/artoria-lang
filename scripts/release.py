@@ -34,6 +34,20 @@ def compiler_path(compiler):
     raise RuntimeError("Run bootstrap.ps1 first or pass --compiler with a recent ATL executable.")
 
 
+def stage_sources(root):
+    # Published sources come from the LF checkout in repository.snapshot.
+    # Compile the same text in local previews without changing the worktree.
+    def copy_source(source, destination):
+        path = Path(source)
+        if path.suffix in {".atl", ".mod"} or path.name == "LICENSE":
+            Path(destination).write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
+        else:
+            shutil.copyfile(source, destination)
+
+    shutil.copytree(ROOT / "src", root / "src", copy_function=copy_source)
+    copy_source(ROOT / "LICENSE", root / "LICENSE")
+
+
 def release(args):
     name = repository.repository()
     refs = repository.remote_refs()
@@ -61,8 +75,7 @@ def release(args):
         with tempfile.TemporaryDirectory(dir=BUILD) as directory:
             root = Path(directory)
             if args.dry_run:
-                shutil.copytree(ROOT / "src", root / "src")
-                shutil.copyfile(ROOT / "LICENSE", root / "LICENSE")
+                stage_sources(root)
                 output = root / "packages"
             else:
                 head = repository.git("rev-parse", "HEAD")
@@ -109,7 +122,10 @@ def main():
     BUILD.mkdir(exist_ok=True)
     if args.package_only:
         # Keep the pinned host archive and interrupted uploads intact.
-        archives.build(compiler_path(args.compiler), ROOT, BUILD / "packages", read(ROOT))
+        with tempfile.TemporaryDirectory(dir=BUILD) as directory:
+            root = Path(directory)
+            stage_sources(root)
+            archives.build(compiler_path(args.compiler), root, BUILD / "packages", read(root))
     else:
         release(args)
 
