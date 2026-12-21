@@ -5,6 +5,9 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Target/X86/X86InstrInfo.cpp#L5814-L5820
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/LivePhysRegs.cpp#L220-L245
 
+// Forward queries stop at a read or a full definition.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineBasicBlock.cpp#L1707-L1739
+
 from compiler.ir.analysis.liveness import LiveSet, Liveness
 from compiler.ir.graph import Control
 from compiler.ir.lanes import Lane, input_bit
@@ -17,7 +20,7 @@ from std.codegen.program import Output
 
 // Storage forwarding can leave more than one byte extension between
 // the original boolean and the test. Never match across a block entry.
-@pure
+@private @pure
 func boolean_start(steps List<Step>, first, at int64, cc Cond) Result<int64> {
 	if unchecked(at - first) < 3 || (cc != Cond.equal && cc != Cond.unequal) {
 		return -1
@@ -45,7 +48,7 @@ func boolean_start(steps List<Step>, first, at int64, cc Cond) Result<int64> {
 // This pass needs only two bits per block. Stop at the first use or
 // full definition of each. Unknown implicit operands keep both live.
 @private @no_heap
-func summarize(@borrow_mut state LiveSet, steps Step[], output Output) {
+func summarize(@borrow_mut state LiveSet, steps Step[], output Output, needed uint32) {
 	for @borrow step in steps {
 		var reads, writes uint32
 		switch step.op {
@@ -102,41 +105,115 @@ func summarize(@borrow_mut state LiveSet, steps Step[], output Output) {
 			reads |= value
 		}
 		state.record(reads, writes)
-		if (state.incoming | state.writes) == both {
+		if ((state.incoming | state.writes) & needed) == needed {
 			return
 		}
 	}
 }
 
-// Keep the original boolean if a successor uses it, or if the test's
-// predicate reaches another consumer. This includes loop back edges.
-func fold_conditions(@borrow_mut steps List<Step>, cfg Control, @borrow_mut live Liveness, output Output) Result {
-	live.begin(cfg)?
-	for id in cfg.graph.order {
-		block := cfg.graph.blocks[id]?
-		summarize(live.blocks[id]?, steps.slice(block.first, block.end)?, output)
+@private
+struct Candidate {
+	var block, first, at int64
+}
+
+@private
+struct Query {
+	var block int64
+	var needed uint32
+}
+
+@no_copy
+struct Conditions {
+	@private var candidates List<Candidate>
+	@private var work List<Query>
+	@private var visited List<uint32>
+	@private var live Liveness
+
+	@no_heap
+	func new() {
+		pending this.candidates = List<Candidate>.new()?
+		pending this.work = List<Query>.new()?
+		pending this.visited = List<uint32>.new()?
+		pending this.live = Liveness.new()?
 	}
-	live.solve(cfg)?
-	for id in cfg.graph.order {
-		if (live.blocks[id]?).outgoing != 0 {
-			continue
-		}
-		block := cfg.graph.blocks[id]?
-		if unchecked(block.end - block.first) < 4 {
-			continue
-		}
-		at := unchecked(block.end - 1)
-		branch := steps[at]?
-		if branch.op != Operation.branch {
-			continue
-		}
-		first := boolean_start(steps, block.first, at, branch.cc)?
+
+	@no_heap
+	func destroy() {
+		this.live.destroy()
+		this.visited.destroy()
+		this.work.destroy()
+		this.candidates.destroy()
+	}
+
+	func consider(steps List<Step>, block, start, at int64, cc Cond) Result {
+		first := boolean_start(steps, start, at, cc)?
 		if first >= 0 {
-			cc := (steps[first]?).cc
-			(steps[at]?).cc = branch.cc == Cond.equal ? cc.inverse() : cc
-			for i in first..at {
+			this.candidates.append(Candidate{block: block, first: first, at: at})?
+		}
+	}
+
+	// Follow only the outputs that survive each block. A shared suffix
+	// or a back edge needs at most one visit per bit, across all branches.
+	// Leave the original instructions intact until every proof is complete.
+	@private
+	func has_use(steps List<Step>, cfg Control, output Output) Result<bool> {
+		this.visited.clear()
+		this.visited.resize(cfg.graph.blocks.len)?
+		this.work.clear()
+		for item in this.candidates {
+			this.work.append(Query{block: item.block, needed: both})?
+		}
+		for this.work.len != 0 {
+			query := this.work.pop()?
+			block := cfg.graph.blocks[query.block]?
+			for id in cfg.graph.edges.slice(block.edges, block.limit)? {
+				@borrow_mut seen := this.visited[id]?
+				needed := query.needed & ~seen
+				if needed == 0 {
+					continue
+				}
+				seen |= needed
+				next := cfg.graph.blocks[id]?
+				var state LiveSet
+				summarize(state, steps.slice(next.first, next.end)?, output, needed)
+				if (state.incoming & needed) != 0 {
+					return true
+				}
+				remaining := needed & ~state.writes
+				if remaining != 0 && next.edges != next.limit {
+					this.work.append(Query{block: id, needed: remaining})?
+				}
+			}
+		}
+		return false
+	}
+
+	func fold(@borrow_mut steps List<Step>, cfg Control, output Output) Result {
+		if this.candidates.len == 0 {
+			return
+		}
+		// A read anywhere in the union of the paths requires a precise
+		// per-branch answer. Keep independent folds in the same function.
+		separate := this.has_use(steps, cfg, output)?
+		if separate {
+			this.live.begin(cfg)?
+			for id in cfg.graph.order {
+				block := cfg.graph.blocks[id]?
+				summarize(this.live.blocks[id]?, steps.slice(block.first, block.end)?, output, both)
+			}
+			this.live.solve(cfg)?
+		}
+		for item in this.candidates {
+			if separate && (this.live.blocks[item.block]?).outgoing != 0 {
+				continue
+			}
+			cc := (steps[item.first]?).cc
+			@borrow_mut branch := steps[item.at]?
+			branch.cc = branch.cc == Cond.equal ? cc.inverse() : cc
+			for i in item.first..item.at {
 				steps.set(i, Step{})?
 			}
 		}
+		this.candidates.clear()
 	}
 }

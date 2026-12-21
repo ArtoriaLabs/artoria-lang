@@ -6,57 +6,155 @@
 // https://github.com/swiftlang/swift/blob/3b1978d364dc9e86f73c322aa17a3f4bf3736037/lib/AST/RequirementMachine/GenericSignatureQueries.cpp#L353-L385
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_trait_selection/src/traits/project.rs#L257-L286
 
-from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.syntax.tree import Syntax, Op
-from compiler.frontend.types.constraints import proof_type, resolve_bound, require_argument
-from compiler.frontend.types.model import Model
-from compiler.frontend.types.references import parameter_reference
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/constrained_generic_params.rs#L119-L164
 
-// A type parameter precedes its bound in the syntax arena. The bound's
-// last node excludes any default argument and the following parameters.
-@pure
-func dependent_bound(s Syntax, first, param int64) bool {
-	end := s.node(param).third
-	for id in unchecked(param + 1)..unchecked(end + 1) {
-		n := s.node(id)
-		if n.op == Op.type_name && n.third != 0 && !s.token(n.token).nested {
-			owner := s.node(n.third)
-			if owner.left != 0 || parameter_reference(s, first, owner) != 0 {
-				return true
-			}
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.capabilities import Domain, abstract_shape
+from compiler.frontend.types.constraints import proof_type, resolve_bound, require_argument
+from compiler.frontend.types.model import Model, Info, Form
+from compiler.frontend.types.references import parameter_reference, parameter
+
+// Collect dependencies once from the expression, including the operands of
+// a synthesized @always intersection. C.Item needs C's witness. A plain use
+// of U in ComparableTo<U> needs only its identity and creates no such edge.
+@private
+func collect(@borrow_mut m Model, first, id int64, owner bool, depth int64) Result<bool, Error> {
+	n := m.tree.node(id)
+	if depth >= 128 {
+		return_err m.tree.issue(n.token, Reason.recursive_layout, "excessively deep constraint")
+	}
+	next := unchecked(depth + 1)
+	if n.op == Op.require_all || n.op == Op.require_one {
+		left := collect(m, first, n.left, false, next)?
+		right := collect(m, first, n.right, false, next)?
+		return left || right
+	}
+	if n.op == Op.slice_type || n.op == Op.array_type || n.op == Op.nullable_type {
+		return collect(m, first, n.left, owner, next)
+	}
+	if n.op != Op.type_name {
+		return false
+	}
+	var delayed bool
+	if n.third != 0 && !m.tree.token(n.token).nested {
+		delayed = collect(m, first, n.third, true, next)?
+	} else if owner {
+		param := parameter_reference(m.tree, first, n)
+		if param != 0 {
+			m.bound_owners.append(param)?
 		}
+		// Format<CAP>.Word needs the current constant substitutions too.
+		delayed = param != 0 || n.left != 0
+	}
+	arg := n.left
+	for arg != 0 {
+		if collect(m, first, arg, owner, next)? {
+			delayed = true
+		}
+		arg = m.tree.node(arg).next
+	}
+	return delayed
+}
+
+func template_bound(@borrow_mut m Model, first, expr int64) Result<Info, Error> {
+	start := m.bound_owners.len
+	if !m.tree.has_paths || !collect(m, first, expr, false, 0)? {
+		return resolve_bound(m, expr)
+	}
+	// Only the unshifted declaration stores the dependency span. Each
+	// specialization owns its resolved requirement at expr + shift.
+	plan := Info{dependent_bound: true, choices: Domain.all, offset: start, limit: m.bound_owners.len}
+	m.details.set(expr, plan)?
+	return plan
+}
+
+@private @pure
+func exact_type(m Model, expr int64) int64 {
+	bound := m.info(expr)
+	if m.node(expr).op == Op.require_all {
+		left := exact_type(m, bound.dependency)
+		return left != 0 ? left : exact_type(m, bound.offset)
+	}
+	return m.typ(bound.typ).form != Form.contract ? bound.typ : int64(0)
+}
+
+// Only strengthen a placeholder owned by this proof. Following the
+// projection back to its root prevents a method from changing a sibling's
+// receiver or an argument supplied by a caller.
+@private @pure
+func local_proof(m Model, typ int64) bool {
+	for m.typ(typ).parameter {
+		id := int64(m.typ(typ).proof_name)
+		n := m.node(id)
+		if n.op == Op.type_param && parameter(m, n.token) == id {
+			arg := m.local_info(id)
+			return arg.proof && arg.typ == typ
+		}
+		if n.op != Op.associated {
+			return false
+		}
+		typ = m.info(id).receiver
 	}
 	return false
 }
 
-// Check the ordinary parameters first. Walk only the remaining dependencies
-// and memoize their resolved bounds in the specialization's reserved slots.
-func bind_dependent(@borrow_mut m Model, first, param, token int64, depth int64 = 0) Result<void, Error> {
-	p := m.tree.node(param)
-	slot := unchecked(p.third + m.shift)
-	state := m.info(slot)
-	if state.constrained {
+// In U C.Item & ComparableTo<U>, U and C.Item share one identity. Replace
+// the identity leaf with its existing guarantees before attaching the new
+// ones, so a method lookup never follows the same type back to itself.
+@private
+func strengthen(@borrow_mut m Model, expr, typ, previous int64) Result<int64, Error> {
+	item := m.info(expr)
+	op := m.node(expr).op
+	if op != Op.require_all && op != Op.require_one {
+		return item.typ == typ ? previous : expr
+	}
+	left := strengthen(m, item.dependency, typ, previous)?
+	right := strengthen(m, item.offset, typ, previous)?
+	if left == item.dependency && right == item.offset {
+		return expr
+	}
+	item.dependency = left
+	item.offset = right
+	combined := m.details.allocate()?
+	m.details.set(combined, item)?
+	return combined
+}
+
+// Bind a receiver before selecting its members. Only actual dependencies
+// participate in cycle detection. A completed slot is reusable immediately.
+func bind_dependent(@borrow_mut m Model, param, token int64, depth int64 = 0) Result<void, Error> {
+	actual := m.local_info(param)
+	expr := actual.dependency
+	if expr == 0 {
 		return
 	}
-	if state.stale || depth >= 128 {
-		return_err m.tree.issue(p.token, Reason.generic_bound, "cyclic or excessively deep dependent type bound")
+	if actual.stale || depth >= 128 {
+		return_err m.tree.issue(m.tree.node(param).token, Reason.generic_bound, "cyclic or excessively deep dependent type bound")
 	}
-	state.stale = true
-	m.details.set(slot, state)?
-	for id in unchecked(param + 1)..unchecked(p.third + 1) {
-		node := m.tree.node(id)
-		other := parameter_reference(m.tree, first, node)
-		if other != 0 && m.info(other).dependent_bound {
-			bind_dependent(m, first, other, token, unchecked(depth + 1))?
+	slot := unchecked(param + m.shift)
+	actual.stale = true
+	m.details.set(slot, actual)?
+	plan := m.info(expr)
+	for i in plan.offset..plan.limit {
+		other := m.bound_owners[i]?
+		bind_dependent(m, other, token, unchecked(depth + 1))?
+	}
+	bound := resolve_bound(m, expr, shift: m.shift)?
+	requirement := unchecked(expr + m.shift)
+	if m.proving && m.typ(actual.typ).decl == expr {
+		exact := exact_type(m, requirement)
+		actual.typ = exact != 0 ? exact : proof_type(m, requirement, bound, param)?
+		if exact != 0 && m.node(requirement).op == Op.require_all && local_proof(m, exact) {
+			t := m.typ(exact)
+			requirement = strengthen(m, requirement, exact, t.decl)?
+			narrowed := abstract_shape(requirement, t.promises | bound.promises, t.choices & bound.choices)
+			narrowed.proof_name = t.proof_name
+			m.types.set(exact, narrowed)?
 		}
 	}
-	state.stale = false
-	m.details.set(slot, state)?
-	bound := resolve_bound(m, p.third, shift: m.shift)?
-	actual := m.local_info(param)
-	if m.proving && m.typ(actual.typ).decl == p.third {
-		actual.typ = proof_type(m, slot, bound, param)?
-		m.details.set(unchecked(param + m.shift), actual)?
-	}
-	require_argument(m, actual.typ, slot, token, actual.immutable)?
+	actual.stale = false
+	actual.dependency = 0
+	m.details.set(slot, actual)?
+	require_argument(m, actual.typ, requirement, token, actual.immutable)?
 }
