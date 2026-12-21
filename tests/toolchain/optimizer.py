@@ -773,9 +773,12 @@ def check_memory(compiler, listing):
     for function in ("read_window", "window_fields", "joined"):
         if not block_loads(original, function) or block_loads(optimized, function):
             raise AssertionError(f"{function} should use the original storage without copying blocks")
-    for function in ("late_argument", "change_window"):
-        if not block_loads(optimized, function):
-            raise AssertionError(f"{function} must retain an independent writable snapshot")
+    if not block_loads(optimized, "late_argument"):
+        raise AssertionError("a later argument must not change the snapshot passed to a call")
+    # Only the length is observable. The one field read was overwritten in
+    # the private copy, so neither reading nor writing the payload is needed.
+    if not live(optimized, "change_window", "bounds") or live(optimized, "change_window", "element"):
+        raise AssertionError("change_window should keep the length check and discard the payload access")
 
     for kind in ("bounds", "element"):
         before = live(original, "pair_at", kind)
@@ -821,13 +824,20 @@ def check_memory(compiler, listing):
     if len(calls & inputs) != 1:
         raise AssertionError("only the mutating call should supply a new memory version")
 
-    def aggregate_accesses(level):
+    for level in ("-O0", "-O1", "-O3"):
         graphs = inspect(compiler, listing, "records_test.atl", level, "scalar")
-        return [row for kind in ("load", "assign") for row in live(graphs, "move_x", kind)
-                if "u192" in row or any(x.startswith("memory=") for x in row)]
-
-    if not aggregate_accesses("-O0") or aggregate_accesses("-O3"):
-        raise AssertionError("direct copies of three independent fields should promote together")
+        whole = [row for kind in ("load", "assign") for row in live(graphs, "move_x", kind)
+                 if "u192" in row or any(x.startswith("memory=") for x in row)]
+        if bool(whole) != (level == "-O0"):
+            raise AssertionError(f"{level} unexpected storage for a local copy of three fields")
+        if level == "-O0":
+            continue
+        for function in ("read_tag", "advance"):
+            if not live(graphs, function, "element"):
+                raise AssertionError(f"{level} {function} should read directly from the input")
+            for kind in ("load", "assign", "clear"):
+                if any(token.startswith("block[") for row in live(graphs, function, kind) for token in row):
+                    raise AssertionError(f"{level} {function} still materializes the entire packet")
 
 
 def check_profile(compiler, directory, binary, source, listing):

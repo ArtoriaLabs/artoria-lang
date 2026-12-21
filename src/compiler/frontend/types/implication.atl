@@ -51,7 +51,7 @@ func prove(m Model, given, needed int64, @borrow_mut proofs Proofs) Result<bool>
 	if a != Op.require_all && a != Op.require_one && b != Op.require_all && b != Op.require_one {
 		return atomic(m, given, needed)
 	}
-	key := (uint64(uint32.try_from(given)?) << 32) | uint64(uint32.try_from(needed)?)
+	key := pair(given, needed)?
 	if index := proofs.find(key)? {
 		return proofs.values()[index]?
 	}
@@ -62,13 +62,14 @@ func prove(m Model, given, needed int64, @borrow_mut proofs Proofs) Result<bool>
 		ok = prove(m, x.dependency, needed, proofs)? && prove(m, x.offset, needed, proofs)?
 	} else if b == Op.require_all {
 		ok = prove(m, given, y.dependency, proofs)? && prove(m, given, y.offset, proofs)?
+	} else if a == Op.require_all && b == Op.require_one {
+		// Neither source conjunct nor target alternative has to suffice
+		// on its own. Carry what remains to prove across source conjuncts.
+		ok = distributed(m, given, needed)?
+	} else if a == Op.require_all {
+		ok = prove(m, x.dependency, needed, proofs)? || prove(m, x.offset, needed, proofs)?
 	} else {
-		if a == Op.require_all {
-			ok = prove(m, x.dependency, needed, proofs)? || prove(m, x.offset, needed, proofs)?
-		}
-		if !ok && b == Op.require_one {
-			ok = prove(m, given, y.dependency, proofs)? || prove(m, given, y.offset, proofs)?
-		}
+		ok = prove(m, given, y.dependency, proofs)? || prove(m, given, y.offset, proofs)?
 	}
 	proofs.set(key, ok)?
 	return ok
@@ -80,4 +81,132 @@ func entails(m Model, given, needed int64) Result<bool> {
 	}
 	scoped proofs := Proofs.new()?
 	return prove(m, given, needed, proofs)
+}
+
+@private @pure
+func pair(first, second int64) Result<uint64> {
+	return (uint64(uint32.try_from(first)?) << 32) | uint64(uint32.try_from(second)?)
+}
+
+// A proof-local expression shares all untouched subtrees with the model.
+// Zero means satisfied. Only partially satisfied requirements need nodes.
+// Memoized binary operations and interning informed by
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Text.RegularExpressions/src/System/Text/RegularExpressions/Symbolic/CharSetSolver.cs#L209-L278
+@private type Index = Map<uint64, int64>
+
+@private
+struct Goal {
+	var op Op
+	var left, right int64
+}
+
+@private
+struct Obligations {
+	var base_id int64
+	var nodes List<Goal>
+	var both, either, results Index
+
+	func new(first int64) {
+		this.base_id = first
+		pending this.nodes = List<Goal>.new()?
+		pending this.both = Index.new()?
+		pending this.either = Index.new()?
+		pending this.results = Index.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.results.destroy()
+		this.either.destroy()
+		this.both.destroy()
+		this.nodes.destroy()
+	}
+
+	@pure
+	func goal(m Model, id int64) Result<Goal> {
+		if id >= this.base_id {
+			return this.nodes[unchecked(id - this.base_id)]?
+		}
+		bound := m.info(id)
+		return Goal{op: m.node(id).op, left: bound.dependency, right: bound.offset}
+	}
+
+	func combine(op Op, left, right int64) Result<int64> {
+		if left == right {
+			return left
+		}
+		if left == 0 || right == 0 {
+			if op == Op.require_one {
+				return 0
+			}
+			return left != 0 ? left : right
+		}
+		key := left < right ? pair(left, right)? : pair(right, left)?
+		next := unchecked(this.base_id + isize(this.nodes.len))
+		var index int64
+		if op == Op.require_all {
+			@borrow_mut slot := this.both.entry(key, next)?
+			index = slot
+		} else {
+			@borrow_mut slot := this.either.entry(key, next)?
+			index = slot
+		}
+		if index == next {
+			this.nodes.append(Goal{op: op, left: left, right: right})?
+		}
+		return index
+	}
+}
+
+// Remove every obligation established by the source. For X & Y, first
+// assume X, then apply Y to what remains. For X | Y, the remaining facts
+// must suffice on both paths. This avoids enumerating products of unions.
+@private
+func remaining(m Model, given, needed int64, @borrow_mut work Obligations) Result<int64> {
+	given = unalias(m, given)
+	if needed < work.base_id {
+		needed = unalias(m, needed)
+	}
+	if given == needed || needed == 0 {
+		return 0
+	}
+	key := pair(given, needed)?
+	if index := work.results.find(key)? {
+		return work.results.values()[index]?
+	}
+	source := m.node(given).op
+	x := m.info(given)
+	var rest int64
+	if source == Op.require_all {
+		left := remaining(m, x.dependency, needed, work)?
+		rest = remaining(m, x.offset, left, work)?
+	} else if source == Op.require_one {
+		left := remaining(m, x.dependency, needed, work)?
+		rest = needed
+		if left != needed {
+			right := remaining(m, x.offset, needed, work)?
+			if right != needed {
+				rest = work.combine(Op.require_all, left, right)?
+			}
+		}
+	} else {
+		goal := work.goal(m, needed)?
+		if goal.op == Op.require_all || goal.op == Op.require_one {
+			left := remaining(m, given, goal.left, work)?
+			if left != 0 || goal.op == Op.require_all {
+				right := remaining(m, given, goal.right, work)?
+				rest = left == goal.left && right == goal.right ? needed : work.combine(goal.op, left, right)?
+			}
+		} else if !atomic(m, given, needed) {
+			rest = needed
+		}
+	}
+	work.results.set(key, rest)?
+	return rest
+}
+
+@private
+func distributed(m Model, given, needed int64) Result<bool> {
+	scoped work := Obligations.new(m.details.limit())?
+	return remaining(m, given, needed, work)? == 0
 }

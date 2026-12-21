@@ -4,7 +4,7 @@
 from std.encoding.endian import append_le
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.constraints import require_argument, queue_proofs
+from compiler.frontend.types.constraints import require_argument, queue_proofs, recheck_arguments
 from compiler.frontend.types.dependent import bind_dependent
 from compiler.frontend.types.model import Model, Info, Mode, Form, Specialization
 from compiler.frontend.types.specializations import bindings, template_bindings, argument_limit, reserve_specialization
@@ -55,6 +55,46 @@ func bind_constant(m Model, param, token int64, arg Evidence, args Evidence[]) R
 		}
 	}
 	return Info{typ: typ, immediate: true, size: arg.extent}
+}
+
+// Resolve the type under the callee's known arguments. The inferred
+// parameter itself can be missing. Only the inputs of the projection
+// must be final, and caller-local types with the same name are unrelated.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/constrained_generic_params.rs#L119-L164
+func projected_argument(@borrow_mut m Model, fn, bound, id int64, args Evidence[]) Result<int64, Error> {
+	plan := m.info(bound)
+	last := id
+	for i in plan.offset..plan.limit {
+		param := m.bound_owners[i]?
+		slot := m.info(param)
+		arg := args[slot.offset]?
+		if arg.literal || (arg.typ == 0 && !arg.constant) {
+			return 0
+		}
+		if arg.constant && slot.dependency != 0 {
+			source := args[m.info(slot.dependency).offset]?
+			if source.literal || source.typ == 0 {
+				return 0
+			}
+		}
+		if param > last {
+			last = param
+		}
+	}
+	decl := m.tree.node(fn)
+	region := template_bindings(m, unchecked(last + 1), decl.left, decl.attrs)
+	m.details.grow(region.end())?
+	outer := m.enter_scope(fn, region.shift)
+	for i in plan.offset..plan.limit {
+		param := m.bound_owners[i]?
+		arg := args[m.info(param).offset]?
+		binding := arg.constant ? bind_constant(m, param, m.tree.node(id).token, arg, args)? :
+			Info{typ: arg.typ, immutable: arg.immutable}
+		m.details.set(region.slot(param)?, binding)?
+	}
+	typ := resolve_type(m, id, evidence: true)?
+	m.restore_context(outer)
+	return typ
 }
 
 // Evaluate trailing defaults in the record's scope so that e.g.
@@ -165,6 +205,9 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	key := instance_key(m, fn, id, view, token, types)?
 	entry := m.instances.value(key)?
 	if entry.id != id {
+		if m.proving {
+			recheck_arguments(m, entry.id, first, token)?
+		}
 		return entry.id
 	}
 
@@ -240,7 +283,16 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 		p := m.tree.node(param)
 		if !arg.constant && (!deferred || m.local_info(param).dependency == 0) {
 			typ := m.proving && (meta.open_parameters || deferred) ? m.local_info(param).typ : arg.typ
-			require_argument(m, typ, p.third, token, arg.immutable)?
+			bound := p.third
+			if m.proving {
+				// A method proof may strengthen C before a later parameter
+				// needs C.Item. Its intersection includes the original bound.
+				t := m.typ(typ)
+				if t.parameter && t.proof_name == param && m.node(t.decl).op == Op.require_all {
+					bound = t.decl
+				}
+			}
+			require_argument(m, param, typ, bound, token, arg.immutable)?
 		}
 		param = p.next
 	}
@@ -326,9 +378,18 @@ func explicit_argument(@borrow_mut m Model, arg, param int64) Result<Evidence, E
 			if value.immediate {
 				return Evidence{typ: value.typ, constant: true, extent: value.size}
 			}
-		} else if n.third != 0 && m.tree.node(ref.declaration()).op == Op.enum_member {
-			value := m.info(ref.id)
-			return Evidence{typ: value.typ, constant: true, extent: value.offset}
+		} else if n.third != 0 {
+			member := ref.declaration()
+			if ref.kind == ReferenceKind.projection {
+				owner := resolve_type(m, ref.id, evidence: true)?
+				if m.typ(owner).form == Form.enumeration {
+					member = m.field(owner, m.tree.text(n.token))
+				}
+			}
+			if m.tree.node(member).op == Op.enum_member {
+				value := m.info(member)
+				return Evidence{typ: value.typ, constant: true, extent: value.offset}
+			}
 		}
 	}
 	// Passing a type to a template does not imply storing it inline.

@@ -3,6 +3,7 @@
 
 """Allow independent specializations and bound recursive expansion per request."""
 import sys
+from itertools import combinations
 from pathlib import Path
 
 from native import expect_status, run
@@ -45,11 +46,58 @@ def requirements(depth):
     yield f"interface Layer{depth} {{\n\ttype Item Any\n}}\n"
 
 
+def subsets(values):
+    for size in range(1, len(values) + 1):
+        yield from map(frozenset, combinations(values, size))
+
+
+def minimal(sets):
+    return [s for s in sets if not any(t < s for t in sets)]
+
+
+def formula(terms, inner, outer):
+    return outer.join("(" + inner.join(sorted(term)) + ")" for term in terms)
+
+
+def equivalent_constraints():
+    # Each of three independent public methods can be present or absent.
+    # Build both normal forms of every nonconstant monotone truth table.
+    names = "ABC"
+    for name in names:
+        yield f"interface {name} {{\n\t@pure func read_{name.lower()}() bool\n}}\n"
+    rows = [frozenset(), *subsets(names)]
+    tables = []
+    for terms in subsets(rows[1:]):
+        if len(minimal(terms)) != len(terms):
+            continue
+        valid = {row for row in rows if any(t <= row for t in terms)}
+        absent = [set(names) - row for row in rows if row not in valid]
+        dnf = formula([row for row in rows if row in terms], " & ", " | ")
+        cnf = formula(minimal(absent), " | ", " & ")
+        number = len(tables)
+        tables.append(valid)
+        yield f"type Sum{number} = {dnf}\ntype Product{number} = {cnf}\n"
+        yield f"@pure func accept{number}<T Sum{number}>() bool {{\n\treturn true\n}}\n"
+
+    # Check every valid implication in one translation unit. The negative
+    # cases in tests/rejected/interfaces also check the diagnostic site.
+    for source, inputs in enumerate(tables):
+        yield f"@pure func forward{source}<T Product{source}>() bool {{\n"
+        for target, accepted in enumerate(tables):
+            if inputs <= accepted:
+                yield f"\t_ = accept{target}<T>()\n"
+        yield "\treturn true\n}\n"
+
+
 def verify(compiler, work):
     source = work / "cartesian.atl"
     source.write_text("".join(program(100)), encoding="utf-8")
     run([compiler, "check", source])
     run([compiler, "run", "-release", "-cache", work / "matrix-cache", source])
+
+    equivalent = work / "equivalent.atl"
+    equivalent.write_text("".join(equivalent_constraints()), encoding="utf-8")
+    run([compiler, "check", equivalent])
 
     nested = work / "requirements.atl"
     nested.write_text("".join(requirements(16)), encoding="utf-8")

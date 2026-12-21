@@ -1,0 +1,143 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Compare the call shape independently from the effects it guarantees.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/typeset.go#L236-L249
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/Support/ModRef.h#L459-L482
+
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Model, Info
+
+@private @pure
+func same_type(x, y Info) bool {
+	return x.typ == y.typ && x.mode == y.mode && x.immutable == y.immutable
+}
+
+@private @pure
+func signature(m Model, actual, required int64, named bool = true) bool {
+	fn := m.node(actual)
+	if fn.op != Op.function || m.tree.has(fn.attrs, "static") != m.tree.has(m.node(required).attrs, "static") || m.tree.restricted(fn.attrs) {
+		return false
+	}
+	x := m.info(actual)
+	y := m.info(required)
+	if x.unavailable || x.consuming != y.consuming || x.conditions != 0 || x.stores != 0 || !same_type(x, y) || x.requires_unsafe != y.requires_unsafe ||
+		x.retained != y.retained || x.pooled != y.pooled {
+		return false
+	}
+	if (x.dependency == 0) != (y.dependency == 0) ||
+		(m.tree.find(x.dependency, "this") == 0) != (m.tree.find(y.dependency, "this") == 0) {
+		return false
+	}
+	a := m.first_param(actual)
+	b := m.first_param(required)
+	for a != 0 && b != 0 {
+		if (named && m.tree.text(m.tree.node(a).token) != m.tree.text(m.tree.node(b).token)) ||
+			m.tree.has(m.tree.node(a).attrs, "vararg") != m.tree.has(m.tree.node(b).attrs, "vararg") ||
+			!same_type(m.param_info(actual, a), m.param_info(required, b)) {
+			return false
+		}
+		if x.dependency != 0 {
+			depends_a := m.tree.find(x.dependency, m.tree.text(m.tree.node(a).token))
+			depends_b := m.tree.find(y.dependency, m.tree.text(m.tree.node(b).token))
+			if (depends_a == 0) != (depends_b == 0) {
+				return false
+			}
+		}
+		if x.allocator != 0 && (m.tree.find(x.allocator, m.tree.text(m.tree.node(a).token)) == 0) !=
+			(m.tree.find(y.allocator, m.tree.text(m.tree.node(b).token)) == 0) {
+			return false
+		}
+		a = m.tree.node(a).next
+		b = m.tree.node(b).next
+	}
+	return a == 0 && b == 0
+}
+
+@pure
+func compatible(m Model, actual, required int64, named bool = true) bool {
+	return (!m.info(required).readonly || m.info(actual).readonly) && signature(m, actual, required, named)
+}
+
+bitflags Guarantees: uint8 {
+	none = 0
+	readonly, no_heap, thread_safe, pure
+}
+
+@pure
+func declared(m Model, method int64) Guarantees {
+	info := m.info(method)
+	if info.pure {
+		return Guarantees.pure | Guarantees.readonly | Guarantees.no_heap | Guarantees.thread_safe
+	}
+	attrs := m.node(method).attrs
+	result := info.readonly ? Guarantees.readonly : Guarantees.none
+	if m.tree.has(attrs, "no_heap") {
+		result |= Guarantees.no_heap
+	}
+	if m.tree.has(attrs, "thread_safe") {
+		result |= Guarantees.thread_safe
+	}
+	return result
+}
+
+@private
+struct Member {
+	var id int64
+	var effects Guarantees
+}
+
+// A & B may use a guarantee from either requirement. A | B needs it in
+// both. Preserve a real declaration for parameter and lifetime lookup,
+// even if no single method declares all the combined guarantees.
+@private @pure
+func select_member(m Model, expr int64, name string) Member {
+	bound := m.info(expr)
+	if bound.typ != 0 {
+		id := m.field(bound.typ, name)
+		return Member{id: id, effects: declared(m, id)}
+	}
+	if bound.dependency == 0 {
+		return Member{}
+	}
+	left := select_member(m, bound.dependency, name)
+	if bound.offset == 0 {
+		return left
+	}
+	all := m.node(expr).op == Op.require_all
+	if !all && left.id == 0 {
+		return Member{}
+	}
+	right := select_member(m, bound.offset, name)
+	if left.id == 0 {
+		return right
+	}
+	if right.id == 0 {
+		return all ? left : Member{}
+	}
+	if m.node(left.id).op == Op.associated && m.node(right.id).op == Op.associated {
+		return m.info(left.id).typ == m.info(right.id).typ ? left : Member{}
+	}
+	if !signature(m, left.id, right.id) || !signature(m, right.id, left.id) {
+		return Member{}
+	}
+	effects := all ? left.effects | right.effects : left.effects & right.effects
+	// Pure implies readonly. One input always has the selected call mode.
+	mode := Guarantees.pure | Guarantees.readonly
+	id := (left.effects & mode) == (effects & mode) ? left.id : right.id
+	return Member{id: id, effects: effects}
+}
+
+@pure
+func guaranteed_method(m Model, expr int64, name string) int64 {
+	return select_member(m, expr, name).id
+}
+
+@pure
+func method_effects(m Model, owner, method int64) Guarantees {
+	t := m.typ(owner)
+	if t.parameter && m.node(t.decl).op != Op.record {
+		return select_member(m, t.decl, m.tree.text(m.node(method).token)).effects
+	}
+	return declared(m, method)
+}
