@@ -10,17 +10,17 @@ from compiler.frontend.syntax.operators import Operator
 from compiler.ir.optimize.numbering import Numbering
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
-from compiler.ir.steps import Cond
+from compiler.ir.steps import Cond, Operation
 
 struct Fact {
 	var bounds Interval
 	var branch, missing, relation int64
 }
 
-// At and below block, 0 <= index <= limit - gap in mathematical
-// integers. A zero limit records a minimum for the subject itself.
+// In unsigned order subject + gap <= limit, without wrap. A zero
+// limit records subject >= gap. Entries expire in dominator preorder.
 struct Relation {
-	var block, limit, gap, previous int64
+	var subject, limit, gap, end, previous int64
 }
 
 @private
@@ -51,9 +51,8 @@ func form(g Graph, numbers Numbering, id int64) Result<Offset> {
 }
 
 @private @pure
-func positive(bounds Interval) bool {
-	return bounds.known && int64.wrap(bounds.lo) >= 0 && int64.wrap(bounds.hi) >= 0
-}
+func positive(bounds Interval) bool =>
+	bounds.known && int64.wrap(bounds.lo) >= 0 && int64.wrap(bounds.hi) >= 0
 
 // A loop-carried index starts nonnegative and can only increase. The
 // test must dominate every update and leave enough room for its stride.
@@ -96,62 +95,109 @@ func nonnegative(g Graph, numbers Numbering, @borrow_mut facts List<Fact>,
 @private
 const maximum int64 = 0x7fff_ffff_ffff_ffff
 
+// Use the existing per-value storage as hash buckets. A branch installs
+// at most two facts, independent of the number of accesses it protects.
+@private @pure @inline
+func bucket(subject, limit int64, count usize) Result<usize> {
+	if limit == 0 {
+		return usize.wrap(subject)
+	}
+	key := uint64.wrap(subject) ^ unchecked(uint64.wrap(limit) * 0x9e3779b97f4a7c15)
+	return checked(usize.wrap(key ^ (key >> 32)) % count)
+}
+
+@private @pure
+func gap_for(relations List<Relation>, head, subject, limit int64) Result<int64> {
+	next := head
+	for next != 0 {
+		@borrow link := relations[unchecked(next - 1)]?
+		if link.subject == subject && link.limit == limit {
+			return link.gap
+		}
+		next = link.previous
+	}
+	return -1
+}
+
+@private @pure
+func known(facts List<Fact>, relations List<Relation>, subject, limit, gap int64) Result<bool> {
+	head := (facts[bucket(subject, limit, facts.len)?]?).relation
+	return gap_for(relations, head, subject, limit)? >= gap
+}
+
 @private
 func record(@borrow_mut facts List<Fact>, @borrow_mut relations List<Relation>,
-			subject, block, limit, gap int64) Result {
-	@borrow_mut head := (facts[subject]?).relation
-	relations.append(Relation{block: block, limit: limit, gap: gap, previous: head})?
+			subject, end, limit, gap int64) Result {
+	@borrow_mut head := (facts[bucket(subject, limit, facts.len)?]?).relation
+	if gap_for(relations, head, subject, limit)? >= gap {
+		return
+	}
+	relations.append(Relation{subject: subject, limit: limit, gap: gap, end: end, previous: head})?
 	head = relations.len
 }
 
-// Signed comparisons against a constant establish a minimum length.
-// A signed loop bound of length - k is usable only if subtraction is
-// exact. The operand interval belongs to this use, never a sibling.
+// Normalize both operand orders to left <[=] right. Signed order needs
+// a nonnegative index. Unsigned order needs a separate no-wrap proof
+// before using a displaced upper bound such as len - 16.
 @private
 func remember(g Graph, numbers Numbering, @borrow_mut facts List<Fact>, @borrow_mut relations List<Relation>,
-			left, right, block int64, condition Cond) Result {
-	var index, limit, gap int64
-	switch condition {
-		case .greater, .greater_equal:
-			@borrow literal := g.values[right]?
-			if literal.kind != Kind.literal || literal.bits < 0 || literal.bits == maximum {
-				return
-			}
-			gap = condition == Cond.greater ? unchecked(literal.bits + 1) : literal.bits
-			limit = numbers.number(left)?
-		case .less, .less_equal:
-			bound := form(g, numbers, right)?
-			if bound.id == 0 || bound.delta > 0 || bound.delta <= -maximum {
-				return
-			}
-			bounds := (facts[right]?).bounds
-			strict := condition == Cond.less
-			gap = unchecked(-bound.delta + (strict ? int64(1) : int64(0)))
-			// The bound may be negative for a short buffer. On the
-			// taken edge the index supplies its lower bound of zero.
-			if !bounds.known || int64.wrap(bounds.hi) < 0 || int64.wrap(bounds.hi) > unchecked(maximum + bound.delta) {
-				return
-			}
-			if !nonnegative(g, numbers, facts, left, block, gap)? {
-				return
-			}
-			index = numbers.number(left)?
-			limit = bound.id
-		default:
+			left, right, block, end int64, strict, signed bool) Result {
+	extra := strict ? int64(1) : int64(0)
+	@borrow index := g.values[left]?
+	if index.kind == Kind.literal {
+		if index.bits >= 0 && index.bits < maximum && (strict || index.bits != 0) {
+			record(facts, relations, numbers.number(right)?, end, 0, unchecked(index.bits + extra))?
+		}
+		return
+	}
+	bound := form(g, numbers, right)?
+	if bound.id == 0 || bound.delta > 0 || bound.delta <= -maximum {
+		return
+	}
+	gap := unchecked(-bound.delta + extra)
+	bounds := (facts[right]?).bounds
+	if signed {
+		// A short buffer can produce a negative bound. On the taken
+		// edge the index supplies its lower bound of zero.
+		if !bounds.known || int64.wrap(bounds.hi) < 0 || int64.wrap(bounds.hi) > unchecked(maximum + bound.delta) {
 			return
+		}
+		if !nonnegative(g, numbers, facts, left, block, gap)? {
+			return
+		}
+	} else if bound.delta < 0 {
+		// Underflow would put the result in the top -delta values.
+		exact := bounds.known && bounds.lo <= bounds.hi && bounds.hi < uint64.wrap(bound.delta)
+		if !exact && !known(facts, relations, bound.id, 0, unchecked(-bound.delta))? {
+			return
+		}
 	}
-	if index != 0 {
-		record(facts, relations, index, block, limit, gap)?
+	record(facts, relations, numbers.number(left)?, end, bound.id, gap)?
+	if gap != 0 {
+		record(facts, relations, bound.id, end, 0, gap)?
 	}
-	// A nonnegative index also proves limit >= gap. Group constant
-	// accesses by length to avoid scanning facts for unrelated arrays.
-	record(facts, relations, limit, block, 0, gap)?
 }
 
-func observe(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact>,
-			@borrow_mut relations List<Relation>, id, predicate int64) Result {
+@private
+func enter(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact>,
+			@borrow_mut relations List<Relation>, block, end int64) Result {
+	incoming := g.cfg.predecessors(block)?
+	if incoming.len != 1 {
+		return
+	}
+	edge := incoming[0]?
+	parent := g.cfg.graph.blocks[edge.block]?
+	if parent.first == parent.end {
+		return
+	}
+	at := unchecked(parent.end - 1)
+	step := s.control.steps[at]?
+	if step.op != Operation.branch {
+		return
+	}
+	predicate := g.input((g.sites[at]?).value, Role.condition)?
 	@borrow test := g.values[predicate]?
-	if test.kind != Kind.predicate || test.width != 8 || !test.form.numeric() {
+	if (test.kind != Kind.predicate && test.kind != Kind.bounds) || test.width != 8 || !test.form.numeric() {
 		return
 	}
 	left := g.input(predicate, Role.left)?
@@ -159,16 +205,35 @@ func observe(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact
 	if (g.values[left]?).width != 8 || (g.values[right]?).width != 8 {
 		return
 	}
-	@borrow node := g.values[id]?
-	condition := (s.control.steps[node.at]?).cc
-	block := g.cfg.graph.blocks[node.block]?
-	for edge in block.edges..block.limit {
-		child := g.cfg.graph.edges[edge]?
-		if (g.cfg.predecessors(child)?).len == 1 {
-			cc := edge == block.edges ? condition : condition.inverse()
-			remember(g, numbers, facts, relations, left, right, child, cc)?
-		}
+	cc := edge.edge == parent.edges ? step.cc : step.cc.inverse()
+	switch cc {
+		case .below, .below_equal, .less, .less_equal:
+			remember(g, numbers, facts, relations, left, right, block, end,
+					cc == Cond.below || cc == Cond.less, cc == Cond.less || cc == Cond.less_equal)?
+		case .above, .above_equal, .greater, .greater_equal:
+			remember(g, numbers, facts, relations, right, left, block, end,
+					cc == Cond.above || cc == Cond.greater, cc == Cond.greater || cc == Cond.greater_equal)?
 	}
+}
+
+// SSA definitions arrive in dominator preorder. Advance lazily to each
+// bounds check. Every edge fact is pushed and popped at most once.
+func advance(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact>,
+			@borrow_mut relations List<Relation>, start, block int64) Result<int64> {
+	last := (g.dom.tree[block]?).first
+	stop := unchecked(last + 1)
+	for pos in start..stop {
+		for relations.len != 0 {
+			if (relations[unchecked(relations.len - 1)]?).end > pos {
+				break
+			}
+			link := relations.pop()?
+			(facts[bucket(link.subject, link.limit, facts.len)?]?).relation = link.previous
+		}
+		id := g.dom.preorder[pos]?
+		enter(g, s, numbers, facts, relations, id, (g.dom.tree[id]?).limit)?
+	}
+	return stop
 }
 
 // The offsets are modular until a dominating relation proves the entire
@@ -176,7 +241,7 @@ func observe(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact
 // in machine arithmetic, where they might wrap.
 @pure
 func covers(g Graph, numbers Numbering, facts List<Fact>, relations List<Relation>,
-			test, block int64) Result<bool> {
+			test int64) Result<bool> {
 	a := g.input(test, Role.left)?
 	b := g.input(test, Role.right)?
 	if (g.values[a]?).width != 8 || (g.values[b]?).width != 8 {
@@ -205,13 +270,5 @@ func covers(g Graph, numbers Numbering, facts List<Fact>, relations List<Relatio
 	}
 	subject := index == 0 ? y.id : index
 	limit := index == 0 ? int64(0) : y.id
-	next := (facts[subject]?).relation
-	for next != 0 {
-		@borrow link := relations[unchecked(next - 1)]?
-		if link.limit == limit && link.gap >= need && g.dom.dominates(link.block, block)? {
-			return true
-		}
-		next = link.previous
-	}
-	return false
+	return known(facts, relations, subject, limit, need)
 }

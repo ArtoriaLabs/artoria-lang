@@ -34,6 +34,20 @@ Prefer short, descriptive type aliases for long or repeated generic constraints,
 
 For intentional wrapping arithmetic, prefer `unchecked(x * scale + offset)` over chains of `wrap_mul` and `wrap_add`. Keep fallible inputs outside the expression. Use ordinary arithmetic when the bounds are proven.
 
+For one-expressioned functions, prefer using the fat-arrow syntax:
+```
+@private @pure
+func is_node(handle uint64) bool => handle != 0 && (handle & 3) == 0
+
+which is equal to:
+@private @pure
+func is_node(handle uint64) bool {
+	return handle != 0 && (handle & 3) == 0
+}
+```
+
+You can wrap the line (e.g. if the code is too long) or use mult-line expressions such as switch.
+
 ## Source headers and attribution
 Start project source files with the Artoria (ATL) copyright and license header. Keep mandatory interpreter or build directives in their required position.
 For ports and direct inspiration, identify the upstream source in the header with a permanent URL pinned to a commit. Preserve original copyright notices and applicable licenses, including for tests.

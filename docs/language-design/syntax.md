@@ -27,8 +27,9 @@ to the whole group.
   `type Window = Scene.Window` are valid.
 - A function or method can use `=>` for a single expression, including a
   multiline `switch`. `@pure func twice(n byte) uint16 => uint16(n) * 2`
-  means `{ return uint16(n) * 2 }`. Without a declared result type the
-  expression must produce no value. Use a block for statements.
+  means `{ return uint16(n) * 2 }`. An enum constructor returns the enum
+  implicitly. Other functions without a result type require an expression
+  that produces no value. Use a block for statements.
 - Trailing parameters can have literal, enum or null defaults, e.g.
   `func save(path Path, sync bool = false)`. Write `save(file)` or
   `save(file, sync: true)`. Positional arguments come first. Named arguments
