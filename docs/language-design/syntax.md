@@ -433,6 +433,48 @@ Tests and casts between unrelated interface views see only explicitly
 declared implementations. Creating a view elsewhere never changes their
 result.
 
+For `Reader | Writer`, a call must be valid for every alternative.
+Omit an argument only when they agree on its default value.
+`Reader & Writer` promises the members of both.
+
+### Associated types
+
+```atl
+from std.generics import UnsignedInteger
+
+interface Source {
+	type Item UnsignedInteger
+
+	@pure
+	func read() Item
+}
+
+struct Packet {
+	type Item = uint16
+
+	@pure
+	func read() Item {
+		return 7
+	}
+}
+
+@pure
+func first<S Source>(source S) S.Item {
+	return source.read()
+}
+```
+
+`type Item UnsignedInteger` requires a public type alias satisfying
+`UnsignedInteger`. Each implementation chooses its own type.
+`first(Packet{})` returns `uint16`. Inside the interface, `Self` means the
+implementing type.
+
+Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
+`U` to be that type. On a single method, `@always(U is S.Item)` applies
+the same restriction without restricting the enclosing type. An
+interface with associated types is a compile-time constraint and cannot
+be used as a dynamic view.
+
 ### Explicit phantom parameters
 
 ```atl

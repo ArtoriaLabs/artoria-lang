@@ -69,6 +69,19 @@ func lanes<T NumericLayout>(value T) uint32[4] {
 `bit_cast<uint32>(float32(1.0))` gives `0x3f800000`. Numeric conversions
 use the value instead. Use explicit byte order for files and protocols.
 
+The `Float` constraint exposes the matching unsigned word as `T.Bits`.
+For `float32` it is `uint32`, for `float64` it is `uint64`. Use
+`T.from_bits(word)` to recover the float.
+
+```atl
+from std.generics import Float
+
+@pure
+func bits_of<T Float>(value T) T.Bits {
+	return value.bits()
+}
+```
+
 ## Compile-time functions
 
 `@comptime @pure` requires a free function to run during compilation.
