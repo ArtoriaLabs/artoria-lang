@@ -766,6 +766,10 @@ def check_memory(compiler, listing):
     windows = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "scalar")
     if live(unproven, "guarded_index", "bounds") or not live(unproven, "changed_index", "bounds"):
         raise AssertionError("a guard must authorize only the original index, even before SSA optimization")
+    if live(unproven, "in_bounds", "bounds") or live(unproven, "proven_at", "bounds"):
+        raise AssertionError("contracts should prove both range endpoints and the element read before optimization")
+    if not live(unproven, "changed_end", "bounds"):
+        raise AssertionError("changing an endpoint must invalidate its proof")
     for function in ("blocks", "unsigned_pair"):
         if not live(unproven, function, "bounds") or live(windows, function, "bounds"):
             raise AssertionError(f"{function} still tests individual words inside a guarded block")
