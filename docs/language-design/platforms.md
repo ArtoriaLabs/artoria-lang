@@ -88,6 +88,10 @@ project flags cannot assert a second OS or architecture. Support `&&`,
 #platform OS_WINDOWS && ARCH_AMD64
 ```
 
+An entry file excluded by `#platform` is skipped during checking. Importing
+an excluded module is an error (E3226) at the import. Select the adapter
+in the importing file or use a portable module such as `std.thread.platform`.
+
 An OS named `amd64` on ARM64 selects `OS_AMD64 && ARCH_ARM64`. Keep CPU
 features, execution constraints and available services separate. In
 particular, ARM64 firmware with the MMU off needs alignment-safe loads,

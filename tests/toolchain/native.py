@@ -43,9 +43,9 @@ def run(command, *, timeout=60, capture=False):
         return result
 
 
-def expect_status(command, expected):
+def expect_status(command, expected, *, timeout=60):
     try:
-        result = run(command)
+        result = run(command, timeout=timeout)
         code = result.returncode
     except subprocess.CalledProcessError as exc:
         code = exc.returncode

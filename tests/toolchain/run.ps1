@@ -47,6 +47,7 @@ try {
         python -B "$PSScriptRoot/network.py" $tool $work
         python -B "$PSScriptRoot/objects.py" $tool $work
         python -B "$PSScriptRoot/optimizer.py" $tool $work
+        python -B "$PSScriptRoot/process_exit.py" $tool $work
         python -B "$PSScriptRoot/providers.py" $tool $work
         python -B "$PSScriptRoot/specialization.py" $tool $work
         python -B "$PSScriptRoot/standalone.py" $tool $work

@@ -27,7 +27,30 @@ def invoke(command, status=0):
     return (result.stdout + result.stderr).decode().splitlines()
 
 
+def check_platform_imports(compiler, work):
+    source = work / "thread_import.atl"
+    for module, supported, excluded in (
+        ("std.os.windows.threads", "windows-amd64", "linux-amd64"),
+        ("std.os.linux.threads", "linux-arm64", "android-arm64"),
+        ("std.os.posix.pthreads", "macos-arm64", "linux-arm64"),
+    ):
+        source.write_text(
+            f"from {module} import wait\n"
+            "func join_thread(handle uint64) {\n"
+            "\tunsafe {\n"
+            "\t\twait(handle)\n"
+            "\t}\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        invoke([compiler, "check", "-target", supported, source])
+        lines = invoke([compiler, "check", "-target", excluded, source], 1)
+        if lines is not None and not any("E3226" in line and module in line and excluded in line for line in lines):
+            raise AssertionError(f"missing platform diagnostic for {module} on {excluded} in {lines}")
+
+
 def verify(compiler, work):
+    check_platform_imports(compiler, work)
     binary = work / ("providers.exe" if sys.platform == "win32" else "providers")
 
     def build(source, *features):

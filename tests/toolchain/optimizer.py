@@ -786,11 +786,15 @@ def check_memory(compiler, listing):
             raise AssertionError(f"the contract on {function} should remove all runtime checks")
     if not unsigned_checks(windows, "changed_index") or not unsigned_checks(windows, "changed_end", ">"):
         raise AssertionError("a change to the index or endpoint needs a fresh comparison")
-    for function in ("blocks", "unsigned_pair"):
-        if not live(unproven, function, "bounds") or live(windows, function, "bounds"):
+    # get_le is an ordinary ATL function. Count branches that actually
+    # survive, including signed guards and tests of the optional tag.
+    for function, guards, words in (("blocks", 1, 4), ("unsigned_pair", 2, 2)):
+        if len(live(unproven, function, "branch")) <= guards or len(live(windows, function, "branch")) != guards:
             raise AssertionError(f"{function} still tests individual words inside a guarded block")
+        if len(live(windows, function, "element")) != words:
+            raise AssertionError(f"{function} lost a word access")
     for function in ("guarded", "overhang", "wrap_index", "wrapped_bound", "joined"):
-        if not live(windows, function, "bounds"):
+        if not unsigned_checks(windows, function, ">"):
             raise AssertionError(f"lost a necessary range check in {function}")
 
     original = inspect(compiler, listing, "memory_test.atl", "-O0", "scalar")
@@ -808,13 +812,13 @@ def check_memory(compiler, listing):
     if len(unsigned_checks(optimized, "variable_digit")) != 1 or len(live(optimized, "variable_digit", "branch")) != 1:
         raise AssertionError("a dynamic view needs its length guard without an additional optional tag test")
 
-    # Before inlining, the whole-array read belongs to the string method.
+    # Before inlining, the whole-array read belongs to the slice method.
     # A conditional binding can branch directly on the span checks.
     if not block_loads(original, "get_le"):
         raise AssertionError("the unoptimized window reader should load a complete array")
     for function in ("read_window", "window_fields"):
-        checks = live(optimized, function, "bounds")
-        if not checks or not live(optimized, function, "element") or block_loads(optimized, function):
+        checks = unsigned_checks(optimized, function, "<") + unsigned_checks(optimized, function, ">")
+        if len(checks) != 2 or not live(optimized, function, "element") or block_loads(optimized, function):
             raise AssertionError(f"{function} should use the checked input without copying blocks")
         if len(live(optimized, function, "branch")) != len(checks):
             raise AssertionError(f"{function} should branch on bounds without rechecking the nullable tag")
@@ -824,7 +828,7 @@ def check_memory(compiler, listing):
         raise AssertionError("a later argument must not change the snapshot passed to a call")
     # Only the length is observable. The one field read was overwritten in
     # the private copy, so neither reading nor writing the payload is needed.
-    if not live(optimized, "change_window", "bounds") or live(optimized, "change_window", "element"):
+    if not unsigned_checks(optimized, "change_window", "<") or live(optimized, "change_window", "element"):
         raise AssertionError("change_window should keep the length check and discard the payload access")
 
     # Compare the same four expanded calls on either side of the

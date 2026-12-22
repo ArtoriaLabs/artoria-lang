@@ -29,6 +29,7 @@ MAX_IDLE = 7 * 24 * 60 * 60
 
 
 def test(target, config):
+    import process_exit
     from native import run
 
     print(f"Testing {target}")
@@ -79,7 +80,7 @@ def test(target, config):
     if not paths:
         atl("check", WORK / "src/compiler")
 
-    for name in paths or ["tests"]:
+    for name in paths or ["tests", process_exit.FIXTURE]:
         source = WORK / name
         if source.is_relative_to(WORK / "tests/rejected"):
             folder = source if source.is_dir() else source.parent
@@ -87,6 +88,9 @@ def test(target, config):
             continue
         for mode in config["modes"]:
             print(target, mode, name)
+            if name == process_exit.FIXTURE:
+                process_exit.verify(compiler, sdk, mode, config["flags"])
+                continue
             force = ["-force"] if config["force"] else []
             atl("test", "-" + mode, *config["flags"], *force, "-cache", cache, source)
 

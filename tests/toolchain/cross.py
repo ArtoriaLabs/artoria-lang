@@ -15,6 +15,7 @@ import android
 import arm64_images
 import firmware
 import objects
+import process_exit
 from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures"
@@ -171,7 +172,11 @@ def hosted(compiler, root, cache, target, runner, config):
         rebuild(compiler, root, directory, target, runner, config["flags"])
     for mode in config["modes"]:
         count = 0
-        for index, name in enumerate(config["paths"] or ["tests"]):
+        for index, name in enumerate(config["paths"] or ["tests", process_exit.FIXTURE]):
+            if name == process_exit.FIXTURE:
+                process_exit.verify(compiler, directory, mode, config["flags"], target, runner)
+                count += 1
+                continue
             source = root / name
             output = directory / f"{mode}-{index}"
             # The runner executes every binary below. ATL's -force only

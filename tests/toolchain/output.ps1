@@ -18,15 +18,6 @@ foreach ($mode in '-debug', '-release') {
     }
 }
 
-$processExit = Join-Path $work 'process-exit.exe'
-& $tool build -o $processExit (Join-Path $PSScriptRoot 'fixtures/process_exit.atl')
-$PSNativeCommandUseErrorActionPreference = $false
-& $processExit
-$PSNativeCommandUseErrorActionPreference = $true
-if ($LASTEXITCODE -ne 37) {
-    throw "Expected main's status 37 with a native worker still running, got $LASTEXITCODE"
-}
-
 $traceSource = Join-Path $PSScriptRoot 'fixtures/trace.atl'
 $traceDebug = Join-Path $work 'debug-trace.exe'
 $traceRelease = Join-Path $work 'release-trace.exe'
