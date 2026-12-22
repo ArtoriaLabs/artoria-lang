@@ -398,8 +398,8 @@ def revisions(compiler, root, *flags):
     write(source / "scale.atl", """@pure @inline
 func scale(x int64) int64 => unchecked(x * 3)
 """)
-    # Relocate nested types, Self and an associated type declared after
-    # its uses. The element count of each composite stays unchanged.
+    # A restored file must bind Value to Tile.Value both inside Tile and
+    # through the file alias. The intervening sibling has its own Value.
     write(source / "grid.atl", """import world.scale
 from std.generics import Any
 from std.memory.layout import bit_cast
@@ -410,6 +410,15 @@ interface Cell {
 }
 
 struct Tile {
+	@static @pure
+	func with_count(n int64) Value => Value{count: n}
+
+	struct Group {
+		struct Value {
+			var label byte
+		}
+	}
+
 	struct Value {
 		type Item = int64
 		var count int64
@@ -419,12 +428,14 @@ struct Tile {
 	}
 }
 
+type Value = Tile.Value
+
 @pure
 func tile<T Cell>(value T) T.Item => value.normalized().read()
 
 @pure
 func step(x int64) int64 {
-	item := tile<Tile.Value>(Tile.Value{count: x})
+	item := tile<Value>(Tile.with_count(x))
 	return scale . scale(bit_cast<int64>(int64[1]{item}))
 }
 """)

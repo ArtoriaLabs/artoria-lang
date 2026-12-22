@@ -199,7 +199,8 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
 - Other structs and classes can opt into brackets with `@operator(index)`
   on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
   Both return results. An `@operator(len) @pure func len() usize` method
-  also supplies `x.len` and `len(x)`. Test `x.len != 0` explicitly.
+  also supplies `x.len`. Use `x.view().len` for the size of a projected range
+  when `x.len` counts the full storage.
 
 Use `SparseTable<T, Row>` from `std.collections.maps.sparse` for a growing
 range of integer IDs. `Row` defaults to `usize`. A `uint8` row saves space

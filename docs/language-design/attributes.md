@@ -43,7 +43,7 @@ struct pair {}
 @meta.attribute(
 	usage: meta.AttributeUsage.field,
 	owner: pair,
-	kinds: meta.FieldKinds.uint32,
+	kinds: meta.FieldKinds.u32,
 )
 struct word {
 	@meta.range(min: 0, max: 1) @meta.unique
@@ -197,7 +197,7 @@ func create(@borrow_mut ctx Context) Result {
 The compiler checks parameter types, ownership modes and results when
 applying `@route`. A signature is required to call an entry. Import the
 handler module explicitly and use `const routes = meta.functions<route>(handlers)`.
-Each entry exposes `entry.attribute` and `entry.function`. The selected
+Each entry exposes `entry.metadata` and `entry.function`. The selected
 public declarations share one uniqueness scope. GET and POST can reuse
 a path. A duplicate GET fails. `meta.methods<action>(Store)` selects
 unbound methods with an explicit first receiver.

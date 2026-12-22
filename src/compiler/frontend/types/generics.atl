@@ -3,10 +3,11 @@
 
 from std.encoding.endian import append_le
 from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.analysis.ranges import Interval
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.constraints import require_argument, queue_proofs, recheck_arguments
+from compiler.frontend.types.constraints import require_argument, recheck_arguments
 from compiler.frontend.types.dependent import bind_dependents
-from compiler.frontend.types.model import Model, Info, Mode, Form, QualifiedType, Specialization
+from compiler.frontend.types.model import Model, Info, Mode, Form, QualifiedType, Specialization, Template
 from compiler.frontend.types.specializations import bindings, template_bindings, argument_limit, reserve_specialization
 from compiler.frontend.types.records import prepare_records, record_type
 from compiler.frontend.types.resolve import resolve_type
@@ -19,6 +20,9 @@ from compiler.frontend.types.storage import require_storage
 struct Evidence {
 	var typ, extent int64
 	var literal, immutable, constant, negative bool
+	// Type inference can use a value range to choose an arithmetic
+	// operand type. Only the actual argument check can authorize a cast.
+	var bounds Interval
 
 	// Positive type keys reserve the low bit for the frozen qualifier.
 	@pure
@@ -33,25 +37,25 @@ struct Evidence {
 // Validate before interning. Equal bits from different types, such as
 // true and 1, must not bypass the declaration on a cache hit.
 @private
-func bind_constant(m Model, param, token int64, arg Evidence, args Evidence[]) Result<Info, Error> {
+func bind_constant(m Model, param, token int64, arg Evidence, args Evidence[], enclosing int64 = 0, first int64 = 0) Result<Info, Error> {
 	p := m.tree.node(param)
 	slot := m.info(param)
 	typ := slot.typ
 	if slot.dependency != 0 {
-		typ = (args[m.info(slot.dependency).offset]?).typ
+		typ = slot.dependency < first ? m.param_info(enclosing, slot.dependency).typ : (args[m.info(slot.dependency).offset]?).typ
 	}
 	t := m.typ(typ)
 	if !t.form.numeric() && typ != m.boolean && t.form != Form.enumeration {
 		return_err m.tree.error_at(p.token, "a constant parameter requires an integer, boolean or enum type")
 	}
 	if arg.typ != 0 && arg.typ != typ {
-		return_err m.tree.error_at(token, f"constant argument has the wrong type for {m.tree.text(p.token)}"?)
+		return_err m.tree.issue(token, Reason.generic_bound, f"constant argument has the wrong type for {m.tree.text(p.token)}"?, p.token)
 	}
 	if arg.typ == 0 {
 		limit := maximum(t)
 		if !t.form.numeric() || (arg.negative ? (t.form != Form.signed_number || arg.extent < ~int64.wrap(limit)) :
 			uint64.wrap(arg.extent) > limit) {
-			return_err m.tree.error_at(token, f"constant argument out of range for {m.tree.text(p.token)}"?)
+			return_err m.tree.issue(token, Reason.generic_bound, f"constant argument out of range for {m.tree.text(p.token)}"?, p.token)
 		}
 	}
 	return Info{typ: typ, immediate: true, size: arg.extent}
@@ -62,6 +66,8 @@ func bind_constant(m Model, param, token int64, arg Evidence, args Evidence[]) R
 // must be final, and caller-local types with the same name are unrelated.
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_analysis/src/constrained_generic_params.rs#L119-L164
 func projected_argument(@borrow_mut m Model, fn, bound, id int64, args Evidence[]) Result<QualifiedType, Error> {
+	decl := m.node(fn)
+	enclosing := m.typ(m.info(fn).receiver).decl
 	plan := m.info(bound)
 	last := id
 	for i in plan.offset..plan.limit {
@@ -71,7 +77,7 @@ func projected_argument(@borrow_mut m Model, fn, bound, id int64, args Evidence[
 		if arg.literal || (arg.typ == 0 && !arg.constant) {
 			return QualifiedType{}
 		}
-		if arg.constant && slot.dependency != 0 {
+		if arg.constant && slot.dependency >= decl.left {
 			source := args[m.info(slot.dependency).offset]?
 			if source.literal || source.typ == 0 {
 				return QualifiedType{}
@@ -81,14 +87,13 @@ func projected_argument(@borrow_mut m Model, fn, bound, id int64, args Evidence[
 			last = param
 		}
 	}
-	decl := m.tree.node(fn)
 	region := template_bindings(m, unchecked(last + 1), decl.left, decl.attrs)
 	m.details.grow(region.end())?
-	outer := m.enter_scope(fn, region.shift)
+	outer := m.enter_scope(m.original(fn), region.shift, enclosing: enclosing)
 	for i in plan.offset..plan.limit {
 		param := (m.bound_inputs[i]?).parameter
 		arg := args[m.info(param).offset]?
-		binding := arg.constant ? bind_constant(m, param, m.tree.node(id).token, arg, args)? :
+		binding := arg.constant ? bind_constant(m, param, m.tree.node(id).token, arg, args, enclosing, decl.left)? :
 			Info{typ: arg.typ, immutable: arg.immutable}
 		m.details.set(region.slot(param)?, binding)?
 	}
@@ -157,8 +162,14 @@ func instance_key(@borrow_mut m Model, fn, id, view, token int64, types Evidence
 	return m.instances.intern(m.instance_key.text(), Specialization{id: id, token: uint32.try_from(token)?})
 }
 
-func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view int64 = 0) Result<int64, Error> {
+// The member slot identifies both the original declaration and its
+// specialized receiver. Only the method's own arguments extend the key.
+// https://github.com/dotnet/roslyn/blob/aae15a927a5e85bc9d20adcccb271e45d103445f/src/Compilers/CSharp/Portable/Symbols/SubstitutedMethodSymbol.cs#L17-L33
+func instantiate(@borrow_mut m Model, template, token int64, types Evidence[], view int64 = 0) Result<int64, Error> {
+	fn := m.original(template)
 	decl := m.tree.node(fn)
+	receiver := decl.op == Op.function ? m.info(template).receiver : int64(0)
+	enclosing := receiver == 0 ? int64(0) : m.typ(receiver).decl
 	first := decl.op == Op.record ? decl.right : decl.left
 	param := first
 	var last int64
@@ -175,7 +186,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 			if !arg.constant {
 				return_err m.tree.error_at(token, "expected a constant argument")
 			}
-			_ = bind_constant(m, param, token, arg, types)?
+			_ = bind_constant(m, param, token, arg, types, enclosing, first)?
 		} else if arg.constant {
 			return_err m.tree.error_at(token, "expected a type argument")
 		} else if !m.tree.phantom_parameter(m.tree.node(param)) {
@@ -203,7 +214,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	region := template_bindings(m, fn, first, decl.attrs)
 	shift := region.shift
 	id := region.end()
-	key := instance_key(m, fn, id, view, token, types)?
+	key := instance_key(m, template, id, view, token, types)?
 	entry := m.instances.value(key)?
 	if entry.id != id {
 		if m.proving {
@@ -243,14 +254,18 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	context := reserve_specialization(m, key, fn, token, region)?
 	m.details.set(id, context)?
 	if meta.open_parameters && !m.proving {
-		queue_proofs(m, fn, id, token)?
+		m.templates.append(Template{decl: template, instance: id, token: token})?
 	}
 	param = first
 	for arg in types {
 		binding := Info{typ: view != 0 ? view : arg.typ, immutable: arg.immutable}
 		if arg.constant {
 			slot := m.info(param)
-			typ := slot.dependency == 0 ? slot.typ : m.info(unchecked(slot.dependency + shift)).typ
+			typ := slot.typ
+			if slot.dependency != 0 {
+				typ = slot.dependency < first ? m.param_info(enclosing, slot.dependency).typ :
+					m.info(unchecked(slot.dependency + shift)).typ
+			}
 			binding = Info{typ: typ, immediate: true, size: arg.extent}
 		} else if meta.dependent_bound && m.info(param).dependent_bound {
 			binding.dependency = m.tree.node(param).third
@@ -277,7 +292,7 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 	// depend on a later parameter or on the type being constrained.
 	// Shared layouts reserve only the arguments. Their instance ID can
 	// differ from fn + shift, while the arguments keep the original shift.
-	caller := m.enter_scope(fn, shift, instance: id)
+	caller := m.enter_scope(fn, shift, instance: id, enclosing: enclosing)
 	deferred := meta.dependent_bound
 	param = first
 	for arg in types {
@@ -332,8 +347,9 @@ func instantiate(@borrow_mut m Model, fn, token int64, types Evidence[], view in
 		prepare_records(m)?
 		return id
 	}
-	outer := m.enter_instance(id)
-	signature(m, fn, 0)?
+	outer := m.enter_scope(fn, shift, id, enclosing)
+	excluded := receiver == 0 ? int64(0) : int64(m.info(template).excluded_by)
+	signature(m, fn, receiver, excluded, refinable: excluded != 0)?
 	m.restore_context(outer)
 	info := m.info(id)
 	info.specialization_root = context.specialization_root
@@ -368,7 +384,7 @@ func explicit_argument(@borrow_mut m Model, arg, param int64) Result<Evidence, E
 	}
 	if n.op == Op.type_name && n.attrs == 0 && n.left == 0 && (m.active != 0 || n.third != 0) {
 		ref := reference(m, n.token, n.third, m.active)
-		if ref.kind == ReferenceKind.parameter {
+		if ref.kind == ReferenceKind.type_parameter {
 			value := m.parameter_info(ref.id)
 			if value.immediate {
 				return Evidence{typ: value.typ, constant: true, extent: value.size}

@@ -22,9 +22,9 @@ to the whole group.
   type parameters, loop variables, pattern bindings and file declarations
   written later. Use `as` on imports. Disjoint blocks can reuse a name.
 - Reserve keywords, built-in types and built-in functions for the language.
-  Fields and named payloads also reject built-in type names. Qualified
-  members have their own scope, so `list.len()`, `this.id = id` and
-  `type Window = Scene.Window` are valid.
+  Members, variants and named payloads follow the same rule. A member
+  cannot reuse a visible file declaration or import alias. Unrelated types
+  can both define `view`, and a parameter can supply `this.id = id`.
 - A function or method can use `=>` for a single expression, including a
   multiline `switch`. `@pure func twice(n byte) uint16 => uint16(n) * 2`
   means `{ return uint16(n) * 2 }`. An enum constructor returns the enum
@@ -387,7 +387,26 @@ fields and `oneof` payloads. Method arguments and results declare transfers
 separately. A return of `@borrow(this) T` borrows text and copies plain values.
 
 Prefer `identity(x)` when the arguments determine the types. Write
-`identity<uint8>(1)` to select a width explicitly.
+`identity<uint8>(1)` to select a width explicitly. Explicit arguments bind
+a prefix. The remaining arguments can still be inferred.
+
+A method may declare its own parameters alongside the receiver's.
+
+```atl
+from std.generics import Integer
+
+struct Counter<T Integer> {
+	var value T
+
+	@pure
+	func plus<U Integer>(step U) T => unchecked(this.value + T.wrap(step))
+}
+```
+
+For `c Counter<uint16>`, both `c.plus<byte>(1)` and `c.plus(byte(1))`
+return `uint16`. Each body is checked using the declared bounds. Generic
+methods require a direct call on a value or type. They cannot supply
+interface slots, virtual methods, operators or lifecycle hooks.
 
 An `@immutable` type argument stays immutable through nested generic types.
 Import `Immutable` from `std.generics` to test `if T is Immutable`.

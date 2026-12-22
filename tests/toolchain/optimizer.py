@@ -783,9 +783,18 @@ def check_memory(compiler, listing):
     def block_loads(graphs, function):
         return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]
 
-    for function in ("read_window", "window_fields", "joined"):
-        if not block_loads(original, function) or block_loads(optimized, function):
-            raise AssertionError(f"{function} should use the original storage without copying blocks")
+    # Before inlining, the whole-array read belongs to the string method.
+    # A conditional binding can branch directly on the span checks.
+    if not block_loads(original, "get_le"):
+        raise AssertionError("the unoptimized window reader should load a complete array")
+    for function in ("read_window", "window_fields"):
+        checks = live(optimized, function, "bounds")
+        if not checks or not live(optimized, function, "element") or block_loads(optimized, function):
+            raise AssertionError(f"{function} should use the checked input without copying blocks")
+        if len(live(optimized, function, "branch")) != len(checks):
+            raise AssertionError(f"{function} should branch on bounds without rechecking the nullable tag")
+    if not block_loads(original, "joined") or block_loads(optimized, "joined"):
+        raise AssertionError("joined should write both parts straight to the return buffer")
     if not block_loads(optimized, "late_argument"):
         raise AssertionError("a later argument must not change the snapshot passed to a call")
     # Only the length is observable. The one field read was overwritten in

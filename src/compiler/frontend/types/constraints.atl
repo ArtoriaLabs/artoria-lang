@@ -11,9 +11,9 @@ from compiler.frontend.syntax.contracts import type_test
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
 from compiler.frontend.types.requirements.environment import Match, ProofContext, assumes
-from compiler.frontend.types.requirements.order import next_test, order_tests
+from compiler.frontend.types.requirements.order import order_tests
 from compiler.frontend.types.requirements.index import index_members
-from compiler.frontend.types.references import ReferenceKind, reference, find_parameter, parameter_reference
+from compiler.frontend.types.references import ReferenceKind, reference, parameter_reference
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
 from compiler.frontend.types.dependent import template_bound
@@ -172,7 +172,7 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0, shift int64 =
 			if info.typ == 0 {
 				return_err m.tree.issue(bound.token, Reason.interface_method, "expected a type or an imported generic constraint")
 			}
-			if ref.kind == ReferenceKind.projection || m.typ(info.typ).form != Form.contract {
+			if ref.kind == ReferenceKind.projection || ref.kind == ReferenceKind.type_parameter || m.typ(info.typ).form != Form.contract {
 				info.bound_kind = BoundKind.exact
 				info.promises = supported(m, info.typ, info.immutable)
 			}
@@ -212,21 +212,22 @@ func proof_type(@borrow_mut m Model, expr int64, bound Info, name int64) Result<
 
 @private
 func register(@borrow_mut m Model, id, first int64, owner int64 = 0) Result<void, Error> {
+	if m.tree.node(first).op != Op.type_param {
+		return
+	}
+	receiver_params := m.tree.node(owner).op == Op.record ? m.tree.node(owner).right : int64(0)
 	var constrained, open, structural, deferred bool
 	var position int64
 	param := first
 	for m.tree.node(param).op == Op.type_param {
 		p := m.tree.node(param)
-		if owner != 0 {
-			hidden := find_parameter(m.tree, owner, p.token)
-			if hidden != 0 {
-				return_err m.tree.issue(p.token, Reason.generic_bound, "method parameter shadows a receiver parameter", m.tree.node(hidden).token)
-			}
-		}
 		if p.left != 0 {
 			open = true
 			type_node := m.tree.node(p.third)
 			previous := parameter_reference(m.tree, first, type_node)
+			if previous == 0 {
+				previous = parameter_reference(m.tree, receiver_params, type_node)
+			}
 			if previous != 0 && previous < param && m.tree.node(previous).left == 0 {
 				source := m.info(previous)
 				kind := m.typ(source.typ)
@@ -247,7 +248,7 @@ func register(@borrow_mut m Model, id, first int64, owner int64 = 0) Result<void
 				m.details.set(param, Info{typ: typ, offset: position})?
 			}
 		} else {
-			bound := template_bound(m, first, p.third)?
+			bound := template_bound(m, first, p.third, owner)?
 			delayed := bound.dependent_bound
 			abstract_type := proof_type(m, p.third, bound, param)?
 			m.details.set(param, Info{typ: abstract_type, immutable: bound.immutable, offset: position, dependent_bound: delayed})?
@@ -258,22 +259,41 @@ func register(@borrow_mut m Model, id, first int64, owner int64 = 0) Result<void
 		param = p.next
 		unchecked(position++)
 	}
-	if constrained || open {
-		meta := m.info(id)
-		meta.constrained = structural || deferred
-		meta.dependent_bound = deferred
-		meta.open_parameters = open
-		m.details.set(id, meta)?
-		if owner != 0 {
-			// Prove this method in its enclosing record's proof scope.
-			return
+	meta := m.info(id)
+	meta.constrained = structural || deferred
+	meta.dependent_bound = deferred
+	// A value parameter cannot be replaced by an abstract type. Delay
+	// the proof until a call supplies its value. A const-only function
+	// already checks its full body in that concrete instance.
+	meta.open_parameters = open && (constrained || receiver_params != 0 || meta.features.has(RecordFeatures.generic_methods))
+	m.details.set(id, meta)?
+	if receiver_params != 0 {
+		return
+	}
+	if m.tree.node(id).op == Op.record {
+		if meta.features.has(RecordFeatures.generic_methods) {
+			register_generics(m, id)?
 		}
-		if constrained && m.tree.node(id).op == Op.record {
+		if constrained {
 			register_methods(m, id)?
 		}
-		if !open {
-			queue_proofs(m, id, 0, m.node(id).token)?
+	}
+	if !open {
+		m.templates.append(Template{decl: id, token: m.tree.node(id).token})?
+	}
+}
+
+// Receiver parameters must be known before a method can refer to them.
+// Collect method constraints before scheduling the receiver's proofs.
+@private
+func register_generics(@borrow_mut m Model, owner int64) Result<void, Error> {
+	member := m.tree.node(owner).left
+	for member != 0 {
+		child := m.tree.node(member)
+		if child.op == Op.function && m.tree.node(child.left).op == Op.type_param {
+			register(m, member, child.left, owner)?
 		}
+		member = child.next
 	}
 }
 
@@ -288,19 +308,10 @@ func register_constraints(@borrow_mut m Model) Result<void, Error> {
 		id := m.tree.node(root).left
 		for id != 0 {
 			n := m.tree.node(id)
-			if (n.op == Op.record || n.op == Op.enumeration) && m.info(id).features.has(RecordFeatures.generic_methods) {
-				receiver := n.op == Op.record ? n.right : int64(0)
-				member := n.left
-				for member != 0 {
-					child := m.tree.node(member)
-					if child.op == Op.function && m.tree.node(child.left).op == Op.type_param {
-						register(m, member, child.left, receiver)?
-					}
-					member = child.next
-				}
-			}
-			if n.op == Op.record || n.op == Op.function {
+			if n.op == Op.function || (n.op == Op.record && n.right != 0) {
 				register(m, id, n.op == Op.record ? n.right : n.left)?
+			} else if (n.op == Op.record || n.op == Op.enumeration) && m.info(id).features.has(RecordFeatures.generic_methods) {
+				register_generics(m, id)?
 			} else if n.op == Op.alias && constraint_alias(m, id, 0)? {
 				_ = alias_body(m, id, 0)?
 			}
@@ -349,34 +360,13 @@ func register_methods(@borrow_mut m Model, decl int64) Result<void, Error> {
 			}
 			if tests.len != 0 {
 				meta := m.info(decl)
+				meta.features |= RecordFeatures.conditional_methods
 				meta.dependent_bound = meta.dependent_bound || dependent
 				m.details.set(decl, meta)?
 				status := m.info(method)
 				status.dependent_bound = status.dependent_bound || dependent
 				m.details.set(method, status)?
 				order_tests(m, method, first, tests)?
-			}
-		}
-		method = fn.next
-	}
-}
-
-func queue_proofs(@borrow_mut m Model, decl, instance, token int64) Result {
-	m.templates.append(Template{decl: decl, instance: instance, token: token})?
-	if m.tree.node(decl).op != Op.record {
-		return
-	}
-	generic := m.info(decl).features.has(RecordFeatures.generic_methods)
-	if !generic && m.tree.always_marker == 0 {
-		return
-	}
-	method := m.tree.node(decl).left
-	for method != 0 {
-		fn := m.tree.node(method)
-		if fn.op == Op.function {
-			own := generic && m.tree.node(fn.left).op == Op.type_param
-			if own ? !m.info(method).open_parameters : next_test(m, method) != 0 {
-				m.templates.append(Template{decl: decl, instance: instance, token: fn.token, method: method})?
 			}
 		}
 		method = fn.next

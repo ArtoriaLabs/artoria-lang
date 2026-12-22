@@ -9,7 +9,6 @@ from compiler.lower.attributes.views import operation
 from compiler.lower.attributes.forwarding import forwarding_call, forward_call
 from compiler.lower.builtin.assertions import assertion
 from compiler.ir.code import Code
-from compiler.ir.values.collections import length
 from compiler.ir.values.conversions import convert, checked_integer
 from compiler.frontend.analysis.ranges import range_of
 from compiler.ir.values.floats import unary_float
@@ -30,7 +29,7 @@ from compiler.lower.call.workers import launch
 from compiler.lower.call.arguments import arity, direct_call, indirect_call, bound_call
 from compiler.frontend.types.arguments import Arguments
 from compiler.lower.call.constructors import construct
-from compiler.lower.call.inference import function_id
+from compiler.lower.call.inference import function_id, method_instance
 from compiler.lower.collections.bytes import byte_order
 from compiler.lower.collections.indexing import read_at, element_place, Read
 from compiler.lower.collections.operations import collection
@@ -42,13 +41,12 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.value.format import write_result, display
 from compiler.lower.value.optional import conditional_access
 from compiler.lower.value.members import member
-from compiler.lower.value.names import lookup, selected_type, static_operation
+from compiler.lower.value.names import lookup, selected_type, static_operation, StaticOperation
 from compiler.lower.value.places import receiver_place
 from compiler.lower.value.unions import construct_variant
 from compiler.lower.value.results import result_method, make_result
 from compiler.frontend.syntax.tree import Op, Node
 from compiler.frontend.types.model import Form, Mode, Model
-from compiler.frontend.types.operators import length_operator
 from compiler.frontend.types.resolve import type_member
 
 @private
@@ -127,7 +125,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 	if typ != 0 {
 		return conversion_call(m, c, typ, token, args)
 	}
-	if c.math.require_pure && m.tree.text(token) != "len" {
+	if c.math.require_pure {
 		return_err m.tree.issue(token, Reason.impure_operand, "calls inside checked require @pure")
 	}
 	switch m.tree.text(token) {
@@ -140,21 +138,6 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 			v.unbound = false
 			v.moved = true
 			return v
-		case "len":
-			arity(m, token, args, 1)?
-			v := eval(m, c, args, 0)?
-			if v.form.record_like() {
-				length_method := length_operator(m, v.typ)
-				if length_method == 0 && m.typ(v.typ).view != 0 {
-					view := project(m, c, v, token, false)?
-					return length(m, c, view)
-				}
-				if length_method == 0 {
-					return_err m.tree.error_at(token, "len requires a collection or type with @operator(len)")
-				}
-				return direct_call(m, c, length_method, v, 0, false)?
-			}
-			return length(m, c, v)
 		case "println", "print", "eprintln":
 			c.effect = token
 			newline := m.tree.text(token) != "print"
@@ -239,7 +222,8 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 	if callee.op == Op.name {
 		return named_call(m, c, n.left, args, forward, n.in_unsafe, context.result)
 	}
-	if callee.op == Op.generic {
+	explicit := callee.op == Op.generic
+	if explicit {
 		target := m.tree.node(callee.left)
 		if m.tree.attribute_scope != 0 && target.op == Op.name {
 			decl := resolve_name(m.tree, c.file, m.tree.text(target.token))
@@ -251,26 +235,13 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 				return forward_call(m, c, decl, body, target.token, callee.right, args)
 			}
 		}
-		if target.op == Op.member && m.tree.text(target.token) == "get" {
-			handle := eval(m, c, target.left, 0)?
-			return error_value(m, c, handle, target.token, callee.right, args)
+		if target.op != Op.member {
+			fn := function_id(m, c, n.left, args)?
+			return bound_call(m, c, fn, Value{}, Arguments{
+				arg: args, forward: forward, callee: n.left, site: target.token, in_unsafe: n.in_unsafe,
+			})
 		}
-		if target.op == Op.member {
-			optional_read := m.tree.text(target.token) == "get_le"
-			if optional_read || m.tree.text(target.token) == "read_le" {
-				x := eval(m, c, target.left, 0)?
-				if m.typ(x.typ).view != 0 && x.form.record_like() {
-					x = project(m, c, x, target.token, false)?
-				}
-				if optional_read {
-					context.fallback = absent
-					context.result.forward = context.forward
-				}
-				return byte_order(m, c, x, target.token, callee.right, args, context.result, context.fallback)
-			}
-		}
-		fn := function_id(m, c, n.left, args)?
-		return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: n.left, site: target.token, in_unsafe: n.in_unsafe})?
+		callee = target
 	}
 	if callee.op != Op.member {
 		return_err m.tree.error_at(callee.token, "expected a method")
@@ -279,10 +250,10 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 		return_err m.tree.issue(callee.token, Reason.inferred_variant, "a leading dot requires a typed switch arm")
 	}
 	if m.tree.text(callee.third) == "?." {
-		return conditional_access(m, c, callee, args, true)
+		return conditional_access(m, c, callee, args, true, n.left)
 	}
 	operand := m.tree.node(callee.left)
-	if operand.op == Op.member && m.tree.text(callee.token) == "reverse" {
+	if !explicit && operand.op == Op.member && m.tree.text(callee.token) == "reverse" {
 		receiver := receiver_place(m, c, operand.left, operand.token)?
 		x := present(m, c, receiver)
 		method_id := m.field(x.typ, m.tree.text(operand.token))
@@ -290,11 +261,15 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 			return class_call(m, c, method_id, x, operand, args, forward, true)
 		}
 		field := member(m, c, x, operand.token)?
-		return method(m, c, field, callee, args, context)
+		return method(m, c, field, callee, args, context, n.left)
 	}
 	typ := selected_type(m, c, callee.left)?
 	if typ != 0 {
-		switch static_operation(m, typ, m.tree.text(callee.token)) {
+		selected := static_operation(m, typ, m.tree.text(callee.token))
+		if explicit && selected != StaticOperation.declared {
+			return_err m.tree.error_at(callee.token, "expected a generic method")
+		}
+		switch selected {
 			case .enum_constructor:
 				if args != 0 {
 					constructor := m.field(typ, "new")
@@ -314,12 +289,31 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 				arg := eval(m, c, args, 0)?
 				return try_convert(m, c, arg, typ, context.result)
 			case .declared:
-				return static_call(m, c, typ, callee.token, args, forward, n.in_unsafe)
+				return static_call(m, c, typ, callee.token, n.left, args, forward, n.in_unsafe)
 		}
 	}
+	before := c.next_slot
 	receiver := receiver_place(m, c, callee.left, callee.token)?
 	x := present(m, c, receiver)
-	if x.form.record_like() && m.typ(x.typ).view != 0 {
+	if explicit {
+		types := m.tree.node(n.left).right
+		if x.form == Form.error && m.tree.text(callee.token) == "get" {
+			return error_value(m, c, x, callee.token, types, args)
+		}
+		optional_read := m.tree.text(callee.token) == "get_le"
+		if x.form != Form.text && (m.tree.text(callee.token) == "read_le" || optional_read) &&
+			m.node(m.field(x.typ, m.tree.text(callee.token))).op != Op.function {
+			if m.typ(x.typ).view != 0 && x.form.record_like() {
+				x = project(m, c, x, callee.token, false)?
+			}
+			if optional_read {
+				context.fallback = absent
+				context.result.forward = context.forward
+			}
+			return byte_order(m, c, x, callee.token, types, args, context.result, context.fallback)
+		}
+	}
+	if !explicit && x.form.record_like() && m.typ(x.typ).view != 0 {
 		name := m.tree.text(callee.token)
 		switch name {
 			case "get", "set", "len", "slice", "text", "prefix", "drop", "write_le":
@@ -329,7 +323,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 				}
 		}
 	}
-	if absent != 0 && (x.form.contiguous() || (context.borrow_element && x.form == Form.catalog)) &&
+	if !explicit && absent != 0 && (x.form.contiguous() || (context.borrow_element && x.form == Form.catalog)) &&
 		m.tree.text(callee.token) == "get" {
 		context.fallback = absent
 		if context.borrow_element {
@@ -339,16 +333,19 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 		return read_at(m, c, x, callee.token, args, Read.fallback, absent, context.forward)
 	}
 	context.forward = forward
-	if context.scan == Scan.sequence && m.typ(x.typ).opaque && m.tree.text(callee.token) == "fields" {
+	if !explicit && context.scan == Scan.sequence && m.typ(x.typ).opaque && m.tree.text(callee.token) == "fields" {
 		context.scan = Scan.metadata
 		arity(m, callee.token, args, 0)?
 		return x
 	}
 
-	return method(m, c, x, callee, args, context)
+	return method(m, c, x, callee, args, context, n.left, before)
 }
 
-func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64, forward, in_unsafe bool) Result<Value, Error> {
+func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, target, args int64, forward, in_unsafe bool) Result<Value, Error> {
+	if m.tree.node(target).op == Op.generic && m.node(m.field(typ, m.tree.text(token))).op != Op.function {
+		return_err m.tree.error_at(token, "expected a generic method")
+	}
 	if m.typ(typ).static_contract {
 		return_err m.tree.error_at(token, "static requirements must be called on a concrete type or generic parameter")
 	}
@@ -366,19 +363,26 @@ func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64
 	}
 	fn := m.field(typ, m.tree.text(token))
 	if m.node(fn).op == Op.alias || m.node(fn).op == Op.associated {
-		target := type_member(m, typ, token)?
-		return conversion_call(m, c, target.typ, token, args)
+		alias := type_member(m, typ, token)?
+		return conversion_call(m, c, alias.typ, token, args)
 	}
 	if m.node(fn).op != Op.function || !m.tree.has(m.node(fn).attrs, "static") {
 		return_err m.tree.error_at(token, "unknown static method")
+	}
+	if m.tree.node(m.node(fn).left).op == Op.type_param || m.tree.node(target).op == Op.generic {
+		fn = method_instance(m, c, fn, target, args)?
 	}
 	return bound_call(m, c, fn, Value{}, Arguments{
 		arg: args, forward: forward, site: token, in_unsafe: in_unsafe, static_owner: typ,
 	})
 }
 
-func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args int64, @borrow_mut context CallContext) Result<Value, Error> {
+func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args int64, @borrow_mut context CallContext, target int64, before int64 = -1) Result<Value, Error> {
 	forward := context.forward
+	explicit := m.tree.node(target).op == Op.generic
+	if explicit && x.form != Form.text && m.node(m.field(x.typ, m.tree.text(callee.token))).op != Op.function {
+		return_err m.tree.error_at(callee.token, "expected a generic method")
+	}
 	if x.form == Form.entry || (x.form.record_like() && m.has_signatures &&
 		m.typ(m.info(m.field(x.typ, m.tree.text(callee.token))).typ).form == Form.callable) {
 		fn := member(m, c, x, callee.token)?
@@ -396,7 +400,13 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 			}
 		}
 		if m.node(fn).op == Op.function && !m.tree.has(m.node(fn).attrs, "static") {
+			if explicit || m.info(fn).method_template {
+				fn = method_instance(m, c, fn, target, args)?
+			}
 			return direct_call(m, c, fn, x, args, forward, callee.token, callee.in_unsafe)
+		}
+		if explicit {
+			return_err m.tree.error_at(callee.token, "expected a generic method")
 		}
 	}
 	if c.math.require_pure && !x.form.record_like() && !x.form.numeric() &&
@@ -438,7 +448,7 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 			if m.tree.text(callee.token) == "write_le" {
 				return byte_order(m, c, x, callee.token, 0, args, context.result)
 			}
-			return collection(m, c, x, callee.token, args, context.result)?
+			return collection(m, c, x, callee.token, args, context.result, before)?
 		case Form.signed_number, Form.unsigned_number, Form.object, Form.record, Form.resource,
 				Form.contract, Form.real, Form.enumeration, Form.union:
 			fn := m.field(x.typ, m.tree.text(callee.token))
@@ -457,6 +467,9 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 				return flag_method(m, c, x, callee.token, args)
 			}
 			if m.node(fn).op == Op.function && !m.tree.has(m.node(fn).attrs, "static") {
+				if explicit || m.info(fn).method_template {
+					fn = method_instance(m, c, fn, target, args)?
+				}
 				if m.info(fn).slot != 0 {
 					return class_call(m, c, fn, x, callee, args, forward, false)
 				}
