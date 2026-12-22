@@ -4,18 +4,44 @@
 // Ordered packet layout inspired by
 // https://github.com/ccl-lang/ccl/blob/9434f28b0d6d00f2731a348966ceeb705ef55b29/src/cclGenerators/goGenerator/methods_binary_serialize.go
 // https://github.com/ccl-lang/ccl/blob/9434f28b0d6d00f2731a348966ceeb705ef55b29/src/cclGenerators/goGenerator/methods_binary_deserialize.go
+//
+// Stop numeric runs at gaps and fields that require validation.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/compare/compare.go#L24-L58
 
 import std.raw
 from std.errors import CommonError
 from std.internal.metadata.views import MutableDynamicView, destination, layout, DynamicView, address, descriptor
 from std.abi.storage import Text, Buffer
 from std.abi.writer import Writer
-from std.encoding.internal.input import Input, input, depth_limit
-from std.encoding.internal.storage import Budget, store_bytes, store_scalar
+from std.encoding.internal.input import Input, read_le, input, depth_limit
+from std.encoding.internal.storage import Budget, store_bytes, read_fixed, store_scalar
 from std.encoding.internal.output import write, begin, write_byte, encoded, mark_size, patch_size
 from std.internal.metadata.records import Schema, location, element, present, mark, Field
 from std.attributes.layout import Kind, Option
 from std.text.utf8 import validate
+
+@private @pure @inline
+func number(@borrow field Field) bool =>
+	(field.shape.integer() || field.shape.kind == Kind.real) &&
+		field.shape.group == 0 && !field.shape.options.has_any(Option.repeated | Option.nullable | Option.enumeration)
+
+// Padding and unselected fields occupy no space on the wire.
+@private @thread_safe @no_heap @inline
+func number_span(schema Schema, @borrow first Field, @borrow_mut index int64, limit int64) usize {
+	start := usize(first.shape.offset)
+	end := start + usize(first.shape.width)
+	cursor := index
+	for cursor < limit {
+		@borrow next := schema.field(cursor)
+		if usize(next.shape.offset) != end || !number(next) {
+			break
+		}
+		end = unchecked(end + usize(next.shape.width))
+		cursor++
+	}
+	index = cursor
+	return unchecked(end - start)
+}
 
 // Ordered little-endian fields. Counts and byte lengths are uint32.
 // Embedded messages have a presence byte and a length-delimited body.
@@ -61,10 +87,15 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 		return_err CommonError.CapacityExceeded
 	}
 	unsafe {
-		for i in int64(0)..schema.count() {
+		var i int64
+		limit := schema.count()
+		for i < limit {
 			@borrow field := schema.field(i)
+			i++
 			ptr := location(source, field)
-			if field.shape.options.has(Option.repeated) {
+			if number(field) {
+				write(writer, ptr, number_span(schema, field, i, limit))
+			} else if field.shape.options.has(Option.repeated) {
 				list := raw.load<Buffer>(ptr)
 				count(writer, list.len)?
 				if field.shape.scalar() || field.shape.kind == Kind.decimal {
@@ -91,14 +122,8 @@ func write_binary(view DynamicView) Result<@owned string> {
 	return encoded(writer, move(status))
 }
 
-@private @thread_safe @no_heap
-func length(@borrow_mut src Input) Result<usize> {
-	if value := src.data.get_le<uint32>(src.pos) {
-		src.pos = unchecked(src.pos + 4)
-		return usize(value)
-	}
-	return_err CommonError.InvalidValue
-}
+@private @thread_safe @no_heap @inline
+func length(@borrow_mut src Input) Result<usize> => usize(read_le<uint32>(src)?)
 
 @private @thread_safe
 func read_one(@borrow_mut src Input, @borrow_mut budget Budget,
@@ -138,8 +163,7 @@ func read_one(@borrow_mut src Input, @borrow_mut budget Budget,
 				raw.store(ptr, value)
 			}
 		default:
-			size := usize(field.shape.width)
-			store_scalar(ptr, src.take(size)?)
+			read_fixed(src, ptr, usize(field.shape.width))?
 			if field.shape.options.has(Option.enumeration) {
 				schema.validate_stored(ptr, field)?
 			}
@@ -151,10 +175,21 @@ func read_record(@borrow_mut src Input, @borrow_mut budget Budget, schema Schema
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
 	}
-	for i in int64(0)..schema.count() {
+	var i int64
+	limit := schema.count()
+	for i < limit {
 		@borrow field := schema.field(i)
+		i++
 		ptr := location(dst, field)
-		if field.shape.options.has(Option.repeated) {
+		if number(field) {
+			size := number_span(schema, field, i, limit)
+			if size == usize(field.shape.width) || (ptr & unchecked(size - 1)) == 0 {
+				read_fixed(src, ptr, size)?
+			} else {
+				// A run may be less aligned than a scalar of the same size.
+				store_scalar(ptr, src.take(size)?)
+			}
+		} else if field.shape.options.has(Option.repeated) {
 			n := length(src)?
 			if (field.shape.scalar() && field.shape.kind != Kind.boolean && !field.shape.options.has(Option.enumeration)) || field.shape.kind == Kind.decimal {
 				budget.fixed(src, ptr, n, usize(field.shape.width))?

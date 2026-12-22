@@ -1,12 +1,16 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Account for the expanded nested body in the caller's inline budget.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/inline/inl.go#L614-L634
+
 from compiler.ir.code import Code, InlineExits
 from compiler.ir.frame import Transfer, Action
 from compiler.ir.steps import Operation, Args, ColdRange
 from compiler.ir.lanes import Lane
 from compiler.ir.values.machine import load, store, store_float, receive
 from compiler.ir.inline.templates import Template, Inputs, InputUse
+from compiler.ir.inline.results import destination
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.types.model import Info, Form, Mode, InlineSite
 
@@ -16,34 +20,45 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 	if cost > 128 || source.unit_bound || source.unit.callbacks.len != 0 || source.unit.program.functions.len != 0 || source.unit.storage.len != 0 || source.constants.tables.len != 0 || source.constants.schemas.symbol != 0 {
 		return 0
 	}
-	local := true
+	leaf := true
+	portable := true
 	var exits int64
 	for ins in source.frame.body {
 		if (ins.op == Operation.jump || ins.op == Operation.branch) && ins.value == source.done {
 			unchecked(exits++)
 		}
-		if ins.op == Operation.direct || ins.op == Operation.call || ins.op == Operation.import_call || ins.op == Operation.dispatch {
-			local = false
-		}
-		if ins.op == Operation.jump_table {
-			return 0
+		// Direct ATL calls use declaration IDs. Machine operations use
+		// negative call targets. Neither depends on the current unit's
+		// symbol table, but both are barriers for argument forwarding.
+		switch ins.op {
+			case Operation.direct:
+				leaf = false
+			case Operation.call:
+				leaf = false
+				if ins.value >= 0 {
+					portable = false
+				}
+			case Operation.import_call, Operation.dispatch:
+				leaf = false
+				portable = false
+			case Operation.jump_table:
+				return 0
 		}
 	}
-	if local {
-		// Positive IDs name the same global in all lowering contexts.
-		// Negative IDs belong to the literal pool of their immediate caller.
+	if portable {
+		// Negative IDs belong to the literal pool of the enclosing unit.
 		for transfer in source.frame.moves {
 			if transfer.global_id < 0 {
-				local = false
+				portable = false
 				break
 			}
 		}
 	}
-	if c.collecting && !local {
+	if c.collecting && !portable {
 		return 0
 	}
 	item := Template{
-		local: local,
+		portable: portable, local: portable && leaf,
 		separate_exits: source.success_exit != 0 && !source.mixed_exit && source.cleanup.actions.len == 0,
 		tag_start: source.exits.tag_start, tag_moves: source.exits.tag_moves,
 		first: c.templates.instructions.len, offset: c.templates.moves.len,
@@ -57,7 +72,7 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 	if item.result != 0 && source.last_check.slot == item.result && source.cleanup.actions.len == 0 {
 		item.check = source.last_check
 	}
-	item.inputs = inputs(source, local)?
+	item.inputs = inputs(source, item.local)?
 	// A single final return falls through into the caller. Keeping its
 	// jump and label would split the producer from its first use.
 	var limit int64 = source.frame.body.len
@@ -78,8 +93,21 @@ func capture(@borrow_mut c Code, source Code) Result<int64, Error> {
 		}
 		c.templates.instructions.append(ins)?
 	}
-	for transfer in source.frame.moves {
+	reuse := destination(source, item.separate_exits)?
+	if reuse.slot != 0 && item.separate_exits {
+		item.tag_moves = unchecked(item.tag_moves - 2)
+	}
+	for i, transfer in source.frame.moves {
 		var use Transfer = transfer
+		if reuse.slot != 0 {
+			if i == reuse.first || i == unchecked(reuse.first + 1) {
+				continue
+			}
+			if use.slot == reuse.slot {
+				use.slot = source.hidden.slot
+				use.indirect = true
+			}
+		}
 		if use.at > limit {
 			use.at = limit
 		}
@@ -126,7 +154,10 @@ func inputs(source Code, local bool) Result<Inputs> {
 			return Inputs{}
 		}
 		slot := source.frame.slots[unchecked(use.slot - 1)]?
-		if slot.parameter && slot.width == 8 && (slot.mode == Mode.write || slot.mode == Mode.read) {
+		// A consumed aggregate or by-value snapshot already has private
+		// storage. arguments() also checks that the caller passes an
+		// address, so a class handle never becomes a field projection.
+		if slot.address_parameter() {
 			result.uses.set(i, InputUse.fields)?
 		} else if slot.parameter && slot.mode == Mode.plain {
 			result.uses.set(i, InputUse.scalar)?
@@ -210,7 +241,7 @@ func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @b
 				}
 				if arg.indirect && (arg.offset == 0 || input == InputUse.fields) {
 					caller := c.frame.slots[unchecked(arg.slot - 1)]?
-					if caller.parameter && (caller.mode == Mode.read || caller.mode == Mode.write) {
+					if caller.address_parameter() {
 						aliases.set(i, Alias{slot: arg.slot, offset: arg.offset})?
 						continue
 					}
@@ -236,7 +267,7 @@ func expand(@borrow_mut c Code, @borrow info Info, start int64, @borrow dst Valu
 			(!item.local || item.cost > 48 || item.cold_start != item.cold_end) {
 		return false
 	}
-	if (c.collecting && !item.local) || item.cost > c.budget || (item.cold_start != item.cold_end && !c.can_outline()) {
+	if (c.collecting && !item.portable) || item.cost > c.budget || (item.cold_start != item.cold_end && !c.can_outline()) {
 		return false
 	}
 	if item.result != 0 && (dst.slot == 0 || dst.offset != 0 || dst.indirect || dst.global_id != 0 || dst.typ != info.typ) {

@@ -233,7 +233,8 @@ with `&&`. A write that temporarily breaks `@always` is an error, even if the
 next statement restores it. An unprovable mutable alias is also an error.
 
 In `@ensures` a value parameter means its captured input. Borrowed storage
-means its contents at exit. After `items.reserve(n)?` the compiler knows
+means its contents at exit. A constructor may state `@ensures` on initialized
+fields. Both `items := List<int32>.new(n)?` and `items.reserve(n)?` establish
 `items.capacity >= n`. Ignoring the error establishes nothing. Writing to
 either operand invalidates that fact, even before inspecting the `Result`.
 A call that may change a global invalidates proofs about aliases of it.

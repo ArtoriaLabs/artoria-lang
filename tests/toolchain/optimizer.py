@@ -769,6 +769,10 @@ def check_memory(compiler, listing):
 
     original = inspect(compiler, listing, "memory_test.atl", "-O0", "scalar")
     optimized = inspect(compiler, listing, "memory_test.atl", "-O3", "scalar")
+    if not live(original, "local_store", "branch") or live(optimized, "local_store", "branch"):
+        raise AssertionError("an exact field store should determine the subsequent comparison")
+    if not live(optimized, "joined_store", "branch"):
+        raise AssertionError("a conditional call can replace the field")
 
     def block_loads(graphs, function):
         return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]

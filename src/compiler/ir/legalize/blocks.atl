@@ -1,6 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Choose an exact tail when one legal access covers it. See LLVM's
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/SelectionDAG/TargetLowering.cpp#L335-L380
+
 from compiler.ir.frame import Action, Transfer
 from compiler.ir.schedule import access
 from compiler.ir.lanes import Lane, float_arg, input_words
@@ -16,11 +19,23 @@ func aligned_slot(@borrow part Transfer, width int64) bool =>
 @pure
 func chunk_width(transfers List<Transfer>, id int64, @borrow dst Transfer, strict bool) Result<int64> {
 	width := dst.width
-	if width > 64 || (width < 16 && width != 1 && width != 2 && width != 4 && width != 8) {
+	if width < 1 || width > 64 {
 		return 0
 	}
 	if !strict {
-		return width <= 8 ? width : int64(16)
+		if width >= 16 {
+			return 16
+		}
+		if width >= 8 {
+			return 8
+		}
+		if width >= 4 {
+			return 4
+		}
+		return width == 1 ? int64(1) : 2
+	}
+	if width < 8 && (width & unchecked(width - 1)) != 0 {
+		return 0
 	}
 	step := width <= 8 ? width : int64(8)
 	if (width & unchecked(step - 1)) != 0 || !aligned_slot(dst, step) {
@@ -54,52 +69,72 @@ func bulk(@borrow_mut out List<Step>, transfers List<Transfer>, id int64) Result
 	out.append(Step{op: Operation.call, target: input_words(copying ? int64(3) : int64(2)), value: int64(operation)})?
 }
 
-// A split field has its own storage. For an unsplit block the last
-// vector may overlap the preceding one but cannot cross the boundary.
+// Overlap only when the remainder would need multiple instructions.
+// In particular, a 24-byte record uses disjoint 16- and 8-byte accesses.
+@private @pure @inline
+func tail_width(size, width int64) int64 {
+	left := size & unchecked(width - 1)
+	return left != 0 && (left & unchecked(left - 1)) == 0 ? left : width
+}
+
 func clear(@borrow_mut out List<Step>, @borrow dst Transfer, width int64) Result {
-	if dst.width <= 8 {
-		out.append(immediate(Operation.copy, Lane.arg0, 0, 4))?
-		return store(out, dst, Lane.arg0)
-	}
-	out.append(unary(Operation.zero_fp, Lane.fp0, width))?
-	var part Transfer = dst
+	tail := tail_width(dst.width, width)
+	part := dst
 	part.width = width
-	end := unchecked(dst.offset + dst.width - width)
+	lane := dst.width <= 8 ? Lane.arg0 : Lane.fp0
+	if lane == Lane.fp0 {
+		out.append(unary(Operation.zero_fp, lane, width))?
+	} else {
+		out.append(immediate(Operation.copy, lane, 0, 4))?
+	}
+	end := unchecked(dst.offset + dst.width - tail)
 	for part.offset < end {
-		store(out, part, Lane.fp0)?
+		store(out, part, lane)?
 		part.offset = unchecked(part.offset + width)
 	}
+	if tail < 8 && lane == Lane.fp0 {
+		lane = Lane.arg0
+		out.append(immediate(Operation.copy, lane, 0, 4))?
+	}
 	part.offset = end
-	store(out, part, Lane.fp0)?
+	part.width = tail
+	store(out, part, lane)?
 }
 
-@private @pure
-func chunk(index, count, size, width int64) int64 {
-	if unchecked(index + 1) == count {
-		return unchecked(size - width)
+// With widths under eight bytes there is at most one leading chunk.
+// Otherwise use up to eight floating-point lanes, including on targets
+// that require two aligned words for a vector.
+@private @pure @inline
+func leading(size, width int64) int64 {
+	if width < 8 {
+		return size == width ? int64(0) : 1
 	}
-	return unchecked(index * width)
+	return unchecked(size - 1) >> (width == 16 ? 4 : 3)
 }
 
-// A copy observes a snapshot, including when source and destination
-// overlap. Read all chunks before the first store. The final two chunks
-// can overlap each other, but neither extends past the object's last byte.
+// Snapshot every piece before writing, even for a partially overlapping
+// source and destination. The last piece ends exactly at the boundary.
 func copy(@borrow_mut out List<Step>, @borrow src, dst Transfer, width int64) Result {
-	if dst.width <= 8 {
-		load(out, src, Lane.arg0)?
-		return store(out, dst, Lane.arg0)
-	}
-	count := width == 8 ? dst.width / 8 : unchecked(dst.width + 15) / 16
+	count := leading(dst.width, width)
+	tail := tail_width(dst.width, width)
+	last := tail == 16 ? float_arg(count) : Lane.arg0
+	offset := unchecked(dst.width - tail)
 	part := src
 	part.width = width
 	for i in int64(0)..count {
-		part.offset = unchecked(src.offset + chunk(i, count, dst.width, width))
-		load(out, part, float_arg(i))?
+		part.offset = unchecked(src.offset + i * width)
+		load(out, part, width < 8 ? Lane.arg1 : float_arg(i))?
 	}
+	part.offset = unchecked(src.offset + offset)
+	part.width = tail
+	load(out, part, last)?
 	part = dst
 	part.width = width
 	for i in int64(0)..count {
-		part.offset = unchecked(dst.offset + chunk(i, count, dst.width, width))
-		store(out, part, float_arg(i))?
+		part.offset = unchecked(dst.offset + i * width)
+		store(out, part, width < 8 ? Lane.arg1 : float_arg(i))?
 	}
+	part.offset = unchecked(dst.offset + offset)
+	part.width = tail
+	store(out, part, last)?
 }
