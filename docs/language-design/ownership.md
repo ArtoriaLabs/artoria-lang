@@ -123,7 +123,7 @@ func enqueue(@borrow_mut pages List<Page>) Result {
 	var page Page
 	_ = inspect(page)
 	pages.append(move(page))?
-	@borrow first := pages[0]?
+	@borrow first := pages.at(0)?
 	_ = inspect(first)
 }
 ```

@@ -20,6 +20,8 @@ buffer, `items.len + 2` also fits `usize` because `items.len <= isize.max`.
 This does not prove the sum fits `isize` or that two more bytes will fit
 the current allocation.
 
+- `T[N]` and `T[]` are the short spellings of `FixedArray<T, N>` and `Slice<T>`
+  from `std.collections`.
 - `T[N]` is a fixed-length array with inline element slots, following struct storage
   placement. Its length cannot change.
 - `T[]` is a borrowed view of existing contiguous elements, represented by a storage
@@ -44,18 +46,17 @@ the current allocation.
   a default or owned strings. Growing initializes every new slot, including
   previously truncated slots. Shrinking drops removed owners. Taking an
   element replaces it with its default and keeps the length unchanged.
-- `.view()` borrows the entire contents and cannot fail. `.slice(...)` borrows a
-  checked subrange and returns a result; bounds failures require handling. Both
-  retain the backing-storage dependency without copying elements.
-- `items[i]? = value` checks the index once before evaluating the right side.
-  Omit `?` on writes when the compiler proves the index in range. Use
-  `(items[i]?).x = value` to update a field. An indexed read normally copies
-  a plain value. `@borrow_mut item := items[i]?` and borrowed parameters
-  work directly on the element and keep its storage valid through last use.
-  For optional access, `if @borrow item := items.get(i)` skips the body on
-  a miss and borrows the actual element on a hit. `@borrow_mut` permits
-  updates in place. Both forms also work in `for` guards and with named
-  nullable values, including `@no_copy` payloads.
+- Reads and writes through `items[i]` require proof of `0 <= i < items.len`.
+  Use `items[i].x = value` to update a field or `@borrow_mut item := items[i]`
+  to work directly on an element. Plain reads can copy the value.
+- `items[a..b]` borrows a half-open range and requires `0 <= a <= b <= items.len`.
+  Missing endpoints default to zero and the length. `items[..]` borrows the
+  whole view. Each endpoint is evaluated once, left to right.
+- Neither bracket form accepts `?` or emits a runtime bounds check.
+  For dynamic input, use `items.at(i)?`, `items.at_mut(i)?`,
+  `items.set(i, value)?` or `items.slice(a, b)?`. For optional access,
+  `get(i)` and `get_mut(i)` let a guard skip a missing element.
+  These are library methods. Custom types choose their own API.
 - A collection can lend its own storage through a method such as
   `func edit(key int64) @borrow_mut(this) T?`. A guard like
   `if @borrow_mut item := table.edit(key)` keeps the declared source
@@ -95,8 +96,21 @@ the current allocation.
 - Keep backing storage valid throughout traversal. Reject resizing, removal, or
   destruction during iteration; retained views also follow normal lifetime checks.
 - Built-in iteration uses its normal termination check to yield valid elements,
-  without a per-element `Result` or a heap-allocated iterator object. Arbitrary
-  indexing retains its checked-access contract.
+  without a per-element `Result` or a heap-allocated iterator object.
+
+A range saves its endpoint once. Every arm of a conditional index must be
+safe. The following loop works in either direction. If a call in the loop
+could shrink the list, guard the index against the current length before use.
+
+```atl
+@no_heap
+func number(@borrow_mut items List<usize>, reverse bool) {
+	for i in 0..items.len {
+		pos := reverse ? items.len - 1 - i : i
+		items[pos] = i
+	}
+}
+```
 
 ```plaintext
 func reset_positions(@borrow_mut positions Position[]) {
@@ -196,11 +210,13 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
   view are ignored. The methods may be private.
 - `keys()` and `values()` borrow dense views in matching order. `remove(key)?`
   reports whether a key existed and can move the last pair into the gap.
-- Other structs and classes can opt into brackets with `@operator(index)`
-  on a readonly `get(key)` and `@operator(set)` on `set(key, value)`.
-  Both return results. An `@operator(len) @pure func len() usize` method
-  also supplies `x.len`. Use `x.view().len` for the size of a projected range
-  when `x.len` counts the full storage.
+- A struct or class can declare `@operator(index)` on a readonly method
+  taking a key, and `@operator(set)` on a mutable method taking a key and
+  value. The method names are arbitrary. Plain returns (`T` or `void`)
+  need no error handling. A `Result` keeps its declared errors.
+  `@requires(key < this.my_length)` can impose a compile-time constraint.
+  `@operator(len)` supplies `x.len` independently. Use `x.view().len` for
+  the projected length when the two differ.
 
 Use `SparseTable<T, Row>` from `std.collections.maps.sparse` for a growing
 range of integer IDs. `Row` defaults to `usize`. A `uint8` row saves space

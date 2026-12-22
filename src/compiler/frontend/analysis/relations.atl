@@ -7,7 +7,7 @@
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.relations.facts import Place, Comparison, ExpressionScope, place
 from compiler.frontend.analysis.relations.index import Index
-from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth
+from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
@@ -160,7 +160,7 @@ struct Relations {
 	// Only the upper bound retained in the body must be invariant.
 	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L77-L99
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L235-L251
-	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit Value) Result<int64> {
+	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit, saved Value) Result<int64> {
 		if limit.slot == 0 || limit.origin().field < 0 {
 			return 0
 		}
@@ -175,8 +175,20 @@ struct Relations {
 		if stop.stable_in_loop(locals, info) {
 			this.entries.append(fact)?
 			fact.previous = this.entries.len
+			if index.bounds.known && index.bounds.lo != 0 {
+				first := fact
+				first.a = Place{offset: int64.wrap(index.bounds.lo)}
+				this.entries.append(first)?
+				fact.previous = this.entries.len
+			}
 		} else if stop.root != 0 || stop.binding != 0 {
-			this.limits.append(CapturedLimit{test: fact})?
+			// The saved slot belongs to the range itself. Copies and
+			// joins can use i < saved without assuming anything about
+			// later reads of the original mutable location.
+			this.limits.append(CapturedLimit{test: fact, slot: saved.slot, bounds: stop_bounds(m, index, saved)})?
+			fact.b = place(saved)
+			this.entries.append(fact)?
+			fact.previous = this.entries.len
 		}
 		fact.same_order = false
 		links := this.links.incident(this.head, stop)
@@ -208,16 +220,51 @@ struct Relations {
 		this.restore(header != 0 ? header : this.permanent)?
 	}
 
-	@no_heap
-	func captured(m Model, @borrow index, limit Value, token int64) bool {
-		if token != 0 && index.slot != 0 && limit.slot != 0 {
-			for @borrow_mut bound in this.limits {
-				if bound.use(m, index, limit, token) {
-					return true
-				}
-			}
+	// Try this only after an independent proof failed. A direct guard
+	// on the current length must still work in a loop that shrinks it.
+	func captured(m Model, @borrow index, limit Value, token int64, strict bool, need_lower bool = false, publish bool = false) Result<bool> {
+		if token == 0 || limit.slot == 0 || this.limits.len == 0 {
+			return false
 		}
-		return false
+		var equality Comparison
+		var test Comparison
+		for i in 0..this.limits.len {
+			bound := this.limits[i]
+			if !bound.matches(m, index, limit) {
+				continue
+			}
+			position := int64(index.bounds.endpoint) == bound.slot && !index.bounds.remaining
+			if need_lower && !position {
+				continue
+			}
+			saved := bound.saved(m, index.typ)
+			if !position && !bound.test.a.same(place(index)) && !this.ordered(m, index, saved, strict)? {
+				continue
+			}
+			if bound.access == 0 {
+				this.limits[i].access = token
+			}
+			if !publish {
+				return true
+			}
+			test = bound.test
+			test.previous = this.head
+			equality = Comparison{
+				a: place(saved), b: bound.test.b, typ: index.typ, op: Operator.equal,
+				same_order: bound.test.same_order,
+			}
+			break
+		}
+		if equality.a.slot == 0 {
+			return false
+		}
+		// Further uses on this path can use the normal relation
+		// graph. The obligation survives even a branch restore.
+		this.entries.append(test)?
+		equality.previous = this.entries.len
+		this.entries.append(equality)?
+		this.restore(this.entries.len)?
+		return true
 	}
 
 	func exit_loop(m Model, depth LoopDepth) Result<void, Error> {
@@ -403,20 +450,64 @@ struct Relations {
 		}
 	}
 
+	// For 0 <= i < n the remaining distance is in [1, n].
+	// A direct test suffices here. Exploring every transitive path
+	// for an optional refinement can revisit a shared limit per arm.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L327-L361
+	func difference(m Model, @borrow x, y Value, @borrow_mut result Value) Result {
+		// Signed arithmetic may already fit without a stable endpoint.
+		// Do not require stability just to compute the difference.
+		if y.bounds.endpoint != 0 && !y.bounds.remaining {
+			for @borrow bound in this.limits {
+				if int64(y.bounds.endpoint) == bound.slot && bound.matches(m, y, x) {
+					result.bounds.endpoint = y.bounds.endpoint
+					result.bounds.remaining = true
+					break
+				}
+			}
+		}
+		if x.slot != 0 && y.slot != 0 && x.origin().field >= 0 &&
+			this.ordered(m, y, x, strict: true, direct: true)? {
+			if result.bounds.lo == 0 && result.bounds.hi != 0 {
+				result.bounds.lo = 1
+			}
+			this.entries.append(Comparison{
+				a: place(result), b: place(x), typ: x.typ, previous: this.head,
+				op: Operator.less_equal, derived: true,
+				same_order: x.bounds.nonnegative_in_both(x.size) && result.bounds.nonnegative_in_both(result.size),
+			})?
+			return this.restore(this.entries.len)
+		}
+		this.upper(m, result, x)?
+	}
+
 	// Record a single unit step. Expanding i < n into i <= n - 1
 	// eagerly would duplicate every incoming edge of n on every arm.
 	// Only non-wrapping steps are adjacent in the integer order.
-	func step(@borrow x, result Value, up bool) Result {
+	func step(m Model, @borrow x, result Value, up bool) Result {
 		if x.slot == 0 || result.slot == 0 || x.origin().field < 0 {
 			return
 		}
 		p := place(x)
 		dst := place(result)
-		this.entries.append(Comparison{
+		step := Comparison{
 			a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
 			derived: true, adjacent: true,
 			same_order: result.bounds.nonnegative_in_both(result.size) && x.bounds.nonnegative_in_both(x.size),
-		})?
+		}
+		this.entries.append(step)?
+		// Compose a freshly computed distance with its predecessor
+		// before the temporary expires. Look at just its defining edge.
+		if !up && this.head != 0 {
+			parent := this.entries.at(unchecked(this.head - 1))?
+			if parent.derived && parent.op == Operator.less_equal && parent.a.same(p) && parent.applies(m, x.typ) {
+				step.b = parent.b
+				step.adjacent = false
+				step.same_order = step.same_order && parent.same_order
+				step.previous = this.entries.len
+				this.entries.append(step)?
+			}
+		}
 		this.restore(this.entries.len)?
 	}
 
@@ -593,7 +684,7 @@ struct Relations {
 	// Most queries have a direct interval proof, a field declaration or
 	// one controlling guard. Visit longer chains only if those fail.
 	@readonly
-	func ordered(m Model, @borrow x, y Value, strict bool = false) Result<bool> {
+	func ordered(m Model, @borrow x, y Value, strict bool = false, direct bool = false) Result<bool> {
 		if x.typ != y.typ || !x.form.numeric() {
 			return false
 		}
@@ -637,6 +728,9 @@ struct Relations {
 				}
 				indirect = true
 			}
+		}
+		if direct {
+			return false
 		}
 		if !strict && this.head != 0 {
 			if prev := this.neighbor(m, a, x.typ, false) {

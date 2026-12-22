@@ -325,7 +325,7 @@ checked(all_tries++)?
 if counter < 255 {
     counter++ // proven safe for a byte
 }
-delta := offsets[index]?
+delta := offsets.at(index)?
 position = unchecked(position * stride + delta)
 old := unchecked(counter++) // for a byte at 255, old is 255 and counter becomes 0
 unchecked(counter--)
@@ -360,19 +360,19 @@ it does not expose reflection APIs.
   metadata cost. Record layout and cross-module identity/ABI remain open.
 
 Class guards for `List<@owned Node>` propagate an indexing error
-with `[0]?` or skip a missing element with `get(0)`. A type mismatch skips
+with `at(0)?` or skip a missing element with `get(0)`. A type mismatch skips
 the cast body in both cases.
 
 ```atl
-if camera := (scene.children[0]?) as Camera2D {
+if camera := (scene.children.at(0)?) as Camera2D {
 	println(camera.name)
 }
 
-if @borrow_mut camera := (scene.children[0]?) as Camera2D {
+if @borrow_mut camera := (scene.children.at_mut(0)?) as Camera2D {
 	camera.set_zoom(2.0)
 }
 
-if @borrow_mut node := scene.children.get(0) {
+if @borrow_mut node := scene.children.get_mut(0) {
 	if camera := node as Camera2D {
 		camera.set_zoom(2.0)
 	}
