@@ -7,7 +7,7 @@
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.relations.facts import Place, Comparison, ExpressionScope, place
 from compiler.frontend.analysis.relations.index import Index
-from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, stop_bounds
+from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
@@ -90,7 +90,7 @@ struct Relations {
 		a := this.entries.at(unchecked(left - 1))?
 		b := this.entries.at(unchecked(right - 1))?
 		if a.previous == prefix && b.previous == prefix && a.typ == b.typ {
-			if a.gate == 0 && b.gate == 0 && a.same_order == b.same_order && a.adjacent == b.adjacent &&
+			if a.gate == 0 && b.gate == 0 && a.same_order == b.same_order && a.exact == b.exact && a.distance == b.distance &&
 				a.derived == b.derived && a.same(b) {
 				return
 			}
@@ -145,15 +145,23 @@ struct Relations {
 			}
 			// The sibling proved the ordering in this domain only.
 			fact.same_order = false
-			fact.adjacent = false
+			fact.distance = 0
+			fact.exact = false
 			this.entries.append(fact)?
 		}
 	}
 
-	// A loop may run more than once. Its input facts are unavailable in
-	// the body, but a fact untouched on every path still holds at exit.
+	// Only invariant facts are available across back edges. At exit
+	// restore all incoming facts untouched on every path.
 	@pure @inline
 	func depth() LoopDepth => LoopDepth{paths: this.enclosing.len, limits: this.limits.len}
+
+	func loop_facts(m Model, locals Local[], fn int64) Result<int64> {
+		if this.head == this.permanent {
+			return this.head
+		}
+		return loop_header(this.entries, this.head, this.permanent, locals, m.info(fn))
+	}
 
 	// Capture i < stop <= length before dropping the incoming path.
 	// The loop compares against a snapshot, so stop itself may change.
@@ -161,12 +169,13 @@ struct Relations {
 	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L77-L99
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L235-L251
 	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit, saved Value) Result<int64> {
+		header := this.loop_facts(m, locals, fn)?
 		if limit.slot == 0 || limit.origin().field < 0 {
-			return 0
+			return header
 		}
 		info := m.info(fn)
 		stop := place(limit)
-		fact := Comparison{a: place(index), b: stop, op: Operator.less, typ: index.typ, previous: this.permanent}
+		fact := Comparison{a: place(index), b: stop, op: Operator.less, typ: index.typ, previous: header}
 		// A signed range with a nonnegative start has a positive
 		// stop in the body. Unsigned stops must fit the signed domain.
 		fact.same_order = !m.typ(index.typ).parameter &&
@@ -217,7 +226,7 @@ struct Relations {
 		if this.head != this.permanent {
 			this.enclosing.append(this.head)?
 		}
-		this.restore(header != 0 ? header : this.permanent)?
+		this.restore(header)?
 	}
 
 	// Try this only after an independent proof failed. A direct guard
@@ -376,12 +385,12 @@ struct Relations {
 		}
 	}
 
-	func remember(@borrow x, y Value, op Operator) Result<uint32> {
+	func remember(@borrow x, y Value, domain int64, op Operator) Result<uint32> {
 		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) ||
 			x.origin().field < 0 || y.origin().field < 0 {
 			return 0
 		}
-		this.entries.append(Comparison{a: place(x), b: place(y), typ: x.typ, op: op})?
+		this.entries.append(Comparison{a: place(x), b: place(y), typ: domain, op: op})?
 		return uint32.try_from(this.entries.len)?
 	}
 
@@ -393,7 +402,11 @@ struct Relations {
 		if !yes {
 			test.op = test.op.inverse()
 		}
-		if test.op == Operator.greater || test.op == Operator.greater_equal {
+		if test.distance != 0 {
+			if !test.resolve_distance() {
+				return
+			}
+		} else if test.op == Operator.greater || test.op == Operator.greater_equal {
 			tmp := test.a
 			test.a = test.b
 			test.b = tmp
@@ -481,10 +494,9 @@ struct Relations {
 		this.upper(m, result, x)?
 	}
 
-	// Record a single unit step. Expanding i < n into i <= n - 1
-	// eagerly would duplicate every incoming edge of n on every arm.
-	// Only non-wrapping steps are adjacent in the integer order.
-	func step(m Model, @borrow x, result Value, up bool) Result {
+	// Record an exact, non-wrapping step. Expanding i < n into
+	// i <= n - 1 eagerly would duplicate every incoming edge of n.
+	func step(m Model, @borrow x, result Value, up bool, amount uint32) Result {
 		if x.slot == 0 || result.slot == 0 || x.origin().field < 0 {
 			return
 		}
@@ -492,7 +504,7 @@ struct Relations {
 		dst := place(result)
 		step := Comparison{
 			a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
-			derived: true, adjacent: true,
+			derived: true, exact: true, distance: amount,
 			same_order: result.bounds.nonnegative_in_both(result.size) && x.bounds.nonnegative_in_both(x.size),
 		}
 		this.entries.append(step)?
@@ -502,7 +514,7 @@ struct Relations {
 			parent := this.entries.at(unchecked(this.head - 1))?
 			if parent.derived && parent.op == Operator.less_equal && parent.a.same(p) && parent.applies(m, x.typ) {
 				step.b = parent.b
-				step.adjacent = false
+				step.exact = false
 				step.same_order = step.same_order && parent.same_order
 				step.previous = this.entries.len
 				this.entries.append(step)?
@@ -520,7 +532,7 @@ struct Relations {
 		for links.at != 0 {
 			if @borrow fact := this.entries.get(unchecked(links.at - 1)) {
 				links.advance(fact)
-				if fact.adjacent && fact.applies(m, typ) && p.same(higher ? fact.a : fact.b) {
+				if fact.exact && fact.distance == 1 && fact.applies(m, typ) && p.same(higher ? fact.a : fact.b) {
 					return higher ? fact.b : fact.a
 				}
 			} else {
