@@ -69,8 +69,8 @@ switch state {
   patterns so matching one payload case never covers the entire outer variant.
 - Use `switch subject { pattern => expression, ... }` wherever a value is
   expected. Only the selected arm runs. Arms must produce compatible values.
-  Group constants that produce the same result with commas, as in
-  `4, 6, 9, 11 => 30,`. Use separate arms for variant patterns.
+  Parenthesize constants that share an arm, as in
+  `(4, 6, 9, 11) => 30,`. Use separate arms for variant patterns.
   In `return switch` or a function body after `=>`, an arm may forward a
   `Result<T>` or return its success value `T` under the usual return rules.
 - Only switch arms allow leading-dot shorthand for enum members and `oneof`
