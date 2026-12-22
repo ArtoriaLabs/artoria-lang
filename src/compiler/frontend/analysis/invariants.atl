@@ -1,7 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.bindings import Value, shape
+from std.collections.maps.small import SmallMap
+from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.flow import Flow
 from compiler.frontend.analysis.ranges import Interval
@@ -80,36 +82,89 @@ func check_write(m Model, flow Flow, @borrow target, value Value, token int64) R
 	}
 }
 
-// Composite literals initialize a complete value. Evaluate each expression
-// only once, in source order, before checking the final field values.
+// Index resolved field IDs once. A literal with n fields and r declared
+// relations takes expected O(n + r) lookups, even in reverse field order.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/literals.go#L171-L215
+@private type Fields = SmallMap<int64, usize, 8>
+
+@private
 struct Initializer {
 	var field, generation, shared int64
 	var value Value
+
+	@pure
+	func captured(flow Flow) Value {
+		v := this.value
+		if !v.immediate && (this.generation != flow.mutations || (v.may_alias_global() && this.shared != flow.shared_writes)) {
+			// A later expression could have changed the original location.
+			v.slot = 0
+		}
+		return v
+	}
 }
 
-@private @pure
-func supplied(m Model, inputs Initializer[], field, generation, shared int64) Value {
-	for @borrow input in inputs {
-		if input.field == field {
-			v := input.value
-			if !v.immediate && (generation != input.generation || (v.may_alias_global() && shared != input.shared)) {
-				// A later initializer may have changed the original location.
-				v.slot = 0
-			}
-			return v
+struct Initializers {
+	@private var fields Fields
+	@private var values List<Initializer>
+
+	func new() {
+		pending this.fields = Fields.new()?
+		this.values = List<Initializer>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.values.destroy()
+		this.fields.destroy()
+	}
+
+	// Only fields participating in a contract need a saved value.
+	func register(m Model, field, token int64) Result<void, Error> {
+		next := this.fields.len
+		if this.fields.upsert(field, this.values.len, false)? != next {
+			return_err m.tree.error_at(token, "duplicate field initializer")
 		}
 	}
-	return integer_constant(m, m.info(field).typ, initial_bits(m, field))
-}
 
-func check_initializers(m Model, flow Flow, inputs Initializer[], first, token int64) Result<void, Error> {
-	index := first
-	for index != 0 {
-		edge := m.invariants[unchecked(index - 1)]?
-		typ := m.info(edge.field()).typ
-		lo := edge.lower == 0 ? integer_constant(m, typ, edge.bits) : supplied(m, inputs, edge.lower, flow.mutations, flow.shared_writes)
-		hi := edge.upper == 0 ? integer_constant(m, typ, edge.bits) : supplied(m, inputs, edge.upper, flow.mutations, flow.shared_writes)
-		verify(m, flow, edge, lo, hi, token)?
-		index = edge.next
+	func capture(flow Flow, field int64, value Value) Result {
+		this.values.append(Initializer{field: field, value: value, generation: flow.mutations, shared: flow.shared_writes})?
+	}
+
+	@private @pure
+	func supplied(m Model, flow Flow, field int64) Result<Value> {
+		if index := this.fields.find(field)? {
+			slot := this.fields.values()[index]?
+			return (this.values[slot]?).captured(flow)
+		}
+		return integer_constant(m, m.info(field).typ, initial_bits(m, field))
+	}
+
+	@readonly
+	func check(m Model, flow Flow, first, token int64) Result<void, Error> {
+		if this.values.len == 0 {
+			return
+		}
+		index := first
+		for index != 0 {
+			edge := m.invariants[unchecked(index - 1)]?
+			typ := m.info(edge.field()).typ
+			lo := edge.lower == 0 ? integer_constant(m, typ, edge.bits) : this.supplied(m, flow, edge.lower)?
+			hi := edge.upper == 0 ? integer_constant(m, typ, edge.bits) : this.supplied(m, flow, edge.upper)?
+			verify(m, flow, edge, lo, hi, token)?
+			index = edge.next
+		}
+	}
+
+	// Only a freshly constructed value has new storage. Writes to either
+	// side of these equalities go through the usual flow invalidation.
+	@readonly
+	func remember(m Model, @borrow_mut flow Flow, @borrow result Value) Result {
+		for @borrow input in this.values {
+			field := m.info(input.field)
+			target := shape(m, result.part(field.offset, 0), field.typ)
+			target.order_field = input.field
+			value := input.captured(flow)
+			flow.relations.require(target, value, Operator.equal)?
+		}
 	}
 }
