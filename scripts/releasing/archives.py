@@ -80,12 +80,13 @@ def archive_target(work, target):
 
 def verify_version(native, version):
     executable = native / ("atl.exe" if sys.platform == "win32" else "atl")
-    result = subprocess.run(
-        [executable, "version"], cwd=native, check=True, stdout=subprocess.PIPE, text=True
-    )
     expected = f"atl version: {version} {HOST.replace('-', '/')}"
-    if result.stdout.rstrip("\n") != expected:
-        raise RuntimeError(f"Expected {expected}, got {result.stdout!r}")
+    for command in ("version", "--version"):
+        result = subprocess.run(
+            [executable, command], cwd=native, check=True, stdout=subprocess.PIPE, text=True
+        )
+        if result.stdout.rstrip("\n") != expected:
+            raise RuntimeError(f"Expected {expected} from atl {command}, got {result.stdout!r}")
     print(f"Verified {expected}")
 
 
