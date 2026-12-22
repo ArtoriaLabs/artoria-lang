@@ -48,7 +48,7 @@ func parse_count(@borrow_mut t testing.T) Result {
 @bench
 func count_items(@borrow_mut b testing.B) {
 	for b.loop() {
-		b.checksum = b.checksum.wrap_add(1)
+		b.checksum = unchecked(b.checksum + 1)
 	}
 }
 ```

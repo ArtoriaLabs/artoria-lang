@@ -69,7 +69,7 @@ def boot(machine, image):
 
 def reject_invalid_settings(compiler, folder):
     entry = folder / "main.atl"
-    entry.write_text("@pure func main() int32 {\n\treturn 0\n}\n", encoding="utf-8")
+    entry.write_text("@pure func main() int32 => 0\n", encoding="utf-8")
     manifest = folder / "atl.mod"
     origin = "image_base 0x80200000\n"
     stack = "stack_size 65536\n"

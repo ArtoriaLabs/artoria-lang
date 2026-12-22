@@ -16,7 +16,8 @@ from compiler.frontend.analysis.state import (
 	check_scope,
 )
 from compiler.lower.call.contracts import verify_exit
-from compiler.lower.ownership import transfer, release
+from compiler.lower.ownership import transfer, release, drop_temps
+from compiler.lower.flow.match import match_return, arm_value
 from compiler.lower.value.conditions import split
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.places import borrow_place
@@ -25,31 +26,42 @@ from compiler.frontend.syntax.tree import Op, Node
 from compiler.lower.value.tracing import trace_return
 from compiler.frontend.types.model import Model, Form, Mode
 
-func conditional_return(@borrow_mut m Model, @borrow_mut c Code, n Node, expr Node) Result<void, Error> {
+@private
+func conditional_return(@borrow_mut m Model, @borrow_mut c Code, n Node, expr Node, in_arm bool) Result<void, Error> {
 	path := split(m, c, expr.left, true)?
 	var arm Node = n
 	if yes := path.known {
 		arm.left = yes ? expr.right : expr.third
-		return return_value(m, c, arm)
+		return return_value(m, c, arm, in_arm)
 	}
 	before := save(c.flow)?
 	refine(m, c.flow, expr.left, true)?
 	arm.left = expr.right
-	return_value(m, c, arm)?
+	return_value(m, c, arm, in_arm)?
 	path.alternate(c, false)?
 	before.restore(c.flow)?
 	before.discard(c.flow)?
 	refine(m, c.flow, expr.left, false)?
 	arm.left = expr.third
-	return_value(m, c, arm)?
+	return_value(m, c, arm, in_arm)?
 	path.finish(c, false)?
 }
 
-func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Error> {
+func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node, in_arm bool = false) Result<void, Error> {
 	ret := c.ret
-	if n.op == Op.returned && m.tree.node(n.left).op == Op.choice {
-		return conditional_return(m, c, n, m.tree.node(n.left))?
+	if n.op == Op.returned {
+		expr := m.tree.node(n.left)
+		if expr.op == Op.choice {
+			return conditional_return(m, c, n, expr, in_arm)
+		}
+		// An arm may forward a Result, transfer an owner, or return a
+		// borrow. Each path must satisfy its own exit obligations.
+		if expr.op == Op.match_value && (ret.form == Form.result || ret.mode == Mode.owner ||
+				m.typ(ret.typ).returns_address(ret.mode) || m.typ(ret.typ).optional_ref()) {
+			return match_return(m, c, expr)
+		}
 	}
+	keep := in_arm ? c.temps.len : usize(0)
 	if n.op == Op.failed {
 		if ret.form != Form.result {
 			return_err m.tree.error_at(n.token, "return_err requires Result")
@@ -66,6 +78,8 @@ func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, 
 			var x Value
 			if m.typ(dst.typ).returns_address(dst.mode) || m.typ(dst.typ).optional_ref() {
 				x = borrow_place(m, c, n.left, dst.typ, dst.mode == Mode.write)?
+			} else if in_arm {
+				x = arm_value(m, c, n.left, dst.typ)?
 			} else {
 				x = eval(m, c, n.left, dst.typ)?
 			}
@@ -97,7 +111,7 @@ func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, 
 		if ret.form == Form.result && dst.typ == ret.typ {
 			if known_failure {
 				trace_return(m, c, ret)
-				return finish_return(m, c, true)
+				return finish_return(m, c, true, keep: keep)
 			}
 			// The forwarded Result has now transferred. Both constructor
 			// exits must protect the fields, even when status was a local.
@@ -105,23 +119,29 @@ func return_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, 
 				check_scope(m, c.flow, 0, failed: true)?
 			}
 			trace_return(m, c, ret)
-			return finish_return(m, c, false, forwarded: true)
+			return finish_return(m, c, false, forwarded: true, keep: keep)
 		} else if ret.form == Form.result {
 			if c.success_exit != 0 && c.cleanup.active.len == 0 {
-				return finish_return(m, c, false, c.success_exit)
+				return finish_return(m, c, false, c.success_exit, keep: keep)
 			}
 			constant(c, flag(m, ret), 0)
 		}
 	}
-	finish_return(m, c, n.op == Op.failed)?
+	finish_return(m, c, n.op == Op.failed, keep: keep)?
 }
 
-func finish_return(m Model, @borrow_mut c Code, failed bool, success int64 = 0, forwarded bool = false) Result<void, Error> {
+func finish_return(m Model, @borrow_mut c Code, failed bool, success int64 = 0,
+					forwarded bool = false, keep usize = 0) Result<void, Error> {
 	if !failed && c.flow.guarantees != 0 {
 		verify_exit(m, c, c.flow.step)?
 	}
 	check_exit(m, c.flow, failed)?
-	release(c, 0)?
+	release(c, keep)?
+	if keep != 0 {
+		// Emit the subject's cleanup on this path. Sibling arms still
+		// need the same actions in the compiler's temporary stack.
+		drop_temps(c, 0)
+	}
 	if success != 0 {
 		c.jump(success)
 	} else if forwarded && c.cleanup.actions.len != 0 {

@@ -19,7 +19,7 @@ def write(file, source):
     file.write_text(source, encoding="utf-8")
 
 
-def build(compiler, source, cache, destination, *flags, hit=None, native=None):
+def build(compiler, source, cache, destination, *flags, hit=None, native=None, parsed=None):
     command = [compiler, "build", "-timings", "-cache", cache, *flags, "-o", destination, source]
     try:
         result = run(command, capture=True)
@@ -28,6 +28,10 @@ def build(compiler, source, cache, destination, *flags, hit=None, native=None):
     log = result.stdout + result.stderr
     if hit is not None and (b"cache hit" in log) != hit:
         raise AssertionError(f"Expected cache hit={hit} for {source} {flags}, got {log!r}")
+    if parsed is not None:
+        reuse = re.search(rb"reused parsed files (\d+) of (\d+)\b", log)
+        if not reuse or int(reuse[1]) < parsed:
+            raise AssertionError(f"Expected at least {parsed} reused syntax trees for {source}, got {log!r}")
     if native is not None:
         reuse = re.search(rb"reused native functions (\d+) of (\d+)\b", log)
         if not reuse or tuple(map(int, reuse.groups())) != native:
@@ -50,9 +54,7 @@ func main() int32 {
 """)
     write(original / "engine/atl.mod", "module engine\n")
     write(original / "engine/core.atl", """@pure
-func score() int32 {
-	return 42
-}
+func score() int32 => 42
 """)
     shutil.copytree(original, copy)
     out = root / "game.exe"
@@ -103,9 +105,186 @@ func score() int32 {
         compile_copy(9)
 
 
+def syntax_inputs(compiler, root):
+    app = root / "rules"
+    cache = root / "syntax-cache"
+    out = root / "rules.exe"
+    write(app / "atl.mod", "module rules\n")
+    write(app / "score.atl", """#define SCALE(x) unchecked(x * RATE)
+
+@pure
+func score(input int32) int32 {
+#ifdef DOUBLE
+	return unchecked(SCALE(input) + SCALE(input))
+#else
+	return SCALE(input)
+#endif
+}
+""")
+    # Reposition the imported file without changing its local macro or
+    # the option arena. Change the option value without changing its size.
+    for options in [("-D", "RATE=5"), ("-D", "DOUBLE", "-D", "RATE=7")]:
+        for i in (1, 127):
+            source = "from rules.score import score\n\n@pure\nfunc main() int32 => score(2)\n"
+            write(app / "main.atl", "// " + "x" * i + "\n" + source)
+            result = build(compiler, app, cache, out, *options, hit=False, parsed=1 if i == 127 else None)
+            if result != reference(compiler, app, root, options):
+                raise AssertionError("Cached macro expansion differs after relocating the source")
+
+    for rate in (3, 9):
+        write(app / "main.atl", f"#global_define RATE {rate}\n" + source)
+        result = build(compiler, app, cache, out, hit=False)
+        if result != reference(compiler, app, root, ()):
+            raise AssertionError("A cached import used another entry's macro")
+
+    # The query is in an unchanged import. Only the supplier changes.
+    write(app / "atl.mod", "module rules\nprovide rules.clock from rules.board\n")
+    write(app / "clock.atl", "@provided @pure\nfunc ticks() int32\n")
+    write(app / "main.atl", "from rules.query import enabled\n\n@pure\nfunc main() int32 => enabled()\n")
+    write(app / "query.atl", """@pure
+func enabled() int32 {
+#if provided(rules.clock.ticks)
+	return 1
+#else
+	return 0
+#endif
+}
+""")
+    versions = []
+    for name in ("other", "ticks", "other"):
+        write(app / "board.atl", f"@pure\nfunc {name}() int32 => 4\n")
+        result = build(compiler, app, cache, out)
+        if result != reference(compiler, app, root, ()):
+            raise AssertionError("The supplier changed but the cached query did not")
+        versions.append(result)
+    if versions[0] == versions[1] or versions[0] != versions[2]:
+        raise AssertionError("Provider availability did not follow the selected implementation")
+
+
+def sdk_methods(compiler, root):
+    app = root / "words"
+    cache = root / "method-cache"
+    out = root / "words.exe"
+    source = app / "main.atl"
+    write(app / "atl.mod", "module words\nrequire ../stdlib\n")
+    write(source, '@pure\nfunc main() int32 => int32.wrap("abc".len)\n')
+    original = build(compiler, app, cache, out, hit=False)
+
+    # Cold and warm builds must both work without the unused modules.
+    heap = root / "stdlib/platform/heap.atl"
+    cursor = root / "stdlib/text/split.atl"
+    allocation, iteration = heap.read_bytes(), cursor.read_bytes()
+    for module in (heap, cursor):
+        write(module, "unavailable module\n")
+    if build(compiler, app, cache, out, hit=True) != original or reference(compiler, app, root, ()) != original:
+        raise AssertionError("Reading the length of a literal requested an unused SDK method")
+
+    cursor.write_bytes(iteration)
+    write(source, r"""@pure
+func main() int32 {
+	var size int32
+	for line in "x\r\ny".lines() {
+		size = unchecked(size + int32.wrap(line.len))
+	}
+	return size
+}
+""")
+    compiled = build(compiler, app, cache, out, hit=False)
+    cursor.write_bytes(iteration + b"\n")
+    if build(compiler, app, cache, out, hit=False) != compiled:
+        raise AssertionError("An unchanged cursor produced a different program")
+
+    # A structural check alone requires the method signature. Reuse
+    # the parsed contract when the application changes.
+    write(app / "readable.atl", """from std.text.split import Lines
+
+interface Readable {
+	@pure
+	func lines() @borrow(this) Lines
+}
+
+@pure
+func accept<T Readable>(@borrow value T) int32 => 0
+""")
+    for text in ("a", "other"):
+        write(source, f'from words.readable import accept\n\n@pure\nfunc main() int32 => accept("{text}")\n')
+        if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+            raise AssertionError("The cached contract lost its implicit method dependency")
+
+    heap.write_bytes(allocation)
+    write(source, """func example() Result<int32> {
+	scoped copy := "abc".clone()?
+	return int32.wrap(copy.len)
+}
+
+func main() int32 {
+	result := example()
+	if result is Result.Err {
+		result.ignore_error()
+		return 1
+	}
+	return result.value
+}
+""")
+    if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+        raise AssertionError("Owned string cleanup differs from a fresh build")
+    heap.write_bytes(allocation + b"\n")
+    build(compiler, app, cache, out, hit=False)
+
+
+def sdk_receivers(compiler, root):
+    app = root / "numbers"
+    cache = root / "numbers-cache"
+    out = root / "numbers.exe"
+    sdk = root / "stdlib"
+    write(app / "atl.mod", "module numbers\nrequire ../stdlib\n")
+    write(app / "types.atl", "type Sample = int32\n")
+    floats = sdk / "internal/numeric/parse.atl"
+    original = floats.read_bytes()
+    write(floats, "unused floating point parser\n")
+    for value in (14, 23):
+        write(app / "main.atl", f"""from numbers.types import Sample
+
+@pure
+func main() int32 {{
+	number := Sample.parse("{value}")
+	if number is Result.Err {{
+		number.ignore_error()
+		return 1
+	}}
+	return unchecked(number.value + int32.wrap(float32(0.0).bits()))
+}}
+""")
+        if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+            raise AssertionError("Cached static receiver resolution differs from a fresh build")
+    floats.write_bytes(original)
+    build(compiler, app, cache, out, hit=True)
+
+    # The concrete integer method appears only on its type. An SDK
+    # contract for a different receiver also publishes from_bits.
+    integers = sdk / "numeric/integers.atl"
+    original = integers.read_bytes()
+    write(integers, """from std.numeric.words import as_word
+
+struct int32 {
+	@pure
+	func wrap_add(other int32) int32 => unchecked(this + other)
+
+	@static @pure
+	func from_bits(value uint32) int32 => as_word(value)
+}
+""")
+    write(sdk / "numeric/words.atl", "@pure\nfunc as_word(value uint32) int32 => int32.wrap(value)\n")
+    write(app / "main.atl", """@pure
+func main() int32 => int32.from_bits(float32.from_bits(3).bits()).wrap_add(2)
+""")
+    if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+        raise AssertionError("A method outside its contract lost a body dependency")
+    integers.write_bytes(original)
+
+
 def sdk_alias(compiler, root):
     sdk = root / "stdlib"
-    shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", sdk)
     app = root / "alias"
     cache = root / "sdk-cache"
     out = root / "size.exe"
@@ -113,9 +292,7 @@ def sdk_alias(compiler, root):
     write(app / "main.atl", """from std.memory.layout import size_of
 
 @pure
-func main() int32 {
-	return int32(size_of<bytes>())
-}
+func main() int32 => int32(size_of<bytes>())
 """)
     # The alias is global, so there is no explicit import of the file
     # defining it. A change to the SDK must still invalidate this use.
@@ -172,16 +349,12 @@ func sample(input U32x4) int32 {
     main = source / "main.atl"
     imports = "from lanes.config import seed\nfrom lanes.sample import sample\n"
     write(main, imports + """@pure
-func main() int32 {
-	return sample(seed())
-}
+func main() int32 => sample(seed())
 """)
     data = source / "config.atl"
     write(data, """from std.simd import U32x4
 @pure
-func seed() U32x4 {
-	return U32x4{1, 2, 3, 4}
-}
+func seed() U32x4 => U32x4{1, 2, 3, 4}
 """)
     baseline = build(compiler, source, cache, image, *flags, hit=False)
     build(compiler, source, cache, image, *flags, "-cpu", "baseline", hit=True)
@@ -198,22 +371,16 @@ func seed() U32x4 {
     # Move both masks. Only sample may hit the native cache, so the reuse
     # count also identifies which function supplied the cached relocations.
     write(main, imports + """@pure
-func main() int32 {
-	return sample(seed()) ^ 1
-}
+func main() int32 => sample(seed()) ^ 1
 """)
     write(data, """from std.simd import U32x4, add_u32x4 as add
 const offsets = U32x4{7, 8, 9, 10}
 
 @pure
-func initial() U32x4 {
-	return U32x4{11, 12, 13, 14}
-}
+func initial() U32x4 => U32x4{11, 12, 13, 14}
 
 @pure
-func seed() U32x4 {
-	return add(initial(), offsets)
-}
+func seed() U32x4 => add(initial(), offsets)
 """)
     edited = build(compiler, source, cache, image, *profile, hit=False, native=(1, 4))
     moved = shuffle_masks(compiler, source, root, profile)
@@ -229,9 +396,7 @@ def revisions(compiler, root, *flags):
     out = root / "world.exe"
     write(source / "atl.mod", "module world\n")
     write(source / "scale.atl", """@pure @inline
-func scale(x int64) int64 {
-	return unchecked(x * 3)
-}
+func scale(x int64) int64 => unchecked(x * 3)
 """)
     # Relocate nested types, Self and an associated type declared after
     # its uses. The element count of each composite stays unchanged.
@@ -268,12 +433,11 @@ func step(x int64) int64 {
     lines = ["from world.grid import step"]
     calls = []
     for i in range(160):
-        lines.extend(["@pure", f"func work{i}(x int64) int64 {{",
-                      f"\treturn step(unchecked(x + {i})) ^ {17 * i}", "}"])
+        lines.extend(["@pure", f"func work{i}(x int64) int64 => step(unchecked(x + {i})) ^ {17 * i}"])
         calls.append(f"\tx = work{i}(x)")
     lines.extend(["@pure", "func update(x int64) int64 {", *calls, "\treturn x", "}"])
     write(source / "simulation.atl", "\n".join(lines) + "\n")
-    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 5\n}\n")
+    write(source / "offset.atl", "@pure\nfunc offset() int64 => 5\n")
     imports = ["from world.simulation import update", "from world.offset import offset"]
     main = """func main() int32 {
 	println(update(offset()))
@@ -297,14 +461,10 @@ func step(x int64) int64 {
     if compare() == value:
         raise AssertionError("An inlined dependency edit had no effect")
     write(source / "offset.atl", """@pure
-func base_value() int64 {
-	return 12
-}
+func base_value() int64 => 12
 
 @pure
-func offset() int64 {
-	return base_value()
-}
+func offset() int64 => base_value()
 """)
     compare()
     # A complete misplaced pack can have a valid checksum. Try both that
@@ -316,14 +476,14 @@ func offset() int64 {
             data = bytearray(largest.read_bytes())
             data[len(data) // 2] ^= 128
             largest.write_bytes(data)
-    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 7\n}\n")
+    write(source / "offset.atl", "@pure\nfunc offset() int64 => 7\n")
     compare()
     packs = [max(cache.glob(f"*.{kind}"), key=lambda file: file.stat().st_size)
              for kind in ("native", "syntax")]
     a, b = (path.read_bytes() for path in packs)
     packs[0].write_bytes(b)
     packs[1].write_bytes(a)
-    write(source / "offset.atl", "@pure\nfunc offset() int64 {\n\treturn 9\n}\n")
+    write(source / "offset.atl", "@pure\nfunc offset() int64 => 9\n")
     compare()
 
 
@@ -331,6 +491,10 @@ def verify(compiler, work):
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         exercise(compiler, root)
+        syntax_inputs(compiler, root)
+        shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
+        sdk_methods(compiler, root)
+        sdk_receivers(compiler, root)
         sdk_alias(compiler, root)
         cpu_profiles(compiler, root)
         for level in ("-debug", "-O2", "-O3"):

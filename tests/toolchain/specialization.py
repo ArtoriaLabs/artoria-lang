@@ -77,7 +77,7 @@ def equivalent_constraints():
         number = len(tables)
         tables.append(valid)
         yield f"type Sum{number} = {dnf}\ntype Product{number} = {cnf}\n"
-        yield f"@pure func accept{number}<T Sum{number}>() bool {{\n\treturn true\n}}\n"
+        yield f"@pure func accept{number}<T Sum{number}>() bool => true\n"
 
     # Check every valid implication in one translation unit. The negative
     # cases in tests/rejected/interfaces also check the diagnostic site.

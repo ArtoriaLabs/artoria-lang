@@ -69,7 +69,10 @@ switch state {
   patterns so matching one payload case never covers the entire outer variant.
 - Use `switch subject { pattern => expression, ... }` wherever a value is
   expected. Only the selected arm runs. Arms must produce compatible values.
-  This form also applies to existing switch subjects such as integers and strings.
+  Group constants that produce the same result with commas, as in
+  `4, 6, 9, 11 => 30,`. Use separate arms for variant patterns.
+  In `return switch` or a function body after `=>`, an arm may forward a
+  `Result<T>` or return its success value `T` under the usual return rules.
 - Only switch arms allow leading-dot shorthand for enum members and `oneof`
   variants. Resolve a pattern against the subject type and an arm value
   against the expected result type. For an expression both types must already
@@ -97,6 +100,8 @@ func failed(state DownloadState) bool {
 - `is` and ordinary `switch value` inspect the active variant. Plain bindings
   follow value semantics. Owned payloads bind as readonly borrows. Preserve
   lifetime dependencies and reject replacement while a borrow is live.
+- A string switch borrows its subject. Give a new owner a scope first,
+  e.g. `scoped copy := name.clone()?`, then `switch copy { ... }`.
 - `switch move(value)` consumes the union. Each arm takes responsibility for
   its owned bindings. Reject an ignored binding or fallback that would lose
   an owner. Borrowed payloads remain borrowed. A consumed variable must be

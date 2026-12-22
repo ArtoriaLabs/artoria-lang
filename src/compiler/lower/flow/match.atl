@@ -1,22 +1,26 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.collections.maps.small import SmallMap
 from compiler.frontend.syntax.literals import unquote
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.ir.code import Code
 from compiler.ir.values.casts import coerce
 from compiler.ir.values.comparisons import compare
-from compiler.ir.values.machine import branch_zero
+from compiler.ir.values.machine import branch_zero, branch_nonzero, store, constant
 from compiler.ir.values.values import snapshot
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.coverage import useful
 from compiler.frontend.analysis.loops import include_arm
 from compiler.frontend.analysis.paths import Checkpoint, save
 from compiler.frontend.analysis.state import check_scope, result_path
-from compiler.lower.flow.numbers import ValuePlan, value_table
+from compiler.lower.flow.numbers import integer_cases
+from compiler.lower.flow.selection import CasePlan, text_cases
 from compiler.lower.flow.select_values import Selection, selectable
 from compiler.lower.flow.patterns import pattern, Use
 from compiler.lower.flow.statements import sequence
+from compiler.lower.flow.returns import return_value
+from compiler.lower.emission import location
 from compiler.lower.ownership import consume, release
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.choices import produce
@@ -50,23 +54,53 @@ func arm_value(@borrow_mut m Model, @borrow_mut c Code, id, expected int64) Resu
 	return_err m.tree.error_at(member.token, "a leading dot requires a known enum or oneof type")
 }
 
-func match_expression(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value, Error> {
+@private
+enum ArmBody {
+	@default statements, value, exit
+}
+
+// String and scalar switches only inspect their subject. An owned
+// payload can transfer into a binding only through a variant pattern.
+func subject_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, Error> {
 	input := eval(m, c, n.left, 0)?
+	if input.unbound && input.form == Form.text {
+		return_err m.tree.issue(n.token, Reason.temporary_owner, "bind the owned string with scoped before switching on it")
+	}
+	return input
+}
+
+func match_expression(@borrow_mut m Model, @borrow_mut c Code, n Node, expected int64) Result<Value, Error> {
+	input := subject_value(m, c, n)?
 	var out Value
-	_ = arms(m, c, input, n, true, expected, out)?
+	_ = arms(m, c, input, n, ArmBody.value, expected, out)?
 	return out
 }
 
 func match_statement(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node) Result<bool, Error> {
 	var out Value
-	return arms(m, c, input, n, false, 0, out)
+	return arms(m, c, input, n, ArmBody.statements, 0, out)
 }
 
+func match_return(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Error> {
+	@readonly start := c.temps.len
+	input := subject_value(m, c, n)?
+	var out Value
+	_ = arms(m, c, input, n, ArmBody.exit, 0, out)?
+	c.temps.truncate(start)?
+}
+
+// Keep small switches inline, then index each normalized key. Retain
+// the first location for duplicate diagnostics.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/Verifier.cpp#L3935-L3948
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/stmt.go#L258-L275
+@private type Labels = SmallMap<int64, int64, 8>
+
 @private
-func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, input Value, id, fail int64, @borrow_mut seen List<int64>) Result<void, Error> {
-	key := arm_value(m, c, id, input.typ)?
+func case_key(@borrow_mut m Model, @borrow_mut c Code, typ, id int64,
+			@borrow_mut labels Labels) Result<Value, Error> {
+	key := arm_value(m, c, id, typ)?
 	token := m.tree.node(id).token
-	if input.typ != key.typ || !key.literal || (!key.immediate && key.form != Form.text) {
+	if typ != key.typ || !key.literal || (!key.immediate && key.form != Form.text) {
 		return_err m.tree.error_at(token, "switch expression requires a constant of the subject type")
 	}
 	bits := key.form == Form.text ? key.global_id : key.bits
@@ -83,23 +117,44 @@ func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, input Value, id, fa
 		}
 		bits = unchecked(-bits)
 	}
-	for value in seen {
-		if value == bits {
-			return_err m.tree.issue(token, Reason.unreachable_arm, "duplicate switch case")
+	count := labels.len
+	index := labels.upsert(bits, token, replace: false)?
+	if unlikely(index != count) {
+		return_err m.tree.issue(token, Reason.unreachable_arm, "duplicate switch case", labels.values()[index]?)
+	}
+	return key
+}
+
+@private
+func scalar_pattern(@borrow_mut m Model, @borrow_mut c Code, @borrow input Value, id, fail int64,
+					@borrow_mut labels Labels) Result<void, Error> {
+	var hit int64
+	for id != 0 {
+		key := case_key(m, c, input.typ, id, labels)?
+		id = m.tree.node(id).next
+		if fail == 0 {
+			continue
+		}
+		condition := compare(m, c, input, key, Operator.equal)
+		if id == 0 {
+			branch_zero(c, condition, fail)
+		} else {
+			if hit == 0 {
+				hit = c.label()
+			}
+			branch_nonzero(c, condition, hit)
 		}
 	}
-	seen.append(bits)?
-	if fail != 0 {
-		condition := compare(m, c, input, key, Operator.equal)
-		branch_zero(c, condition, fail)
+	if hit != 0 {
+		c.mark(hit)
 	}
 }
 
 @private @pure
-func complete(m Model, typ int64, seen List<int64>) bool {
+func complete(m Model, typ int64, labels Labels) Result<bool> {
 	t := m.typ(typ)
 	if t.form == Form.boolean {
-		return seen.len == 2
+		return labels.len == 2
 	}
 	if t.form != Form.enumeration || t.flags {
 		return false
@@ -107,18 +162,8 @@ func complete(m Model, typ int64, seen List<int64>) bool {
 	member := m.node(t.decl).left
 	for member != 0 {
 		n := m.tree.node(member)
-		if n.op == Op.enum_member {
-			bits := m.info(member).offset
-			var found bool
-			for value in seen {
-				if value == bits {
-					found = true
-					break
-				}
-			}
-			if !found {
-				return false
-			}
+		if n.op == Op.enum_member && labels.find(m.info(member).offset)? == null {
+			return false
 		}
 		member = n.next
 	}
@@ -126,41 +171,66 @@ func complete(m Model, typ int64, seen List<int64>) bool {
 }
 
 @private
-func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expression bool,
+func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, mode ArmBody,
 			expected int64, @borrow_mut out Value) Result<bool, Error> {
+	expression := mode == ArmBody.value
 	tagged := input.form == Form.union || input.form == Form.result
 	if !tagged && !input.form.numeric() && input.form != Form.enumeration && input.form != Form.boolean && input.form != Form.text {
 		return_err m.tree.error_at(n.token, "unsupported switch subject")
 	}
 	use := Use.arm
-	if input.mode == Mode.owner && input.local == 0 {
+	if tagged && input.mode == Mode.owner && input.local == 0 {
 		consume(m, c, input)?
 		input.unbound = false
 		use = Use.take
-	} else if !tagged && !input.immediate {
-		input = snapshot(m, c, input)
 	}
 
-	var table ValuePlan
-	var selection Selection
-	if expression && !tagged {
-		table = value_table(m, c, input, n.right, expected)?
+	var cases CasePlan
+	if mode != ArmBody.statements && !tagged && c.optimizing && !c.checking && !c.math.active {
+		if input.form == Form.text {
+			cases = text_cases(m, c, input, n.right, expression: true, expected: expected)?
+		} else if !input.immediate {
+			cases = integer_cases(m, c, input, n.right, expression: true, expected: expected)?
+		}
 	}
-	selecting := table.ready() || (expression && tagged && selectable(m, c, input, n.right, expected))
+	// A lookup has already read its subject. Only the comparison
+	// sequence still needs a stable copy across successive labels.
+	if !tagged && !input.immediate && cases.missing == 0 && cases.uniform == null {
+		input = snapshot(m, c, input)
+	}
+	var selection Selection
+	selecting := cases.uniform != null || (expression && tagged && selectable(m, c, input, n.right, expected))
 	if selecting && tagged {
 		selection.begin(c, input)?
 	}
 	before := save(c.flow)?
 	var after Checkpoint
 	var open, fallback, known_tag bool
+	scoped labels := Labels.new()?
 	scoped seen := List<int64>.new()?
 	end := c.label()
+	body := cases.missing
 	arm := n.right
 	for arm != 0 {
 		item := m.tree.node(arm)
-		next := selecting ? int64(0) : c.label()
 		if fallback {
 			return_err m.tree.error_at(item.token, "unreachable arm after default")
+		}
+		// Dispatch can choose a body or supply its scalar value. Check
+		// every arm in either case, including its ownership and effects.
+		direct := selecting || (cases.selected != 0 && item.left != 0)
+		var next int64
+		if cases.missing != 0 {
+			if item.left == 0 || item.next == 0 {
+				// An exhaustive enum needs no explicit default.
+				c.mark(cases.missing)
+			}
+			if item.left != 0 && !direct {
+				unchecked(body++)
+				c.mark(body)
+			}
+		} else if !direct {
+			next = c.label()
 		}
 		if item.left == 0 {
 			fallback = true
@@ -180,7 +250,7 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 			if use == Use.take && m.typ(input.typ).needs_drop {
 				return_err m.tree.issue(item.token, Reason.lost_payload, "default would discard an owned payload")
 			}
-			if !tagged && complete(m, input.typ, seen) {
+			if !tagged && complete(m, input.typ, labels)? {
 				return_err m.tree.error_at(item.token, "unreachable default")
 			}
 		} else if tagged {
@@ -198,7 +268,7 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 				}
 			}
 		} else {
-			scalar_pattern(m, c, input, item.left, next, seen)?
+			scalar_pattern(m, c, input, item.left, next, labels)?
 		}
 		if tagged {
 			seen.append(item.left)?
@@ -211,11 +281,24 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 			start := c.temps.len
 			v := arm_value(m, c, item.right, expected)?
 			value := coerce(m, c, v, expected, item.token)?
-			produce(m, c, out, value, item.token, before.count, !selecting)?
+			produce(m, c, out, value, item.token, before.count, !direct)?
+			if cases.selected != 0 && arm == n.right {
+				// The first arm has established the output type. Put the
+				// shared hit path immediately after lookup, before misses.
+				c.mark(cases.selected)
+				store(c, out)
+				c.jump(end)
+			}
 			if selecting && tagged {
 				selection.add(m, input.form, item, value)?
 			}
 			release(c, start)?
+		} else if mode == ArmBody.exit {
+			token := m.tree.node(item.right).token
+			c.flow.step = token
+			location(m, c, token)
+			return_value(m, c, Node{op: Op.returned, token: token, left: item.right}, in_arm: true)?
+			continues = false
 		} else {
 			continues = sequence(m, c, item.right)?
 		}
@@ -230,7 +313,7 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 				after = save(c.flow)?
 			}
 			open = true
-			if !selecting {
+			if !direct {
 				c.jump(end)
 			}
 		}
@@ -246,7 +329,7 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 			if useful(m, seen, 0, 1)? {
 				return_err m.tree.issue(n.token, Reason.incomplete, "non-exhaustive switch, handle the remaining variants")
 			}
-		} else if !complete(m, input.typ, seen) {
+		} else if !complete(m, input.typ, labels)? {
 			return_err m.tree.issue(n.token, Reason.incomplete, "non-exhaustive switch expression, add a _ arm")
 		}
 	}
@@ -254,8 +337,8 @@ func arms(@borrow_mut m Model, @borrow_mut c Code, input Value, n Node, expressi
 		after.restore(c.flow)?
 	}
 	before.discard(c.flow)?
-	if table.ready() {
-		table.emit(c, input, out)
+	if common := cases.uniform {
+		constant(c, out, common)
 	} else if selecting {
 		selection.emit(m, c, input, out)?
 	} else {

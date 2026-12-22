@@ -5,45 +5,59 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/SimplifyCFG.cpp#L6910-L6935
 // https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-switch-conversion.cc#L1230-L1265
 
-from compiler.ir.dispatch.table import Table
 from compiler.ir.code import Code
 from compiler.ir.steps import Operation, Step
 from compiler.ir.lanes import Lane
-from compiler.ir.values.machine import load, store, constant
+from compiler.ir.values.machine import load
 from compiler.frontend.analysis.bindings import Value
 from compiler.lower.flow.selection import CasePlan, reserve_cases
 from compiler.lower.value.literal_keys import Scalar, scalar
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.model import Form, Model, Mode
 
-func integer_cases(m Model, @borrow_mut c Code, @borrow subject Value, first int64) Result<CasePlan, Error> {
-	select := c.ret.mode == Mode.plain && (c.ret.form.numeric() || c.ret.form == Form.enumeration || c.ret.form == Form.boolean)
+// Collect each key once. Until we know whether every result is constant,
+// keep both the arm index and its possible value in the dispatch table.
+func integer_cases(m Model, @borrow_mut c Code, @borrow subject Value, first int64,
+					expression bool = false, expected int64 = 0) Result<CasePlan, Error> {
+	form := expression ? m.typ(expected).form : c.ret.form
+	select := (expression || c.ret.mode == Mode.plain) &&
+		(form.numeric() || form == Form.enumeration || form == Form.boolean)
+	uniform := expression && select && first != 0
+	var common, count int64
 	c.numbers.clear()
-	var count int64
 	arm := first
 	for arm != 0 {
 		item := m.tree.node(arm)
+		var value Scalar
+		if select {
+			if expression {
+				value = scalar(m, c, item.right, expected, false)?
+				uniform = uniform && value.known && (arm == first || common == value.bits)
+				common = value.bits
+			} else {
+				body := m.tree.node(item.right)
+				if body.op == Op.returned && body.next == 0 {
+					value = scalar(m, c, body.left, c.ret.typ, true)?
+				}
+			}
+		}
 		arm = item.next
 		label := item.left
 		if label == 0 {
 			continue
 		}
 		unchecked(count++)
-		var value Scalar
-		if select {
-			body := m.tree.node(item.right)
-			if body.op == Op.returned && body.next == 0 {
-				value = scalar(m, c, body.left, c.ret.typ, true)?
-			}
-			select = value.known
-		}
+		select = select && value.known
 		for label != 0 {
-			key := scalar(m, c, label, subject.typ, true)?
+			key := scalar(m, c, label, subject.typ, !expression)?
 			if !key.known || !c.numbers.add(key.bits, count, value.bits)? {
 				return CasePlan{}
 			}
 			label = m.tree.node(label).next
 		}
+	}
+	if uniform {
+		return CasePlan{uniform: common}
 	}
 	if c.numbers.len() < 4 || (!select && count < 8) {
 		return CasePlan{}
@@ -57,72 +71,8 @@ func integer_cases(m Model, @borrow_mut c Code, @borrow subject Value, first int
 	table.lookup_integer(c, plan.missing)
 	if !select {
 		c.emit(Step{op: Operation.jump_table, value: unchecked(plan.missing + 1), target: count})
-	}
-	return plan
-}
-
-// The arms still go through the usual type, effect and coverage checks.
-// Only literal keys and values can bypass the individual comparisons.
-struct ValuePlan {
-	var table Table
-	var fallback int64
-	var uniform bool
-
-	@pure @inline
-	func ready() bool => this.uniform || this.table.ready()
-
-	@readonly
-	func emit(@borrow_mut c Code, @borrow input, out Value) {
-		if this.uniform {
-			constant(c, out, this.fallback)
-			return
-		}
-		missing := c.label()
-		done := c.label()
-		load(c, input, Lane.result)
-		this.table.lookup_integer(c, missing)
-		c.jump(done)
-		c.mark(missing)
-		c.immediate(Operation.copy, Lane.result, this.fallback, 8)
-		c.mark(done)
-		store(c, out)
-	}
-}
-
-func value_table(m Model, @borrow_mut c Code, @borrow input Value, first, expected int64) Result<ValuePlan, Error> {
-	if !c.optimizing || c.checking || c.math.active || input.immediate || expected == 0 ||
-			(!input.form.numeric() && input.form != Form.enumeration && input.form != Form.boolean) {
-		return ValuePlan{}
-	}
-	form := m.typ(expected).form
-	if !form.numeric() && form != Form.enumeration && form != Form.boolean {
-		return ValuePlan{}
-	}
-	c.numbers.clear()
-	plan := ValuePlan{uniform: first != 0}
-	arm := first
-	for arm != 0 {
-		item := m.tree.node(arm)
-		value := scalar(m, c, item.right, expected, false)?
-		if !value.known {
-			return ValuePlan{}
-		}
-		if item.left != 0 {
-			key := scalar(m, c, item.left, input.typ, false)?
-			if !key.known || !c.numbers.add(key.bits, 0, value.bits)? {
-				return ValuePlan{}
-			}
-		}
-		// A default must come last. Exhaustive enums still guard a
-		// table access, but no legal input can take the missing edge.
-		if arm != first && value.bits != plan.fallback {
-			plan.uniform = false
-		}
-		plan.fallback = value.bits
-		arm = item.next
-	}
-	if !plan.uniform && c.numbers.len() >= 4 {
-		plan.table = c.numbers.prepare(c.decoded, c.constants, true)?
+	} else if expression {
+		c.jump(plan.selected)
 	}
 	return plan
 }

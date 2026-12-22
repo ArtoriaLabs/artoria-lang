@@ -14,7 +14,6 @@ from compiler.frontend.syntax.directives import Profiling, Symbols, Suite
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.references import name_bit
 from compiler.frontend.syntax.names import bind_imports
-from compiler.frontend.syntax.requests import imported, parse_features, request_members
 from compiler.driver.project.demand import Demand, dormant, finish_imports
 from compiler.frontend.syntax.tree import Syntax, Node, Op, diagnostic
 from std.fs.lexical import separator, separates
@@ -45,12 +44,11 @@ func read_source(@borrow_mut s Syntax, path Path, symbols Symbols, @borrow_mut p
 		result.ignore_error()
 		return_err diagnostic(move(message))
 	}
-	// Directives can change build-wide definitions or trigger a provider
-	// probe. Global type methods also collect features at the use site.
+	// Options and target selectors are part of the cache identity.
+	// Definitions from the entry file can instead change on each edit.
 	cacheable := parse && project.snapshots.root.len != 0 && s.files.len != 0 &&
-		!s.probing && !s.global_type && !s.preprocessor.has_globals() &&
-		unchecked(s.source_data.len - stop) < 65535 && s.source_data.text().drop(stop).index_byte('#') == null
-	if cacheable && project.snapshots.load(s, project.modules, owner, start, stop)? {
+		!s.probing && !s.preprocessor.entry_defines && unchecked(s.source_data.len - stop) < 65535
+	if cacheable && project.snapshots.load(s, project.modules, owner, start, stop, documentation)? {
 		return true
 	}
 	parsed := tokenize(s, start, stop, symbols, documentation, project, standard, owner)
@@ -59,7 +57,9 @@ func read_source(@borrow_mut s Syntax, path Path, symbols Symbols, @borrow_mut p
 		parsed.ignore_error()
 		return_err diagnostic(move(message))
 	}
-	if cacheable {
+	// A provider probe reads the current application's bindings. Only
+	// publish files that were independent of those bindings.
+	if cacheable && !parsed.value {
 		project.snapshots.capture(s, owner)?
 	} else if parse {
 		_ = parse_file(s)?
@@ -69,17 +69,20 @@ func read_source(@borrow_mut s Syntax, path Path, symbols Symbols, @borrow_mut p
 
 @private
 func tokenize(@borrow_mut s Syntax, start, stop int64, symbols Symbols, documentation bool,
-			@borrow_mut project Project, standard Path, owner int64) Result<void, Error> {
+			@borrow_mut project Project, standard Path, owner int64) Result<bool, Error> {
 	file := s.begin_file(stop, documentation)?
+	var probed bool
 	for {
 		name := s.preprocessor.tokenize(s.source_data.text(), s.tokens, file, symbols)?
 		if name.len == 0 {
 			break
 		}
+		probed = true
 		available := provided(s, project, standard, symbols, owner, name)?
 		file.resume(available)?
 	}
 	s.finish_file(start, stop, file.excluded)?
+	return probed
 }
 
 @private @pure
@@ -155,7 +158,7 @@ struct Sources {
 		}
 		// Ordinary files need one open. Only a missing file permits a
 		// directory fallback, never a read error or an excluded platform.
-		var intrinsics, documentation bool
+		var intrinsics, documentation, contracts bool
 		if path.name() == "export.atl" || path.name() == "bits.atl" || path.name() == "layout.atl" || path.name() == "ownership.atl" {
 			parent := path.parent()
 			@borrow module := project.modules[owner]?
@@ -166,7 +169,10 @@ struct Sources {
 					intrinsics = parent.name() == "memory"
 				} else {
 					switch parent.name() {
-						case "simd", "build", "math", "raw", "generics":
+						case "generics":
+							intrinsics = true
+							contracts = true
+						case "simd", "build", "math", "raw":
 							intrinsics = true
 						case "attributes":
 							documentation = true
@@ -174,7 +180,13 @@ struct Sources {
 				}
 			}
 		}
-		if !read_source(s, path, symbols, project, standard, owner, optional, documentation, parse: true)? {
+		// Explicit and implicit imports of generic contracts must agree
+		// on which features a method requires.
+		outer := s.global_type
+		s.global_type = outer || contracts
+		loaded := read_source(s, path, symbols, project, standard, owner, optional, documentation, parse: true)
+		s.global_type = outer
+		if !loaded? {
 			folder := Path(path.prefix(unchecked(path.len - 4)))
 			scoped entry := folder.join("export.atl")?
 			resolved := this.load(s, entry, owner, symbols, project, standard)?
@@ -202,7 +214,8 @@ struct Sources {
 						s.key_value_iterable = s.find(s.node(root).left, "KeyValueIterable")
 					case "generics":
 						s.generic_scope = root
-						request_members(s, "Integer", Feature.integers)?
+						this.demand.publish(s, "Integer", Feature.integers)?
+						this.demand.publish(s, "Float", Feature.floating)?
 					case "contracts":
 						s.always_marker = s.find(s.node(root).left, "always")
 						s.requires_marker = s.find(s.node(root).left, "requires")
@@ -353,6 +366,30 @@ func load_import(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut 
 	s.nodes.set(id, decl)?
 }
 
+// Provider probes precede binding, including the ordinary export index.
+// Inspect only public forwarding imports and locally defined functions.
+@private @pure
+func operation_named(s Syntax, id int64, name string) Node {
+	for id != 0 {
+		decl := s.node(id)
+		if decl.op == Op.function && s.text(decl.token) == name {
+			return decl
+		}
+		if decl.op == Op.import_decl {
+			item := decl.left
+			for item != 0 {
+				entry := s.node(item)
+				if entry.third != 0 && s.text(entry.left) == name {
+					return entry
+				}
+				item = entry.next
+			}
+		}
+		id = decl.next
+	}
+	return Node{}
+}
+
 @private
 func offers(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project, standard Path,
 			symbols Symbols, root int64, name string) Result<bool, Error> {
@@ -361,15 +398,13 @@ func offers(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut proje
 	for root != 0 {
 		head := s.node(root).left
 		operation := alias == 0 ? name : s.text(alias)
-		item := s.node(s.find(head, operation))
-		if item.op == Op.function {
-			return item.third != 0 && !s.restricted(item.attrs)
+		entry := operation_named(s, head, operation)
+		if entry.op == Op.function {
+			return entry.third != 0 && !s.restricted(entry.attrs)
 		}
-		export_id := imported(s, head, operation, published: true).item
-		if export_id == 0 {
+		if entry.op != Op.import_name {
 			return false
 		}
-		entry := s.node(export_id)
 		unchecked(hops++)
 		if hops > s.declarations {
 			return_err s.error_at(entry.token, "cyclic export")
@@ -496,7 +531,6 @@ func load_requested(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_m
 @private
 func load_definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow_mut project Project,
 					standard Path, symbols Symbols) Result<void, Error> {
-	var scanned int64
 	for {
 		first := s.files.len
 		if s.features.has(Feature.method_calls) && s.generic_scope == 0 {
@@ -505,11 +539,9 @@ func load_definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow
 			_ = primitive_scope(s, sources, project, standard, symbols, "std.generics")?
 		}
 		s.features |= sources.demand.collect(s)?
+		// New files must have their imports bound before following aliases
+		// in their member references on the next pass.
 		load_requested(s, sources, project, standard, symbols)?
-		if s.features.has(Feature.indirect_parse) && !s.features.has(Feature.integers | Feature.floating) {
-			s.features |= parse_features(s, scanned)
-		}
-		scanned = s.members.len
 		if s.features.has(Feature.formatting) && s.writing == 0 {
 			s.writing = definitions(s, sources, project, standard, symbols, "std.internal.format.writer")?
 			s.numbers = definitions(s, sources, project, standard, symbols, "std.internal.format.format")?
@@ -531,7 +563,9 @@ func load_definitions(@borrow_mut s Syntax, @borrow_mut sources Sources, @borrow
 		if s.features.has(Feature.text) && s.string_scope == 0 {
 			s.string_scope = primitive_scope(s, sources, project, standard, symbols, "std.text.string")?
 		}
-		if s.features.has_any(Feature.classes | Feature.interfaces) && s.interfaces == 0 {
+		// A structural bound alone never consults a dynamic method table.
+		// A subclass can require lookup on an implicit conversion as well.
+		if s.interfaces == 0 && (s.features.has(Feature.classes) || s.features.has(Feature.interfaces | Feature.view_casts)) {
 			s.interfaces = definitions(s, sources, project, standard, symbols, "std.internal.abi.interfaces")?
 		}
 		if s.features.has(Feature.locks) && s.locks == 0 {
@@ -610,8 +644,8 @@ func load_project(@borrow_mut s Syntax, entry, standard Path, @borrow_mut projec
 		load_imports(s, sources, project.profile_unit, standard, project, symbols)?
 		complete_sources(s, sources, project, standard, symbols, queries)?
 	}
-	finish_imports(s, s.integer_scope)?
-	finish_imports(s, s.float_scope)?
-	finish_imports(s, s.string_scope)?
+	finish_imports(s, sources.demand, s.integer_scope)?
+	finish_imports(s, sources.demand, s.float_scope)?
+	finish_imports(s, sources.demand, s.string_scope)?
 	return bind_imports(s)
 }

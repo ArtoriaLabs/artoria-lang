@@ -1,11 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Delay body-only imports of implicit source definitions until a method
-// is referenced. Go likewise separates imported signatures from body work.
+// Delay imports used only by unreferenced methods on implicit types.
+// Go likewise separates imported signatures from body work and tracks
+// names required by structural interfaces.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/noder/reader.go#L1341-L1386
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/link/internal/ld/deadcode.go#L230-L255
 
 from compiler.frontend.syntax.features import Feature
+from compiler.frontend.syntax.receivers import Receivers
 from compiler.frontend.syntax.references import name_bit
 from compiler.frontend.syntax.tree import Syntax, Node, Op
 from std.collections.string_table import StringTable
@@ -22,14 +25,28 @@ struct Candidate {
 @private
 struct Reference {
 	var first usize
-	var features Feature
+	var features, families, selected Feature
 	var used bool
+
+	@pure @inline
+	func active(owner Feature) bool =>
+		this.used && (this.families == Feature.none || owner == Feature.none || this.selected.has(owner))
 }
 
 @private
 struct ImportUse {
 	var next usize
 	var decl int64
+	var owner Feature
+	var signature bool
+}
+
+@private @pure
+func family_of(s Syntax, root int64) Feature {
+	if root == s.integer_scope {
+		return Feature.integers
+	}
+	return root == s.float_scope ? Feature.floating : Feature.none
 }
 
 // Keep only names with SDK dependencies. Adding a new group of definitions
@@ -38,6 +55,7 @@ struct ImportUse {
 struct Demand {
 	@private var names StringTable<Reference>
 	@private var uses List<ImportUse>
+	@private var receivers Receivers
 	@private var members, methods, unresolved usize
 	@private var candidates uint64
 	@private var added Feature
@@ -46,6 +64,7 @@ struct Demand {
 	@no_heap
 	func new() {
 		pending this.names = StringTable<Reference>.new()?
+		pending this.receivers = Receivers.new()?
 		pending this.uses = List<ImportUse>.new()?
 		pending this.ready = List<int64>.new()?
 	}
@@ -54,34 +73,93 @@ struct Demand {
 	func destroy() {
 		this.ready.destroy()
 		this.uses.destroy()
+		this.receivers.destroy()
 		this.names.destroy()
 	}
 
+	// The contracts publish member names. Static methods and associated
+	// types can select an implementation from the receiver's spelling.
+	func publish(s Syntax, contract string, family Feature) Result {
+		decl := s.find(s.node(s.generic_scope).left, contract)
+		child := s.node(decl).left
+		for child != 0 {
+			item := s.node(child)
+			if item.op == Op.associated || (item.op == Op.function && s.has(item.attrs, "static")) {
+				this.request(s.text(item.token), Feature.none, 0, families: family)?
+			} else if item.op == Op.function {
+				this.request(s.text(item.token), family, 0)?
+			}
+			child = item.next
+		}
+	}
+
 	@private
-	func request(name string, features Feature, decl int64) Result {
+	func request(name string, features Feature, decl int64, owner Feature = Feature.none,
+				signature bool = false, families Feature = Feature.none) Result {
 		id := this.names.intern(name, Reference{})?
 		ref := this.names.value(id)?
-		if ref.used {
+		if ref.active(owner) {
 			this.added |= features
 			if decl != 0 {
 				this.ready.append(decl)?
 			}
 			return
 		}
-		if ref.first == 0 && ref.features == Feature.none {
+		if ref.first == 0 && ref.features == Feature.none && ref.families == Feature.none {
 			this.members = 0
 			this.candidates |= name_bit(name)
 			unchecked(this.unresolved++)
+		} else if ref.families != Feature.none && !ref.families.has(owner | families) {
+			// A concrete method can share a name with a static method
+			// in another contract without appearing in its own contract.
+			// Replay earlier references for the newly known receiver.
+			this.members = 0
+			if ref.selected.has(ref.families) {
+				unchecked(this.unresolved++)
+			}
+			ref.families |= owner
 		}
 		ref.features |= features
+		ref.families |= families
 		if decl != 0 {
-			this.uses.append(ImportUse{next: ref.first, decl: decl})?
+			this.uses.append(ImportUse{next: ref.first, decl: decl, owner: owner, signature: signature})?
 			ref.first = this.uses.len
 		}
 		this.names.set(id, ref)?
 	}
 
-	func collect(s Syntax) Result<Feature> {
+	@private
+	func activate(@borrow_mut s Syntax, id usize, member Node) Result<void, Error> {
+		ref := this.names.value(id)?
+		if ref.families != Feature.none {
+			family := this.receivers.family(s, member)? & ref.families
+			if ref.selected.has(family) {
+				return
+			}
+			ref.selected |= family
+			this.added |= family
+		} else if ref.used {
+			return
+		}
+		ref.used = true
+		this.added |= ref.features
+		// Shared spellings such as Integer.parse and Float.parse select
+		// independent imports. Each edge is visited at most once per family.
+		cursor := ref.first
+		for cursor != 0 {
+			edge := this.uses[cursor - 1]?
+			if ref.active(edge.owner) {
+				this.ready.append(edge.decl)?
+			}
+			cursor = edge.next
+		}
+		this.names.set(id, ref)?
+		if ref.selected.has(ref.families) {
+			unchecked(this.unresolved--)
+		}
+	}
+
+	func collect(@borrow_mut s Syntax) Result<Feature, Error> {
 		for method in s.methods.slice(this.methods, s.methods.len)? {
 			if !s.features.has(method.features) {
 				this.request(s.text(method.token), method.features, 0)?
@@ -89,36 +167,33 @@ struct Demand {
 		}
 		this.methods = s.methods.len
 		for this.unresolved != 0 && this.members < s.members.len {
-			member := s.members[this.members]?
+			member := s.node(s.members[this.members]?)
 			unchecked(this.members++)
-			name := s.text(s.node(member).token)
+			name := s.text(member.token)
 			if (this.candidates & name_bit(name)) == 0 {
 				continue
 			}
 			id := this.names.find(name)?
-			if id == 0 {
-				continue
+			if id != 0 {
+				this.activate(s, id, member)?
 			}
-			ref := this.names.value(id)?
-			if ref.used {
-				continue
+		}
+		// Formatting creates owned strings. Object fields and explicit
+		// ownership can also synthesize cleanup without a .destroy() call.
+		if this.unresolved != 0 && (s.features | this.added).has_any(Feature.ownership | Feature.formatting | Feature.classes) {
+			id := this.names.find("destroy")?
+			if id != 0 {
+				this.activate(s, id, Node{})?
 			}
-			this.added |= ref.features
-			for ref.first != 0 {
-				edge := this.uses[ref.first - 1]?
-				this.ready.append(edge.decl)?
-				ref.first = edge.next
-			}
-			this.names.set(id, Reference{used: true})?
-			unchecked(this.unresolved--)
 		}
 		return this.added
 	}
 
-	// Keep signatures, operators and implicit lifecycle calls unconditional.
-	// Only named, private imports qualify. Grouped imports stay together.
+	// Keep operators, re-exports and non-method uses unconditional.
+	// Grouped and qualified imports stay together.
 	func plan(@borrow_mut s Syntax, file int64) Result {
 		root := s.unit(file).root
+		owner := family_of(s, root)
 		scoped imports := StringTable<Candidate>.new()?
 		id := s.node(root).left
 		for id != 0 {
@@ -127,7 +202,7 @@ struct Demand {
 				break
 			}
 			item := decl.left
-			if decl.attrs == 0 && s.node(item).third == 0 {
+			if s.node(item).third == 0 {
 				for item != 0 {
 					n := s.node(item)
 					_ = imports.intern(s.text(n.left), Candidate{decl: id})?
@@ -144,16 +219,13 @@ struct Demand {
 		for cursor > first {
 			cursor--
 			n := s.node(cursor)
-			if n.op == Op.import_decl || n.op == Op.import_name || n.op == Op.module_name {
+			if n.op == Op.import_decl {
 				break
 			}
-			if n.op == Op.function && n.third != 0 && explicit_method(s, n) {
-				method = n.token
+			if n.op == Op.function {
+				method = n.third != 0 && named_method(s, n) ? n.token : int64(0)
 				start = s.node(n.third).right
 				continue
-			}
-			if cursor < start {
-				method = 0
 			}
 			if n.op != Op.name && n.op != Op.type_name && n.op != Op.base_type && n.op != Op.annotation && n.op != Op.array_type {
 				continue
@@ -163,10 +235,10 @@ struct Demand {
 				continue
 			}
 			ref := imports.value(index)?
-			if method == 0 {
+			if method == 0 || n.token < method {
 				ref.eager = true
 			} else if !ref.eager {
-				this.request(s.text(method), Feature.none, ref.decl)?
+				this.request(s.text(method), Feature.none, ref.decl, owner, cursor < start)?
 			}
 			ref.referenced = true
 			imports.set(index, ref)?
@@ -183,17 +255,37 @@ struct Demand {
 			id = decl.next
 		}
 	}
+
+	@pure
+	func dormant_signature(s Syntax, item Node, owner Feature) Result<bool> {
+		if item.op != Op.function || !named_method(s, item) {
+			return false
+		}
+		index := this.names.find(s.text(item.token))?
+		if index == 0 {
+			return false
+		}
+		cursor := (this.names.value(index)?).first
+		for cursor != 0 {
+			edge := this.uses[cursor - 1]?
+			if edge.signature && edge.owner == owner && s.node(edge.decl).third == dormant {
+				return true
+			}
+			cursor = edge.next
+		}
+		return false
+	}
 }
 
 @private @pure
-func explicit_method(s Syntax, fn Node) bool {
+func named_method(s Syntax, fn Node) bool {
 	name := s.text(fn.token)
-	return name != "new" && name != "destroy" && !s.has(fn.attrs, "operator") && !s.has(fn.attrs, "from_err")
+	return name != "new" && !s.has(fn.attrs, "operator") && !s.has(fn.attrs, "from_err")
 }
 
 @private @pure
 func deferrable(s Syntax, imports StringTable<Candidate>, id int64, decl Node) Result<bool> {
-	if decl.attrs != 0 || decl.left == 0 || s.node(decl.left).third != 0 {
+	if decl.left == 0 || s.node(decl.left).third != 0 {
 		return false
 	}
 	item := decl.left
@@ -208,18 +300,19 @@ func deferrable(s Syntax, imports StringTable<Candidate>, id int64, decl Node) R
 	return true
 }
 
-// Keep the original import order through discovery. Remove unused edges
-// before normal binding, once providers and generated code are known.
-@no_heap
-func finish_imports(@borrow_mut s Syntax, root int64) Result {
+// Keep declaration order through discovery. A dormant signature can
+// name a type in an unopened module. Omit both before indexing scopes.
+@private @no_heap
+func finish(@borrow_mut s Syntax, demand Demand, root int64, owner Feature, imports bool) Result {
 	var previous int64
 	id := s.node(root).left
 	for id != 0 {
 		decl := s.node(id)
-		if decl.op != Op.import_decl {
-			break
+		if imports && decl.op == Op.record {
+			finish(s, demand, id, owner, false)?
 		}
-		if decl.third != dormant {
+		omit := imports ? decl.op == Op.import_decl && decl.third == dormant : demand.dormant_signature(s, decl, owner)?
+		if !omit {
 			previous = id
 		} else if previous == 0 {
 			(s.nodes[root]?).left = decl.next
@@ -227,5 +320,12 @@ func finish_imports(@borrow_mut s Syntax, root int64) Result {
 			(s.nodes[previous]?).next = decl.next
 		}
 		id = decl.next
+	}
+}
+
+@no_heap
+func finish_imports(@borrow_mut s Syntax, demand Demand, root int64) Result {
+	if root != 0 && !s.check_all {
+		finish(s, demand, root, family_of(s, root), true)?
 	}
 }

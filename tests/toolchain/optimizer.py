@@ -212,9 +212,7 @@ from std.errors import CommonError
 var ticks int64
 
 @no_heap
-func running() bool {
-	return ticks < 7
-}
+func running() bool => ticks < 7
 
 @no_heap
 func advance() {
@@ -430,6 +428,11 @@ def check_switch_values(compiler, listing):
         raise AssertionError("identical arms still dispatch on the key")
     if live(graphs, "descending", "address") or len(live(graphs, "descending", "compare")) > 1:
         raise AssertionError("linear results still require a table or a search")
+
+    if not live(graphs, "channel_name", "jump_table"):
+        raise AssertionError("dense string results should select an arm directly")
+    if len(live(graphs, "route", "direct")) > 2:
+        raise AssertionError("grouped cases must not duplicate their call site")
 
     for name, expected in (("channel", None), ("indexed", "zero_extend"), ("chained", "phi")):
         # The key comparison probes a candidate row. A direct lookup gets
@@ -664,6 +667,9 @@ def check_algebra(compiler, listing):
         after = [row for row in live(final, name, "binary") if row[1] == "wrap_mul"]
         if len(before) != 2 or len(after) != (2 if name == "changed_operand" else 1):
             raise AssertionError(f"incorrect product sharing across branches in {name}")
+    for name in ("across_zero", "away_from_edges", "near_wrap"):
+        if len(live(final, name, "predicate")) != 1 or live(final, name, "branch"):
+            raise AssertionError(f"adjacent comparisons in {name} did not become one range test")
     for name in ("neutral", "cancel", "all_bits"):
         if not live(initial, name, "binary") or live(final, name, "binary"):
             raise AssertionError(f"{name} did not simplify to a value")

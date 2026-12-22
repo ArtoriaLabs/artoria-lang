@@ -7,6 +7,11 @@ module board
 provide std.platform.console from board.capture
 #endif
 
+#ifdef TRACK_HEAP
+require ../chip
+provide std.platform.heap from board.blocks
+#endif
+
 #ifdef VIRTUAL_FILES
 provide std.platform.files from board.storage
 #endif

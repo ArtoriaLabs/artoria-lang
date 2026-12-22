@@ -1,0 +1,136 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Memoize the destination of an alias, as in
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/alias.go#L107-L134
+
+from compiler.frontend.syntax.features import Feature, numeric_family
+from compiler.frontend.syntax.scope import bind_parsed, lookup
+from compiler.frontend.syntax.tree import Syntax, Node, Op
+
+@private
+const numeric = Feature.integers | Feature.floating
+
+@private
+struct Link {
+	var node, source, previous int64
+	var family Feature
+	var resolved bool
+}
+
+// While loading sources each file root is a free scope in the parser's
+// name table. Normal binding rebuilds that table and diagnoses bad aliases.
+struct Receivers {
+	@private var links List<Link>
+
+	@no_heap
+	func new() {
+		pending this.links = List<Link>.new()?
+	}
+
+	@no_heap
+	func destroy() => this.links.destroy()
+
+	@private
+	func bind(@borrow_mut s Syntax, root, token, node int64, source int64 = 0) Result<void, Error> {
+		this.links.append(Link{node: node, source: source})?
+		_ = bind_parsed(s, root, token, this.links.len)?
+	}
+
+	// Only index files reached from an indirect static call. Direct
+	// primitive spellings require neither an index nor an alias walk.
+	@private
+	func index(@borrow_mut s Syntax, file int64) Result<void, Error> {
+		root := s.unit(file).root
+		id := s.node(root).left
+		for id != 0 {
+			n := s.node(id)
+			if n.op == Op.import_decl {
+				item := n.left
+				for item != 0 {
+					entry := s.node(item)
+					this.bind(s, root, entry.left, item, id)?
+					item = entry.next
+				}
+			} else if n.op == Op.alias {
+				this.bind(s, root, n.token, id)?
+			}
+			id = n.next
+		}
+		first := file == 0 ? int64(1) : unchecked(s.unit(file - 1).root + 1)
+		for i in first..root {
+			param := s.node(i)
+			if param.op == Op.type_param && param.left == 0 && lookup(s, root, s.text(param.token)) == 0 {
+				this.bind(s, root, param.token, i)?
+			}
+		}
+		(s.files[file]?).indexed_receivers = true
+	}
+
+	// There is one outgoing edge per spelling. Record the return path in
+	// the links themselves and cache every suffix, including non-numeric
+	// results. Revisiting an unfinished link stops a cycle.
+	func family(@borrow_mut s Syntax, member Node) Result<Feature, Error> {
+		owner := s.node(member.op == Op.type_name ? member.third : member.left)
+		if member.op == Op.function || owner.op == Op.member || (owner.op == Op.type_name && owner.third != 0) {
+			return numeric
+		}
+		if owner.op != Op.name && owner.op != Op.type_name {
+			return Feature.none
+		}
+		token := owner.token
+		found := numeric_family(s.text(token))
+		if found != Feature.none {
+			return found
+		}
+		file := s.file_of(token)
+		var trail int64
+		var published bool
+		for {
+			if !s.unit(file).indexed_receivers {
+				this.index(s, file)?
+			}
+			id := lookup(s, s.unit(file).root, s.text(token))
+			if id == 0 {
+				break
+			}
+			@borrow_mut edge := this.links[unchecked(id - 1)]?
+			n := s.node(edge.node)
+			if published && (n.op == Op.type_param || (n.op == Op.import_name && n.third == 0)) {
+				break
+			}
+			if edge.resolved {
+				found = edge.family
+				break
+			}
+			edge.previous = trail
+			trail = id
+			edge.resolved = true
+			published = n.op == Op.import_name
+			if published {
+				file = s.node(edge.source).third
+				if file < 0 {
+					found = numeric
+					break
+				}
+				token = n.token
+			} else if n.op == Op.alias && s.node(n.left).third == 0 {
+				token = s.node(n.left).token
+			} else {
+				// A type parameter or projection depends on specialization.
+				found = numeric
+				break
+			}
+			found = numeric_family(s.text(token))
+			if found != Feature.none {
+				break
+			}
+		}
+		for trail != 0 {
+			@borrow_mut edge := this.links[unchecked(trail - 1)]?
+			edge.family = found
+			trail = edge.previous
+		}
+		return found
+	}
+}

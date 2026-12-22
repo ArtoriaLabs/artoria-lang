@@ -474,9 +474,10 @@ func first<S Source>(source S) S.Item {
 `type Item UnsignedInteger` requires a public type alias satisfying
 `UnsignedInteger`. Each implementation chooses its own type.
 `first(Packet{})` returns `uint16`. Inside the interface, `Self` means the
-implementing type. It also works without associated types. For example,
-`Integer` declares `func try_add(other Self) Result<Self>` so both operands
-and the successful result share the exact same type.
+implementing type. `Integer` declares `func try_add(other Self) Result<Self>`
+so both operands and the successful result share the same type. Its static
+`parse` method also returns `Result<Self>`, so a function with `T Integer`
+can return `T.parse(text)` directly as `Result<T>`.
 
 Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
 `U` to be that type, including its immutable qualification. If `S.Item`
