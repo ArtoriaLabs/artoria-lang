@@ -9,8 +9,8 @@ from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Info, Form, Mode
 
 // A method can return a slice field directly, or project an address
-// and count with the same layout. Reuse only the exact field types,
-// after the inliner has checked the body and recorded its dependencies.
+// and count with the same layout. Their byte offsets establish identity
+// independently of the inliner's profitability decision.
 @private @pure
 func view_pair(m Model, fn Node, typ, result int64, mutable bool) uint32 {
 	id := m.tree.node(fn.third).left
@@ -99,16 +99,19 @@ func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, inst
 	if m.tree.text(op) == "view" || m.tree.text(op) == "view_mut" {
 		mutable := m.tree.text(op) == "view_mut"
 		expected := mutable ? Mode.write : Mode.read
-		if (!owner.form.record_like() && (info.receiver != m.text || mutable)) || m.tree.text(fn.token) != m.tree.text(op) || first != 0 || info.mode != expected ||
+		if (!owner.form.record_like() && (info.receiver != m.text || mutable)) || first != 0 || info.mode != expected ||
 			ret.form != Form.slice || info.readonly == mutable || info.conditions != 0 || info.consuming ||
 			info.guarantees != 0 || info.dependency == 0 || m.tree.text(m.tree.node(info.dependency).token) != "this" ||
 			m.tree.node(info.dependency).next != 0 || info.releases != 0 {
 			if mutable {
-				return_err m.tree.issue(fn.token, Reason.attribute_site, "@operator(view_mut) requires func view_mut() @borrow_mut(this) T[]")
+				return_err m.tree.issue(fn.token, Reason.attribute_site, "@operator(view_mut) requires a method returning @borrow_mut(this) T[]")
 			}
-			return_err m.tree.issue(fn.token, Reason.attribute_site, "@operator(view) requires readonly func view() @borrow(this) T[]")
+			return_err m.tree.issue(fn.token, Reason.attribute_site, "@operator(view) requires a readonly method returning @borrow(this) T[]")
 		}
-		if owner.form != Form.object && info.inline_candidate && !info.locked {
+		if (mutable ? owner.view_mut : owner.view) != 0 {
+			return_err m.tree.error_at(fn.token, "duplicate view operator")
+		}
+		if owner.form != Form.object && !info.locked {
 			info.view_pair = view_pair(m, fn, info.receiver, info.typ, mutable)
 		}
 		if mutable {
@@ -121,12 +124,18 @@ func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, inst
 	if !owner.form.record_like() {
 		return_err m.tree.error_at(fn.token, "collection operators require a struct or class")
 	}
-	name := m.tree.text(fn.token)
 	if m.tree.text(op) == "len" {
-		if name != "len" || first != 0 || (!info.locked && !m.tree.has(fn.attrs, "pure")) || info.typ != m.index_type || info.mode != Mode.plain {
-			return_err m.tree.error_at(fn.token, "@operator(len) requires @pure func len() usize")
+		if first != 0 || (!info.locked && !m.tree.has(fn.attrs, "pure")) || info.typ != m.index_type || info.mode != Mode.plain {
+			return_err m.tree.error_at(fn.token, "@operator(len) requires a pure method with no arguments returning usize")
 		}
-		return
+		if owner.length_op != 0 {
+			return_err m.tree.error_at(fn.token, "duplicate length operator")
+		}
+		if m.tree.text(fn.token) != "len" && m.field(info.receiver, "len") != 0 {
+			return_err m.tree.error_at(fn.token, "@operator(len) conflicts with an existing len member")
+		}
+		owner.length_op = uint32.try_from(instance)?
+		return m.types.set(info.receiver, owner)?
 	}
 	// Indexing supplies the key and (on assignment) the value. The
 	// normal call binder fills any trailing parameters with defaults.
@@ -138,33 +147,46 @@ func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, inst
 	empty := info.typ == 0 || ret.form == Form.unit || (ret.form == Form.result && ret.elem == 0)
 	if index {
 		mode := ret.form == Form.result ? ret.mode : info.mode
-		if name != "get" || !info.readonly || first == 0 || empty || (mode == Mode.owner && !info.locked) {
-			return_err m.tree.error_at(fn.token, "@operator(index) requires readonly get(key) returning T or Result<T>")
+		if !info.readonly || first == 0 || empty || (mode == Mode.owner && !info.locked) {
+			return_err m.tree.error_at(fn.token, "@operator(index) requires a readonly method taking a key and returning T or Result<T>")
 		}
-	} else if name != "set" || (info.readonly && !info.locked) || second == 0 || !empty {
-		return_err m.tree.error_at(fn.token, "@operator(set) requires mutable set(key, value) returning void or Result")
+		if owner.read_index != 0 {
+			return_err m.tree.error_at(fn.token, "duplicate index operator")
+		}
+		owner.read_index = uint32.try_from(instance)?
+	} else {
+		if (info.readonly && !info.locked) || second == 0 || !empty {
+			return_err m.tree.error_at(fn.token, "@operator(set) requires a mutable method taking a key and value and returning void or Result")
+		}
+		if owner.write_index != 0 {
+			return_err m.tree.error_at(fn.token, "duplicate indexed assignment operator")
+		}
+		owner.write_index = uint32.try_from(instance)?
 	}
-	owner.custom_index = true
 	m.types.set(info.receiver, owner)?
 }
 
-@pure
-func length_operator(m Model, typ int64) int64 {
-	fn := m.field(typ, "len")
-	if fn != 0 && m.tree.has(m.node(fn).attrs, "operator") {
-		return fn
-	}
-	return 0
+// Dispatch by the declared operation. A method's ordinary name is
+// independent of bracket syntax and the .len property.
+enum CollectionOp {
+	@default read, write, length
 }
 
-// Ordinary get and set methods keep their existing meaning. Only the
-// explicit attributes authorize bracket syntax.
-func index_operator(m Model, typ, token int64, name string) Result<int64, Error> {
-	id := m.field(typ, name)
-	if id == 0 || !m.tree.has(m.node(id).attrs, "operator") {
-		return_err m.tree.error_at(token, f"no indexed {name} operator for this type"?)
+@pure
+func collection_operator(m Model, typ int64, kind CollectionOp) int64 {
+	for typ != 0 {
+		t := m.typ(typ)
+		method := switch kind {
+			.read => t.read_index,
+			.write => t.write_index,
+			.length => t.length_op,
+		}
+		if method != 0 {
+			return int64(method)
+		}
+		typ = t.parent
 	}
-	return id
+	return 0
 }
 
 func check_iteration(m Model, typ int64) Result<void, Error> {

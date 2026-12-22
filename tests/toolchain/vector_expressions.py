@@ -56,7 +56,7 @@ def kernel(rng, width, index):
     yield f"@no_heap\nfunc {name}({', '.join(params)}) Result {{\n"
     yield f"\tfor i in int64(0)..{size} {{\n"
     for field in args[:streams]:
-        yield f"\t\t{field}_value := {field}[i]?\n"
+        yield f"\t\t{field}_value := {field}[i]\n"
 
     # Visit an expensive right subtree first, then introduce invariant
     # operands. Some expressions intentionally share a non-leaf value.
@@ -76,14 +76,14 @@ def kernel(rng, width, index):
             value = compose(rng, mask, rhs, value)
         else:
             value = compose(rng, mask, value, rhs)
-    yield f"\t\tout[i]? = unchecked({value[0]})\n\t}}\n}}\n\n"
+    yield f"\t\tout[i] = unchecked({value[0]})\n\t}}\n}}\n\n"
 
     yield f"@test @pure\nfunc check_{width}_{index}() Result {{\n"
     yield "\n".join(bindings) + "\n"
     yield f"\t{name}({', '.join(args)})?\n"
     yield f"\texpected := {array(kind, value[1])}\n"
     yield f"\tfor i in int64(0)..{size} {{\n"
-    yield "\t\tassert(out[i]? == expected[i]?)?\n\t}\n}\n\n"
+    yield "\t\tassert(out[i] == expected[i])?\n\t}\n}\n\n"
 
 
 def generate(seed=48067, count=21):

@@ -4,49 +4,15 @@
 // Integer order facts along a branch and their common consequences.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L41-L90
 
-from compiler.frontend.analysis.bindings import Value
-from compiler.frontend.analysis.relations.facts import Place, Comparison, place
+from compiler.frontend.analysis.bindings import Local, Value
+from compiler.frontend.analysis.relations.facts import Place, Comparison, ExpressionScope, place
 from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.analysis.ranges import Interval, range_of, less
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Form
-
-// A declaration relates fields of the same instance only. Never infer
-// order from two unrelated fields with matching names or layouts.
-@private @pure
-func declared(m Model, a, b Place) bool {
-	if a.slot == 0 || a.slot != b.slot || a.indirect != b.indirect {
-		return false
-	}
-	if a.field <= 0 || b.field <= 0 {
-		return false
-	}
-	lower := m.info(a.field)
-	upper := m.info(b.field)
-	if lower.receiver != upper.receiver || unchecked(a.offset - lower.offset) != unchecked(b.offset - upper.offset) {
-		return false
-	}
-	if lower.field_range == 0 {
-		return false
-	}
-	var index int64
-	if @borrow domain := m.field_ranges.get(unchecked(lower.field_range - 1)) {
-		index = domain.outgoing
-	}
-	for index != 0 {
-		if @borrow edge := m.invariants.get(unchecked(index - 1)) {
-			if edge.upper == b.field {
-				return true
-			}
-			index = edge.next_out
-		} else {
-			break
-		}
-	}
-	return false
-}
 
 @private @pure
 func covers(m Model, a, b Place) bool => a.same(b) || declared(m, a, b)
@@ -58,6 +24,7 @@ struct Relations {
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
 	@private var links Index
+	@private var ranges List<Refinement>
 	@private_set var head int64
 	var permanent int64
 	var shared_guard, conflict int64
@@ -66,11 +33,13 @@ struct Relations {
 	func new() {
 		pending this.entries = List<Comparison>.new()?
 		pending this.enclosing = List<int64>.new()?
-		this.links = Index.new()?
+		pending this.links = Index.new()?
+		this.ranges = List<Refinement>.new()?
 	}
 
 	@no_heap
 	func destroy() {
+		this.ranges.destroy()
 		this.links.destroy()
 		this.enclosing.destroy()
 		this.entries.destroy()
@@ -82,6 +51,7 @@ struct Relations {
 		this.permanent = 0
 		this.shared_guard = 0
 		this.conflict = 0
+		this.ranges.clear()
 		this.links.reset()
 		this.enclosing.clear()
 		this.entries.clear()
@@ -89,6 +59,9 @@ struct Relations {
 
 	func restore(target int64) Result {
 		this.links.restore(this.entries, this.head, target)?
+		if this.ranges.len < this.links.buckets() {
+			this.ranges.resize(this.links.buckets())?
+		}
 		this.head = target
 	}
 
@@ -101,17 +74,21 @@ struct Relations {
 		prefix := left
 		for prefix != other {
 			if prefix > other {
-				prefix = (this.entries[unchecked(prefix - 1)]?).previous
+				prefix = (this.entries.at(unchecked(prefix - 1))?).previous
 			} else {
-				other = (this.entries[unchecked(other - 1)]?).previous
+				other = (this.entries.at(unchecked(other - 1))?).previous
 			}
 		}
 		if left == prefix || right == prefix {
 			return this.restore(prefix)
 		}
-		a := this.entries[unchecked(left - 1)]?
-		b := this.entries[unchecked(right - 1)]?
+		a := this.entries.at(unchecked(left - 1))?
+		b := this.entries.at(unchecked(right - 1))?
 		if a.previous == prefix && b.previous == prefix && a.typ == b.typ {
+			if a.gate == 0 && b.gate == 0 && a.same_order == b.same_order && a.adjacent == b.adjacent &&
+				a.derived == b.derived && a.same(b) {
+				return
+			}
 			if a.a.same(b.b) && a.b.same(b.a) &&
 				((a.op == Operator.less && b.op == Operator.less_equal) ||
 				(a.op == Operator.less_equal && b.op == Operator.less)) {
@@ -132,7 +109,7 @@ struct Relations {
 	@private
 	func common(m Model, index, prefix int64) Result {
 		for index != prefix {
-			fact := this.entries[unchecked(index - 1)]?
+			fact := this.entries.at(unchecked(index - 1))?
 			index = fact.previous
 			if fact.gate != 0 {
 				continue
@@ -161,6 +138,9 @@ struct Relations {
 				}
 				fact.op = Operator.less_equal
 			}
+			// The sibling proved the ordering in this domain only.
+			fact.same_order = false
+			fact.adjacent = false
 			this.entries.append(fact)?
 		}
 	}
@@ -170,11 +150,56 @@ struct Relations {
 	@pure @inline
 	func depth() usize => this.enclosing.len
 
-	func enter_loop() Result {
+	// Capture i < stop <= length before dropping the incoming path.
+	// The loop compares against a snapshot, so stop itself may change.
+	// Only the upper bound retained in the body must be invariant.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L77-L99
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L235-L251
+	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit Value) Result<int64> {
+		if limit.slot == 0 || limit.origin().field < 0 {
+			return 0
+		}
+		info := m.info(fn)
+		stop := place(limit)
+		fact := Comparison{a: place(index), b: stop, op: Operator.less, typ: index.typ, previous: this.permanent}
+		if stop.stable_in_loop(locals, info) {
+			// In a signed range a nonnegative start implies a positive
+			// stop on every executed iteration. In an unsigned range
+			// the stop itself must fit the signed domain as well.
+			fact.same_order = !m.typ(index.typ).parameter &&
+				(index.form == Form.signed_number ? index.bounds.nonnegative_in_both(index.size) :
+				limit.bounds.nonnegative_in_both(limit.size))
+			this.entries.append(fact)?
+			fact.previous = this.entries.len
+			fact.same_order = false
+		}
+		links := this.links.incident(this.head, stop)
+		for links.at != 0 {
+			edge := this.entries.at(unchecked(links.at - 1))?
+			links.advance(edge)
+			if edge.typ != index.typ || edge.gate != 0 || edge.op == Operator.unequal {
+				continue
+			}
+			if stop.same(edge.a) {
+				fact.b = edge.b
+			} else if edge.op == Operator.equal && stop.same(edge.b) {
+				fact.b = edge.a
+			} else {
+				continue
+			}
+			if fact.b.stable_in_loop(locals, info) {
+				this.entries.append(fact)?
+				fact.previous = this.entries.len
+			}
+		}
+		return fact.previous
+	}
+
+	func enter_loop(header int64) Result {
 		if this.head != this.permanent {
 			this.enclosing.append(this.head)?
-			this.restore(this.permanent)?
 		}
+		this.restore(header != 0 ? header : this.permanent)?
 	}
 
 	func exit_loop(depth usize) Result {
@@ -195,29 +220,42 @@ struct Relations {
 		// An incoming reference can alias a global even if the write is
 		// in a different function. Include all pending loop exits.
 		shared = shared || target.origin().id < -1
-		remaining := this.surviving(this.head, target, shared)?
+		remaining := this.surviving(this.head, target, shared, ExpressionScope{first: this.permanent})?
 		this.restore(remaining)?
 		for i in 0..this.enclosing.len {
-			current := this.enclosing[i]?
+			current := this.enclosing.at(i)?
 			if current != this.permanent {
-				kept := this.surviving(current, target, shared)?
+				kept := this.surviving(current, target, shared, ExpressionScope{first: this.permanent})?
 				this.enclosing.set(i, kept)?
 			}
+		}
+	}
+
+	// Discard facts about private evaluation slots before the next
+	// statement. Otherwise repeated assignments continually add more
+	// predecessors to the same bound. Inspect only this new suffix.
+	@pure @inline
+	func expression(slots int64) ExpressionScope => ExpressionScope{first: this.entries.len, slots: slots}
+
+	func finish(@borrow scope ExpressionScope) Result {
+		if this.head > scope.first {
+			remaining := this.surviving(this.head, Value{}, false, scope, temporaries: true)?
+			this.restore(remaining)?
 		}
 	}
 
 	// Copy only the part of the active chain above the oldest invalidated
 	// fact. A saved sibling branch still owns its original chain.
 	@private
-	func surviving(head int64, @borrow target Value, shared bool) Result<int64> {
+	func surviving(head int64, @borrow target Value, shared bool, @borrow scope ExpressionScope, temporaries bool = false) Result<int64> {
 		if target.origin().field < 0 {
 			return this.permanent
 		}
 		index := head
 		prefix := index
-		for index != this.permanent {
-			@borrow fact := this.entries[unchecked(index - 1)]?
-			if fact.affected(target, shared) {
+		for index > scope.first {
+			@borrow fact := this.entries.at(unchecked(index - 1))?
+			if temporaries ? scope.discards(fact) : fact.affected(target, shared) {
 				prefix = fact.previous
 			}
 			index = fact.previous
@@ -225,9 +263,9 @@ struct Relations {
 		index = head
 		head = prefix
 		for index != prefix {
-			fact := this.entries[unchecked(index - 1)]?
+			fact := this.entries.at(unchecked(index - 1))?
 			index = fact.previous
-			if !fact.affected(target, shared) {
+			if !(temporaries ? scope.discards(fact) : fact.affected(target, shared)) {
 				fact.previous = head
 				this.entries.append(fact)?
 				head = this.entries.len
@@ -248,7 +286,7 @@ struct Relations {
 				// Reassigning the local must not change the saved result.
 				links := this.links.incident(this.head, src)
 				for links.at != 0 {
-					@borrow fact := this.entries[unchecked(links.at - 1)]?
+					@borrow fact := this.entries.at(unchecked(links.at - 1))?
 					links.advance(fact)
 					if fact.gate == 0 && fact.op == Operator.equal && fact.b.slot < 0 &&
 						fact.typ == value.typ && fact.a.same(src) {
@@ -276,7 +314,7 @@ struct Relations {
 	}
 
 	func assume(id uint32, yes, shared_stale bool) Result {
-		test := this.entries[unchecked(id - 1)]?
+		test := this.entries.at(unchecked(id - 1))?
 		if shared_stale && (test.a.shared || test.b.shared) {
 			return
 		}
@@ -294,117 +332,86 @@ struct Relations {
 		this.restore(this.entries.len)?
 	}
 
-	// Read a bound from a direct comparison. A strict comparison
-	// against another variable excludes one endpoint of the type.
 	@pure
-	func refined(m Model, @borrow v Value) Interval {
-		result := v.bounds
-		if !result.known && v.order_field > 0 {
-			index := m.info(v.order_field).field_range
-			if @borrow field := m.field_ranges.get(unchecked(index - 1)) {
-				result = field.bounds
+	func refined(m Model, @borrow v Value) Interval =>
+		reduce(m, this.entries, this.links.incident(this.head, place(v)), v, Refinement{}).result
+
+	// Cache only indexed paths. Short paths use the same reducer without
+	// building a table. A function reset invalidates every saved ID.
+	@no_heap
+	func bounds(m Model, @borrow v Value) Result<Interval> {
+		links := this.links.incident(this.head, place(v))
+		if links.mask == 0 || links.at == 0 {
+			return reduce(m, this.entries, links, v, Refinement{}).result
+		}
+		@borrow_mut saved := this.ranges.at_mut(links.bucket)?
+		saved = reduce(m, this.entries, links, v, saved)
+		return saved.result
+	}
+
+	// A copy, or a non-wrapping subtraction of a nonnegative amount,
+	// inherits a strict upper bound. Keep it in the normal relation
+	// chain so that writes to either endpoint invalidate it.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L1753-L1759
+	func upper(m Model, @borrow target, source Value) Result {
+		if this.head == 0 || source.slot == 0 || target.slot == 0 || target.typ != source.typ ||
+			target.origin().field < 0 || source.origin().field < 0 {
+			return
+		}
+		from_place := place(source)
+		dest := place(target)
+		if from_place.same(dest) {
+			return
+		}
+		links := this.links.incident(this.head, from_place)
+		for links.at != 0 {
+			fact := this.entries.at(unchecked(links.at - 1))?
+			links.advance(fact)
+			if fact.gate == 0 && fact.op == Operator.less && fact.a.same(from_place) &&
+				fact.b.slot != 0 && fact.applies(m, source.typ) && !fact.b.overlaps(target) {
+				this.entries.append(Comparison{
+					a: dest, b: fact.b, typ: target.typ, previous: this.head, op: Operator.less,
+					derived: true, same_order: fact.same_order && target.bounds.nonnegative_in_both(target.size),
+				})?
+				return this.restore(this.entries.len)
 			}
 		}
-		if this.head == 0 || v.slot == 0 {
-			return result
+	}
+
+	// Record a single unit step. Expanding i < n into i <= n - 1
+	// eagerly would duplicate every incoming edge of n on every arm.
+	// Only non-wrapping steps are adjacent in the integer order.
+	func step(@borrow x, result Value, up bool) Result {
+		if x.slot == 0 || result.slot == 0 || x.origin().field < 0 {
+			return
 		}
-		p := place(v)
-		t := m.typ(v.typ)
-		signed := t.form == Form.signed_number
-		result = range_of(result, t)
+		p := place(x)
+		dst := place(result)
+		this.entries.append(Comparison{
+			a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
+			derived: true, adjacent: true,
+			same_order: result.bounds.nonnegative_in_both(result.size) && x.bounds.nonnegative_in_both(x.size),
+		})?
+		this.restore(this.entries.len)?
+	}
+
+	// Rewrite a non-strict query only once. Both i + 1 <= n and
+	// i <= n - 1 reduce to i < n, without forming another integer.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L9426-L9462
+	@private @pure
+	func neighbor(m Model, p Place, typ int64, higher bool) Place? {
 		links := this.links.incident(this.head, p)
 		for links.at != 0 {
 			if @borrow fact := this.entries.get(unchecked(links.at - 1)) {
 				links.advance(fact)
-				if fact.gate != 0 || fact.typ != v.typ {
-					continue
-				}
-				left := p.same(fact.a)
-				if !left && !p.same(fact.b) {
-					continue
-				}
-				other := left ? fact.b : fact.a
-				op := fact.op
-				if op == Operator.unequal && other.slot != 0 {
-					if declared(m, p, other) {
-						op = Operator.less
-					} else if declared(m, other, p) {
-						op = Operator.greater
-					}
-				} else if !left {
-					if op == Operator.less {
-						op = Operator.greater
-					} else if op == Operator.less_equal {
-						op = Operator.greater_equal
-					}
-				}
-				if other.slot == 0 {
-					result = result.narrow(uint64.wrap(other.offset), signed, op)
-				} else {
-					// A type invariant is valid at every comparison. In
-					// particular, i < len and len <= N imply i < N.
-					// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L125-L138
-					var bounds Interval
-					if other.field > 0 {
-						index := m.info(other.field).field_range
-						if @borrow field := m.field_ranges.get(unchecked(index - 1)) {
-							bounds = field.bounds
-						}
-					}
-					domain := range_of(bounds, t)
-					result = result.constrain(domain.lo, domain.hi, signed, op)
+				if fact.adjacent && fact.applies(m, typ) && p.same(higher ? fact.a : fact.b) {
+					return higher ? fact.b : fact.a
 				}
 			} else {
 				break
 			}
 		}
-		return result
-	}
-
-	// Integer order is discrete. From x < y we can conclude x + 1 <= y
-	// and x <= y - 1. Never infer monotonicity across a possible wrap.
-	func step(m Model, @borrow x, result Value, up bool) Result {
-		if x.slot == 0 || result.slot == 0 {
-			return
-		}
-		p := place(x)
-		dst := place(result)
-		index := this.head
-		if x.order_field > 0 {
-			this.entries.append(Comparison{
-				a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
-			})?
-			this.restore(this.entries.len)?
-		}
-		for index != 0 {
-			fact := this.entries[unchecked(index - 1)]?
-			index = fact.previous
-			if fact.gate != 0 || fact.typ != x.typ {
-				continue
-			}
-			if fact.op == Operator.unequal {
-				if declared(m, fact.b, fact.a) {
-					tmp := fact.a
-					fact.a = fact.b
-					fact.b = tmp
-				} else if !declared(m, fact.a, fact.b) {
-					continue
-				}
-			} else if fact.op != Operator.less {
-				continue
-			}
-			if up && p.same(fact.a) {
-				fact.a = dst
-			} else if !up && p.same(fact.b) {
-				fact.b = dst
-			} else {
-				continue
-			}
-			fact.op = Operator.less_equal
-			fact.previous = this.head
-			this.entries.append(fact)?
-			this.restore(this.entries.len)?
-		}
+		return null
 	}
 
 	// A checked call and a branch both introduce an order fact. Store
@@ -438,7 +445,7 @@ struct Relations {
 	func publish(id uint32, fallible bool) Result {
 		index := int64(id)
 		for index != 0 {
-			fact := this.entries[unchecked(index - 1)]?
+			fact := this.entries.at(unchecked(index - 1))?
 			index = fact.previous
 			fact.previous = this.head
 			if fallible {
@@ -457,7 +464,7 @@ struct Relations {
 		}
 		index := this.head
 		for index > int64(id) {
-			fact := this.entries[unchecked(index - 1)]?
+			fact := this.entries.at(unchecked(index - 1))?
 			index = fact.previous
 			if fact.gate == id {
 				fact.gate = 0
@@ -476,7 +483,7 @@ struct Relations {
 		root := target.origin()
 		written := place(target)
 		for i in int64(0)..this.permanent {
-			@borrow rule := this.entries[i]?
+			@borrow rule := this.entries.at(i)?
 			if root.field < 0 || (root.id < -1 && (rule.a.shared || rule.b.shared)) {
 				return_err m.tree.issue(token, Reason.invariant,
 					"cannot prove this access is disjoint from @always", int64(rule.guard))
@@ -508,7 +515,7 @@ struct Relations {
 	func preserve(m Model, @borrow target, value Value, token int64) Result<void, Error> {
 		written := place(target)
 		for i in int64(0)..this.permanent {
-			@borrow rule := this.entries[i]?
+			@borrow rule := this.entries.at(i)?
 			if !rule.a.same(written) && !rule.b.same(written) {
 				continue
 			}
@@ -546,7 +553,7 @@ struct Relations {
 					y := place(b)
 					links := this.links.incident(this.head, x)
 					for links.at != 0 {
-						@borrow fact := this.entries[unchecked(links.at - 1)]?
+						@borrow fact := this.entries.at(unchecked(links.at - 1))?
 						if fact.gate == 0 && fact.typ == a.typ && fact.op == Operator.unequal &&
 							((x.same(fact.a) && y.same(fact.b)) || (x.same(fact.b) && y.same(fact.a))) {
 							return true
@@ -582,9 +589,9 @@ struct Relations {
 		var indirect bool
 		links := this.links.incident(this.head, a)
 		for links.at != 0 {
-			@borrow fact := this.entries[unchecked(links.at - 1)]?
+			@borrow fact := this.entries.at(unchecked(links.at - 1))?
 			links.advance(fact)
-			if fact.gate != 0 || fact.typ != x.typ {
+			if fact.gate != 0 || !fact.applies(m, x.typ) {
 				continue
 			}
 			if fact.op == Operator.unequal {
@@ -604,6 +611,18 @@ struct Relations {
 					return true
 				}
 				indirect = true
+			}
+		}
+		if !strict && this.head != 0 {
+			if prev := this.neighbor(m, a, x.typ, false) {
+				if this.ordered(m, prev.value(m, x.typ), y, true)? {
+					return true
+				}
+			}
+			if next := this.neighbor(m, b, y.typ, true) {
+				if this.ordered(m, x, next.value(m, y.typ), true)? {
+					return true
+				}
 			}
 		}
 		if !indirect && a.field <= 0 {
@@ -634,14 +653,14 @@ struct Relations {
 			}
 			if current.field > 0 {
 				info := m.info(current.field)
-				@borrow field := m.field_ranges[unchecked(info.field_range - 1)]?
+				@borrow field := m.field_ranges.at(unchecked(info.field_range - 1))?
 				if field.bounds.known && ((field.bounds.hi == minimum && (!strict || current.strict)) ||
 					less(field.bounds.hi, minimum, field.signed)) {
 					return true
 				}
 				link := field.outgoing
 				for link != 0 {
-					edge := m.invariants[unchecked(link - 1)]?
+					edge := m.invariants.at(unchecked(link - 1))?
 					link = edge.next_out
 					if edge.upper != 0 {
 						peer := current
@@ -653,9 +672,9 @@ struct Relations {
 			}
 			links := this.links.incident(this.head, current)
 			for links.at != 0 {
-				@borrow fact := this.entries[unchecked(links.at - 1)]?
+				@borrow fact := this.entries.at(unchecked(links.at - 1))?
 				links.advance(fact)
-				if fact.gate != 0 || fact.typ != typ || fact.op == Operator.unequal {
+				if fact.gate != 0 || !fact.applies(m, typ) || fact.op == Operator.unequal {
 					continue
 				}
 				if current.same(fact.a) {

@@ -5,33 +5,30 @@
 // each unsigned comparison has a nonnegative upper bound.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/ssa.go#L5904-L5942
 
-from std.abi.status import Fault
 from compiler.ir.code import Code
 from compiler.ir.lanes import Lane
 from compiler.ir.steps import Operation
 from compiler.ir.values.blocks import copy
-from compiler.ir.values.collections import data, element, element_type, length, bounds
+from compiler.ir.values.collections import data, element, element_type
 from compiler.ir.values.machine import address, load, store
 from compiler.ir.values.values import present, preserve
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.indexes import Bound, check_bound
 from compiler.frontend.analysis.ranges import span_length, singleton
 from compiler.frontend.analysis.loans import reserve, writable
-from compiler.frontend.analysis.state import check_exit
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.tree import Node
 from compiler.frontend.types.model import Model, Form, Mode
 from compiler.lower.call.arguments import index_arg
-from compiler.lower.collections.views import project, full_view
-from compiler.lower.value.checked import ResultUse
+from compiler.lower.collections.views import project, full_view, view_length
 from compiler.lower.value.places import borrow_place
 
-// A full range is infallible. A partial range produces a Result unless
-// consumed by ? or checked, or proven safe in a borrow position.
-func subslice(@borrow_mut m Model, @borrow_mut c Code, n Node, question int64 = 0,
-			write bool = false, bare bool = false, forward bool = false) Result<Value, Error> {
+// Partial and full ranges both yield a borrowed view. Unknown endpoints
+// must be checked by the caller before the descriptor can be formed.
+func subslice(@borrow_mut m Model, @borrow_mut c Code, n Node, question int64 = 0, write bool = false) Result<Value, Error> {
 	input := borrow_place(m, c, n.left, 0, write)?
-	x := present(m, c, input)
+	source := present(m, c, input)
+	x := source
 	if x.form.record_like() && m.typ(x.typ).view != 0 {
 		x = project(m, c, x, n.token, write)?
 	}
@@ -42,11 +39,11 @@ func subslice(@borrow_mut m Model, @borrow_mut c Code, n Node, question int64 = 
 		if x.form == Form.text || m.typ(x.typ).immutable {
 			return_err m.tree.issue(n.token, Reason.needs_write, "cannot mutably borrow readonly elements")
 		}
-		writable(m, c.flow, x)?
+		writable(m, c.flow, x, before_call: true)?
 	}
 	if n.right == 0 && n.third == 0 {
 		if question != 0 {
-			return_err m.tree.error_at(question, "a full range cannot fail, omit ?")
+			return_err m.tree.issue(question, Reason.infallible_access, "a range cannot fail, omit ?")
 		}
 		typ := m.slice_of(x.typ)?
 		view := full_view(m, c, x, typ, n.token)?
@@ -55,18 +52,8 @@ func subslice(@borrow_mut m Model, @borrow_mut c Code, n Node, question int64 = 
 	}
 	mark := c.flow.loans.len
 	reserve(m, c.flow, x, false, mark)?
-	use := ResultUse{question: question, forward: forward}
-	mode := write ? Mode.write : Mode.read
-	out := interval(m, c, x, n.right, n.third, use, mode, bare && question == 0)?
-	c.flow.loans.truncate(mark)?
-	if use.direct {
-		check_exit(m, c.flow, true)?
-	}
-	return out
-}
-
-func interval(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, first, last int64,
-			@borrow_mut use ResultUse, mode Mode = Mode.read, bare bool = false) Result<Value, Error> {
+	first := n.right
+	last := n.third
 	var start, stop Value
 	if first != 0 {
 		start = index_arg(m, c, first)?
@@ -77,7 +64,7 @@ func interval(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, first, l
 	if last != 0 {
 		stop = index_arg(m, c, last)?
 	}
-	count := length(m, c, x)?
+	count := view_length(m, c, source, x, write)?
 	if last == 0 {
 		stop = count
 	}
@@ -87,38 +74,21 @@ func interval(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, first, l
 		// No choice of a dynamic end can rescue start > length.
 		_ = check_bound(m, c.flow, start, count, first, Bound.start_limit)?
 	}
-	var fail int64
-	if !upper || !lower {
-		token := m.tree.node(!upper ? last : first).token
-		if bare {
-			return_err m.tree.error_at(token, "range may be out of bounds, use [start..end]? or handle the Result")
-		}
-		if c.math.wrapping {
-			return_err m.tree.issue(token, Reason.unchecked_failure, "unchecked cannot contain a fallible range")
-		}
-		if c.math.active {
-			if c.math.branches.bounds == 0 {
-				c.math.branches.bounds = c.label()
-			}
-			fail = c.math.branches.bounds
-		} else {
-			fail = c.label()
-		}
-		if !upper {
-			bounds(c, stop, count, fail, true)
-		}
-		if !lower {
-			bounds(c, start, stop, fail, true)
-		}
+	c.flow.loans.truncate(mark)?
+	if !upper {
+		return_err m.tree.issue(m.tree.node(last).token, Reason.unproven_bounds,
+			"prove 0 <= end <= length before slicing or use a checked method")
+	}
+	if !lower {
+		return_err m.tree.issue(m.tree.node(first).token, Reason.unproven_bounds,
+			"prove 0 <= start <= end before slicing or use a checked method")
+	}
+	if question != 0 {
+		return_err m.tree.issue(question, Reason.infallible_access, "a proven range cannot fail, omit ?")
 	}
 	target := m.slice_of(x.typ)?
-	var out Value
-	if bare || c.math.active {
-		out = c.temp(m, target)
-		out.mode = mode
-	} else {
-		out = use.prepare(m, c, target, mode)?
-	}
+	out := c.temp(m, target)
+	out.mode = write ? Mode.write : Mode.read
 	out.derive(x)
 	out.bounds = span_length(first == 0 ? singleton(0) : start.bounds, stop.bounds, count.bounds)
 	if first == 0 || (start.immediate && start.bits == 0) {
@@ -133,8 +103,5 @@ func interval(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, first, l
 		c.pair(Operation.sub, Lane.result, Lane.arg0, 8)
 	}
 	store(c, out.part(8, 8))
-	if !bare && !c.math.active {
-		use.finish(m, c, out, fail, Fault.bounds)?
-	}
 	return out
 }

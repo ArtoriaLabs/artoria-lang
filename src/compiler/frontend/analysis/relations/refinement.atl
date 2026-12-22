@@ -1,0 +1,149 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.ranges import Interval, range_of
+from compiler.frontend.analysis.relations.facts import Place, Comparison, place
+from compiler.frontend.analysis.relations.index import Cursor
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form, Model
+
+// A declaration relates fields of the same instance only. Never infer
+// order from two unrelated fields with matching names or layouts.
+@pure
+func declared(m Model, a, b Place) bool {
+	if a.slot == 0 || a.slot != b.slot || a.indirect != b.indirect {
+		return false
+	}
+	if a.field <= 0 || b.field <= 0 {
+		return false
+	}
+	lower := m.info(a.field)
+	upper := m.info(b.field)
+	if lower.receiver != upper.receiver || unchecked(a.offset - lower.offset) != unchecked(b.offset - upper.offset) {
+		return false
+	}
+	if lower.field_range == 0 {
+		return false
+	}
+	var index int64
+	if @borrow domain := m.field_ranges.get(unchecked(lower.field_range - 1)) {
+		index = domain.outgoing
+	}
+	for index != 0 {
+		if @borrow edge := m.invariants.get(unchecked(index - 1)) {
+			if edge.upper == b.field {
+				return true
+			}
+			index = edge.next_out
+		} else {
+			break
+		}
+	}
+	return false
+}
+
+// A comparison ID identifies the entire path leading to it. A sibling
+// path can reuse a prefix only by reaching the same ID while traversing
+// its active links. Stale entries and bucket collisions are misses.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/LazyValueInfo.cpp#L116-L139
+struct Refinement {
+	var first, slot, offset, field, typ int64
+	var indirect, convex bool
+	var input, result Interval
+
+	@pure
+	func matches(@borrow p Place, typ int64, input Interval) bool =>
+		this.first != 0 && this.typ == typ && this.slot == p.slot && this.offset == p.offset &&
+		this.indirect == p.indirect && this.field == p.field && this.input.same(input)
+}
+
+@private @pure
+func initial(m Model, @borrow v Value) Interval {
+	result := v.bounds
+	if !result.known && v.order_field > 0 {
+		index := m.info(v.order_field).field_range
+		if @borrow field := m.field_ranges.get(unchecked(index - 1)) {
+			result = field.bounds
+		}
+	}
+	return result
+}
+
+@pure
+func reduce(m Model, entries List<Comparison>, links Cursor, @borrow v Value, @borrow prior Refinement) Refinement {
+	result := initial(m, v)
+	if links.at == 0 || v.slot == 0 {
+		return Refinement{result: result}
+	}
+	p := place(v)
+	t := m.typ(v.typ)
+	signed := t.form == Form.signed_number
+	result = range_of(result, t)
+	out := Refinement{
+		first: links.at, slot: p.slot, offset: p.offset, indirect: p.indirect, field: p.field,
+		typ: v.typ, input: result, convex: true,
+	}
+	reuse := prior.matches(p, v.typ, result)
+	for links.at != 0 {
+		// Intersecting a convex range with the same restrictions again
+		// is idempotent. A hole such as x != 4 can become an endpoint
+		// after another guard, so only reuse its exact input.
+		if reuse && links.at == prior.first && (result.same(prior.input) || (prior.convex && result.same(prior.result))) {
+			out.result = prior.result
+			out.convex = out.convex && prior.convex
+			return out
+		}
+		if @borrow fact := entries.get(unchecked(links.at - 1)) {
+			links.advance(fact)
+			if fact.gate != 0 || !fact.applies(m, v.typ) {
+				continue
+			}
+			left := p.same(fact.a)
+			if !left && !p.same(fact.b) {
+				continue
+			}
+			other := left ? fact.b : fact.a
+			op := fact.op
+			if op == Operator.unequal && other.slot != 0 {
+				if declared(m, p, other) {
+					op = Operator.less
+				} else if declared(m, other, p) {
+					op = Operator.greater
+				}
+			} else if !left {
+				if op == Operator.less {
+					op = Operator.greater
+				} else if op == Operator.less_equal {
+					op = Operator.greater_equal
+				}
+			}
+			if other.slot == 0 {
+				if op == Operator.unequal {
+					out.convex = false
+				}
+				result = result.narrow(uint64.wrap(other.offset), signed, op)
+			} else {
+				// A type invariant is valid at every comparison. In
+				// particular, i < len and len <= N imply i < N.
+				// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L125-L138
+				var bounds Interval
+				if other.field > 0 && m.info(other.field).typ == v.typ {
+					index := m.info(other.field).field_range
+					if @borrow field := m.field_ranges.get(unchecked(index - 1)) {
+						bounds = field.bounds
+					}
+				}
+				domain := range_of(bounds, t)
+				if fact.same_order && signed && int64.wrap(domain.lo) < 0 {
+					domain.lo = 0
+				}
+				result = result.constrain(domain.lo, domain.hi, signed, op)
+			}
+		} else {
+			break
+		}
+	}
+	out.result = result
+	return out
+}
