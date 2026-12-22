@@ -7,7 +7,7 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/noder/reader.go#L1341-L1386
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/link/internal/ld/deadcode.go#L230-L255
 
-from compiler.frontend.syntax.features import Feature
+from compiler.frontend.syntax.features import Feature, MemberSpan
 from compiler.frontend.syntax.receivers import Receivers
 from compiler.frontend.syntax.references import name_bit
 from compiler.frontend.syntax.tree import Syntax, Node, Op
@@ -34,7 +34,8 @@ struct Reference {
 }
 
 @private
-struct ImportUse {
+struct Dependency {
+	var members MemberSpan
 	var next usize
 	var decl int64
 	var owner Feature
@@ -54,9 +55,10 @@ func family_of(s Syntax, root int64) Feature {
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/include/clang/Basic/IdentifierTable.h#L703-L713
 struct Demand {
 	@private var names StringTable<Reference>
-	@private var uses List<ImportUse>
+	@private var uses List<Dependency>
 	@private var receivers Receivers
-	@private var members, methods, unresolved usize
+	@private var active List<MemberSpan>
+	@private var covered, cursor, methods, unresolved usize
 	@private var candidates uint64
 	@private var added Feature
 	var ready List<int64>
@@ -65,13 +67,15 @@ struct Demand {
 	func new() {
 		pending this.names = StringTable<Reference>.new()?
 		pending this.receivers = Receivers.new()?
-		pending this.uses = List<ImportUse>.new()?
+		pending this.uses = List<Dependency>.new()?
+		pending this.active = List<MemberSpan>.new()?
 		pending this.ready = List<int64>.new()?
 	}
 
 	@no_heap
 	func destroy() {
 		this.ready.destroy()
+		this.active.destroy()
 		this.uses.destroy()
 		this.receivers.destroy()
 		this.names.destroy()
@@ -94,26 +98,34 @@ struct Demand {
 	}
 
 	@private
+	func enable(decl int64, members MemberSpan) Result {
+		if decl != 0 {
+			this.ready.append(decl)?
+		} else if members.first != members.end {
+			this.active.append(members)?
+		}
+	}
+
+	@private
 	func request(name string, features Feature, decl int64, owner Feature = Feature.none,
-				signature bool = false, families Feature = Feature.none) Result {
+				signature bool = false, families Feature = Feature.none,
+				body MemberSpan? = null) Result {
+		members := body ?? MemberSpan{}
 		id := this.names.intern(name, Reference{})?
 		ref := this.names.value(id)?
 		if ref.active(owner) {
 			this.added |= features
-			if decl != 0 {
-				this.ready.append(decl)?
-			}
-			return
+			return this.enable(decl, members)
 		}
 		if ref.first == 0 && ref.features == Feature.none && ref.families == Feature.none {
-			this.members = 0
+			this.cursor = 0
 			this.candidates |= name_bit(name)
 			unchecked(this.unresolved++)
 		} else if ref.families != Feature.none && !ref.families.has(owner | families) {
 			// A concrete method can share a name with a static method
 			// in another contract without appearing in its own contract.
 			// Replay earlier references for the newly known receiver.
-			this.members = 0
+			this.cursor = 0
 			if ref.selected.has(ref.families) {
 				unchecked(this.unresolved++)
 			}
@@ -121,8 +133,10 @@ struct Demand {
 		}
 		ref.features |= features
 		ref.families |= families
-		if decl != 0 {
-			this.uses.append(ImportUse{next: ref.first, decl: decl, owner: owner, signature: signature})?
+		if decl != 0 || members.first != members.end {
+			this.uses.append(Dependency{
+				next: ref.first, decl: decl, owner: owner, signature: signature, members: members,
+			})?
 			ref.first = this.uses.len
 		}
 		this.names.set(id, ref)?
@@ -131,6 +145,7 @@ struct Demand {
 	@private
 	func activate(@borrow_mut s Syntax, id usize, member Node) Result<void, Error> {
 		ref := this.names.value(id)?
+		before := ref
 		if ref.families != Feature.none {
 			family := this.receivers.family(s, member)? & ref.families
 			if ref.selected.has(family) {
@@ -148,8 +163,8 @@ struct Demand {
 		cursor := ref.first
 		for cursor != 0 {
 			edge := this.uses.at(cursor - 1)?
-			if ref.active(edge.owner) {
-				this.ready.append(edge.decl)?
+			if ref.active(edge.owner) && !before.active(edge.owner) {
+				this.enable(edge.decl, edge.members)?
 			}
 			cursor = edge.next
 		}
@@ -159,31 +174,45 @@ struct Demand {
 		}
 	}
 
+	// Only roots and requested bodies can introduce further references.
+	// Queue spans, not individual nodes. Activation appends to the same
+	// worklist, so a cycle of calls is harmless and needs no recursion.
 	func collect(@borrow_mut s Syntax) Result<Feature, Error> {
 		for method in s.methods.slice(this.methods, s.methods.len)? {
-			if !s.features.has(method.features) {
-				this.request(s.text(method.token), method.features, 0)?
+			span := method.members
+			this.enable(0, MemberSpan{first: this.covered, end: span.first})?
+			this.covered = span.end
+			if span.first != span.end || !s.features.has(method.features) {
+				this.request(s.text(method.token), method.features, 0, body: span)?
 			}
 		}
 		this.methods = s.methods.len
-		for this.unresolved != 0 && this.members < s.members.len {
-			member := s.node(s.members[this.members])
-			unchecked(this.members++)
-			name := s.text(member.token)
-			if (this.candidates & name_bit(name)) == 0 {
-				continue
+		this.enable(0, MemberSpan{first: this.covered, end: s.members.len})?
+		this.covered = s.members.len
+		for this.unresolved != 0 {
+			for this.cursor < this.active.len {
+				span := this.active[this.cursor]
+				unchecked(this.cursor++)
+				for index in span.first..span.end {
+					member := s.node(s.members.at(index)?)
+					name := s.text(member.token)
+					if (this.candidates & name_bit(name)) != 0 {
+						id := this.names.find(name)?
+						if id != 0 {
+							this.activate(s, id, member)?
+						}
+					}
+				}
 			}
-			id := this.names.find(name)?
-			if id != 0 {
-				this.activate(s, id, member)?
+			// Owned data can synthesize cleanup without a .destroy() call.
+			if (s.features | this.added).has_any(Feature.ownership | Feature.formatting | Feature.classes) {
+				id := this.names.find("destroy")?
+				if id != 0 {
+					this.activate(s, id, Node{})?
+				}
 			}
-		}
-		// Formatting creates owned strings. Object fields and explicit
-		// ownership can also synthesize cleanup without a .destroy() call.
-		if this.unresolved != 0 && (s.features | this.added).has_any(Feature.ownership | Feature.formatting | Feature.classes) {
-			id := this.names.find("destroy")?
-			if id != 0 {
-				this.activate(s, id, Node{})?
+			if this.cursor == this.active.len {
+				break
 			}
 		}
 		return this.added
@@ -257,7 +286,7 @@ struct Demand {
 	}
 
 	@pure
-	func dormant_signature(s Syntax, item Node, owner Feature) Result<bool> {
+	func dormant_method(s Syntax, item Node, owner Feature, generic bool) Result<bool> {
 		if item.op != Op.function || !named_method(s, item) {
 			return false
 		}
@@ -265,7 +294,13 @@ struct Demand {
 		if index == 0 {
 			return false
 		}
-		cursor := (this.names.value(index)?).first
+		ref := this.names.value(index)?
+		// Generic bodies are verified even before their first concrete call.
+		// An unused template must stay dormant along with its dependencies.
+		if generic || s.node(item.left).op == Op.type_param {
+			return !ref.active(owner)
+		}
+		cursor := ref.first
 		for cursor != 0 {
 			edge := this.uses.at(cursor - 1)?
 			if edge.signature && edge.owner == owner && s.node(edge.decl).third == dormant {
@@ -311,7 +346,7 @@ func finish(@borrow_mut s Syntax, demand Demand, root int64, owner Feature, impo
 		if imports && decl.op == Op.record {
 			finish(s, demand, id, owner, false)?
 		}
-		omit := imports ? decl.op == Op.import_decl && decl.third == dormant : demand.dormant_signature(s, decl, owner)?
+		omit := imports ? decl.op == Op.import_decl && decl.third == dormant : demand.dormant_method(s, decl, owner, s.node(root).right != 0)?
 		if !omit {
 			previous = id
 		} else if previous == 0 {

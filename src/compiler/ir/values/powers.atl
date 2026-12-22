@@ -1,0 +1,172 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A known exponent admits a straight product chain, while a variable
+// exponent needs at most one iteration per bit.
+// https://github.com/numpy/numpy/blob/13e23cf43bda16af861c446a797441eebd73bb37/numpy/_core/src/umath/loops.c.src#L541-L605
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/core/src/num/int_macros.rs#L1952-L1999
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.constants import integer_constant, scalar_constant
+from compiler.frontend.analysis.powers import float_power, power_bounds, wrapping_power
+from compiler.frontend.analysis.ranges import Interval, range_of
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form, Model
+from compiler.frontend.types.integers import range_error
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Cond, Operation
+from compiler.ir.values.arithmetic import checked_operation
+from compiler.ir.values.blocks import copy
+from compiler.ir.values.machine import branch_zero, load, store
+
+@private @pure
+func identity(m Model, typ int64) Value {
+	if m.typ(typ).form == Form.real {
+		return scalar_constant(m, typ, float_power(m.typ(typ), 0, 0, false))
+	}
+	return integer_constant(m, typ, 1)
+}
+
+@private
+func multiply(@borrow_mut c Code, left, right, dst Value, guard int64) Result<void, Error> {
+	if guard != 0 {
+		return checked_operation(c, left, right, dst, Operator.mul, guard, 0)
+	}
+	op := c.math.wrapping && left.form.numeric() ? Operator.wrap_mul : Operator.mul
+	c.compute(Action.binary, left, right, dst, op)
+}
+
+@private
+func chain(m Model, @borrow_mut c Code, input Value, exponent uint64, negative bool, guard int64) Result<Value, Error> {
+	if exponent == 0 {
+		return identity(m, input.typ)
+	}
+	if negative {
+		reciprocal := c.temp(m, input.typ)
+		c.compute(Action.binary, identity(m, input.typ), input, reciprocal, Operator.div)
+		input = reciprocal
+	}
+	var output Value
+	for exponent != 0 {
+		if (exponent & 1) != 0 {
+			if output.typ == 0 {
+				output = input
+			} else {
+				next := c.temp(m, input.typ)
+				multiply(c, output, input, next, guard)?
+				output = next
+			}
+		}
+		exponent = exponent >> 1
+		if exponent != 0 {
+			square := c.temp(m, input.typ)
+			multiply(c, input, input, square, guard)?
+			input = square
+		}
+	}
+	return output
+}
+
+@private
+func variable(m Model, @borrow_mut c Code, input, exponent Value, may_negate bool, guard int64) Result<Value, Error> {
+	one := identity(m, input.typ)
+	result := c.temp(m, input.typ)
+	factor := c.temp(m, input.typ)
+	count := c.temp(m, m.u64)
+	copy(c, result, one)
+	copy(c, factor, input)
+	// Widen with the original signedness before taking the magnitude.
+	load(c, exponent, Lane.result)
+	store(c, count)
+	if may_negate {
+		positive := c.label()
+		c.pair(Operation.test, Lane.result, Lane.result, 8)
+		c.branch(Cond.nonnegative, positive)
+		c.compute(Action.binary, one, factor, factor, Operator.div)
+		c.compute(Action.binary, integer_constant(m, m.u64, 0), count, count, Operator.wrap_sub)
+		c.mark(positive)
+	}
+	loop := c.label()
+	shift := c.label()
+	end := c.label()
+	c.mark(loop)
+	load(c, count, Lane.result)
+	c.immediate(Operation.bit_and, Lane.result, 1, 8)
+	c.pair(Operation.test, Lane.result, Lane.result, 8)
+	c.branch(Cond.equal, shift)
+	multiply(c, result, factor, result, guard)?
+	c.mark(shift)
+	c.compute(Action.binary, count, integer_constant(m, m.u64, 1), count, Operator.shr)
+	branch_zero(c, count, end)
+	multiply(c, factor, factor, factor, guard)?
+	c.jump(loop)
+	c.mark(end)
+	return result
+}
+
+func power(m Model, @borrow_mut c Code, input, exponent Value, token int64) Result<Value, Error> {
+	t := m.typ(input.typ)
+	if (!t.numeric() && t.form != Form.real) || !exponent.form.numeric() {
+		return_err m.tree.issue(token, Reason.exponent, "expected a numeric base and an integer exponent")
+	}
+	counts := range_of(exponent.bounds, m.typ(exponent.typ))
+	negative := exponent.form == Form.signed_number && int64.wrap(counts.lo) < 0
+	if t.numeric() && negative {
+		if int64.wrap(counts.hi) < 0 || !c.math.active || c.math.wrapping {
+			return_err m.tree.issue(token, Reason.exponent,
+				"an integer power requires a nonnegative exponent, use a floating-point base for negative powers")
+		}
+		if c.math.branches.argument == 0 {
+			c.math.branches.argument = c.label()
+		}
+		load(c, exponent, Lane.result)
+		c.pair(Operation.test, Lane.result, Lane.result, 8)
+		c.branch(Cond.negative, c.math.branches.argument)
+		counts.lo = 0
+	}
+	var bounds Interval
+	var guard int64
+	if t.numeric() {
+		if proven := power_bounds(t, range_of(input.bounds, t), counts) {
+			bounds = proven
+		} else if t.bounded {
+			return_err range_error(m.tree, token, t)?
+		} else if !c.math.wrapping {
+			if !c.math.active {
+				return_err m.tree.issue(token, Reason.overflow,
+					"power may overflow, prove a smaller range or use checked or unchecked")
+			}
+			if c.math.branches.overflow == 0 {
+				c.math.branches.overflow = c.label()
+			}
+			guard = c.math.branches.overflow
+		}
+	}
+	if input.immediate && exponent.immediate && guard == 0 {
+		bits := uint64.wrap(input.bits)
+		count := uint64.wrap(exponent.bits)
+		if t.form == Form.real {
+			bits = float_power(t, bits, count, negative)
+		} else {
+			bits = bounds.known ? bounds.lo : wrapping_power(bits, count)
+		}
+		value := scalar_constant(m, input.typ, bits)
+		value.specialized = input.specialized || exponent.specialized
+		return value
+	}
+	var output Value
+	reciprocal := negative && t.form == Form.real
+	magnitude := reciprocal ? unchecked(-counts.lo) : counts.lo
+	// Keep very large powers compact. Small integer powers need at
+	// most eleven multiplications, and commonly just one or two.
+	if counts.lo == counts.hi && magnitude <= 64 {
+		output = chain(m, c, input, magnitude, reciprocal, guard)?
+	} else {
+		output = variable(m, c, input, exponent, reciprocal, guard)?
+	}
+	output.bounds = bounds
+	return output
+}
