@@ -34,10 +34,12 @@
   one. Its value still has a distinct type. Lists of these values track
   length and capacity without allocating element storage. Classes and
   structs with explicit lifecycle methods retain addressable storage.
-  Import `size_of` and `max_elements` from `std.memory.layout`.
-  `size_of<T>()` is the inline byte size. `max_elements<T>()` is the
-  largest count whose byte span fits `isize`. A zero-sized element has
-  the same logical count limit as a byte. Both return `usize`.
+  The layout queries in `std.memory.layout` return `usize` at compile time.
+  `size_of<T>()` is the inline byte size and `align_of<T>()` the required
+  byte alignment. `aligned_offset<T>(start)` rounds up to the first offset
+  suitable for `T` from an aligned base. `max_elements<T>()` is the largest
+  count whose byte span fits `isize`. A zero-sized element has the same
+  logical count limit as a byte.
   A generic `if size_of<T>() == 0` selects its branch at specialization,
   so unused storage operations require no provider.
 - Declare methods inside the type they belong to.

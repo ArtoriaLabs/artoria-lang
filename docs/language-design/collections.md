@@ -52,7 +52,12 @@ the current allocation.
 - `items[a..b]` borrows a half-open range and requires `0 <= a <= b <= items.len`.
   Missing endpoints default to zero and the length. `items[..]` borrows the
   whole view. Each endpoint is evaluated once, left to right.
-- Neither bracket form accepts `?` or emits a runtime bounds check.
+- `@borrow block := data[start..+4]` borrows four consecutive elements as
+  a fixed array. The count must be a positive compile-time integer. Prove
+  `start <= data.len` and `data.len - start >= 4` first.
+  With `@borrow var block byte[4] = data[start..end]` the range must have
+  exactly four bytes. Both forms support `@borrow_mut` on writable storage.
+- Brackets on contiguous storage never accept `?` or emit a runtime bounds check.
   For dynamic input, use `items.at(i)?`, `items.at_mut(i)?`,
   `items.set(i, value)?` or `items.slice(a, b)?`. For optional access,
   `get(i)` and `get_mut(i)` let a guard skip a missing element.

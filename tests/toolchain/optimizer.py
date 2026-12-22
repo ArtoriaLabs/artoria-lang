@@ -828,7 +828,9 @@ def check_memory(compiler, listing):
         raise AssertionError("a later argument must not change the snapshot passed to a call")
     # Only the length is observable. The one field read was overwritten in
     # the private copy, so neither reading nor writing the payload is needed.
-    if not unsigned_checks(optimized, "change_window", "<") or live(optimized, "change_window", "element"):
+    if (not unsigned_checks(optimized, "change_window", "<")
+            or len(live(optimized, "change_window", "branch")) != 1
+            or live(optimized, "change_window", "element")):
         raise AssertionError("change_window should keep the length check and discard the payload access")
 
     # Compare the same four expanded calls on either side of the
