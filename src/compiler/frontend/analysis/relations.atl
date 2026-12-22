@@ -7,6 +7,7 @@
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.relations.facts import Place, Comparison, ExpressionScope, place
 from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
@@ -21,6 +22,7 @@ func covers(m Model, a, b Place) bool => a.same(b) || declared(m, a, b)
 struct Relations {
 	@private var entries List<Comparison>
 	@private var enclosing List<int64>
+	@private var limits List<CapturedLimit>
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
 	@private var links Index
@@ -33,6 +35,7 @@ struct Relations {
 	func new() {
 		pending this.entries = List<Comparison>.new()?
 		pending this.enclosing = List<int64>.new()?
+		pending this.limits = List<CapturedLimit>.new()?
 		pending this.links = Index.new()?
 		this.ranges = List<Refinement>.new()?
 	}
@@ -41,6 +44,7 @@ struct Relations {
 	func destroy() {
 		this.ranges.destroy()
 		this.links.destroy()
+		this.limits.destroy()
 		this.enclosing.destroy()
 		this.entries.destroy()
 	}
@@ -53,6 +57,7 @@ struct Relations {
 		this.conflict = 0
 		this.ranges.clear()
 		this.links.reset()
+		this.limits.clear()
 		this.enclosing.clear()
 		this.entries.clear()
 	}
@@ -148,7 +153,7 @@ struct Relations {
 	// A loop may run more than once. Its input facts are unavailable in
 	// the body, but a fact untouched on every path still holds at exit.
 	@pure @inline
-	func depth() usize => this.enclosing.len
+	func depth() LoopDepth => LoopDepth{paths: this.enclosing.len, limits: this.limits.len}
 
 	// Capture i < stop <= length before dropping the incoming path.
 	// The loop compares against a snapshot, so stop itself may change.
@@ -162,17 +167,18 @@ struct Relations {
 		info := m.info(fn)
 		stop := place(limit)
 		fact := Comparison{a: place(index), b: stop, op: Operator.less, typ: index.typ, previous: this.permanent}
+		// A signed range with a nonnegative start has a positive
+		// stop in the body. Unsigned stops must fit the signed domain.
+		fact.same_order = !m.typ(index.typ).parameter &&
+			(index.form == Form.signed_number ? index.bounds.nonnegative_in_both(index.size) :
+			limit.bounds.nonnegative_in_both(limit.size))
 		if stop.stable_in_loop(locals, info) {
-			// In a signed range a nonnegative start implies a positive
-			// stop on every executed iteration. In an unsigned range
-			// the stop itself must fit the signed domain as well.
-			fact.same_order = !m.typ(index.typ).parameter &&
-				(index.form == Form.signed_number ? index.bounds.nonnegative_in_both(index.size) :
-				limit.bounds.nonnegative_in_both(limit.size))
 			this.entries.append(fact)?
 			fact.previous = this.entries.len
-			fact.same_order = false
+		} else if stop.root != 0 || stop.binding != 0 {
+			this.limits.append(CapturedLimit{test: fact})?
 		}
+		fact.same_order = false
 		links := this.links.incident(this.head, stop)
 		for links.at != 0 {
 			edge := this.entries.at(unchecked(links.at - 1))?
@@ -202,16 +208,32 @@ struct Relations {
 		this.restore(header != 0 ? header : this.permanent)?
 	}
 
-	func exit_loop(depth usize) Result {
+	@no_heap
+	func captured(m Model, @borrow index, limit Value, token int64) bool {
+		if token != 0 && index.slot != 0 && limit.slot != 0 {
+			for @borrow_mut bound in this.limits {
+				if bound.use(m, index, limit, token) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	func exit_loop(m Model, depth LoopDepth) Result<void, Error> {
+		for this.limits.len > depth.limits {
+			bound := this.limits.pop()?
+			bound.verify(m)?
+		}
 		this.restore(this.permanent)?
-		if this.enclosing.len > depth {
+		if this.enclosing.len > depth.paths {
 			target := this.enclosing.pop()?
 			this.restore(target)?
 		}
 	}
 
 	@pure @inline
-	func tracking() bool => this.head != this.permanent || this.enclosing.len != 0
+	func tracking() bool => this.head != this.permanent || this.enclosing.len != 0 || this.limits.len != 0
 
 	func forget(@borrow target Value, shared bool = false) Result {
 		if !this.tracking() {
@@ -220,6 +242,9 @@ struct Relations {
 		// An incoming reference can alias a global even if the write is
 		// in a different function. Include all pending loop exits.
 		shared = shared || target.origin().id < -1
+		for @borrow_mut bound in this.limits {
+			bound.invalidate(target, shared)
+		}
 		remaining := this.surviving(this.head, target, shared, ExpressionScope{first: this.permanent})?
 		this.restore(remaining)?
 		for i in 0..this.enclosing.len {
