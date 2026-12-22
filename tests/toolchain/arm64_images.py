@@ -10,6 +10,23 @@ import struct
 from native import expect_status
 
 
+def process_exit_slot(segments, imports):
+    """The loader may bind exactly one service for a standalone PE."""
+    rva, _, table = segments[b".idata"]
+    first = imports - rva
+    lookup, name, address = struct.unpack_from("<I8xII", table, first)
+    if table[first + 20:first + 40] != bytes(20):
+        raise ValueError("Unexpected second DLL in standalone PE")
+    hint, end = struct.unpack_from("<QQ", table, lookup - rva)
+    library = table[name - rva:].split(b"\0", 1)[0]
+    function = table[hint - rva + 2:].split(b"\0", 1)[0]
+    if library.lower() != b"kernel32.dll" or function != b"ExitProcess" or end:
+        raise ValueError("Expected only kernel32!ExitProcess in standalone PE")
+    if struct.unpack_from("<QQ", table, address - rva) != (hint, 0):
+        raise ValueError("Inconsistent PE import address table")
+    return address
+
+
 def pe(image, hosted):
     header, = struct.unpack_from("<I", image, 60)
     magic, machine, count = struct.unpack_from("<4sHH", image, header)
@@ -19,8 +36,8 @@ def pe(image, hosted):
     entry, base = struct.unpack_from("<I4xQ", image, optional + 16)
     imports, = struct.unpack_from("<I", image, optional + 120)
     exceptions = struct.unpack_from("<II", image, optional + 136)
-    if bool(imports) != hosted:
-        raise ValueError("Unexpected PE import table")
+    if not imports:
+        raise ValueError("Missing PE import table")
     segments = {}
     for index in range(count):
         offset = optional + 240 + index * 40
@@ -42,7 +59,9 @@ def pe(image, hosted):
         if not words or previous > begin + length:
             raise ValueError("ARM64 unwind range exceeds code section")
 
-    return base + entry, [(base + rva, size, data) for rva, size, data in segments.values()]
+    slot = None if hosted else base + process_exit_slot(segments, imports)
+    regions = [(base + rva, size, data) for rva, size, data in segments.values()]
+    return base + entry, regions, slot
 
 
 def verify_signature(image, start, size, text_size):
@@ -94,13 +113,11 @@ def macho(image, hosted):
     if not entry or entry >= text_size:
         raise ValueError("Incorrect LC_MAIN entry offset")
     verify_signature(image, *signature, text_size)
-    return base + entry, list(segments.values())
+    return base + entry, list(segments.values()), None
 
 
-def execute_fixture(runner, path, entry, regions, expected):
-    """These fixtures have no dynamic imports. Keep their linked addresses
-    and code intact. Only process entry/exit comes from a Linux test harness.
-    """
+def execute_fixture(runner, path, entry, regions, exit_slot, expected):
+    """Preserve linked addresses and instructions. Supply only process entry and exit."""
     page = 4096
     origin = min(address for address, _, _ in regions) - page
     program = bytearray(page)
@@ -109,15 +126,20 @@ def execute_fixture(runner, path, entry, regions, expected):
                      2, 183, 1, origin + 512, 64, 0, 0, 64, 56, len(regions) + 1, 0, 0, 0)
     segment = struct.Struct("<II6Q")
     segment.pack_into(program, 64, 1, 5, 0, origin, origin, page, page, page)
-    # bl atl_entry, mov x8, #94 (exit_group), svc #0
-    branch = 0x94000000 | ((entry - origin - 512) // 4)
+    # Mach-O returns to the launcher. Windows must call ExitProcess
+    # through its IAT. Both pass the process status in w0 to exit_group.
+    opcode = 0x94000000 if exit_slot is None else 0x14000000  # bl / b
+    branch = opcode | ((entry - origin - 512) // 4)
     struct.pack_into("<III", program, 512, branch, 0xD2800BC8, 0xD4000001)
     for index, (address, size, content) in enumerate(regions, 1):
         program.extend(bytes(-len(program) % page))
         permissions = 5 if address <= entry < address + size else 6
         segment.pack_into(program, 64 + index * segment.size, 1, permissions,
                           len(program), address, address, len(content), size, page)
+        start = len(program)
         program.extend(content)
+        if exit_slot is not None and address <= exit_slot < address + size:
+            struct.pack_into("<Q", program, start + exit_slot - address, origin + 516)
     wrapper = path.with_suffix(".elf")
     wrapper.write_bytes(program)
     wrapper.chmod(0o755)

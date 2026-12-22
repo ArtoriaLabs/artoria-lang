@@ -58,18 +58,28 @@ def check_source_ranges(binary):
         [reader, "--debug-dump=info", "--debug-dump=decodedline", binary],
         text=True, errors="replace",
     )
-    rows = [(int(line), int(pc, 16)) for line, pc in
-            re.findall(r"main\.atl\s+(\d+)\s+(0x[0-9a-fA-F]+)", listing)]
+    raw = subprocess.check_output(
+        [reader, "--debug-dump=rawline", binary], text=True, errors="replace",
+    )
+    files = {int(index): Path(path).name for index, path in
+             re.findall(r"^\s*(\d+)\s+\d+\s+\d+\s+\d+\s+(.+\.atl)$", raw, re.MULTILINE)}
+    rows = [(file, int(line), int(pc, 16)) for file, line, pc in
+            re.findall(r"([^/\\\s]+\.atl)\s+(\d+)\s+(0x[0-9a-fA-F]+)", listing)]
     found = set()
     for entry in listing.split("(DW_TAG_subprogram)")[1:]:
         fields = dict(re.findall(r"DW_AT_(\w+)\s+:\s+(\S+)", entry.split("Abbrev Number:")[0]))
         start = int(fields["low_pc"], 0)
         end = start + int(fields["high_pc"], 0)
         declaration = int(fields["decl_line"])
-        inside = [(line, pc) for line, pc in rows if start <= pc < end]
-        if not inside or inside[0] != (declaration, start) or not any(line > declaration for line, _ in inside):
+        file = files[int(fields["decl_file"])]
+        inside = [(line, pc) for name, line, pc in rows if start <= pc < end and name == file]
+        if not inside or inside[0] != (declaration, start):
             raise AssertionError(f"{binary} has inconsistent source positions for {fields['name']}")
-        found.add(fields["name"])
+        # A one-line library method can have a single source position.
+        if file == "main.atl" and fields["name"] in {"main", "update"}:
+            if not any(line > declaration for line, _ in inside):
+                raise AssertionError(f"{binary} has no body positions for {fields['name']}")
+            found.add(fields["name"])
     if not {"main", "update"}.issubset(found):
         raise AssertionError(f"{binary} is missing controller debug information")
 
@@ -102,9 +112,9 @@ def desktop_images(compiler, directory):
                 continue
             for mode in ("release", "debug"):
                 binary = linked_program(compiler, directory, target, SOURCE / name, mode)
-                entry, regions = inspect(binary.read_bytes(), False)
+                entry, regions, exit_slot = inspect(binary.read_bytes(), False)
                 if runner is not None:
-                    arm64_images.execute_fixture(runner, binary, entry, regions, status)
+                    arm64_images.execute_fixture(runner, binary, entry, regions, exit_slot, status)
         app = linked_program(compiler, directory, target, root / "src/compiler", "release")
         inspect(app.read_bytes(), True)
         print(f"Verified {target} standalone and hosted images")
