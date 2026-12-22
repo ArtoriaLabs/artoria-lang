@@ -5,14 +5,14 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/inline/inl.go#L614-L634
 
 from compiler.ir.code import Code, InlineExits
-from compiler.ir.frame import Transfer, Action
+from compiler.ir.frame import Action, Transfer
 from compiler.ir.steps import Operation, Args, ColdRange
-from compiler.ir.lanes import Lane
-from compiler.ir.values.machine import load, store, store_float, receive
-from compiler.ir.inline.templates import Template, Inputs, InputUse
+from compiler.ir.values.machine import receive
+from compiler.ir.inline.templates import Template
+from compiler.ir.inline.arguments import Alias, inputs, arguments, matches_range
 from compiler.ir.inline.results import destination
 from compiler.frontend.analysis.bindings import Value
-from compiler.frontend.types.model import Form, Mode, InlineSite
+from compiler.frontend.types.model import Form, InlineSite
 
 // Lexical cleanup code is part of the ordinary instruction template.
 func capture(@borrow_mut c Code, source Code, site InlineSite) Result<int64, Error> {
@@ -21,9 +21,13 @@ func capture(@borrow_mut c Code, source Code, site InlineSite) Result<int64, Err
 		return 0
 	}
 	leaf := true
+	var stores bool
 	portable := true
 	var exits int64
 	for ins in source.frame.body {
+		if ins.args == Args.store || ins.args == Args.memory_immediate {
+			stores = true
+		}
 		if (ins.op == Operation.jump || ins.op == Operation.branch) && ins.value == source.done {
 			unchecked(exits++)
 		}
@@ -79,7 +83,7 @@ func capture(@borrow_mut c Code, source Code, site InlineSite) Result<int64, Err
 	if item.result != 0 && source.last_check.slot == item.result && source.cleanup.actions.len == 0 {
 		item.check = source.last_check
 	}
-	item.inputs = inputs(source, item.local)?
+	item.inputs = inputs(source, item.local && !stores)?
 	// A single final return falls through into the caller. Keeping its
 	// jump and label would split the producer from its first use.
 	var limit int64 = source.frame.body.len
@@ -153,128 +157,6 @@ func capture(@borrow_mut c Code, source Code, site InlineSite) Result<int64, Err
 	return c.templates.items.len
 }
 
-// A scalar argument is a snapshot. An unmodified loan, on the other
-// hand, already denotes the caller's storage. An indirect field write
-// changes its contents but leaves the parameter pointer intact.
-@private @pure
-func inputs(source Code, local bool) Result<Inputs> {
-	var result Inputs
-	if source.parameters == 0 || source.parameters > 4 {
-		return result
-	}
-	first := (source.frame.moves[0]?).slot
-	limit := unchecked(first + source.parameters)
-	for i in int64(0)..source.parameters {
-		use := source.frame.moves[i]?
-		if use.slot != unchecked(first + i) || use.slot == 0 || use.action != Action.write {
-			return Inputs{}
-		}
-		slot := source.frame.slots[unchecked(use.slot - 1)]?
-		// A consumed aggregate or by-value snapshot already has private
-		// storage. arguments() also checks that the caller passes an
-		// address, so a class handle never becomes a field projection.
-		if slot.address_parameter() {
-			result.uses.set(i, InputUse.fields)?
-		} else if slot.parameter && slot.mode == Mode.plain {
-			result.uses.set(i, InputUse.scalar)?
-		}
-	}
-	result.first = first
-	result.scalars = local
-	if local {
-		for @borrow ins in source.frame.body {
-			if ins.args == Args.store || ins.args == Args.memory_immediate {
-				result.scalars = false
-				break
-			}
-		}
-	}
-	for @borrow use in source.frame.moves.slice(source.parameters, source.frame.moves.len)? {
-		incoming := use.slot >= first && use.slot < limit
-		if (use.action != Action.read && use.action != Action.operand) || use.reference {
-			if use.global_id != 0 || use.indirect || incoming {
-				result.scalars = false
-			}
-			if incoming && !use.indirect {
-				result.uses.set(unchecked(use.slot - first), InputUse.none)?
-			}
-		} else if incoming && !use.indirect {
-			index := unchecked(use.slot - first)
-			// A load of the whole incoming pointer can become the
-			// address of the caller's storage when the call is expanded.
-			if result.uses[index]? == InputUse.fields &&
-				(use.action != Action.read || use.offset != 0 || use.width != 8) {
-				result.uses.set(index, InputUse.pointer)?
-			}
-		}
-	}
-	return result
-}
-
-// An indirect access to a field uses the caller's place. A forwarded
-// pointer needs the address of that same place, including a field offset.
-@private
-struct Alias {
-	var slot, offset int64
-	var direct bool
-}
-
-// A readonly projection of a mutable record, such as a collection's
-// length, can still change through another argument. Only a complete
-// readonly scalar binding is stable across writes by the callee.
-@private @pure
-func stable(c Code, @borrow arg Value) Result<bool> {
-	if !arg.readonly || arg.local <= 0 || !arg.form.numeric() || arg.mode != Mode.plain {
-		return false
-	}
-	@borrow binding := c.flow.locals[unchecked(arg.local - 1)]?
-	return binding.field == 0 && binding.value.readonly && binding.value.slot == arg.slot &&
-		binding.value.typ == arg.typ && !binding.value.indirect
-}
-
-@private
-func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases Alias[4]) Result<void, Error> {
-	if unchecked(c.args.len - first) != item.parameters {
-		return_err Error.literal("inline argument count mismatch")
-	}
-	for i in int64(0)..item.parameters {
-		param := c.templates.moves[unchecked(item.offset + i)]?
-		dst := Value{slot: unchecked(slots + param.slot), size: param.width}
-		arg := c.args[unchecked(first + i)]?
-		if item.inputs.first != 0 && arg.slot != 0 && !arg.immediate && arg.global_id == 0 {
-			input := item.inputs.uses[i]?
-			if !arg.indirect && !arg.reference && arg.offset == 0 && arg.size == param.width &&
-				(item.inputs.scalars || (input == InputUse.scalar && stable(c, arg)?)) {
-				aliases.set(i, Alias{slot: arg.slot})?
-				continue
-			}
-			// A hidden result is also an incoming pointer. Its storage
-			// is fresh, so expose field writes in the caller directly.
-			if (input == InputUse.pointer || input == InputUse.fields) && arg.reference {
-				if !arg.indirect && input == InputUse.fields {
-					aliases.set(i, Alias{slot: arg.slot, offset: arg.offset, direct: true})?
-					continue
-				}
-				if arg.indirect && (arg.offset == 0 || input == InputUse.fields) {
-					caller := c.frame.slots[unchecked(arg.slot - 1)]?
-					if caller.address_parameter() {
-						aliases.set(i, Alias{slot: arg.slot, offset: arg.offset})?
-						continue
-					}
-				}
-			}
-		}
-		if arg.form == Form.real && !arg.reference {
-			load(c, arg, Lane.fp0)
-			store_float(c, dst, Lane.fp0)
-		} else {
-			load(c, arg, Lane.result)
-			store(c, dst)
-		}
-	}
-	c.args.truncate(usize.try_from(first)?)?
-}
-
 func expand(@borrow_mut c Code, expansion, start int64, @borrow dst Value) Result<bool, Error> {
 	item := c.templates.items[unchecked(expansion - 1)]?
 	// Keep the call when its caller cannot outline a failure path.
@@ -334,21 +216,27 @@ func expand(@borrow_mut c Code, expansion, start int64, @borrow dst Value) Resul
 	for i in unchecked(item.offset + item.parameters)..item.end {
 		use := c.templates.moves[i]?
 		use.at = unchecked(use.at + offset)
+		var caller_fact int64
 		if use.slot != 0 {
-			var alias Alias
-			if item.inputs.first != 0 && use.slot >= item.inputs.first && use.slot < unchecked(item.inputs.first + item.parameters) {
-				alias = aliases[unchecked(use.slot - item.inputs.first)]?
-			}
 			if item.result == use.slot {
 				use.slot = dst.slot
-			} else if alias.slot != 0 {
-				use.slot = alias.slot
-				use.offset = unchecked(use.offset + alias.offset)
-				if use.indirect {
-					use.indirect = !alias.direct
-				} else if alias.direct || alias.offset != 0 {
-					use.action = Action.address
-					use.indirect = !alias.direct
+			} else if item.inputs.first != 0 && use.slot >= item.inputs.first && use.slot < unchecked(item.inputs.first + item.parameters) {
+				parameter := unchecked(use.slot - item.inputs.first)
+				@borrow_mut alias := aliases[parameter]?
+				if item.inputs.scalars && use.action == Action.operand {
+					@borrow arg := c.args[unchecked(start + parameter)]?
+					if matches_range(arg, use) {
+						if alias.fact == 0 {
+							c.frame.facts.append(arg.bounds)?
+							alias.fact = c.frame.facts.len
+						}
+						caller_fact = alias.fact
+					}
+				}
+				if alias.bound() {
+					alias.apply(use)
+				} else {
+					use.slot = unchecked(use.slot + slots)
 				}
 			} else {
 				use.slot = unchecked(use.slot + slots)
@@ -357,12 +245,17 @@ func expand(@borrow_mut c Code, expansion, start int64, @borrow dst Value) Resul
 		if use.global_id != 0 && !c.collecting {
 			c.constants.reference(use)?
 		}
-		if use.fact != 0 {
+		if use.literal() {
+			use.fact = 0
+		} else if caller_fact != 0 {
+			use.fact = caller_fact
+		} else if use.fact != 0 {
 			c.frame.facts.append(c.templates.facts[unchecked(use.fact - 1)]?)?
 			use.fact = c.frame.facts.len
 		}
 		c.frame.transfer(use)?
 	}
+	c.args.truncate(usize.try_from(start)?)?
 	if item.outgoing > c.outgoing {
 		c.outgoing = item.outgoing
 	}

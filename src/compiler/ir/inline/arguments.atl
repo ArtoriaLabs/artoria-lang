@@ -1,0 +1,186 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.types.model import Form, Mode
+from compiler.target.abi.layout import view_size
+from compiler.ir.lanes import Lane
+from compiler.ir.code import Code
+from compiler.ir.frame import Transfer, Action
+from compiler.ir.values.machine import load, store, store_float
+from compiler.ir.inline.templates import Template, Inputs, InputUse
+
+// Keep disjoint return storage separate from the input loans.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/InlineFunction.cpp#L1258-L1271
+// A scalar argument is a snapshot. An unmodified loan, on the other
+// hand, already denotes the caller's storage. An indirect field write
+// changes its contents but leaves the parameter pointer intact.
+@pure
+func inputs(source Code, stable_inputs bool) Result<Inputs> {
+	var result Inputs
+	if source.parameters == 0 || source.parameters > 4 {
+		return result
+	}
+	first := (source.frame.moves[0]?).slot
+	limit := unchecked(first + source.parameters)
+	for i in int64(0)..source.parameters {
+		use := source.frame.moves[i]?
+		if use.slot != unchecked(first + i) || use.slot == 0 || use.action != Action.write {
+			return Inputs{}
+		}
+		slot := source.frame.slots[unchecked(use.slot - 1)]?
+		// A consumed aggregate or by-value snapshot already has private
+		// storage. arguments() also checks that the caller passes an
+		// address, so a class handle never becomes a field projection.
+		if slot.address_parameter() {
+			result.uses.set(i, InputUse.fields)?
+		} else if slot.parameter && slot.mode == Mode.plain {
+			result.uses.set(i, InputUse.operand)?
+		}
+	}
+	result.first = first
+	result.scalars = stable_inputs
+	for @borrow use in source.frame.moves.slice(source.parameters, source.frame.moves.len)? {
+		incoming := use.slot >= first && use.slot < limit
+		if (use.action != Action.read && use.action != Action.operand) || use.reference {
+			// A return slot is fresh even when forwarded by another call.
+			// Other indirect stores may change a scalar's source field.
+			if use.indirect && use.slot != 0 && use.slot == source.hidden.slot && use.action.writes() {
+				continue
+			}
+			if use.global_id != 0 || use.indirect || incoming {
+				result.scalars = false
+			}
+			if incoming && !use.indirect {
+				result.uses.set(unchecked(use.slot - first), InputUse.none)?
+			}
+		} else if incoming {
+			index := unchecked(use.slot - first)
+			kind := result.uses[index]?
+			if kind.by_value() {
+				// Only whole operands can be rewritten to constants. A lane
+				// read still needs a place, and a dereference needs a pointer.
+				if use.indirect {
+					result.uses.set(index, InputUse.none)?
+				} else if use.action != Action.operand || use.offset != 0 || use.width != (source.frame.moves[index]?).width {
+					result.uses.set(index, InputUse.scalar)?
+				}
+				continue
+			}
+			// A load of the whole incoming pointer can become the
+			// address of the caller's storage when the call is expanded.
+			if kind == InputUse.fields && !use.indirect &&
+				(use.action != Action.read || use.offset != 0 || use.width != 8) {
+				result.uses.set(index, InputUse.pointer)?
+			}
+		}
+	}
+	return result
+}
+
+// An indirect access to a field uses the caller's place. A forwarded
+// pointer needs the address of that same place, including a field offset.
+struct Alias {
+	var slot, offset, global_id int64
+	var direct, scalar bool
+	var fact int64
+
+	@pure @inline
+	func bound() bool => this.slot != 0 || this.global_id != 0 || this.scalar
+
+	@readonly @no_heap @inline
+	func apply(@borrow_mut use Transfer) {
+		use.slot = this.slot
+		use.global_id = this.global_id
+		use.offset = unchecked(use.offset + this.offset)
+		if this.scalar || use.indirect {
+			use.indirect = !this.direct
+		} else if this.direct || this.offset != 0 {
+			use.action = Action.address
+			use.indirect = !this.direct
+		}
+	}
+}
+
+// A readonly projection of a mutable record, such as a collection's
+// length, can still change through another argument. Only a complete
+// readonly scalar binding is stable across writes by the callee.
+@private @pure
+func stable(c Code, @borrow arg Value) Result<bool> {
+	if !arg.readonly || arg.local <= 0 || !arg.form.numeric() || arg.mode != Mode.plain {
+		return false
+	}
+	@borrow binding := c.flow.locals[unchecked(arg.local - 1)]?
+	return binding.field == 0 && binding.value.readonly && binding.value.slot == arg.slot &&
+		binding.value.typ == arg.typ && !binding.value.indirect
+}
+
+@private @pure
+func substitution(c Code, @borrow item Template, i, index, width int64) Result<Alias> {
+	input := item.inputs.uses[i]?
+	@borrow arg := c.args[index]?
+	if arg.immediate {
+		if !arg.reference && input == InputUse.operand && arg.size == width {
+			return Alias{offset: arg.bits, direct: true, scalar: true}
+		}
+		return Alias{}
+	}
+	if arg.reference && input == InputUse.fields && !arg.indirect && (arg.slot != 0 || arg.global_id < 0) {
+		// A hidden result is also an incoming pointer. Its storage
+		// is fresh, so expose field writes in the caller directly.
+		return Alias{slot: arg.slot, global_id: arg.global_id, offset: arg.offset, direct: true}
+	}
+	if arg.slot == 0 || arg.global_id != 0 {
+		return Alias{}
+	}
+	if input.by_value() && !arg.reference && arg.size == width && (item.inputs.scalars || stable(c, arg)?) {
+		return Alias{slot: arg.slot, offset: arg.offset, direct: !arg.indirect, scalar: true}
+	}
+	if arg.indirect && arg.reference && (input == InputUse.fields || (input == InputUse.pointer && arg.offset == 0)) {
+		if (c.frame.slots[unchecked(arg.slot - 1)]?).address_parameter() {
+			return Alias{slot: arg.slot, offset: arg.offset}
+		}
+	}
+	return Alias{}
+}
+
+func arguments(@borrow_mut c Code, @borrow item Template, first, slots int64, @borrow_mut aliases Alias[4]) Result<void, Error> {
+	if unchecked(c.args.len - first) != item.parameters {
+		return_err Error.literal("inline argument count mismatch")
+	}
+	for i in int64(0)..item.parameters {
+		param := c.templates.moves[unchecked(item.offset + i)]?
+		index := unchecked(first + i)
+		if item.inputs.first != 0 {
+			alias := substitution(c, item, i, index, param.width)?
+			if alias.bound() {
+				aliases.set(i, alias)?
+				continue
+			}
+		}
+		arg := c.args[index]?
+		dst := Value{slot: unchecked(slots + param.slot), size: param.width}
+		if arg.form == Form.real && !arg.reference {
+			load(c, arg, Lane.fp0)
+			store_float(c, dst, Lane.fp0)
+		} else {
+			load(c, arg, Lane.result)
+			store(c, dst)
+		}
+	}
+}
+
+// A scalar carries facts about its own value. A view carries facts about
+// its length only. Transfer them only to a read of the same complete word
+// when the body cannot mutate the source.
+@pure @inline
+func matches_range(@borrow arg Value, @borrow use Transfer) bool {
+	if !arg.bounds.known || arg.immediate || use.reference {
+		return false
+	}
+	if arg.reference {
+		return (arg.form == Form.slice || arg.form == Form.text) && use.indirect &&
+			use.offset == view_size / 2 && use.width == view_size / 2
+	}
+	return !use.indirect && use.offset == 0 && arg.typ == use.typ && arg.size == use.width && arg.form.numeric()
+}

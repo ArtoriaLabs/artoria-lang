@@ -64,6 +64,10 @@ def verify(compiler, work):
     build("custom.atl", "CAPTURE")
     if invoke([binary]):
         raise AssertionError("custom console leaked output to the host")
+    # An assertion with a message can be the only console use.
+    build("custom.atl", "CAPTURE", "MESSAGE")
+    if invoke([binary]):
+        raise AssertionError("assertion bypassed the custom console")
     build("custom.atl", "CAPTURE", "MANUAL", "CALL_HOOK")
     invoke([binary])
     invoke([compiler, "check", "-D", "CAPTURE", "-D", "CALL_HOOK", SOURCE / "custom.atl"], 1)

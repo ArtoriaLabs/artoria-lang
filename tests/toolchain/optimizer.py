@@ -783,6 +783,9 @@ def check_memory(compiler, listing):
     def block_loads(graphs, function):
         return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]
 
+    if live(optimized, "masked_digit", "bounds"):
+        raise AssertionError("proven index and view lengths should survive inlining")
+
     # Before inlining, the whole-array read belongs to the string method.
     # A conditional binding can branch directly on the span checks.
     if not block_loads(original, "get_le"):
