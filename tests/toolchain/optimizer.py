@@ -422,6 +422,14 @@ def live(graphs, function, kind):
     return [row for _, row in graphs[function] if row[0] == kind and "dead" not in row]
 
 
+def unsigned_checks(graphs, function, op=">="):
+    """Ordinary slice methods compare a usize position with a length."""
+    conditions = {token[10:] for row in live(graphs, function, "branch")
+                  for token in row if token.startswith("condition=")}
+    return [row for value, row in graphs[function]
+            if value in conditions and row[:3] == ["predicate", op, "u64"]]
+
+
 def check_switch_values(compiler, listing):
     graphs = inspect(compiler, listing, "switch_values_test.atl")
     if live(graphs, "uniform", "branch") or live(graphs, "uniform", "address"):
@@ -490,6 +498,13 @@ def check_packing(compiler, listing):
             uses = {m[1] for row in loads for token in row if (m := re.fullmatch(r"reuse\((v\d+)\)", token))}
             operands = Counter(token[8:] for row in loads for token in row if token.startswith("operand="))
             uses.update(v for v in updates if operands[v] > 1)
+            # An overwritten store may disappear altogether. In that
+            # case the scalar result must still reach the return.
+            returned = {item[8:] for row in live(graphs, name, "ret")
+                        for item in row if item.startswith("operand=")}
+            uses.update(item[8:] for value, row in graphs[name]
+                        if value in returned and row[0] == "load"
+                        for item in row if item.startswith("operand="))
             uses.intersection_update(updates)
             if not uses or moved.intersection(uses):
                 raise AssertionError(f"{target} lost a forwarded value in {name}")
@@ -602,7 +617,7 @@ def check_vector_shapes(compiler, listing):
             report = remarks[name]
             if (report["length-checks"], report["alias-checks"]) != (lengths, aliases):
                 raise AssertionError(f"{target} incorrect guards for {name} in {report}")
-            if not live(slices, name, "bounds"):
+            if len(unsigned_checks(slices, name)) != lengths:
                 raise AssertionError(f"{target} lost the scalar failure path in {name}")
 
         shifts = inspect(compiler, listing, "shifts_test.atl", target=target, remarks=remarks)
@@ -764,12 +779,13 @@ def check_memory(compiler, listing):
     """Compare the same graph before and after eliminating redundant accesses."""
     unproven = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "initial")
     windows = inspect(compiler, listing, "byte_ranges_test.atl", "-O2", "scalar")
-    if live(unproven, "guarded_index", "bounds") or not live(unproven, "changed_index", "bounds"):
-        raise AssertionError("a guard must authorize only the original index, even before SSA optimization")
-    if live(unproven, "in_bounds", "bounds") or live(unproven, "proven_at", "bounds"):
-        raise AssertionError("contracts should prove both range endpoints and the element read before optimization")
-    if not live(unproven, "changed_end", "bounds"):
-        raise AssertionError("changing an endpoint must invalidate its proof")
+    if len(live(unproven, "guarded_index", "branch")) != 2 or not live(unproven, "guarded_index", "element"):
+        raise AssertionError("the two source guards should suffice before SSA optimization")
+    for function in ("in_bounds", "proven_at"):
+        if live(unproven, function, "branch") or not live(unproven, function, "element"):
+            raise AssertionError(f"the contract on {function} should remove all runtime checks")
+    if not unsigned_checks(windows, "changed_index") or not unsigned_checks(windows, "changed_end", ">"):
+        raise AssertionError("a change to the index or endpoint needs a fresh comparison")
     for function in ("blocks", "unsigned_pair"):
         if not live(unproven, function, "bounds") or live(windows, function, "bounds"):
             raise AssertionError(f"{function} still tests individual words inside a guarded block")
@@ -787,7 +803,7 @@ def check_memory(compiler, listing):
     def block_loads(graphs, function):
         return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]
 
-    if live(optimized, "masked_digit", "bounds"):
+    if unsigned_checks(optimized, "masked_digit") or not unsigned_checks(optimized, "variable_digit"):
         raise AssertionError("proven index and view lengths should survive inlining")
 
     # Before inlining, the whole-array read belongs to the string method.
@@ -809,15 +825,16 @@ def check_memory(compiler, listing):
     if not live(optimized, "change_window", "bounds") or live(optimized, "change_window", "element"):
         raise AssertionError("change_window should keep the length check and discard the payload access")
 
-    for kind in ("bounds", "element"):
-        before = live(original, "pair_at", kind)
-        after = live(optimized, "pair_at", kind)
-        if len(before) != 2 * len(after) or len(after) != 2:
-            raise AssertionError(f"expected one {kind} per distinct slice")
+    # Compare the same four expanded calls on either side of the
+    # scalar passes. At -O0 each at() is a separate function.
+    expanded = inspect(compiler, listing, "memory_test.atl", "-O3", "initial")
+    for graph, count in ((expanded, 4), (optimized, 2)):
+        if len(unsigned_checks(graph, "pair_at")) != count or len(live(graph, "pair_at", "element")) != count:
+            raise AssertionError(f"expected {count} upper bounds and element addresses in pair_at")
     for function in ("neighbors", "update_neighbors"):
         if len(live(optimized, function, "element")) != 2:
             raise AssertionError(f"{function} needs one address per distinct array and index version")
-    if len(live(optimized, "invalidated", "bounds")) != 2:
+    if len(unsigned_checks(optimized, "invalidated")) != 2:
         raise AssertionError("a resized collection or changed index needs another check")
 
     def indirect(graphs, function):

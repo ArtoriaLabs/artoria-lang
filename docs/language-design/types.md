@@ -120,6 +120,37 @@ type Inbox = List<@owned Packet>
 the same capacity, cleanup obligation and API as `List<uint8>.new(256)?`.
 Use `byte[]` for a borrowed slice.
 
+## Distinct integers
+
+`type UserId int32` creates a distinct integer with the storage and alignment
+of `int32`. Apply `@range` to the declaration to restrict its values. Both
+endpoints are inclusive compile-time integers.
+
+```atl
+from std.attributes import range
+
+@range(min: 1, max: 10**5)
+type UserId int32
+
+@pure
+func as_id(n int32) UserId? {
+	if n < 1 || n > 10**5 {
+		return null
+	}
+	return UserId(n)
+}
+```
+
+A literal can initialize a `UserId` directly. Convert other integers explicitly
+after proving their bounds. If the range excludes zero, supply a valid initial
+value for each variable, field and fixed array element. `type Account = UserId`
+keeps the same restrictions. An alias cannot introduce a range.
+
+Arithmetic keeps the distinct type. For `id + 1`, prove `id < 10**5` first.
+The literal offset must fit the storage type. Every result must fit the declared
+range, including intermediate results inside `checked` and `unchecked`.
+An unproven range is a compile error.
+
 ## Numeric literals and conversions
 
 - Without an expected type, integer literals infer `int32` and decimal
@@ -254,6 +285,20 @@ struct Operations<T Any> {
 `T is Bound` strengthens the bound only inside that function or method.
 Other methods of the same type remain available. Import `Any` and `Comparable`
 from `std.generics`. Prefer aliases for long bounds using `&` and `|`.
+
+## Exponentiation
+
+`**` takes an integer exponent and keeps the base type. It associates to the
+right and binds more tightly than a leading sign. `2**3**2` is 512, `-2**2`
+is −4 and `(-2)**2` is 4. A zero exponent produces one, including `0**0`.
+`^` remains bitwise XOR.
+
+An integer base requires a nonnegative exponent. A known negative exponent
+is an error. For dynamic signed exponents, prove the sign or handle
+`checked(base ** n)`, which can report `InvalidArgument` or `Overflow`.
+Floating-point bases support negative exponents using reciprocal arithmetic
+at their own precision, e.g. `2.0**-3` is 0.125. Floating-point exponents
+are unsupported.
 
 ## Integer arithmetic
 
