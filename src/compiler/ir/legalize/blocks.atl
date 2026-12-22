@@ -7,7 +7,7 @@
 from compiler.ir.frame import Action, Transfer
 from compiler.ir.schedule import access
 from compiler.ir.lanes import Lane, float_arg, input_words
-from compiler.ir.steps import Machine, Step, Operation, unary, immediate
+from compiler.ir.steps import Machine, Step, Operation, unary, immediate, pair
 from compiler.ir.legalize.operands import store, load
 
 // Stack slots have eight-byte alignment. Indirect addresses and
@@ -34,15 +34,13 @@ func chunk_width(transfers List<Transfer>, id int64, @borrow dst Transfer, stric
 		}
 		return width == 1 ? int64(1) : 2
 	}
-	if width < 8 && (width & unchecked(width - 1)) != 0 {
-		return 0
-	}
 	step := width <= 8 ? width : int64(8)
-	if (width & unchecked(step - 1)) != 0 || !aligned_slot(dst, step) {
-		return 0
+	fallback := width <= 8 ? int64(1) : 0
+	if (step & unchecked(step - 1)) != 0 || (width & unchecked(step - 1)) != 0 || !aligned_slot(dst, step) {
+		return fallback
 	}
 	if dst.action == Action.copy && !aligned_slot(transfers.at(unchecked(id - 2))?, step) {
-		return 0
+		return fallback
 	}
 	return step
 }
@@ -101,6 +99,45 @@ func clear(@borrow_mut out List<Step>, @borrow dst Transfer, width int64) Result
 	store(out, part, lane)?
 }
 
+// Snapshot a small unaligned transfer in a register, including when
+// its two ranges overlap. Keep naturally aligned words intact. All
+// current ATL targets store the least significant byte first.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/SelectionDAG/TargetLowering.cpp#L12486-L12536
+@private
+func packed_copy(@borrow_mut out List<Step>, @borrow src, dst Transfer) Result {
+	size := dst.width
+	word := (size & unchecked(size - 1)) == 0
+	if src.literal() || (word && aligned_slot(src, size)) {
+		load(out, src, Lane.arg0)?
+	} else {
+		part := src
+		part.width = 1
+		part.signed = false
+		for i in int64(0)..size {
+			part.offset = unchecked(src.offset + size - 1 - i)
+			if i == 0 {
+				load(out, part, Lane.arg0)?
+			} else {
+				load(out, part, Lane.arg1)?
+				out.append(immediate(Operation.shl, Lane.arg0, 8, 8))?
+				out.append(pair(Operation.bit_or, Lane.arg0, Lane.arg1, 8))?
+			}
+		}
+	}
+	if word && aligned_slot(dst, size) {
+		return store(out, dst, Lane.arg0)
+	}
+	part := dst
+	part.width = 1
+	for i in int64(0)..size {
+		if i != 0 {
+			out.append(immediate(Operation.shr, Lane.arg0, 8, 8))?
+		}
+		part.offset = unchecked(dst.offset + i)
+		store(out, part, Lane.arg0)?
+	}
+}
+
 // With widths under eight bytes there is at most one leading chunk.
 // Otherwise use up to eight floating-point lanes, including on targets
 // that require two aligned words for a vector.
@@ -115,6 +152,9 @@ func leading(size, width int64) int64 {
 // Snapshot every piece before writing, even for a partially overlapping
 // source and destination. The last piece ends exactly at the boundary.
 func copy(@borrow_mut out List<Step>, @borrow src, dst Transfer, width int64) Result {
+	if width == 1 && dst.width > 1 {
+		return packed_copy(out, src, dst)
+	}
 	count := leading(dst.width, width)
 	tail := tail_width(dst.width, width)
 	last := tail == 16 ? float_arg(count) : Lane.arg0

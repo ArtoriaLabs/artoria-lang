@@ -5,7 +5,7 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L41-L90
 
 from compiler.frontend.analysis.bindings import Local, Value
-from compiler.frontend.analysis.relations.facts import Place, Comparison, ExpressionScope, place
+from compiler.frontend.analysis.relations.facts import Place, Comparison, Difference, ExpressionScope, place
 from compiler.frontend.analysis.relations.index import Index
 from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
@@ -21,6 +21,7 @@ func covers(m Model, a, b Place) bool => a.same(b) || declared(m, a, b)
 // A checkpoint saves just the head of the active comparison chain.
 struct Relations {
 	@private var entries List<Comparison>
+	@private var subtraction Difference
 	@private var enclosing List<int64>
 	@private var limits List<CapturedLimit>
 	// Function invariants form an immutable prefix. Loop headers and
@@ -53,6 +54,7 @@ struct Relations {
 	func reset() {
 		this.head = 0
 		this.permanent = 0
+		this.subtraction.result = 0
 		this.shared_guard = 0
 		this.conflict = 0
 		this.ranges.clear()
@@ -383,6 +385,23 @@ struct Relations {
 				this.restore(this.entries.len)?
 			}
 		}
+	}
+
+	@no_heap
+	func subtracted(@borrow x, y, result Value) {
+		if x.origin().field < 0 || y.origin().field < 0 ||
+				(x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
+			return
+		}
+		this.subtraction = Difference{result: result.slot, typ: x.typ, high: place(x), low: place(y)}
+	}
+
+	func remember_gap(@borrow x, y Value, op Operator) Result<uint32> {
+		if test := this.subtraction.test(x, y, op) {
+			this.entries.append(test)?
+			return uint32.try_from(this.entries.len)?
+		}
+		return 0
 	}
 
 	func remember(@borrow x, y Value, domain int64, op Operator) Result<uint32> {
@@ -762,10 +781,52 @@ struct Relations {
 		return this.follow(m, a, b, x.typ, strict, lo)
 	}
 
+	// A fixed window needs an exact distance between two endpoints,
+	// or enough room between the first index and the storage limit.
+	@readonly
+	func distance(m Model, @borrow start, end Value, width uint64, exact bool = false) Result<bool> {
+		first := start.bounds
+		last := end.bounds
+		if first.known && last.known && first.lo == first.hi && last.lo == last.hi && last.lo >= first.lo {
+			count := last.lo - first.lo
+			return exact ? count == width : count >= width
+		}
+		if this.head == 0 || (start.slot == 0 && !start.immediate) || (end.slot == 0 && !end.immediate) {
+			return false
+		}
+		a := place(start)
+		b := place(end)
+		var indirect bool
+		links := this.links.incident(this.head, a)
+		for links.at != 0 {
+			@borrow fact := this.entries.at(unchecked(links.at - 1))?
+			links.advance(fact)
+			if fact.gate != 0 || !a.same(fact.a) || fact.op == Operator.unequal {
+				continue
+			}
+			if !fact.accepts(m, start) || !fact.accepts(m, end) {
+				continue
+			}
+			if fact.b.same(b) {
+				if exact ? fact.exact && fact.distance == width : fact.distance >= width {
+					return true
+				}
+			} else {
+				indirect = true
+			}
+		}
+		// An exact gap never follows a weaker order edge. For a lower
+		// bound the worklist records whether one sufficient gap was crossed.
+		if exact || !indirect || start.typ != end.typ {
+			return false
+		}
+		return this.follow(m, a, b, start.typ, true, 0, width)
+	}
+
 	// Follow only edges that still hold on this path. Each place is
 	// visited at most once per strength, even on a <= b && b <= a.
 	@private @readonly
-	func follow(m Model, start, end Place, typ int64, strict bool, minimum uint64) Result<bool> {
+	func follow(m Model, start, end Place, typ int64, strict bool, minimum uint64, width uint64 = 1) Result<bool> {
 		scoped queue := Worklist.new()?
 		queue.add(start)?
 		for !queue.empty() {
@@ -775,7 +836,7 @@ struct Relations {
 			}
 			// A chain can terminate at a constant below the target's
 			// lower bound, e.g. saved == input == 0 <= capacity.
-			if current.slot == 0 {
+			if current.slot == 0 && width == 1 {
 				bound := uint64.wrap(current.offset)
 				if (bound == minimum && (!strict || current.strict)) ||
 					less(bound, minimum, m.typ(typ).form == Form.signed_number) {
@@ -785,7 +846,7 @@ struct Relations {
 			if current.field > 0 {
 				info := m.info(current.field)
 				@borrow field := m.field_ranges.at(unchecked(info.field_range - 1))?
-				if field.bounds.known && ((field.bounds.hi == minimum && (!strict || current.strict)) ||
+				if width == 1 && field.bounds.known && ((field.bounds.hi == minimum && (!strict || current.strict)) ||
 					less(field.bounds.hi, minimum, field.signed)) {
 					return true
 				}
@@ -810,7 +871,7 @@ struct Relations {
 				}
 				if current.same(fact.a) {
 					next := fact.b
-					next.strict = current.strict || (strict && fact.op == Operator.less)
+					next.strict = current.strict || (strict && fact.op == Operator.less && (width == 1 || fact.distance >= width))
 					queue.add(next)?
 				}
 				if fact.op == Operator.equal && current.same(fact.b) {
