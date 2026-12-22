@@ -803,8 +803,10 @@ def check_memory(compiler, listing):
     def block_loads(graphs, function):
         return [row for row in live(graphs, function, "load") if "u128" in row or "u256" in row]
 
-    if unsigned_checks(optimized, "masked_digit") or not unsigned_checks(optimized, "variable_digit"):
-        raise AssertionError("proven index and view lengths should survive inlining")
+    if live(optimized, "masked_digit", "branch") or not live(optimized, "masked_digit", "element"):
+        raise AssertionError("a masked index into the literal should need only a load")
+    if len(unsigned_checks(optimized, "variable_digit")) != 1 or len(live(optimized, "variable_digit", "branch")) != 1:
+        raise AssertionError("a dynamic view needs its length guard without an additional optional tag test")
 
     # Before inlining, the whole-array read belongs to the string method.
     # A conditional binding can branch directly on the span checks.
