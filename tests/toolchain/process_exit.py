@@ -1,7 +1,7 @@
 # Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 # SPDX-License-Identifier: MIT
 
-"""Returning from main must terminate the entire process, including live workers."""
+"""Verify exit codes for direct, console and multithreaded entry points."""
 
 import os
 import sys
@@ -22,8 +22,18 @@ def verify(compiler, work, mode, flags=(), target=None, runner=()):
     run([compiler, "build", *options, "-o", binary, SOURCE])
     binary.chmod(0o755)
     expect_status([*runner, binary], 37, timeout=10)
+    void = SOURCE.with_name("void_main.atl")
+    for defines, expected in (
+        (["-D", "NO_CONSOLE"], []),
+        ([], [b'["hello", "world"]', b"world", b"null"]),
+    ):
+        run([compiler, "build", *options, *defines, "-o", binary, void])
+        binary.chmod(0o755)
+        output = run([*runner, binary], timeout=10, capture=True).stdout.splitlines()
+        if output != expected:
+            raise AssertionError(f"unexpected void main output {output!r}")
     host = "macos" if os.environ.get("ATL_DARLING") == "1" else sys.platform
-    print(f"Verified process exit with a live worker ({target or host}, {mode})")
+    print(f"Verified void main and exit with a live worker ({target or host}, {mode})")
 
 
 if __name__ == "__main__":

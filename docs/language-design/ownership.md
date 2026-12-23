@@ -137,15 +137,14 @@ growth can relocate storage. The attribute adds no runtime state.
 
 - Annotate return types with ownership/access modes: `@owned T`, `@borrow T`,
   or inside a result, e.g. `Result<@owned string>` for an owned success payload.
-- `@borrow(source) T` attaches the source dependency to that specific returned
-  type, including inside nested generic arguments. Source names refer to signature
-  parameters or `this`. Carry the dependency through enclosing types and verify
-  the implementation against it; no runtime registry or recursive immutability is
-  implied. No duplicate function-level dependency annotation is required.
-- Function-level `@depends(...)` describes a whole-result dependency; it does not
-  select an individual nested borrow. Retain it for aggregate dependencies,
-  including constructors storing borrowed fields. Ownership of an outer value
-  does not erase the dependencies of its contents.
+- `@borrow(source) T` names the possible origins of a returned view. Use
+  `@depends(source)` on constructors and factories that return an owner
+  retaining borrowed data. Both contracts are checked at compile time.
+- A source can name a parameter, `this`, or a readonly borrowed string or
+  slice such as `this.input`. Borrowing the field's data lets a copied cursor
+  advance or leave scope. Borrowing an inline array requires the receiver
+  itself to stay alive. If several inputs could supply a field, all those
+  inputs must remain valid.
 - A borrowed return without a declared dependency must reference program-lifetime
   storage, such as a literal. It cannot borrow a local or parameter silently.
 - Callers use the signature to check lifetimes. No implicit clone or retain makes
@@ -160,9 +159,6 @@ func application_name() @borrow string {
     return "Artoria"
 }
 ```
-
-For an eager split API, `Result<@owned List<@borrow(this) string>>` expresses
-owned entry storage containing views into the receiver's text.
 
 ## Readonly access, immutable data, and results
 

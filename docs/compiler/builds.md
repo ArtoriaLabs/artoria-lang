@@ -3,8 +3,8 @@
 - A previous ATL compiler seeds a self-hosted build. A distribution contains
   the compiler and standard library sources. Windows uses system DLLs, Linux
   uses system calls and macOS uses libSystem.
-- A program starts at `func main() int32`. The platform entry code handles
-  its status. Tests and benchmarks use generated entry points. Calls,
+- Returning from `func main()` exits with status zero. Use `func main() int32`
+  to choose the status. Tests and benchmarks use generated entry points. Calls,
   callbacks, dispatch, cleanup and selected hooks determine which code and
   storage a build needs. `check` also analyzes unused imported bodies.
 - `build -timings` reports code and constant sizes before linking, compilation

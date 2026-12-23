@@ -16,6 +16,7 @@ from compiler.ir.values.values import snapshot, present
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.loans import reserve, reserve_storage
 from compiler.frontend.analysis.dependencies import Constraint
+from compiler.frontend.analysis.field_sources import bind_fields as bind_result_fields, descriptor_source
 from compiler.frontend.analysis.retention import retain
 from compiler.frontend.analysis.releases import released
 from compiler.frontend.analysis.ranges import singleton
@@ -87,13 +88,27 @@ func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borro
 
 @private
 func retain_source(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow source Value,
-					retained, allocator bool) Result<void, Error> {
-	if source.mode == Mode.plain && source.form == Form.text && source.source.id == 0 {
+					retained, allocator bool, field int64 = 0) Result<void, Error> {
+	if source.static_text() {
 		return
 	}
 	root := source.origin()
+	if field != 0 {
+		if !source.indirect && m.typ(source.typ).inline_view() && !source.transient && !source.temporary {
+			root = descriptor_source(c.flow.sets, source, m.info(field).descriptor_slot)?
+			if root.id == 0 {
+				return
+			}
+		} else if source.source.id == 0 && (source.receiver || source.local != 0) {
+			root.field = field
+		}
+	}
+	// Opaque handles address the source tracked by the handle, like a
+	// slice. A borrowed handle must itself have a known origin.
+	transient := source.temporary || source.transient ||
+		(field == 0 && source.temporary_storage() && (root.id == 0 || !m.typ(source.typ).opaque))
 	if retained {
-		if source.temporary || source.transient || root.id == 0 {
+		if transient || root.id == 0 {
 			return_err m.tree.error_at(c.flow.step, "cannot retain a temporary borrow")
 		}
 		if allocator {
@@ -102,7 +117,7 @@ func retain_source(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow s
 		}
 		out.depends = c.flow.sets.combine(out.depends, root)?
 	} else {
-		out.transient = out.transient || source.transient || source.temporary || (root.id == 0 && source.form == Form.array)
+		out.transient = out.transient || transient
 		out.via = out.source.id != 0 ? int64(0) : source.local != 0 ? source.local : source.via
 		out.source = c.flow.sets.combine(out.source, root)?
 	}
@@ -220,7 +235,11 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		stable_scalars(m, fn, inputs)
 	carries := ret.carries || (info.receiver != 0 && m.tree.text(decl.token) == "new")
 	if receiver.typ != 0 {
-		if carries {
+		binding := m.tree.find(info.dependency, "this")
+		// Inline copies carry their inputs, never child owners. For a
+		// projected return, retain_source selects the exact inputs below.
+		if carries && (binding == 0 || m.tree.node(binding).left == 0 ||
+			receiver.indirect || !m.typ(receiver.typ).inline_view()) {
 			out.inherit(receiver)
 		}
 		if info.consuming {
@@ -239,8 +258,14 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 				pass_reference(m, c, receiver, fn, -1, inputs.site, inputs.direct)?
 			}
 		}
-		if info.dependency != 0 && m.tree.find(info.dependency, "this") != 0 {
-			retain_source(m, c, out, receiver, info.retained, false)?
+		for binding != 0 {
+			item := m.tree.node(binding)
+			var field int64
+			if item.left != 0 {
+				field = m.field(info.receiver, m.tree.text(m.tree.node(item.left).token))
+			}
+			retain_source(m, c, out, receiver, info.retained, false, field)?
+			binding = m.tree.find(item.next, "this")
 		}
 		if scalar {
 			if defer_reads || receiver.immediate {
@@ -346,6 +371,9 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		@borrow rule := m.arithmetic_rules.at(unchecked(usize(info.arithmetic_rule) - 1))?
 		out.bounds = rule.apply(m, receiver, c.args, first)?
 	}
+	if info.field_rule != 0 && (info.slot == 0 || inputs.direct) && !out.transient {
+		bind_result_fields(m, c.flow.sets, out, info.field_rule, receiver, c.args, first)?
+	}
 	if contract {
 		site := inputs.site != 0 ? inputs.site : c.flow.step
 		// Object allocation and field construction can invoke user code
@@ -366,6 +394,9 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 	}
 	if info.stores != 0 {
 		transfer_dependencies(m, c, fn, first, receiver, int64(info.stores))?
+	}
+	if info.dependency != 0 && !info.retained && out.source.id == 0 && !out.transient {
+		out.static_borrow = true
 	}
 	// Delay ownership transfer until all potentially failing arguments are evaluated.
 	if info.consuming {
@@ -502,9 +533,7 @@ func invoke_prepared(@borrow_mut m Model, @borrow_mut c Code, fn, start int64, @
 			(info.inline_site == InlineSite.projection && c.level != Level.size && site != 0 && site == c.field_site) ||
 			(info.inline_site == InlineSite.loop && c.level == Level.speed && c.loop_depth != 0) ||
 			(info.inline_site == InlineSite.profile && m.feedback.hot(slot))) {
-		// Reuse a portable template at any depth. Give small wrappers enough
-		// room to expose calls behind intermediate abstractions.
-		if c.inline_depth < 4 && info.inline_candidate && fn != c.flow.fn {
+		if info.inline_candidate && fn != c.flow.fn {
 			prepare_inline(m, c, fn)?
 			info = m.info(fn)
 		}

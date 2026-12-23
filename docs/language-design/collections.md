@@ -281,7 +281,26 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
-  Each method returns a reusable cursor implementing `Iterator<string>`.
+  Each returns an `Iterator<string>`. A loop consumes it. Loop over
+  `parts.cursor()` to leave the original position intact.
+- On a cursor, `parts[i]` and `parts.get(i)` scan from the current position
+  and return `null` for a missing part. `parts.at(i)?` reports `Bounds`.
+  Lookups, `count()`, printing, and `join(separator)?` leave the cursor in place.
+- For repeated indexing, `to_array()?` scans once and owns an index of
+  byte ranges. Its `StringArray` borrows the text. Use `.get(i)` or `.at(i)?`
+  for dynamic indices and `[i]` for a proven index. Both cursors and arrays
+  can `.clone()?` into a `List<@owned string>` independent of the input.
+
+```atl
+parts := "red,,blue".split(",")
+println(parts)     // ["red", "", "blue"]
+println(parts[1])  // empty string
+println(parts[3])  // null
+scoped colors := parts.to_array()?
+for i in 0..colors.len {
+	println(colors[i])
+}
+```
 
 ### Interpolation
 
