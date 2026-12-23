@@ -3,6 +3,7 @@
 
 from compiler.frontend.analysis.constants import integer_constant, scalar_constant
 from compiler.frontend.analysis.ranges import singleton
+from compiler.frontend.evaluation.arithmetic import adapt
 from compiler.frontend.evaluation.context import Evaluation, Scalar, Scope
 from compiler.frontend.evaluation.expressions import expression
 from compiler.frontend.evaluation.functions import evaluate, require_scalar
@@ -11,7 +12,8 @@ from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.scope import resolve_type_name
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.arguments import Arguments
-from compiler.frontend.types.generics import Evidence, explicit_types, instantiate
+from compiler.frontend.evaluation.generics import specialize
+from compiler.frontend.types.references import parameter_target
 from compiler.frontend.types.integers import conversion_hint
 from compiler.frontend.types.model import Model, Form, Info
 from compiler.frontend.types.representations import cast_types
@@ -37,27 +39,16 @@ func prepare(@borrow_mut m Model, decl, receiver, site int64) Result<void, Error
 }
 
 @private
-func function_target(@borrow_mut m Model, id int64) Result<int64, Error> {
-	callee := m.tree.node(id)
-	name := callee.op == Op.generic ? m.tree.node(callee.left) : callee
+func function_target(@borrow_mut m Model, name Node) Result<int64, Error> {
 	decl := resolve_type_name(m.tree, name.token)
 	fn := m.tree.node(decl)
 	if name.op != Op.name || fn.op != Op.function || !m.tree.has(fn.attrs, "pure") {
 		return_err m.tree.issue(name.token, Reason.compile_time, "expected a direct @pure function in a constant expression")
 	}
 	if m.tree.node(fn.left).op != Op.type_param {
-		if callee.op == Op.generic {
-			return_err m.tree.issue(name.token, Reason.compile_time, "unexpected type arguments")
-		}
 		prepare(m, decl, 0, name.token)?
-		return decl
 	}
-	if callee.op != Op.generic {
-		return_err m.tree.issue(name.token, Reason.compile_time, "specify the type arguments for this constant expression")
-	}
-	scoped types := List<Evidence>.new()?
-	explicit_types(m, callee.right, types, fn.left)?
-	return instantiate(m, decl, name.token, types.view())
+	return decl
 }
 
 @private
@@ -81,26 +72,21 @@ func conversion(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope
 }
 
 @private
-func wrapping_cast(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node,
-			typ int64, depth int32, active bool) Result<Scalar, Error> {
-	if n.right == 0 || m.tree.node(n.right).next != 0 {
-		return_err m.tree.issue(n.token, Reason.compile_time, "wrap expects one integer")
-	}
-	input := expression(m, session, scope, n.right, 0, depth, active)?
-	if !m.typ(input.typ).numeric() {
-		return_err m.tree.issue(n.token, Reason.compile_time, "wrap expects an integer")
-	}
-	return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, input.bits).bits)}
-}
-
-@private
 func invoke(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node, fn int64,
 			receiver Scalar, depth int32, active bool) Result<Scalar, Error> {
-	site := m.tree.node(n.left).token
-	require_scalar(m, fn, site, receiver.typ != 0)?
-	info := m.info(fn)
+	callee := m.tree.node(n.left)
+	site := callee.op == Op.generic ? m.tree.node(callee.left).token : callee.token
 	first := session.locals.len
 	params := session.inputs(m, fn, receiver)?
+	generic := m.tree.node(m.node(fn).left).op == Op.type_param
+	if generic {
+		session.type_dependent = true
+		fn = specialize(m, session, scope, n, fn, params, depth, active)?
+	} else if callee.op == Op.generic {
+		return_err m.tree.issue(site, Reason.compile_time, "unexpected type arguments")
+	}
+	require_scalar(m, fn, site, receiver.typ != 0)?
+	info := m.info(fn)
 	inputs := Arguments{arg: n.right, param: m.first_param(fn)}
 	for inputs.arg != 0 || inputs.param != 0 {
 		arg := inputs.next(m, n.token)?
@@ -112,7 +98,13 @@ func invoke(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n 
 		if arg.defaulted {
 			value = Scalar{typ: typ, bits: uint64.wrap(m.param_info(fn, arg.expr).offset)}
 		} else {
-			value = expression(m, session, scope, arg.expr, typ, depth, active)?
+			if generic {
+				value = (session.locals.at(unchecked(params + usize.wrap(arg.slot)))?).value
+			}
+			if value.typ == 0 {
+				value = expression(m, session, scope, arg.expr, typ, depth, active)?
+			}
+			value = adapt(m, value, typ, scope.ordinary)
 			if value.typ != typ {
 				return_err m.tree.issue(m.tree.node(arg.expr).token, Reason.compile_time, "constant argument has the wrong type")
 			}
@@ -152,6 +144,9 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 	if callee.op == Op.name {
 		typ := m.builtin(m.tree.text(callee.token))
 		if typ == 0 {
+			typ = parameter_target(m, callee.token)
+		}
+		if typ == 0 {
 			decl := m.tree.node(resolve_type_name(m.tree, callee.token))
 			if decl.op == Op.record || decl.op == Op.alias {
 				typ = bare_type(m, callee.token)?
@@ -164,14 +159,14 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 	}
 	var fn int64
 	var receiver Scalar
+	if callee.op == Op.generic {
+		callee = m.tree.node(callee.left)
+	}
 	if callee.op == Op.member {
 		owner := m.tree.node(callee.left)
 		var typ int64
 		if owner.op == Op.name {
 			typ = bare_type(m, owner.token)?
-		}
-		if typ != 0 && m.typ(typ).numeric() && m.typ(typ).representation == 0 && m.tree.text(callee.token) == "wrap" {
-			return wrapping_cast(m, session, scope, n, typ, depth, active)
 		}
 		if typ == 0 {
 			receiver = expression(m, session, scope, callee.left, 0, depth, active)?
@@ -180,15 +175,15 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 		fn = m.field(typ, m.tree.text(callee.token))
 		method := m.node(fn)
 		direct := owner.op == Op.name && m.tree.text(owner.token) == "this"
-		if method.op != Op.function || m.info(fn).method_template ||
+		if method.op != Op.function || !m.tree.has(method.attrs, "pure") ||
 			!m.accessible(fn, scope.receiver, m.tree.file_of(callee.token), typ, direct) {
 			return_err m.tree.issue(callee.token, Reason.compile_time, "expected an accessible scalar method")
 		}
-		if m.preparing && m.typ(typ).form.scalar_receiver() && m.tree.node(method.left).op != Op.type_param {
+		if m.preparing && m.typ(typ).form.scalar_receiver() {
 			prepare(m, fn, typ, callee.token)?
 		}
 	} else {
-		fn = function_target(m, n.left)?
+		fn = function_target(m, callee)?
 	}
 	return invoke(m, session, scope, n, fn, receiver, depth, active)
 }

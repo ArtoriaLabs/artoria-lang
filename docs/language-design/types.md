@@ -94,8 +94,10 @@ by its signature and contracts. The same function can take runtime inputs.
 `@comptime @pure` requires a free function to run during compilation.
 It has no runtime address. Use it in expressions, array lengths and contracts.
 Both forms support integers, floats, booleans, scalar locals, arithmetic,
-bit casts, `if`, conditional and `switch` expressions and nested calls.
-Fixed-array limits apply after specialization.
+bit casts, `if`, integer range loops, conditional and `switch` expressions
+and nested calls. Ordinary `@pure` functions can update scalar locals and
+parameters. A postcondition still sees the original arguments. Fixed-array
+limits apply after specialization.
 
 ```atl
 from std.generics import Any

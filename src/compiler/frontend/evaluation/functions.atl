@@ -1,14 +1,42 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.frontend.evaluation.arithmetic import adapt, binary
 from compiler.frontend.evaluation.contracts import verify_conditions
 from compiler.frontend.evaluation.context import Binding, Evaluation, Scalar, Scope
 from compiler.frontend.evaluation.expressions import expression
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.operators import Operator, single
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Form, Mode
 from compiler.frontend.types.resolve import resolve_type
+
+// Resolve the scalar location by slot, never by a reference into the
+// locals list. Evaluating the RHS can grow it or call the same function.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/AST/ExprConstant.cpp#L10157-L10179
+@private
+func assign(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node, depth int32) Result<void, Error> {
+	target := m.tree.node(n.left)
+	operator := m.tree.text(n.token)
+	if !scope.ordinary || target.op != Op.name || operator == "??=" {
+		return_err m.tree.issue(n.token, Reason.compile_time, "constant assignment requires a local scalar in a @pure function")
+	}
+	slot := session.local_slot(m, scope, m.tree.text(target.token))?
+	if slot == scope.end {
+		return_err m.tree.issue(target.token, Reason.compile_time, "constant assignment requires a local scalar")
+	}
+	op := single(operator.get(0) ?? 0)
+	previous := (session.locals.at(slot)?).value
+	rhs := expression(m, session, scope, n.right, previous.typ, depth, true)?
+	value := adapt(m, rhs, previous.typ, true)
+	if value.typ != previous.typ {
+		return_err m.tree.issue(n.token, Reason.compile_time, "constant does not match the assignment target")
+	}
+	if op != Operator.none {
+		value = binary(m, n.token, op, previous, value, true, false, true)?
+	}
+	(session.locals.at_mut(slot)?).value = value
+}
 
 // A zero type means the path falls through. Check both arms, but only
 // perform arithmetic and invoke further functions on the selected path.
@@ -29,7 +57,8 @@ func block(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id,
 		run := active && result.typ == 0
 		switch n.op {
 			case Op.returned:
-				value := expression(m, session, scope, n.left, typ, next, run)?
+				result_expr := expression(m, session, scope, n.left, typ, next, run)?
+				value := adapt(m, result_expr, typ, scope.ordinary)
 				if value.typ != typ {
 					return_err m.tree.issue(n.token, Reason.compile_time, "constant does not match the declared return type")
 				}
@@ -37,16 +66,27 @@ func block(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id,
 					result = value
 				}
 			case Op.variable:
-				if n.right == 0 || (n.attrs != 0 && !m.tree.has(n.attrs, "const") && !m.tree.has(n.attrs, "readonly")) {
+				if (n.right == 0 && !scope.ordinary) || (n.attrs != 0 && !m.tree.has(n.attrs, "const") && !m.tree.has(n.attrs, "readonly")) {
 					return_err m.tree.issue(n.token, Reason.compile_time, "initialize a compile-time local with a constant expression")
 				}
 				declared := resolve_type(m, n.left)?
-				value := expression(m, session, scope, n.right, declared, next, run)?
+				value := Scalar{typ: declared}
+				if n.right != 0 {
+					rhs := expression(m, session, scope, n.right, declared, next, run)?
+					value = adapt(m, rhs, declared, scope.ordinary)
+				} else if m.typ(declared).needs_value || m.typ(declared).custom_default {
+					return_err m.tree.issue(n.token, Reason.compile_time, "constant local requires an explicit scalar initializer")
+				}
+				if !scalar(m, value.typ) {
+					return_err m.tree.issue(n.token, Reason.compile_time, "expected a scalar local during constant evaluation")
+				}
 				if declared != 0 && value.typ != declared {
 					return_err m.tree.issue(n.token, Reason.compile_time, "constant does not match the declared local type")
 				}
 				session.locals.append(Binding{token: n.token, value: value})?
 				scope.end = session.locals.len
+			case Op.assign:
+				assign(m, session, scope, n, next)?
 			case Op.conditional:
 				test := expression(m, session, scope, n.left, m.boolean, next, run)?
 				if test.typ != m.boolean {
@@ -107,7 +147,8 @@ func counted(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n
 	session.locals.append(Binding{token: item.token, value: index})?
 	scope.end = session.locals.len
 	var result Scalar
-	if active {
+	empty := signed ? int64.wrap(index.bits) >= int64.wrap(limit.bits) : index.bits >= limit.bits
+	if active && !empty {
 		for signed ? int64.wrap(index.bits) < int64.wrap(limit.bits) : index.bits < limit.bits {
 			session.visit(m, n.token, depth)?
 			session.bind(mark, 0, index)?
@@ -119,7 +160,7 @@ func counted(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n
 			// when advancing a sign-extended -1 to zero.
 			index.bits = unchecked(index.bits + 1)
 		}
-	} else {
+	} else if !scope.ordinary {
 		_ = block(m, session, scope, n.right, typ, depth, false)?
 	}
 	session.locals.truncate(mark)?
@@ -213,6 +254,6 @@ func evaluate(@borrow_mut m Model, @borrow_mut session Evaluation, fn int64, fir
 // Check a declaration without inventing values for its arguments.
 func verify(@borrow_mut m Model, fn int64) Result<void, Error> {
 	scoped session := Evaluation.new()?
-	_ = session.inputs(m, fn, Scalar{})?
+	_ = session.inputs(m, fn, Scalar{}, verifying: true)?
 	_ = evaluate(m, session, fn, 0, 0, false)?
 }
