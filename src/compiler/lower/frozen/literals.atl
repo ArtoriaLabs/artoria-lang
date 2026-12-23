@@ -11,7 +11,9 @@ from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.syntax.literals import unquote
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Form, Mode, Model, access
-from compiler.frontend.types.resolve import frozen_type
+from compiler.frontend.types.generics import Evidence, instantiate
+from compiler.frontend.types.records import layout as layout_record
+from compiler.target.abi.layout import view_size
 
 @pure
 func string_literal(@borrow n Node, kind Kind) bool =>
@@ -30,27 +32,79 @@ func infer(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<int64, Erro
 	return value.typ
 }
 
-func table_type(@borrow_mut m Model, @borrow_mut c Code, decl Node, expected int64) Result<int64, Error> {
+struct Table {
+	var typ, key, value int64
+}
+
+// The literal is three consecutive readonly slices. Check the actual
+// specialized fields before writing relocations into a source-defined
+// record, even if the SDK has been locally modified.
+@private @pure
+func valid_columns(m Model, table Table) bool {
+	t := m.typ(table.typ)
+	if t.size != view_size * 3 {
+		return false
+	}
+	elements := int64[3]{table.key, table.value, m.u32}
+	field := m.node(t.decl).left
+	for i, elem in elements {
+		n := m.tree.node(field)
+		info := m.param_info(t.decl, field)
+		column := m.typ(info.typ)
+		if n.op != Op.field || column.form != Form.slice || column.elem != elem ||
+			info.mode != Mode.read || info.offset != int64(i * view_size) ||
+			!m.tree.has(n.attrs, "readonly") || !m.tree.has(n.attrs, "private") || !m.tree.has(n.attrs, "required") {
+			return false
+		}
+		field = n.next
+	}
+	return true
+}
+
+func table_type(@borrow_mut m Model, @borrow_mut c Code, decl Node, expected int64) Result<Table, Error> {
 	n := m.tree.node(decl.right)
 	if !m.tree.has(decl.attrs, "const") {
 		return_err m.tree.error_at(decl.token, "a map literal requires a const binding")
 	}
-	if access(m.tree, decl.attrs, m.local_info(decl.left).mode) != Mode.plain {
+	if access(m.tree, decl.attrs, access(m.tree, m.tree.node(decl.left).attrs, Mode.plain)) != Mode.plain {
 		return_err m.tree.error_at(decl.token, "a frozen map has static storage")
 	}
-	if expected != 0 {
-		if m.typ(expected).form != Form.frozen {
-			return_err m.tree.error_at(decl.token, "a const map must have type FrozenMap<K, V>")
+	template := m.tree.frozen_decl
+	if template == 0 {
+		return_err m.tree.error_at(n.token, "a map literal requires std.collections.frozen.FrozenMap")
+	}
+	if expected == 0 {
+		if n.right == 0 {
+			return_err m.tree.error_at(n.token, "an empty map needs an explicit FrozenMap<K, V> type")
 		}
-		return expected
+		first := m.tree.node(n.right)
+		var args Evidence[2]
+		args[0].typ = infer(m, c, first.left)?
+		args[1].typ = infer(m, c, first.right)?
+		instance := instantiate(m, template, n.token, args.view())?
+		layout_record(m, instance)?
+		expected = m.info(instance).typ
 	}
-	if n.right == 0 {
-		return_err m.tree.error_at(n.token, "an empty map needs an explicit FrozenMap<K, V> type")
+	t := m.typ(expected)
+	if t.form != Form.record || m.original(t.decl) != template {
+		return_err m.tree.error_at(decl.token, "a const map must have type std.collections.frozen.FrozenMap<K, V>")
 	}
-	first := m.tree.node(n.right)
-	key := infer(m, c, first.left)?
-	value := infer(m, c, first.right)?
-	return frozen_type(m, n.token, key, value)
+	param := m.tree.node(template).right
+	key := m.record_argument(t, param).typ
+	value := m.record_argument(t, m.tree.node(param).next).typ
+	k := m.typ(key).form
+	v := m.typ(value).form
+	if !k.numeric() && k != Form.enumeration && k != Form.boolean && key != m.text {
+		return_err m.tree.error_at(n.token, "map keys must be strings, integers, booleans or enums")
+	}
+	if !v.numeric() && v != Form.enumeration && v != Form.boolean && v != Form.real && value != m.text {
+		return_err m.tree.error_at(n.token, "map values must be strings or constant scalars")
+	}
+	table := Table{typ: expected, key: key, value: value}
+	if !valid_columns(m, table) {
+		return_err m.tree.error_at(n.token, "invalid map literal layout, expected private readonly key, value and index slices")
+	}
+	return table
 }
 
 @private
@@ -96,19 +150,18 @@ func store(@borrow_mut m Model, @borrow_mut c Code, id, typ, at, width int64, @b
 // Write columns separately so pointer relocations are in address order.
 // No code or per-entry heap object is needed to initialize a table.
 @private
-func encode(@borrow_mut m Model, @borrow_mut c Code, symbol, typ int64, n Node) Result<TableData, Error> {
-	table := m.typ(typ)
-	layout := Layout.of(m, typ, n.third)
+func encode(@borrow_mut m Model, @borrow_mut c Code, symbol int64, table Table, n Node) Result<TableData, Error> {
+	key_size := m.typ(table.key).size
+	value_size := m.typ(table.value).size
+	layout := Layout.of(key_size, value_size, n.third)
 	pending data := TableData.new(symbol)?
 	layout.initialize(data.contents, data.pointers)?
 	data.header = data.pointers.len
-	key_size := m.typ(table.count).size
-	value_size := m.typ(table.elem).size
 	id := n.right
 	at := layout.values
 	for id != 0 {
 		item := m.tree.node(id)
-		store(m, c, item.right, table.elem, at, value_size, data)?
+		store(m, c, item.right, table.value, at, value_size, data)?
 		at = unchecked(at + value_size)
 		id = item.next
 	}
@@ -120,7 +173,7 @@ func encode(@borrow_mut m Model, @borrow_mut c Code, symbol, typ int64, n Node) 
 	at = layout.keys
 	for id != 0 {
 		item := m.tree.node(id)
-		store(m, c, item.left, table.count, at, key_size, data)?
+		store(m, c, item.left, table.key, at, key_size, data)?
 		if !layout.insert(data.contents, row, key_size)? {
 			return_err m.tree.issue(item.token, Reason.frozen_duplicate, "duplicate FrozenMap key")
 		}
@@ -131,8 +184,8 @@ func encode(@borrow_mut m Model, @borrow_mut c Code, symbol, typ int64, n Node) 
 	return data
 }
 
-func table_data(@borrow_mut m Model, @borrow_mut c Code, symbol, typ int64, n Node) Result<void, Error> {
-	data := encode(m, c, symbol, typ, n)?
+func table_data(@borrow_mut m Model, @borrow_mut c Code, symbol int64, table Table, n Node) Result<void, Error> {
+	data := encode(m, c, symbol, table, n)?
 	if c.checking {
 		data.destroy()
 		return
