@@ -1,7 +1,8 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// Copying a live hash index directly is inspired by Go's map clone.
+// Retry insertion only after rehashing and copy live indexes directly, as in Go.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L267-L365
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L978-L1011
 
 from std.collections.maps.entries import Entries
@@ -48,11 +49,8 @@ struct Map<K Hashable, V Any> {
 	func entries() @borrow(this) Entries<K, V> => Entries<K, V>{keys: this.keys(), values: this.values()}
 
 	@private @pure @inline
-	@ensures(return < this.slots.len)
+	@requires(this.slots.len > 0) @ensures(return < this.slots.len)
 	func probe(key K, hash uint32) Result<usize> {
-		if unlikely(this.slots.len == 0) {
-			return_err CommonError.Bounds
-		}
 		@readonly mask := this.slots.len - 1
 		offset := usize.wrap(hash)
 		for {
@@ -76,7 +74,7 @@ struct Map<K Hashable, V Any> {
 
 	@pure @inline
 	func find(key K) Result<usize?> {
-		if this.rows.keys.len != 0 {
+		if this.slots.len != 0 {
 			slot := this.probe(key, hash_key(key))?
 			id := this.slots[slot].id
 			if id != 0 {
@@ -88,7 +86,7 @@ struct Map<K Hashable, V Any> {
 
 	@operator(index) @pure @inline
 	func get(key K) Result<@borrow(this) V> {
-		if this.rows.keys.len != 0 {
+		if this.slots.len != 0 {
 			slot := this.probe(key, hash_key(key))?
 			id := this.slots[slot].id
 			if id != 0 {
@@ -110,51 +108,53 @@ struct Map<K Hashable, V Any> {
 		return this.rows.values.at_mut(index)
 	}
 
-	// Dense row for a side column. A missing key always appends.
+	// Dense row for a side column. Updates need no free space. Only a
+	// new key at the load limit needs to grow and probe again.
 	func upsert(key K, value V, replace bool = true) Result<usize> {
 		hash := hash_key(key)
-		size := this.slots.len
-		var slot usize
-		if size != 0 {
-			slot = this.probe(key, hash)?
-			id := (this.slots.at(slot)?).id
-			if id != 0 {
-				at := usize(id) - 1
-				if replace {
-					this.rows.replace(at, value)?
+		for {
+			if this.slots.len != 0 {
+				slot := this.probe(key, hash)?
+				id := this.slots[slot].id
+				if id != 0 {
+					at := usize(id) - 1
+					if replace {
+						this.rows.replace(at, value)?
+					}
+					return at
 				}
-				return at
+				index := this.rows.keys.len
+				if likely(index < this.capacity()) {
+					this.rows.append(key, value)?
+					this.slots[slot] = Slot{hash: hash, id: uint32.wrap(index + 1)}
+					return index
+				}
 			}
+			this.reserve(this.rows.keys.len + 1)?
 		}
-		count := this.rows.keys.len + 1
-		if unlikely(count > capacity_of(size)) {
-			this.reserve(count)?
-			slot = this.probe(key, hash)?
-		}
-		this.rows.append(key, value)?
-		this.slots.set(slot, Slot{hash: hash, id: uint32.wrap(count)})?
-		return count - 1
 	}
 
 	// Shift a probe backward only when its search would cross the hole.
 	// A failed lookup can then stop at the first empty slot, even after churn.
-	@private @no_heap
-	func erase(index usize) Result {
-		mask := unchecked(this.slots.len - 1)
+	@private @no_heap @requires(index < this.slots.len)
+	func erase(index usize) {
+		@borrow_mut slots := this.slots.view_mut()
+		@readonly mask := slots.len - 1
 		hole := index
-		i := index
+		offset := index + 1
 		for {
-			i = unchecked(i + 1) & mask
-			slot := this.slots.at(i)?
+			i := offset & mask
+			slot := slots[i]
 			if slot.id == 0 {
-				this.slots.set(hole, Slot{})?
+				slots[hole & mask] = Slot{}
 				return
 			}
 			home := usize.wrap(slot.hash) & mask
 			if (unchecked(i - home) & mask) > (unchecked(hole - home) & mask) {
-				this.slots.set(hole, slot)?
+				slots[hole & mask] = slot
 				hole = i
 			}
+			offset = i + 1
 		}
 	}
 
@@ -178,16 +178,19 @@ struct Map<K Hashable, V Any> {
 	// Dense stores use swap-removal. A parallel column (such as TTLs)
 	// can remove the same index without borrowing a key during mutation.
 	func remove_at(index usize) Result {
-		@borrow key := this.rows.keys.at(index)?
+		if unlikely(index >= this.rows.keys.len || this.slots.len == 0) {
+			return_err CommonError.Bounds
+		}
+		@borrow key := this.rows.keys[index]
 		slot := this.probe(key, hash_key(key))?
-		this.remove_slot(slot, uint32.wrap(unchecked(index + 1)))?
+		this.remove_slot(slot, uint32.wrap(index + 1))?
 		this.rows.erase(index)?
 	}
 
 	// Detach a live key before removing its row.
 	@private
 	func unlink(key K) Result<usize?> {
-		if this.rows.keys.len == 0 {
+		if this.slots.len == 0 || this.rows.keys.len == 0 {
 			return null
 		}
 		slot := this.probe(key, hash_key(key))?
@@ -199,14 +202,14 @@ struct Map<K Hashable, V Any> {
 		return usize(id) - 1
 	}
 
-	@private @requires(slot < this.slots.len)
+	@private @requires(slot < this.slots.len && this.rows.keys.len > 0)
 	func remove_slot(slot usize, id uint32) Result {
 		if usize(id) != this.rows.keys.len {
-			@borrow last := this.rows.keys.at(unchecked(this.rows.keys.len - 1))?
+			@borrow last := this.rows.keys[this.rows.keys.len - 1]
 			moved := this.probe(last, hash_key(last))?
 			this.slots[moved].id = id
 		}
-		this.erase(slot)?
+		this.erase(slot)
 	}
 
 	// Copy the index once, without rehashing. After large deletions

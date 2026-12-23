@@ -6,6 +6,9 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L226-L261
 
 from std.collections.maps.entries import Entries
+from std.collections.maps.sizing import groups_for
+from std.memory.layout import max_elements
+from std.contracts import requires
 from std.memory.ownership import swap_storage
 from std.generics import Any, Hashable
 from std.errors import CommonError
@@ -31,10 +34,10 @@ struct Group {
 	var control uint64
 	var rows uint32[8]
 
-	@inline @no_heap
-	func put(lane usize, marker uint64, id uint32) Result {
+	@requires(lane < 8) @inline @no_heap
+	func put(lane usize, marker uint64, id uint32) {
 		shift := (uint64.wrap(lane) << 3) & 63
-		this.rows.set(lane, id)?
+		this.rows[lane] = id
 		this.control = (this.control & ~(uint64(255) << shift)) | (marker << shift)
 	}
 }
@@ -79,14 +82,18 @@ struct GroupedMap<K Hashable, V Any> {
 	// ID zero, whether they are virgin or awaiting reuse.
 	@private @pure
 	func probe(key K, hash uint32) Result<usize> {
-		mask := unchecked(this.groups.len - 1)
-		pos := usize.wrap(hash) & mask
+		if unlikely(this.groups.len == 0) {
+			return_err CommonError.Bounds
+		}
+		@readonly mask := this.groups.len - 1
+		offset := usize.wrap(hash)
 		wanted := unchecked(tag(hash) * ones)
 		var vacant usize
 		var found_free bool
 		var step usize
 		for {
-			@borrow group := this.groups.at(pos)?
+			pos := offset & mask
+			@borrow group := this.groups[pos]
 			candidates := matches(group.control ^ wanted)
 			for candidates != 0 {
 				lane := usize(candidates.trailing_zeros() >> 3)
@@ -107,32 +114,34 @@ struct GroupedMap<K Hashable, V Any> {
 				}
 			}
 			unchecked(step++)
-			pos = unchecked(pos + step) & mask
+			offset = unchecked(pos + step)
 		}
 	}
 
-	@private
+	@private @requires(size > 0 && size <= max_elements<Group>())
 	func rebuild(size usize) Result {
 		if size != this.groups.len {
-			this.rows.reserve(unchecked(size * 7))?
+			this.rows.reserve(size * 7)?
 		}
 		scoped next := List<Group>.new(size)?
 		next.resize(size)?
-		mask := unchecked(size - 1)
+		@borrow_mut groups := next.view_mut()
+		@readonly mask := groups.len - 1
 		for i, key in this.rows.keys {
 			hash := hash_key(key)
-			pos := usize.wrap(hash) & mask
+			offset := usize.wrap(hash)
 			var step usize
 			for {
-				@borrow_mut group := next.at_mut(pos)?
+				pos := offset & mask
+				@borrow_mut group := groups[pos]
 				free := ~group.control & highs
 				if free != 0 {
 					lane := usize(free.trailing_zeros() >> 3)
-					group.put(lane, tag(hash), uint32.wrap(i + 1))?
+					group.put(lane, tag(hash), uint32.wrap(i + 1))
 					break
 				}
 				unchecked(step++)
-				pos = unchecked(pos + step) & mask
+				offset = unchecked(pos + step)
 			}
 		}
 		swap_storage(this.groups, next)
@@ -140,17 +149,12 @@ struct GroupedMap<K Hashable, V Any> {
 	}
 
 	func reserve(count usize) Result {
-		if unlikely(count > 3758096384) {
-			return_err CommonError.InvalidArgument
-		}
-		// At most 2^29 groups of eight lanes with one spare per group.
+		// Eight lanes per group. Leave one lane per group free on average.
 		if count > this.groups.len * 7 {
-			var size usize = 1
-			for count > unchecked(size * 7) {
-				size = size << 1
-			}
-			this.rebuild(size)?
-		} else if count > this.rows.keys.len &&
+			const max_groups = max_elements<Group>()
+			const limit = max_groups < 1 << 29 ? max_groups : usize(1) << 29
+			this.rebuild(groups_for(count, 7, limit)?)?
+		} else if this.groups.len != 0 && count > this.rows.keys.len &&
 			count - this.rows.keys.len > unchecked(this.capacity() - this.occupied) {
 			// A new key may miss every tombstone. Budget for that case.
 			this.rebuild(this.groups.len)?
@@ -162,16 +166,17 @@ struct GroupedMap<K Hashable, V Any> {
 	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L226-L261
 	@private @pure
 	func lookup(key K) Result<uint32> {
-		if this.rows.keys.len == 0 {
+		if this.groups.len == 0 {
 			return 0
 		}
 		hash := hash_key(key)
-		mask := unchecked(this.groups.len - 1)
-		pos := usize.wrap(hash) & mask
+		@readonly mask := this.groups.len - 1
+		offset := usize.wrap(hash)
 		wanted := unchecked(tag(hash) * ones)
 		var step usize
 		for {
-			@borrow group := this.groups.at(pos)?
+			pos := offset & mask
+			@borrow group := this.groups[pos]
 			candidates := matches(group.control ^ wanted)
 			for candidates != 0 {
 				lane := usize(candidates.trailing_zeros() >> 3)
@@ -185,7 +190,7 @@ struct GroupedMap<K Hashable, V Any> {
 				return 0
 			}
 			unchecked(step++)
-			pos = unchecked(pos + step) & mask
+			offset = unchecked(pos + step)
 		}
 	}
 
@@ -248,7 +253,7 @@ struct GroupedMap<K Hashable, V Any> {
 		}
 		this.rows.append(key, value)?
 		@borrow_mut group := this.groups.at_mut(slot >> 3)?
-		group.put(slot & 7, tag(hash), uint32.wrap(count))?
+		group.put(slot & 7, tag(hash), uint32.wrap(count))
 		if !erased {
 			unchecked(this.occupied++)
 		}
@@ -302,7 +307,7 @@ struct GroupedMap<K Hashable, V Any> {
 		@borrow_mut group := this.groups.at_mut(slot >> 3)?
 		// Removing from a full group must preserve the probe sequence.
 		empty := matches(group.control)
-		group.put(slot & 7, empty != 0 ? 0 : 1, 0)?
+		group.put(slot & 7, empty != 0 ? 0 : 1, 0)
 		if empty != 0 {
 			unchecked(this.occupied--)
 		}
