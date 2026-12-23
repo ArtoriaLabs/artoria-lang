@@ -1,0 +1,95 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Track the input providers of a byte permutation, inspired by LLVM.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/Local.cpp#L3263-L3318
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/Local.cpp#L3529-L3607
+
+from compiler.frontend.analysis.constants import rotated
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+from compiler.ir.code import Code
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.lanes import Lane
+from compiler.ir.steps import Operation
+
+// Each output byte holds a set of contributing input bytes. A logical
+// shift moves whole sets, an OR takes their union, and a mask must keep
+// or remove every bit of a byte. An exact singleton in every position
+// proves the permutation for all possible input words.
+@private @pure
+func permute(op Operator, left, right uint64, literal bool, width int64) uint64? {
+	if !literal {
+		return op == Operator.bit_or ? left | right : null
+	}
+	if op == Operator.bit_and && unchecked((right & 0x0101_0101_0101_0101) * 255) == right {
+		return left & right
+	}
+	if right >= uint64.wrap(unchecked(width * 8)) || right & 7 != 0 {
+		return null
+	}
+	return switch op {
+		.shl => left << (right & 63),
+		.shr => left >> (right & 63),
+		(.rotate_left, .rotate_right) => rotated(left, right, width, op == Operator.rotate_left),
+		_ => null,
+	}
+}
+
+@private @pure
+func word(@borrow use Transfer, typ, width, at int64) bool =>
+	use.width == width && use.form == Form.unsigned_number && !use.signed &&
+	use.typ == typ && use.at == at && use.global_id == 0 && !use.reference &&
+	!use.indirect && (use.literal() || (use.slot > 0 && use.offset == 0))
+
+// Run once in definition order. Use the pipeline's slot workspace
+// before SSA construction, so shared subexpressions cost one visit.
+@private @no_heap
+func reversal(operations Transfer[], @borrow_mut providers int64[], input, result, typ, width, at int64) Result<bool> {
+	mask := width == 4 ? uint64(0xffff_ffff) : ~uint64(0)
+	providers.set(unchecked(input - 1), int64.wrap(uint64(0x8040_2010_0804_0201) & mask))?
+	var i usize
+	for i < operations.len {
+		@borrow x := operations[i]
+		@borrow y := operations.at(unchecked(i + 1))?
+		@borrow out := operations.at(unchecked(i + 2))?
+		if out.action != Action.binary || x.action != Action.operand || y.action != Action.operand ||
+			!word(out, typ, width, at) || !word(x, typ, width, at) || !word(y, typ, width, at) || x.literal() {
+			return false
+		}
+		left := uint64.wrap(providers.at(unchecked(x.slot - 1))?)
+		right := y.literal() ? uint64.wrap(y.offset) : uint64.wrap(providers.at(unchecked(y.slot - 1))?)
+		if value := permute(out.op, left, right, y.literal(), width) {
+			providers.set(unchecked(out.slot - 1), int64.wrap(value & mask))?
+		} else {
+			return false
+		}
+		i = unchecked(i + 3)
+	}
+	expected := width == 4 ? uint64(0x0102_0408) : uint64(0x0102_0408_1020_4080)
+	return uint64.wrap(providers.at(unchecked(result - 1))?) == expected
+}
+
+func reverses_bytes(@borrow_mut c Code, @borrow input Transfer) Result<bool> {
+	if c.ret.form != Form.unsigned_number || (c.ret.size != 4 && c.ret.size != 8) ||
+		c.frame.body.len != unchecked(c.header + 1) || c.frame.moves.len < 12 || c.frame.moves.len % 3 != 0 {
+		return false
+	}
+	jump := c.frame.body.at(c.header)?
+	if jump.op != Operation.jump || jump.value != c.done {
+		return false
+	}
+	end := c.frame.moves.len - 2
+	src := c.frame.moves.at(end)?
+	dst := c.frame.moves.at(unchecked(end + 1))?
+	typ := c.ret.typ
+	width := c.ret.size
+	if !word(src, typ, width, c.header) || !word(dst, typ, width, c.header) ||
+		src.action != Action.read || src.lane != Lane.result || dst.action != Action.write ||
+		dst.slot != c.ret.slot || dst.lane != Lane.result {
+		return false
+	}
+	c.pipeline.graph.work.clear()
+	c.pipeline.graph.work.resize(c.frame.slots.len)?
+	return reversal(c.frame.moves[1..end], c.pipeline.graph.work.view_mut(), input.slot, src.slot, typ, width, c.header)
+}

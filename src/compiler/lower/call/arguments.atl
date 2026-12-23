@@ -130,6 +130,32 @@ func check_safety(@borrow_mut m Model, fn, token int64, in_unsafe bool) Result<v
 	return_err m.tree.issue(token, Reason.unsafe_required, "this call requires an unsafe block", decl.token)
 }
 
+// A simple name can still invoke a view conversion when passed to a
+// borrowed parameter. Check both the syntax and the destination modes.
+// Inspect the argument list once, never once per earlier operand.
+@private @pure
+func stable_scalars(m Model, fn int64, @borrow inputs Arguments) bool {
+	if inputs.assigned != 0 {
+		return false
+	}
+	arg := inputs.arg
+	param := inputs.param
+	for arg != 0 {
+		item := m.tree.node(arg)
+		if !item.stable || param == 0 {
+			return false
+		}
+		spec := m.param_info(fn, param)
+		if spec.mode != Mode.plain || !m.typ(spec.typ).form.scalar_receiver() {
+			return false
+		}
+		arg = item.next
+		param = m.tree.node(param).next
+	}
+	// Defaults are literals, enum members or null.
+	return true
+}
+
 func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, inputs Arguments) Result<Value, Error> {
 	decl := m.node(fn)
 	if decl.op != Op.function && decl.op != Op.prototype {
@@ -187,6 +213,11 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 	out.immutable = info.immutable
 	@readonly mark := c.flow.loans.len
 	contract := info.conditions != 0 || info.guarantees != 0
+	inputs.param = m.first_param(fn)
+	scalar := receiver.form.scalar_receiver()
+	defer_reads := !contract && info.projection == 0 &&
+		(scalar || (receiver.typ == 0 && inputs.arg != 0 && m.tree.node(inputs.arg).next != 0)) &&
+		stable_scalars(m, fn, inputs)
 	carries := ret.carries || (info.receiver != 0 && m.tree.text(decl.token) == "new")
 	if receiver.typ != 0 {
 		if carries {
@@ -201,7 +232,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 			if receiver.depends.id != 0 {
 				reserve_storage(m, c.flow, receiver.depends, false, mark)?
 			}
-		} else if !receiver.form.scalar_receiver() && m.tree.text(decl.token) != "new" {
+		} else if !scalar && m.tree.text(decl.token) != "new" {
 			write := !info.readonly
 			reserve(m, c.flow, receiver, write, mark, contract || info.view_pair != 0)?
 			if receiver.form == Form.object || receiver.form == Form.contract {
@@ -211,9 +242,13 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		if info.dependency != 0 && m.tree.find(info.dependency, "this") != 0 {
 			retain_source(m, c, out, receiver, info.retained, false)?
 		}
-		if receiver.form.scalar_receiver() {
-			this_value := snapshot(m, c, receiver)
-			c.push(this_value)?
+		if scalar {
+			if defer_reads || receiver.immediate {
+				c.push(receiver)?
+			} else {
+				this_value := snapshot(m, c, receiver)
+				c.push(this_value)?
+			}
 		} else if receiver.form == Form.object {
 			c.push(receiver)?
 		} else if info.consuming {
@@ -222,7 +257,6 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 			c.push(receiver.ref())?
 		}
 	}
-	inputs.param = m.first_param(fn)
 	@readonly first := c.args.len
 	for inputs.arg != 0 || inputs.param != 0 {
 		arg := inputs.next(m, c.flow.step)?
@@ -282,11 +316,10 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 				}
 				// A moved @no_copy argument already grants the callee exclusive
 				// use of this slot. Other values need a private snapshot.
-				// Later arguments can write an earlier operand through its
-				// parent or an alias. Only a fresh slot or an immediate is
-				// already independent of all preceding storage.
+				// Capture before any later argument can write the source or
+				// its parent. Postconditions also need the pre-call value.
 				if !v.no_copy && !v.immediate && !v.fresh(before) &&
-					(inputs.arg != 0 || info.guarantees != 0 || m.typ(v.typ).aggregate()) {
+					((inputs.arg != 0 && !defer_reads) || info.guarantees != 0 || m.typ(v.typ).aggregate()) {
 					saved := snapshot(m, c, v)
 					if info.conditions != 0 {
 						captured(m, c, info.conditions, arg.slot, v, saved)?

@@ -86,12 +86,16 @@ func bits_of<T Float>(value T) T.Bits {
 
 ## Compile-time functions
 
+A `const` initializer can call an ordinary `@pure` function or method
+when its receiver, arguments and scalar body can be evaluated at compile
+time. The compiler still checks the whole function for every input allowed
+by its signature and contracts. The same function can take runtime inputs.
+
 `@comptime @pure` requires a free function to run during compilation.
-Arguments must be constant. Parameters, locals and results can be integers,
-floats or booleans. Scalar expressions support arithmetic, comparisons,
-conditionals, bit casts and calls to other compile-time functions. A compile-time function has no runtime
-address. Use its result in an ordinary expression, an array length or a
-contract. Fixed-array limits apply after specialization.
+It has no runtime address. Use it in expressions, array lengths and contracts.
+Both forms support integers, floats, booleans, scalar locals, arithmetic,
+bit casts, `if`, conditional and `switch` expressions and nested calls.
+Fixed-array limits apply after specialization.
 
 ```atl
 from std.generics import Any
@@ -359,7 +363,7 @@ for a nonzero divisor.
   `@pure`. Intermediate paths are released on both success and failure.
   Apply `?` once to propagate, or match the result locally.
 - `unchecked(expr)` requests wrapping integer arithmetic with a plain result.
-  Addition, subtraction, multiplication and explicit integer casts wrap at
+  Addition, subtraction, multiplication, powers and explicit integer casts wrap at
   each operation's width. A postfix update writes the new value and yields
   the old one when used in an expression. Evaluate fallible inputs first.
   Reject calls returning `Result`, even with `?`.

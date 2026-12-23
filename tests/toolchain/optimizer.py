@@ -621,10 +621,11 @@ def check_vector_shapes(compiler, listing):
                 raise AssertionError(f"{target} lost the scalar failure path in {name}")
 
         shifts = inspect(compiler, listing, "shifts_test.atl", target=target, remarks=remarks)
-        for name, shape in (("top_bits", "u8x16"), ("rotate_halfwords", "u16x8"),
-                            ("mix_bits", "u32x4"), ("wide_bits", "u64x2")):
+        for name, shape in (("top_bits", "u8x16"), ("mix_bits", "u32x4"), ("wide_bits", "u64x2")):
             if not any(shape in row for row in live(shifts, name, "shift_vector")):
                 raise AssertionError(f"{target} missing {shape} logical shift in {name}")
+        if not any("u16x8" in row for row in live(shifts, "rotate_halfwords", "rotate_vector_right")):
+            raise AssertionError(f"{target} did not combine complementary shifts into a packed rotation")
         rotations = live(shifts, "rotate_elements", "rotate_vector_right")
         for shape in ("u16x8", "u32x4", "u64x2"):
             if not any(shape in row for row in rotations):

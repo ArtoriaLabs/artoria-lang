@@ -5,7 +5,8 @@ from compiler.frontend.evaluation.contracts import verify_conditions
 from compiler.frontend.evaluation.context import Binding, Evaluation, Scalar, Scope
 from compiler.frontend.evaluation.expressions import expression
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Form, Mode
 from compiler.frontend.types.resolve import resolve_type
 
@@ -19,6 +20,9 @@ func block(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id,
 	mark := session.locals.len
 	var result Scalar
 	for current != 0 {
+		if scope.ordinary && result.typ != 0 {
+			break
+		}
 		n := m.tree.node(current)
 		session.visit(m, n.token, depth)?
 		next := unchecked(depth + 1)
@@ -48,17 +52,75 @@ func block(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id,
 				if test.typ != m.boolean {
 					return_err m.tree.issue(n.token, Reason.compile_time, "expected a boolean condition")
 				}
-				yes := block(m, session, scope, n.right, typ, next, run && test.bits != 0)?
-				no := block(m, session, scope, n.third, typ, next, run && test.bits == 0)?
+				if scope.ordinary {
+					branch := test.bits != 0 ? n.right : n.third
+					result = block(m, session, scope, branch, typ, next, run)?
+				} else {
+					yes := block(m, session, scope, n.right, typ, next, run && test.bits != 0)?
+					no := block(m, session, scope, n.third, typ, next, run && test.bits == 0)?
+					if run {
+						result = test.bits != 0 ? yes : no
+					} else if result.typ == 0 && yes.typ != 0 && no.typ != 0 {
+						result = yes
+					}
+				}
+			case Op.loop:
+				value := counted(m, session, scope, n, typ, next, run)?
 				if run {
-					result = test.bits != 0 ? yes : no
-				} else if result.typ == 0 && yes.typ != 0 && no.typ != 0 {
-					result = yes
+					result = value
 				}
 			default:
-				return_err m.tree.issue(n.token, Reason.compile_time, "expected a constant local, if or return during constant evaluation")
+				return_err m.tree.issue(n.token, Reason.compile_time, "expected a scalar local, if, range loop or return during constant evaluation")
 		}
 		current = n.next
+	}
+	session.locals.truncate(mark)?
+	return result
+}
+
+// Each iteration has a fresh lexical scope and counts against the
+// same evaluation budget, including an iteration with an empty body.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/AST/ExprConstant.cpp#L6009-L6024
+@private
+func counted(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node,
+			typ int64, depth int32, active bool) Result<Scalar, Error> {
+	source := m.tree.node(n.left)
+	item := m.tree.node(n.third)
+	if n.third == 0 || item.third != 0 || m.tree.has(item.attrs, "borrow_mut") ||
+		source.op != Op.binary || m.tree.token(source.token).operator != Operator.range {
+		return_err m.tree.issue(n.token, Reason.compile_time, "expected a single integer range binding")
+	}
+	var index, limit Scalar
+	if m.tree.node(source.left).op == Op.literal {
+		// A leading literal takes its type from the upper endpoint.
+		limit = expression(m, session, scope, source.right, 0, depth, active)?
+		index = expression(m, session, scope, source.left, limit.typ, depth, active)?
+	} else {
+		index = expression(m, session, scope, source.left, 0, depth, active)?
+		limit = expression(m, session, scope, source.right, index.typ, depth, active)?
+	}
+	if !m.typ(index.typ).numeric() || index.typ != limit.typ {
+		return_err m.tree.issue(n.token, Reason.compile_time, "constant range endpoints must have the same integer type")
+	}
+	signed := m.typ(index.typ).form == Form.signed_number
+	mark := session.locals.len
+	session.locals.append(Binding{token: item.token, value: index})?
+	scope.end = session.locals.len
+	var result Scalar
+	if active {
+		for signed ? int64.wrap(index.bits) < int64.wrap(limit.bits) : index.bits < limit.bits {
+			session.visit(m, n.token, depth)?
+			session.bind(mark, 0, index)?
+			result = block(m, session, scope, n.right, typ, depth, true)?
+			if result.typ != 0 {
+				break
+			}
+			// The exclusive upper bound is representable, including
+			// when advancing a sign-extended -1 to zero.
+			index.bits = unchecked(index.bits + 1)
+		}
+	} else {
+		_ = block(m, session, scope, n.right, typ, depth, false)?
 	}
 	session.locals.truncate(mark)?
 	return result
@@ -78,6 +140,9 @@ func require_scalar(@borrow_mut m Model, fn, site int64, method bool) Result<voi
 	if info.unavailable || !info.pure || info.provided || info.foreign || info.requires_unsafe ||
 		info.slot != 0 || decl.op != Op.function || decl.third == 0 {
 		return_err m.tree.issue(site, Reason.compile_time, "constant evaluation requires a direct @pure ATL function", decl.token)
+	}
+	if method != (info.receiver != 0 && !m.tree.has(decl.attrs, "static")) {
+		return_err m.tree.issue(site, Reason.compile_time, "constant call has the wrong receiver", decl.token)
 	}
 	if info.compile_time || info.evaluated {
 		return
@@ -121,8 +186,9 @@ func evaluate(@borrow_mut m Model, @borrow_mut session Evaluation, fn int64, fir
 	if active && info.conditions != 0 {
 		verify_conditions(m, session, params, info.conditions, site)?
 	}
-	outer := m.enter_instance(fn)
-	scope := Scope{first: params, end: session.locals.len, receiver: info.receiver, method: method}
+	outer := m.context()
+	m.begin_function(origin, unchecked(fn - origin), info.receiver)
+	scope := Scope{first: params, end: session.locals.len, receiver: info.receiver, method: method, ordinary: !info.compile_time}
 	value := block(m, session, scope, decl.third, typ, depth, active)?
 	m.restore_context(outer)
 	if active && info.guarantees != 0 {
@@ -147,12 +213,6 @@ func evaluate(@borrow_mut m Model, @borrow_mut session Evaluation, fn int64, fir
 // Check a declaration without inventing values for its arguments.
 func verify(@borrow_mut m Model, fn int64) Result<void, Error> {
 	scoped session := Evaluation.new()?
-	param := m.first_param(fn)
-	for param != 0 {
-		n := m.tree.node(param)
-		value := Scalar{typ: m.param_info(fn, param).typ}
-		session.locals.append(Binding{token: n.token, value: value})?
-		param = n.next
-	}
+	_ = session.inputs(m, fn, Scalar{})?
 	_ = evaluate(m, session, fn, 0, 0, false)?
 }

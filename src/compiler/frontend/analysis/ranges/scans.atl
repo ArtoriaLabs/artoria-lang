@@ -1,0 +1,105 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A full-width bit search has a precise result interval even when
+// optimization is disabled. Related LLVM shift-until-bit-test idiom.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp#L3464-L3528
+
+from compiler.frontend.analysis.ranges import Interval
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.literals import integer
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Op, Node
+from compiler.frontend.types.model import Model, Type, Form
+
+@pure
+func excludes_zero(@borrow bounds Interval, signed bool) bool =>
+	bounds.nonzero || (bounds.known && !bounds.contains(0, signed))
+
+@pure
+func scan_range(@borrow bounds Interval, t Type) Interval {
+	bits := uint64.wrap(unchecked(t.size * 8))
+	limit := excludes_zero(bounds, t.form == Form.signed_number) ? unchecked(bits - 1) : bits
+	return Interval{known: true, hi: limit}
+}
+
+@private @pure
+func binary(m Model, @borrow n Node, op Operator) bool =>
+	n.op == Op.binary && m.tree.token(n.token).operator == op
+
+@private @pure
+func named(m Model, id int64, name string) bool {
+	n := m.tree.node(id)
+	return n.op == Op.name && m.tree.text(n.token) == name
+}
+
+@private
+func number(m Model, id int64, expected uint64, cast int64 = 0) bool {
+	n := m.tree.node(id)
+	if cast != 0 {
+		callee := m.tree.node(n.left)
+		if n.op != Op.call || callee.op != Op.name || m.builtin(m.tree.text(callee.token)) != cast {
+			return false
+		}
+		n = m.tree.node(n.right)
+	}
+	if n.op != Op.literal || n.next != 0 || m.tree.token(n.token).kind != Kind.integer {
+		return false
+	}
+	value := integer(m.tree.text(n.token))
+	if value is Result.Err {
+		value.ignore_error()
+		return false
+	}
+	return value.value == expected
+}
+
+// The only successful exit must return the current index. Inspect
+// every bit exactly once, with no loop-carried writes or other exits.
+// The typed one in the mask fixes both the shift width and its bits.
+func bit_search(m Model, @borrow loop Node, typ int64, source string) Operator {
+	t := m.typ(typ)
+	if !t.numeric() || t.parameter || t.representation != 0 || loop.third == 0 {
+		return Operator.none
+	}
+	width := uint64.wrap(unchecked(t.size * 8))
+	binding := m.tree.node(loop.third)
+	range := m.tree.node(loop.left)
+	fallback := m.tree.node(loop.next)
+	if binding.third != 0 || binding.attrs != 0 || !binary(m, range, Operator.range) ||
+		!number(m, range.left, 0, typ) || !number(m, range.right, width) ||
+		fallback.op != Op.returned || fallback.next != 0 || !number(m, fallback.left, width) {
+		return Operator.none
+	}
+	index := m.tree.text(binding.token)
+	branch := m.tree.node(m.tree.node(loop.right).left)
+	if branch.op != Op.conditional || branch.next != 0 || branch.third != 0 || index == "_" || index == source {
+		return Operator.none
+	}
+	hit := m.tree.node(m.tree.node(branch.right).left)
+	test := m.tree.node(branch.left)
+	if hit.op != Op.returned || hit.next != 0 || !named(m, hit.left, index) ||
+		!binary(m, test, Operator.unequal) || !number(m, test.right, 0) {
+		return Operator.none
+	}
+	masked := m.tree.node(test.left)
+	if !binary(m, masked, Operator.bit_and) || !named(m, masked.left, source) {
+		return Operator.none
+	}
+	mask := m.tree.node(masked.right)
+	if !binary(m, mask, Operator.shl) || !number(m, mask.left, 1, typ) {
+		return Operator.none
+	}
+	if named(m, mask.right, index) {
+		return Operator.scan_low
+	}
+	position := m.tree.node(mask.right)
+	if binary(m, position, Operator.sub) && named(m, position.right, index) {
+		last := m.tree.node(position.left)
+		if number(m, position.left, unchecked(width - 1)) ||
+			(binary(m, last, Operator.sub) && number(m, last.left, width) && number(m, last.right, 1)) {
+			return Operator.scan_high
+		}
+	}
+	return Operator.none
+}

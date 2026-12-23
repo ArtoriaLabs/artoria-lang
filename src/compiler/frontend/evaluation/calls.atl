@@ -3,22 +3,41 @@
 
 from compiler.frontend.analysis.constants import integer_constant, scalar_constant
 from compiler.frontend.analysis.ranges import singleton
-from compiler.frontend.evaluation.context import Binding, Evaluation, Scalar, Scope
+from compiler.frontend.evaluation.context import Evaluation, Scalar, Scope
 from compiler.frontend.evaluation.expressions import expression
 from compiler.frontend.evaluation.functions import evaluate, require_scalar
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.scope import resolve_type_name
-from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.arguments import Arguments
 from compiler.frontend.types.generics import Evidence, explicit_types, instantiate
+from compiler.frontend.types.integers import conversion_hint
 from compiler.frontend.types.model import Model, Form, Info
 from compiler.frontend.types.representations import cast_types
 from compiler.frontend.types.resolve import bare_type, layout_query
 from compiler.frontend.types.signatures import signature
 
+// A layout or a range can demand a constant before the declaration
+// pass reaches the referenced function or primitive method.
 @private
-func target(@borrow_mut m Model, id int64) Result<int64, Error> {
+func prepare(@borrow_mut m Model, decl, receiver, site int64) Result<void, Error> {
+	if !m.preparing || m.info(decl).origin != 0 {
+		return
+	}
+	fn := m.tree.node(decl)
+	if m.info(decl).stale {
+		return_err m.tree.issue(site, Reason.compile_time, "circular compile-time signature", fn.token)
+	}
+	m.details.set(decl, Info{stale: true})?
+	t := m.typ(receiver)
+	outer := m.enter_scope(t.has_aliases ? t.decl : int64(0))
+	signature(m, decl, receiver)?
+	m.restore_context(outer)
+}
+
+@private
+func function_target(@borrow_mut m Model, id int64) Result<int64, Error> {
 	callee := m.tree.node(id)
 	name := callee.op == Op.generic ? m.tree.node(callee.left) : callee
 	decl := resolve_type_name(m.tree, name.token)
@@ -30,16 +49,7 @@ func target(@borrow_mut m Model, id int64) Result<int64, Error> {
 		if callee.op == Op.generic {
 			return_err m.tree.issue(name.token, Reason.compile_time, "unexpected type arguments")
 		}
-		if m.preparing && m.info(decl).origin == 0 {
-			if m.info(decl).stale {
-				return_err m.tree.issue(name.token, Reason.compile_time, "circular compile-time signature", fn.token)
-			}
-			m.details.set(decl, Info{stale: true})?
-			// A field extent can precede the function declaration.
-			outer := m.enter_scope()
-			signature(m, decl, 0)?
-			m.restore_context(outer)
-		}
+		prepare(m, decl, 0, name.token)?
 		return decl
 	}
 	if callee.op != Op.generic {
@@ -48,6 +58,72 @@ func target(@borrow_mut m Model, id int64) Result<int64, Error> {
 	scoped types := List<Evidence>.new()?
 	explicit_types(m, callee.right, types, fn.left)?
 	return instantiate(m, decl, name.token, types.view())
+}
+
+@private
+func conversion(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node,
+			typ int64, depth int32, active bool) Result<Scalar, Error> {
+	hint := conversion_hint(m, n.right, typ, scope.wrapping)
+	value := expression(m, session, scope, n.right, hint, depth, active)?
+	target := m.typ(typ)
+	if target.form == Form.real {
+		if value.typ != typ {
+			return_err m.tree.issue(n.token, Reason.compile_time, "expected a floating-point constant of the same precision")
+		}
+		return value
+	}
+	t := m.typ(value.typ)
+	check := !scope.wrapping || target.bounded
+	if !t.numeric() || (active && check && !singleton(value.bits).fits(t.form == Form.signed_number, target)) {
+		return_err m.tree.issue(n.token, Reason.compile_time, "invalid constant integer conversion")
+	}
+	return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, value.bits).bits)}
+}
+
+@private
+func wrapping_cast(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node,
+			typ int64, depth int32, active bool) Result<Scalar, Error> {
+	if n.right == 0 || m.tree.node(n.right).next != 0 {
+		return_err m.tree.issue(n.token, Reason.compile_time, "wrap expects one integer")
+	}
+	input := expression(m, session, scope, n.right, 0, depth, active)?
+	if !m.typ(input.typ).numeric() {
+		return_err m.tree.issue(n.token, Reason.compile_time, "wrap expects an integer")
+	}
+	return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, input.bits).bits)}
+}
+
+@private
+func invoke(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node, fn int64,
+			receiver Scalar, depth int32, active bool) Result<Scalar, Error> {
+	site := m.tree.node(n.left).token
+	require_scalar(m, fn, site, receiver.typ != 0)?
+	info := m.info(fn)
+	first := session.locals.len
+	params := session.inputs(m, fn, receiver)?
+	inputs := Arguments{arg: n.right, param: m.first_param(fn)}
+	for inputs.arg != 0 || inputs.param != 0 {
+		arg := inputs.next(m, n.token)?
+		if arg.param == 0 {
+			break
+		}
+		typ := m.param_info(fn, arg.param).typ
+		var value Scalar
+		if arg.defaulted {
+			value = Scalar{typ: typ, bits: uint64.wrap(m.param_info(fn, arg.expr).offset)}
+		} else {
+			value = expression(m, session, scope, arg.expr, typ, depth, active)?
+			if value.typ != typ {
+				return_err m.tree.issue(m.tree.node(arg.expr).token, Reason.compile_time, "constant argument has the wrong type")
+			}
+		}
+		session.bind(params, arg.slot, value)?
+	}
+	if !active {
+		session.locals.truncate(first)?
+		return Scalar{typ: info.typ}
+	}
+	return evaluate(m, session, fn, first, depth, true, site)
 }
 
 func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id int64,
@@ -81,20 +157,9 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 				typ = bare_type(m, callee.token)?
 			}
 		}
-		if m.typ(typ).form == Form.real && n.right != 0 && m.tree.node(n.right).next == 0 {
-			value := expression(m, session, scope, n.right, typ, depth, active)?
-			if value.typ != typ {
-				return_err m.tree.issue(n.token, Reason.compile_time, "expected a floating-point constant of the same precision")
-			}
-			return value
-		}
-		if m.typ(typ).numeric() && n.right != 0 && m.tree.node(n.right).next == 0 {
-			value := expression(m, session, scope, n.right, typ, depth, active)?
-			t := m.typ(value.typ)
-			if !t.numeric() || (active && !singleton(value.bits).fits(t.form == Form.signed_number, m.typ(typ))) {
-				return_err m.tree.issue(n.token, Reason.compile_time, "invalid constant integer conversion")
-			}
-			return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, value.bits).bits)}
+		t := m.typ(typ)
+		if (t.form == Form.real || t.numeric()) && n.right != 0 && m.tree.node(n.right).next == 0 {
+			return conversion(m, session, scope, n, typ, depth, active)
 		}
 	}
 	var fn int64
@@ -106,14 +171,7 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 			typ = bare_type(m, owner.token)?
 		}
 		if typ != 0 && m.typ(typ).numeric() && m.typ(typ).representation == 0 && m.tree.text(callee.token) == "wrap" {
-			if n.right == 0 || m.tree.node(n.right).next != 0 {
-				return_err m.tree.issue(callee.token, Reason.compile_time, "wrap expects one integer")
-			}
-			input := expression(m, session, scope, n.right, 0, depth, active)?
-			if !m.typ(input.typ).numeric() {
-				return_err m.tree.issue(callee.token, Reason.compile_time, "wrap expects an integer")
-			}
-			return Scalar{typ: typ, bits: uint64.wrap(integer_constant(m, typ, input.bits).bits)}
+			return wrapping_cast(m, session, scope, n, typ, depth, active)
 		}
 		if typ == 0 {
 			receiver = expression(m, session, scope, callee.left, 0, depth, active)?
@@ -121,46 +179,16 @@ func call(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, id i
 		}
 		fn = m.field(typ, m.tree.text(callee.token))
 		method := m.node(fn)
-		if method.op != Op.function || (receiver.typ == 0) != m.tree.has(method.attrs, "static") ||
-			m.info(fn).method_template || !m.accessible(fn, scope.receiver, m.tree.file_of(callee.token), typ, owner.op == Op.name && m.tree.text(owner.token) == "this") {
+		direct := owner.op == Op.name && m.tree.text(owner.token) == "this"
+		if method.op != Op.function || m.info(fn).method_template ||
+			!m.accessible(fn, scope.receiver, m.tree.file_of(callee.token), typ, direct) {
 			return_err m.tree.issue(callee.token, Reason.compile_time, "expected an accessible scalar method")
 		}
+		if m.preparing && m.typ(typ).form.scalar_receiver() && m.tree.node(method.left).op != Op.type_param {
+			prepare(m, fn, typ, callee.token)?
+		}
 	} else {
-		fn = target(m, n.left)?
+		fn = function_target(m, n.left)?
 	}
-	require_scalar(m, fn, callee.token, receiver.typ != 0)?
-	info := m.info(fn)
-	first := session.locals.len
-	if receiver.typ != 0 {
-		session.locals.append(Binding{value: receiver})?
-	}
-	params := session.locals.len
-	inputs := Arguments{arg: n.right, param: m.first_param(fn)}
-	param := inputs.param
-	for param != 0 {
-		session.locals.append(Binding{token: m.tree.node(param).token})?
-		param = m.tree.node(param).next
-	}
-	for inputs.arg != 0 || inputs.param != 0 {
-		arg := inputs.next(m, n.token)?
-		if arg.param == 0 {
-			break
-		}
-		typ := m.param_info(fn, arg.param).typ
-		var value Scalar
-		if arg.defaulted {
-			value = Scalar{typ: typ, bits: uint64.wrap(m.param_info(fn, arg.expr).offset)}
-		} else {
-			value = expression(m, session, scope, arg.expr, typ, depth, active)?
-			if value.typ != typ {
-				return_err m.tree.issue(m.tree.node(arg.expr).token, Reason.compile_time, "constant argument has the wrong type")
-			}
-		}
-		(session.locals.at_mut(unchecked(params + usize.wrap(arg.slot)))?).value = value
-	}
-	if !active {
-		session.locals.truncate(first)?
-		return Scalar{typ: info.typ}
-	}
-	return evaluate(m, session, fn, first, depth, true, callee.token)
+	return invoke(m, session, scope, n, fn, receiver, depth, active)
 }

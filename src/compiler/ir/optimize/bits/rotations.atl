@@ -1,0 +1,104 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Complementary logical shifts in LLVM InstCombine and Go SSA.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineAndOrXor.cpp#L3028-L3145
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/generic.rules#L2227-L2250
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+from compiler.ir.frame import Action, Frame, Transfer
+
+@private @pure
+func complementary(first, second Operator) Operator => switch first {
+	.shl => second == Operator.shr ? Operator.rotate_left : Operator.none,
+	.shr => second == Operator.shl ? Operator.rotate_right : Operator.none,
+	_ => Operator.none,
+}
+
+@private @pure
+func same_input(@borrow a, b Transfer, before int64) bool =>
+	a.slot > 0 && a.slot <= before && a.slot == b.slot && a.offset == b.offset && a.indirect == b.indirect
+
+// The whole expression must be one straight-line tree of fresh
+// temporaries. A repeated read through the same pointer is safe here.
+// Writes, calls, branches, atomics and volatile loads split the sequence.
+@private @pure
+func isolated(moves Transfer[], before, at, typ int64) bool {
+	next := before
+	for i, (@borrow use) in moves {
+		if use.at != at || use.typ != typ || use.form != Form.unsigned_number ||
+			use.reference || use.global_id != 0 || (use.indirect && use.slot > before) {
+			return false
+		}
+		if i % 3 == 2 {
+			unchecked(next++)
+			if use.action != Action.binary || use.slot != next || use.offset != 0 {
+				return false
+			}
+		} else if use.action != Action.operand {
+			return false
+		}
+	}
+	return true
+}
+
+@private @no_heap
+func combine(@borrow_mut moves Transfer[], before, width, left int64) Operator {
+	if moves.len == 6 {
+		// (x << k) | (x >> (width - k)), or the reverse.
+		if moves[2].slot != left || !same_input(moves[0], moves[3], before) ||
+			!moves[1].literal() || !moves[4].literal() ||
+			moves[1].offset <= 0 || moves[1].offset >= width ||
+			moves[4].offset != unchecked(width - moves[1].offset) {
+			return Operator.none
+		}
+		return complementary(moves[2].op, moves[5].op)
+	}
+	if moves.len != 15 {
+		return Operator.none
+	}
+	// (x >> (n & mask)) | (x << ((0 - n) & mask)). At n == 0
+	// both terms are x, so only OR can be folded unconditionally.
+	mask := unchecked(width - 1)
+	if moves[5].slot != left || !same_input(moves[3], moves[12], before) ||
+		!same_input(moves[0], moves[7], before) ||
+		moves[2].op != Operator.bit_and || !moves[1].literal() || moves[1].offset != mask ||
+		moves[4].slot != moves[2].slot || moves[4].offset != 0 ||
+		moves[8].op != Operator.wrap_sub || !moves[6].literal() || moves[6].offset != 0 ||
+		moves[11].op != Operator.bit_and || !moves[10].literal() || moves[10].offset != mask ||
+		moves[9].slot != moves[8].slot || moves[9].offset != 0 ||
+		moves[13].slot != moves[11].slot || moves[13].offset != 0 {
+		return Operator.none
+	}
+	op := complementary(moves[5].op, moves[14].op)
+	if op != Operator.none {
+		moves[1] = moves[0]
+		moves[0] = moves[3]
+	}
+	return op
+}
+
+// Match while the producing slots still have a single consumer, before
+// capturing inline templates. The only possible shapes cost 2 or 5 triples.
+@no_heap
+func rotation(@borrow_mut frame Frame, before int64, @borrow x, y Value) Result<Operator> {
+	count := unchecked(y.slot - before)
+	if (count != 2 && count != 5) || !x.fresh(before) || !y.fresh(before) || x.form != Form.unsigned_number {
+		return Operator.none
+	}
+	length := usize.wrap(unchecked(3 * count))
+	if length > frame.moves.len {
+		return Operator.none
+	}
+	first := frame.moves.len - length
+	if !isolated(frame.moves[first..], before, frame.body.len, x.typ) {
+		return Operator.none
+	}
+	op := combine(frame.moves[first..], before, unchecked(x.size * 8), x.slot)
+	if op != Operator.none {
+		frame.moves.truncate(unchecked(first + 2))?
+	}
+	return op
+}
