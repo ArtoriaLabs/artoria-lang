@@ -57,6 +57,9 @@ the current allocation.
 - `@borrow block := data[start..+4]` borrows four consecutive elements as
   a fixed array. The count must be a positive compile-time integer. Prove
   `start <= data.len` and `data.len - start >= 4` first.
+  The same guard proves `data[start + 3]`. A saved difference such as
+  `remaining := data.len - start` also works while its inputs and result
+  are unchanged.
   With `@borrow var block byte[4] = data[start..end]` the range must have
   exactly four bytes. Both forms support `@borrow_mut` on writable storage.
 - Brackets on contiguous storage never accept `?` or emit a runtime bounds check.

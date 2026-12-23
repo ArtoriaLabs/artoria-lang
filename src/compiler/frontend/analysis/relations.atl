@@ -5,7 +5,10 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L41-L90
 
 from compiler.frontend.analysis.bindings import Local, Value
-from compiler.frontend.analysis.relations.facts import Place, Comparison, Difference, ExpressionScope, place
+from compiler.frontend.analysis.relations.facts import (
+	Place, Comparison, Difference, ExpressionScope, Offset, Strength, place, known_zeros,
+)
+from compiler.frontend.analysis.relations.distance import Distance, separation, retained_difference
 from compiler.frontend.analysis.relations.index import Index
 from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
@@ -24,7 +27,7 @@ struct Relations {
 	@private var subtraction Difference
 	@private var enclosing List<int64>
 	@private var limits List<CapturedLimit>
-	@private var has_projected_counts bool
+	@private var has_projected_counts, has_complements, has_offsets bool
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
 	@private var links Index
@@ -58,6 +61,8 @@ struct Relations {
 		this.subtraction.result = 0
 		this.shared_guard = 0
 		this.has_projected_counts = false
+		this.has_complements = false
+		this.has_offsets = false
 		this.conflict = 0
 		this.ranges.clear()
 		this.links.reset()
@@ -95,7 +100,7 @@ struct Relations {
 		b := this.entries.at(unchecked(right - 1))?
 		if a.previous == prefix && b.previous == prefix && a.typ == b.typ {
 			if a.gate == 0 && b.gate == 0 && a.same_order == b.same_order && a.exact == b.exact && a.distance == b.distance &&
-				a.derived == b.derived && a.same(b) {
+				a.derived == b.derived && a.complement == b.complement && a.same_limits(b) && a.same(b) {
 				return
 			}
 			if a.a.same(b.b) && a.b.same(b.a) &&
@@ -149,7 +154,10 @@ struct Relations {
 			}
 			// The sibling proved the ordering in this domain only.
 			fact.same_order = false
+			fact.zeros_a = 0
+			fact.zeros_b = 0
 			fact.distance = 0
+			fact.complement = 0
 			fact.exact = false
 			this.entries.append(fact)?
 		}
@@ -336,6 +344,9 @@ struct Relations {
 	func finish(@borrow scope ExpressionScope) Result {
 		if this.head > scope.first {
 			if scope.binding != 0 {
+				if this.subtraction.result == scope.keep && this.subtraction.nonnegative {
+					this.retain_difference()?
+				}
 				this.links.bind(scope.binding)?
 			}
 			remaining := scope.surviving(this.entries, this.head, Value{}, false, temporaries: true)?
@@ -373,21 +384,76 @@ struct Relations {
 		}
 	}
 
+	// A slot ID identifies an expression only until speculative
+	// evaluation rewinds it or a call can change the inputs.
+	@no_heap @inline
+	func discard_expression() {
+		this.subtraction.result = 0
+	}
+
 	@no_heap
-	func subtracted(@borrow x, y, result Value) {
+	func subtracted(@borrow x, y, result Value, nonnegative bool) {
 		if x.origin().field < 0 || y.origin().field < 0 ||
 				(x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) {
 			return
 		}
-		this.subtraction = Difference{result: result.slot, typ: x.typ, high: place(x), low: place(y)}
+		this.subtraction = Difference{
+			result: result.slot, typ: x.typ, high: place(x), low: place(y), nonnegative: nonnegative,
+		}
 	}
 
-	func remember_gap(@borrow x, y Value, op Operator) Result<uint32> {
-		if test := this.subtraction.test(x, y, op) {
-			this.entries.append(test)?
-			return uint32.try_from(this.entries.len)?
+	// For 0 <= start <= end, remaining := end - start gives two
+	// bounds with the same upper endpoint. Pair these specific edges.
+	// A later write to any operand breaks at least one of them, even
+	// if a new guard reestablishes the same ordering.
+	@private
+	func retain_difference() Result {
+		gap := this.subtraction
+		if gap.low.slot == 0 || gap.high.slot == 0 {
+			return
 		}
-		return 0
+		last := this.entries.at(unchecked(this.head - 1))?
+		if !last.derived || last.op != Operator.less_equal || last.a.slot != gap.result ||
+			last.typ != gap.typ || !last.b.same(gap.high) {
+			return
+		}
+		id := uint32.try_from(this.entries.len + 1)?
+		(this.entries.at_mut(unchecked(this.head - 1))?).complement = id
+		this.entries.append(Comparison{
+			a: gap.low, b: gap.high, typ: gap.typ, op: Operator.less_equal,
+			previous: this.head, derived: true, complement: id,
+		})?
+		this.has_complements = true
+		this.restore(this.entries.len)?
+	}
+
+	func remember_gap(m Model, @borrow x, y Value, op Operator) Result<uint32> {
+		var test Comparison
+		if x.local != 0 {
+			width := y.bits
+			if !this.has_complements || !y.immediate || width <= 0 || width > 0xffff_ffff {
+				return 0
+			}
+			if gap := retained_difference(this.entries, this.links, this.head, x)? {
+				test = Comparison{a: gap.low, b: gap.high, typ: gap.typ, op: op, distance: uint32(width)}
+			} else {
+				return 0
+			}
+		} else if gap := this.subtraction.test(x, y, op) {
+			test = gap
+		} else if this.has_offsets && x.slot > 0 && y.slot != 0 && x.typ == y.typ && y.origin().field >= 0 {
+			// (start + k) < end means (end - start) > k. No
+			// subtraction is emitted or evaluated in the target type.
+			if step := this.neighbor(m, place(x), x.typ, false) {
+				test = Comparison{a: step.origin, b: place(y), typ: x.typ, op: op.swapped(), distance: step.amount}
+			} else {
+				return 0
+			}
+		} else {
+			return 0
+		}
+		this.entries.append(test)?
+		return uint32.try_from(this.entries.len)
 	}
 
 	// A temporary may be a projection of a field or argument. Use only
@@ -426,7 +492,9 @@ struct Relations {
 		if !track && a.slot == x.slot && b.slot == y.slot {
 			return 0
 		}
-		this.entries.append(Comparison{a: a, b: b, typ: domain, op: op})?
+		this.entries.append(Comparison{
+			a: a, b: b, typ: domain, op: op, zeros_a: known_zeros(x), zeros_b: known_zeros(y),
+		})?
 		return uint32.try_from(this.entries.len)?
 	}
 
@@ -442,10 +510,14 @@ struct Relations {
 			if !test.resolve_distance() {
 				return
 			}
+			this.has_offsets = this.has_offsets || test.exact
 		} else if test.op == Operator.greater || test.op == Operator.greater_equal {
 			tmp := test.a
 			test.a = test.b
 			test.b = tmp
+			zeros := test.zeros_a
+			test.zeros_a = test.zeros_b
+			test.zeros_b = zeros
 			test.op = test.op == Operator.greater ? Operator.less : Operator.less_equal
 		}
 		test.previous = this.head
@@ -552,6 +624,7 @@ struct Relations {
 		}
 		p := place(x)
 		dst := place(result)
+		this.has_offsets = true
 		step := Comparison{
 			a: up ? p : dst, b: up ? dst : p, typ: x.typ, previous: this.head, op: Operator.less,
 			derived: true, exact: true, distance: amount,
@@ -573,17 +646,19 @@ struct Relations {
 		this.restore(this.entries.len)?
 	}
 
-	// Rewrite a non-strict query only once. Both i + 1 <= n and
-	// i <= n - 1 reduce to i < n, without forming another integer.
+	// Only a proven nonwrapping offset can be moved to the other
+	// side of a comparison. Keep the width outside the target type.
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L9426-L9462
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L743-L806
 	@private @pure
-	func neighbor(m Model, p Place, typ int64, higher bool) Place? {
+	func neighbor(m Model, p Place, typ int64, higher bool) Offset? {
 		links := this.links.incident(this.head, p)
 		for links.at != 0 {
 			if @borrow fact := this.entries.get(unchecked(links.at - 1)) {
 				links.advance(fact)
-				if fact.exact && fact.distance == 1 && fact.applies(m, typ) && p.same(higher ? fact.a : fact.b) {
-					return higher ? fact.b : fact.a
+				if fact.gate == 0 && fact.exact && fact.distance != 0 &&
+					p.same(higher ? fact.a : fact.b) && fact.applies(m, typ) {
+					return Offset{origin: higher ? fact.b : fact.a, amount: fact.distance}
 				}
 			} else {
 				break
@@ -839,14 +914,14 @@ struct Relations {
 		if direct {
 			return false
 		}
-		if !strict && this.head != 0 {
+		if this.has_offsets && this.head != 0 {
 			if prev := this.neighbor(m, a, x.typ, false) {
-				if this.ordered(m, prev.value(m, x.typ), y, true)? {
+				if this.separated(m, prev.origin.value(m, x.typ), y, prev.amount, strict)? {
 					return true
 				}
 			}
 			if next := this.neighbor(m, b, y.typ, true) {
-				if this.ordered(m, x, next.value(m, y.typ), true)? {
+				if this.separated(m, x, next.origin.value(m, y.typ), next.amount, strict)? {
 					return true
 				}
 			}
@@ -857,46 +932,34 @@ struct Relations {
 		return this.follow(m, a, b, x.typ, strict, lo)
 	}
 
-	// A fixed window needs an exact distance between two endpoints,
-	// or enough room between the first index and the storage limit.
+	// i + 1 <= n reduces to i < n. A strict comparison always asks
+	// for at least two units here, so rewrites never recurse further.
+	@private @readonly
+	func separated(m Model, @borrow a, b Value, amount uint32, strict bool) Result<bool> {
+		if amount == 1 && !strict {
+			return this.ordered(m, a, b, true)
+		}
+		return this.distance(m, a, b, strict ? uint64(amount) + 1 : uint64(amount))
+	}
+
+	@readonly @no_heap
+	func gap(m Model, @borrow start, end Value) Result<Distance> =>
+		separation(m, this.entries, this.links.incident(this.head, place(start)), start, end)
+
+	// An exact gap never follows a weaker order edge.
 	@readonly
 	func distance(m Model, @borrow start, end Value, width uint64, exact bool = false) Result<bool> {
-		first := start.bounds
-		last := end.bounds
-		if first.known && last.known && first.lo == first.hi && last.lo == last.hi && last.lo >= first.lo {
-			count := last.lo - first.lo
-			return exact ? count == width : count >= width
+		bound := this.gap(m, start, end)?
+		if exact {
+			return bound.exact && bound.width == width
 		}
-		if this.head == 0 || (start.slot == 0 && !start.immediate) || (end.slot == 0 && !end.immediate) {
+		if bound.width >= width {
+			return true
+		}
+		if !bound.indirect || start.typ != end.typ {
 			return false
 		}
-		a := place(start)
-		b := place(end)
-		var indirect bool
-		links := this.links.incident(this.head, a)
-		for links.at != 0 {
-			@borrow fact := this.entries.at(unchecked(links.at - 1))?
-			links.advance(fact)
-			if fact.gate != 0 || !a.same(fact.a) || fact.op == Operator.unequal {
-				continue
-			}
-			if !fact.accepts(m, start) || !fact.accepts(m, end) {
-				continue
-			}
-			if fact.b.same(b) {
-				if exact ? fact.exact && fact.distance == width : fact.distance >= width {
-					return true
-				}
-			} else {
-				indirect = true
-			}
-		}
-		// An exact gap never follows a weaker order edge. For a lower
-		// bound the worklist records whether one sufficient gap was crossed.
-		if exact || !indirect || start.typ != end.typ {
-			return false
-		}
-		return this.follow(m, a, b, start.typ, true, 0, width)
+		return this.follow(m, place(start), place(end), start.typ, true, 0, width)
 	}
 
 	// Follow only edges that still hold on this path. Each place is
@@ -907,14 +970,15 @@ struct Relations {
 		queue.add(start)?
 		for !queue.empty() {
 			current := queue.next()?
-			if (!strict || current.strict) && current.same(end) {
+			enough := !strict || current.strength == Strength.sufficient
+			if enough && current.same(end) {
 				return true
 			}
 			// A chain can terminate at a constant below the target's
 			// lower bound, e.g. saved == input == 0 <= capacity.
 			if current.slot == 0 && width == 1 {
 				bound := uint64.wrap(current.offset)
-				if (bound == minimum && (!strict || current.strict)) ||
+				if (bound == minimum && enough) ||
 					less(bound, minimum, m.typ(typ).form == Form.signed_number) {
 					return true
 				}
@@ -922,7 +986,7 @@ struct Relations {
 			if current.field > 0 {
 				info := m.info(current.field)
 				@borrow field := m.field_ranges.at(unchecked(info.field_range - 1))?
-				if width == 1 && field.bounds.known && ((field.bounds.hi == minimum && (!strict || current.strict)) ||
+				if width == 1 && field.bounds.known && ((field.bounds.hi == minimum && enough) ||
 					less(field.bounds.hi, minimum, field.signed)) {
 					return true
 				}
@@ -947,12 +1011,19 @@ struct Relations {
 				}
 				if current.same(fact.a) {
 					next := fact.b
-					next.strict = current.strict || (strict && fact.op == Operator.less && (width == 1 || fact.distance >= width))
+					next.strength = current.strength
+					if strict && fact.op == Operator.less {
+						if current.strength != Strength.weak || width == 1 || fact.distance >= width {
+							next.strength = Strength.sufficient
+						} else if width == 2 || uint64(fact.distance) + 1 == width {
+							next.strength = Strength.one_short
+						}
+					}
 					queue.add(next)?
 				}
 				if fact.op == Operator.equal && current.same(fact.b) {
 					next := fact.a
-					next.strict = current.strict
+					next.strength = current.strength
 					queue.add(next)?
 				}
 			}

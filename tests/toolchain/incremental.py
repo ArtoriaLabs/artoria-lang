@@ -239,11 +239,13 @@ def sdk_receivers(compiler, root):
     sdk = root / "stdlib"
     write(app / "atl.mod", "module numbers\nrequire ../stdlib\n")
     write(app / "types.atl", "type Sample = int32\n")
-    # A scalar cast needs no float methods or associated integer types.
+    # The constraint's parse signature mentions string. A scalar cast
+    # needs neither the parser's receiver methods nor float methods.
     # Keep the consumer isolated from imports in other test files.
-    methods = sdk / "numeric/floats.atl"
-    original = methods.read_bytes()
-    write(methods, "unused floating point methods\n")
+    unused = [sdk / name for name in ("numeric/floats.atl", "text/string.atl", "collections/array.atl")]
+    originals = {path: path.read_bytes() for path in unused}
+    for path in unused:
+        write(path, "unused SDK methods\n")
     write(app / "main.atl", """var raw float64 = 34.75
 
 @no_heap
@@ -257,7 +259,8 @@ func main() int32 {
 """)
     if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
         raise AssertionError("A checked numeric conversion differs from a fresh build")
-    methods.write_bytes(original)
+    for path, contents in originals.items():
+        path.write_bytes(contents)
     build(compiler, app, cache, out, hit=True)
     floats = sdk / "internal/numeric/parse.atl"
     original = floats.read_bytes()
