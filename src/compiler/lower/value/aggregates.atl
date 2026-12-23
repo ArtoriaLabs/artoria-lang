@@ -11,6 +11,7 @@ from compiler.ir.values.casts import coerce
 from compiler.frontend.analysis.bindings import Storage, Value
 from compiler.frontend.analysis.loans import reserve
 from compiler.lower.value.expressions import eval
+from compiler.lower.value.places import borrow_place
 from compiler.lower.value.names import field_id, aggregate_type
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.types.capabilities import has_numeric_layout
@@ -22,7 +23,7 @@ from compiler.frontend.types.model import Model, Form, Mode
 struct Element {
 	var typ, offset, ordered int64
 	var descriptor_slot uint32
-	var borrowed bool
+	var mode Mode
 }
 
 @private
@@ -32,7 +33,7 @@ func element(m Model, c Code, @borrow_mut inputs Initializers, typ, item, index 
 	var field, ordered int64
 	var slot uint32
 	var offset int64
-	var borrowed bool
+	var mode Mode
 	if t.form == Form.record || typ == m.text {
 		id := field_id(m, c, typ, arg.token, false)?
 		inputs.register(m, id, arg.token)?
@@ -45,7 +46,7 @@ func element(m Model, c Code, @borrow_mut inputs Initializers, typ, item, index 
 		if info.field_range != 0 {
 			ordered = id
 		}
-		borrowed = info.mode == Mode.read
+		mode = info.mode
 		offset = info.offset
 	} else {
 		if index >= t.count {
@@ -54,7 +55,7 @@ func element(m Model, c Code, @borrow_mut inputs Initializers, typ, item, index 
 		field = t.elem
 		offset = unchecked(index * m.typ(field).size)
 	}
-	return Element{typ: field, offset: offset, borrowed: borrowed, ordered: ordered, descriptor_slot: slot}
+	return Element{typ: field, offset: offset, mode: mode, ordered: ordered, descriptor_slot: slot}
 }
 
 // The result of a by-value call can be constructed in its final field.
@@ -86,7 +87,9 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 	if !complete || t.custom_default {
 		initialize(m, c, v, n.token, n.right)?
 	}
-	if t.borrows || typ == m.text {
+	if t.exclusive_view {
+		v.mode = Mode.write
+	} else if t.borrows || typ == m.text {
 		v.mode = Mode.read
 	}
 	@readonly mark := c.flow.loans.len
@@ -98,10 +101,18 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 		part := element(m, c, inputs, typ, item, index)?
 		field := part.typ
 		dst := v.part(part.offset, m.typ(field).size)
-		x := initializer(m, c, arg.left, field, dst)?
-		y := coerce(m, c, x, field, arg.token)?
+		exclusive := part.mode == Mode.write
+		x := exclusive ? borrow_place(m, c, arg.left, field, true)? : initializer(m, c, arg.left, field, dst)?
+		y := coerce(m, c, x, field, arg.token, exclusive)?
 		v.literal = v.literal && y.literal
-		if part.borrowed {
+		if exclusive {
+			if y.transient || y.temporary || y.origin().id == 0 {
+				return_err m.tree.issue(arg.token, Reason.temporary_view, "an exclusive field needs stable writable storage")
+			}
+			reserve(m, c.flow, y, true, mark)?
+			loan := c.flow.sets.exclusive(y.origin())?
+			v.depends = c.flow.sets.combine(v.depends, loan)?
+		} else if part.mode == Mode.read {
 			if y.temporary || y.transient || (y.mode == Mode.owner && y.local == 0) {
 				return_err m.tree.error_at(arg.token, "view field requires a stable borrow")
 			}
@@ -133,6 +144,9 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 		}
 	}
 	c.flow.loans.truncate(mark)?
+	if t.exclusive_view && v.source.id != 0 {
+		c.flow.local_view(v)?
+	}
 	return v
 }
 

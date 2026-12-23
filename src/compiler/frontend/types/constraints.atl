@@ -15,10 +15,10 @@ from compiler.frontend.types.requirements.order import order_tests
 from compiler.frontend.types.requirements.index import index_members
 from compiler.frontend.types.references import ReferenceKind, reference, parameter_reference
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.capabilities import Ability, abstract_shape, domain, implied, named, supported
+from compiler.frontend.types.capabilities import Ability, Domain, abstract_shape, domain, implied, named, supported
 from compiler.frontend.types.dependent import template_bound
 from compiler.frontend.types.diagnostics import describe
-from compiler.frontend.types.implication import entails, unalias
+from compiler.frontend.types.implication import entails, unalias, pair
 from compiler.frontend.types.interfaces import query_methods, require_methods
 from compiler.frontend.types.storage import check_storage
 from compiler.frontend.types.associated import associate
@@ -43,6 +43,9 @@ func constraint_alias(@borrow_mut m Model, id, depth int64) Result<bool, Error> 
 		return info.constrained
 	}
 	body := m.tree.node(m.tree.node(id).left)
+	for body.op == Op.nullable_type {
+		body = m.tree.node(body.left)
+	}
 	if body.op == Op.type_name {
 		decl := reference(m, body.token, body.third, 0).declaration()
 		static_only := m.info(decl).features.has_any(RecordFeatures.associated | RecordFeatures.static_methods)
@@ -131,7 +134,13 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0, shift int64 =
 	}
 	m.details.set(slot, Info{origin: id, stale: true})?
 	level := unchecked(depth + 1)
-	if bound.op == Op.require_all || bound.op == Op.require_one {
+	if bound.op == Op.nullable_type && bound.attrs == 0 {
+		inner := resolve_bound(m, bound.left, level, shift)?
+		info.payload_bound = uint32.try_from(unchecked(bound.left + shift))?
+		info.structural = inner.structural
+		info.contains_shared = inner.shared_bound || inner.contains_shared
+		info.choices = Domain.other
+	} else if bound.op == Op.require_all || bound.op == Op.require_one {
 		_ = resolve_bound(m, bound.left, level, shift)?
 		_ = resolve_bound(m, bound.right, level, shift)?
 		info = combine_bounds(m, id, unchecked(bound.left + shift), unchecked(bound.right + shift))
@@ -180,7 +189,7 @@ func resolve_bound(@borrow_mut m Model, id int64, depth int64 = 0, shift int64 =
 	} else {
 		return_err m.tree.issue(bound.token, Reason.interface_method, "expected a generic constraint")
 	}
-	if info.dependency == 0 {
+	if info.dependency == 0 && info.payload_bound == 0 {
 		if info.bound_kind != BoundKind.exact && m.typ(info.typ).form == Form.contract {
 			info.bound_kind = BoundKind.methods
 			info.structural = m.typ(info.typ).associated_template != 0
@@ -200,7 +209,16 @@ func proof_type(@borrow_mut m Model, expr int64, bound Info, name int64) Result<
 	}
 	owner := shape.form == Form.contract && shape.associated_template == 0 ? shape.decl : expr
 	t := abstract_shape(owner, bound.promises, bound.choices)
-	if bound.promises.has(Ability.result_type) {
+	payload := int64(m.info(unalias(m, expr)).payload_bound)
+	if payload != 0 {
+		inner := proof_type(m, payload, m.info(payload), name)?
+		mode := m.typ(inner).plain() ? Mode.plain : Mode.read
+		optional := m.compound(Form.optional, inner, 0, mode)?
+		t = m.typ(optional)
+		t.parameter = true
+		t.decl = expr
+		t.choices = Domain.other
+	} else if bound.promises.has(Ability.result_type) {
 		result := m.result(0, Mode.plain)?
 		t = m.typ(result)
 		t.parameter = true
@@ -384,6 +402,10 @@ func register_methods(@borrow_mut m Model, decl int64) Result<void, Error> {
 // a generic bound. Ordinary concrete types still use type identity.
 func tested_constraint(@borrow_mut m Model, id, owner int64) Result<int64, Error> {
 	n := m.tree.node(id)
+	if n.op == Op.nullable_type {
+		_ = resolve_bound(m, id)?
+		return bind(m, id, owner)
+	}
 	if n.op != Op.type_name {
 		return 0
 	}
@@ -402,26 +424,27 @@ func satisfies(@borrow_mut m Model, typ, bound int64, abilities Ability, proof P
 	return answer.decided(m)
 }
 
-@private type Answers = Map<int64, Match>
+@private type Answers = Map<uint64, Match>
 
 func query(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext) Result<Match, Error> {
 	scoped answers := Answers.new()?
 	return evaluate(m, typ, bound, abilities, proof, answers)
 }
 
-// A single evaluation fixes the receiver, qualifications, proof context
-// and current signature readiness. Only forks in the graph need storage.
+// An optional can visit a shared requirement for both the whole value
+// and its payload. Cache one answer per (type, requirement) pair.
 @private
 func evaluate(@borrow_mut m Model, typ, bound int64, abilities Ability, proof ProofContext,
 		@borrow_mut answers Answers) Result<Match, Error> {
 	if !m.info(bound).shared_bound {
 		return decide(m, typ, bound, abilities, proof, answers)
 	}
-	if index := answers.find(bound)? {
+	key := pair(typ, bound)?
+	if index := answers.find(key)? {
 		return answers.values().at(index)?
 	}
 	answer := decide(m, typ, bound, abilities, proof, answers)?
-	answers.set(bound, answer)?
+	answers.set(key, answer)?
 	return answer
 }
 
@@ -434,6 +457,13 @@ func decide(@borrow_mut m Model, typ, bound int64, abilities Ability, proof Proo
 	}
 	expr := m.node(bound)
 	requirement := m.info(bound)
+	if requirement.payload_bound != 0 {
+		if t.form != Form.optional {
+			return Match.Rejected
+		}
+		inner := proof.abilities(m, t.elem, t.immutable)?
+		return evaluate(m, t.elem, int64(requirement.payload_bound), inner, proof, answers)
+	}
 	if expr.op == Op.require_one || expr.op == Op.require_all {
 		either := expr.op == Op.require_one
 		left := evaluate(m, typ, requirement.dependency, abilities, proof, answers)?
@@ -530,7 +560,11 @@ func substitute(@borrow_mut m Model, id, owner int64, assuming bool,
 		}
 	}
 	n := m.node(id)
-	if n.op == Op.require_all || n.op == Op.require_one {
+	if bound.payload_bound != 0 {
+		inner := m.typ(owner)
+		payload := inner.form == Form.optional ? inner.elem : owner
+		bound.payload_bound = uint32.try_from(substitute(m, int64(bound.payload_bound), payload, assuming, known)?)?
+	} else if n.op == Op.require_all || n.op == Op.require_one {
 		bound.dependency = substitute(m, bound.dependency, owner, assuming, known)?
 		bound.offset = substitute(m, bound.offset, owner, assuming, known)?
 	} else if bound.dependency != 0 {

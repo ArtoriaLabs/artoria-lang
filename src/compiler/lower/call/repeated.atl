@@ -1,0 +1,88 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A repeated call is a left-to-right expansion, with a fresh argument
+// binding at every step. No runtime pack or array of type information.
+// https://github.com/swiftlang/swift/blob/3b1978d364dc9e86f73c322aa17a3f4bf3736037/Runtimes/Supplemental/COM/Sources/COM/COMActivation.swift#L263-L286
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.paths import Checkpoint, save
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.arguments import Arguments
+from compiler.frontend.types.generics import TypeArguments, instantiate
+from compiler.frontend.types.model import Model
+from compiler.ir.code import Code
+from compiler.ir.values.blocks import copy
+from compiler.ir.values.machine import branch_nonzero
+from compiler.ir.values.values import flag
+from compiler.lower.call.arguments import bound_call
+from compiler.lower.call.inference import infer
+from compiler.lower.ownership import release
+
+// Explicit type arguments apply to the whole call. Otherwise the first
+// specialization belongs to the callee expression and only that first
+// argument. Later arguments must not overwrite its inference cache.
+@private @pure
+func repeated_template(m Model, fn, callee int64) int64 {
+	decl := m.node(fn)
+	if m.tree.node(decl.left).op != Op.type_param || m.tree.node(callee).op == Op.generic {
+		return 0
+	}
+	receiver := m.info(fn).receiver
+	return receiver == 0 ? m.original(fn) : m.field(receiver, m.tree.text(decl.token))
+}
+
+func repeat_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver Value,
+				inputs Arguments) Result<Value, Error> {
+	template := repeated_template(m, fn, inputs.callee)
+	scoped types := TypeArguments.new()?
+	inputs.single = true
+	inputs.forward = false
+	first := inputs.arg
+	var out Value
+	var done int64
+	for inputs.arg != 0 {
+		arg := m.tree.node(inputs.arg)
+		if arg.op == Op.named_argument {
+			return_err m.tree.issue(arg.token, Reason.vararg, "repeated arguments are positional")
+		}
+		var skipped Checkpoint
+		conditional := inputs.arg != first && out.typ != 0
+		if conditional {
+			branch_nonzero(c, flag(m, out), done)
+			skipped = save(c.flow)?
+		}
+		target := fn
+		if template != 0 && inputs.arg != first {
+			types.clear()
+			infer(m, c, template, inputs.arg, types)?
+			target = instantiate(m, template, arg.token, types.view())?
+			if m.info(target).typ != out.typ {
+				return_err m.tree.issue(arg.token, Reason.vararg, "all @each calls must return the same type")
+			}
+		}
+		start := c.temps.len
+		item := bound_call(m, c, target, receiver, inputs)?
+		if inputs.arg == first {
+			out = item
+			if out.typ != 0 {
+				done = c.label()
+				// No individual call's postcondition holds on every path.
+				out.promise = 0
+			}
+		} else if out.typ != 0 {
+			copy(c, out, item)
+		}
+		release(c, start)?
+		if conditional {
+			skipped.join(m, c.flow)?
+			skipped.discard(c.flow)?
+		}
+		inputs.arg = arg.next
+	}
+	if done != 0 {
+		c.mark(done)
+	}
+	return out
+}

@@ -109,6 +109,23 @@ The callee cannot retain the slice. A deferred call keeps borrowed strings
 live until its block exits. Native C bindings declare individual promoted
 arguments as described in the interop rules.
 
+Use `@each` on a unary function or method to make one call per argument.
+The receiver is evaluated once. Each positional argument is evaluated
+immediately before its call, with separate type inference. Explicit type
+arguments apply to every call.
+
+```atl
+@each @no_heap
+func emit<T Integer>(value T) {
+	println(value)
+}
+
+emit(byte(5), int64(-2))
+```
+
+Return void or a `Result` without a success value. The first error skips
+all later expressions. Ownership must agree whether they run or are skipped.
+
 ## Class inheritance
 
 `class Name: Parent, Interface1, Interface2` has one class parent. A derived

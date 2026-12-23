@@ -278,6 +278,9 @@ columns. Like `add`, it consumes the owner even on error. It reports
   assigning/passing a view.
 - `text.index_of(needle)` returns an optional byte offset. `contains` tests
   presence. An empty needle matches at zero.
+- `if pair := text.cut("=")` borrows `pair.before` and `pair.after` around
+  the first match. `cut_prefix` and `cut_suffix` return the remaining text.
+  All three return `null` on a miss. An empty result is still a match.
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
