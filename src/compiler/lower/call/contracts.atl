@@ -11,7 +11,7 @@ from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Mode, Form
 from compiler.frontend.types.contracts import Input, Source
 from compiler.ir.code import Code
-from compiler.ir.values.collections import length
+from compiler.ir.values.collections import length_place
 from compiler.ir.values.values import payload
 
 enum Context: byte {
@@ -19,12 +19,12 @@ enum Context: byte {
 }
 
 @private @no_heap
-func project(m Model, @borrow_mut c Code, @borrow operand Input, value Value) Result<Value, Error> {
+func project(m Model, @borrow operand Input, value Value) Result<Value, Error> {
 	if operand.base_type != 0 {
 		value = shape(m, value.part(operand.base_offset, 0), operand.base_type)
 	}
 	if operand.source == Source.length {
-		return length(m, c, value)
+		return length_place(m, value)
 	}
 	if operand.source == Source.field {
 		info := m.info(operand.member)
@@ -88,11 +88,13 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	if argument.may_alias_global() && context != Context.entry {
 		argument.bounds = Interval{}
 	}
-	result := project(m, c, operand, argument)?
+	result := project(m, operand, argument)?
 	if result.may_alias_global() && (context == Context.deferred || context == Context.constructing) {
 		result.slot = 0
 	}
-	result.bounds = c.flow.relations.refined(m, result)
+	if context != Context.promise {
+		result.bounds = c.flow.relations.refined(m, result)
+	}
 	return result
 }
 
@@ -104,13 +106,13 @@ func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow so
 		@borrow rule := m.clauses.at(unchecked(id - 1))?
 		id = rule.previous
 		if rule.left.position == unchecked(slot + 1) {
-			x := project(m, c, rule.left, source)?
-			y := project(m, c, rule.left, saved)?
+			x := project(m, rule.left, source)?
+			y := project(m, rule.left, saved)?
 			c.flow.relations.require(x, y, Operator.equal)?
 		}
 		if rule.right.position == unchecked(slot + 1) {
-			x := project(m, c, rule.right, source)?
-			y := project(m, c, rule.right, saved)?
+			x := project(m, rule.right, source)?
+			y := project(m, rule.right, saved)?
 			c.flow.relations.require(x, y, Operator.equal)?
 		}
 	}
@@ -123,8 +125,8 @@ func save_input(m Model, @borrow_mut c Code, @borrow operand Input) Result<void,
 	}
 	input := (c.flow.locals.at(unchecked(operand.position - 1))?).value
 	if input.mode == Mode.plain && !input.readonly {
-		value := project(m, c, operand, input)?
-		saved := project(m, c, operand, original(input))?
+		value := project(m, operand, input)?
+		saved := project(m, operand, original(input))?
 		c.flow.relations.require(value, saved, Operator.equal)?
 	}
 }
@@ -155,23 +157,49 @@ func verify_exit(m Model, @borrow_mut c Code, site int64, @borrow returned Value
 // argument writes the original variable. A mutable loan has no such
 // guarantee. These facts use the same success gate as the relation.
 @private
-func input_bounds(m Model, @borrow_mut c Code, @borrow target, input Value, op Operator) Result {
+func input_bounds(m Model, @borrow_mut c Code, head uint32, @borrow target, input Value, op Operator) Result<uint32> {
 	if target.slot == 0 || input.immediate || !input.bounds.known {
-		return
+		return head
 	}
 	t := m.typ(input.typ)
 	domain := limits(t)
 	bound := domain.constrain(input.bounds.lo, input.bounds.hi, t.form == Form.signed_number, op)
 	if bound.lo == bound.hi {
-		c.flow.relations.require(target, integer_constant(m, input.typ, bound.lo), Operator.equal)?
-		return
+		return c.flow.relations.stage(head, target, integer_constant(m, input.typ, bound.lo), Operator.equal)
 	}
 	if bound.lo != domain.lo {
-		c.flow.relations.require(target, integer_constant(m, input.typ, bound.lo), Operator.greater_equal)?
+		head = c.flow.relations.stage(head, target, integer_constant(m, input.typ, bound.lo), Operator.greater_equal)?
 	}
 	if bound.hi != domain.hi {
-		c.flow.relations.require(target, integer_constant(m, input.typ, bound.hi), Operator.less_equal)?
+		head = c.flow.relations.stage(head, target, integer_constant(m, input.typ, bound.hi), Operator.less_equal)?
 	}
+	return head
+}
+
+// Capture places and immutable argument bounds before releasing call
+// arguments. A postcondition cannot use the old contents of a mutable
+// field as evidence of what the call will leave in that field.
+func promises(m Model, @borrow_mut c Code, id uint32, @borrow receiver, returned Value,
+		first int64) Result<uint32, Error> {
+	var head uint32
+	for id != 0 {
+		@borrow rule := m.clauses.at(unchecked(id - 1))?
+		id = rule.previous
+		if rule.left.source == Source.literal && rule.right.source == Source.literal {
+			continue
+		}
+		op := m.tree.token(m.tree.node(rule.clause).token).operator
+		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, Context.promise)?
+		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, Context.promise)?
+		head = c.flow.relations.stage(head, left, right, op)?
+		if rule.right.by_value {
+			head = input_bounds(m, c, head, left, right, op)?
+		}
+		if rule.left.by_value {
+			head = input_bounds(m, c, head, right, left, op.swapped())?
+		}
+	}
+	return head
 }
 
 // No test or branch is emitted. The same declaration binds call arguments
@@ -179,7 +207,7 @@ func input_bounds(m Model, @borrow_mut c Code, @borrow target, input Value, op O
 func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returned Value,
 		first, site int64, context Context) Result<void, Error> {
 	info := m.info(fn)
-	id := context == Context.success || context == Context.promise ? info.guarantees : info.conditions
+	id := context == Context.success ? info.guarantees : info.conditions
 	for id != 0 {
 		@borrow rule := m.clauses.at(unchecked(id - 1))?
 		id = rule.previous
@@ -192,16 +220,8 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 		op := m.tree.token(test.token).operator
 		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, context)?
 		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, context)?
-		if context == Context.entry || context == Context.promise {
+		if context == Context.entry {
 			c.flow.relations.require(left, right, op, rule.maintained ? test.token : 0)?
-			if context == Context.promise {
-				if rule.right.by_value {
-					input_bounds(m, c, left, right, op)?
-				}
-				if rule.left.by_value {
-					input_bounds(m, c, right, left, op.swapped())?
-				}
-			}
 		} else if !c.flow.relations.proves(m, left, right, op)? {
 			if context == Context.direct || context == Context.success {
 				if (op == Operator.less || op == Operator.less_equal) &&

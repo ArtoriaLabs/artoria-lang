@@ -5,8 +5,12 @@ from std.memory.ownership import swap_storage
 from compiler.frontend.types.model import Mode
 from compiler.ir.frame import Action, Frame, Slot, Transfer
 from compiler.ir.ssa.regions import Regions
-from compiler.ir.ssa.copies import Copies
+from compiler.ir.ssa.copies import Copies, Coverage
 from compiler.ir.data.constants import Constants
+
+// Prefer a block transfer over many scalar copies of dense data.
+@private @pure @inline
+func worth_splitting(width, fields int64) bool => fields <= unchecked(4 + (width >> 4))
 
 struct Home {
 	var first, count, base_slot, writes int64
@@ -91,7 +95,7 @@ struct Storage {
 	// Members of a local copy group must agree on the partition. Sort
 	// their accesses together, then give each member its own slots.
 	@private
-	func partition_fields(slots List<Slot>) Result {
+	func partition_fields(slots List<Slot>, moves List<Transfer>) Result {
 		if this.copies.members.len != 0 {
 			for index in int64(0)..this.copies.members.len {
 				slot := this.copies.members.at(index)?
@@ -113,16 +117,29 @@ struct Storage {
 			}
 			unchecked(home.count++)
 		}
+		// Validate both boundaries against the final shared partition.
+		// An overlapping field rules out splitting the whole copy group.
+		for i in 0..this.copies.parts.len {
+			@borrow use := moves.at((this.copies.parts.at(i)?).at)?
+			root := this.copies.root(use.slot)?
+			@borrow_mut part := this.copies.parts.at_mut(i)?
+			@borrow_mut layout := this.homes.at_mut(root)?
+			if layout.exposed || layout.count == 0 {
+				continue
+			}
+			part.first = this.regions.cut(layout.first, layout.count, use.offset)?
+			part.end = this.regions.cut(layout.first, layout.count, unchecked(use.offset + use.width))?
+			if part.first < 0 || part.end < 0 || !worth_splitting(use.width, unchecked(part.end - part.first)) {
+				layout.exposed = true
+			}
+		}
 		for index in int64(0)..this.copies.members.len {
 			slot := this.copies.members.at(index)?
 			root := this.copies.root(slot)?
 			layout := this.homes.at(root)?
 			@borrow_mut home := this.homes.at_mut(slot)?
-			// Compare scalar copies with a block move. A larger block
-			// justifies more fields, a dense byte array usually does not.
 			width := (slots.at(unchecked(root - 1))?).width
-			cost := unchecked(int64(4) + (width >> 4))
-			if layout.exposed || layout.count > cost {
+			if layout.exposed || !worth_splitting(width, layout.count) {
 				home.exposed = true
 			} else if layout.first != 0 {
 				home.first = layout.first
@@ -190,18 +207,26 @@ struct Storage {
 		return Action.copy
 	}
 
-	// Split whole clears and copies of non-escaping storage. Bytes that
+	// Split clears and copies of non-escaping storage. Bytes that
 	// no instruction can observe, including padding, need no definition.
 	@private
-	func expand_range(moves List<Transfer>, slots List<Slot>, constants Constants, first, end int64) Result {
+	func expand_range(moves List<Transfer>, constants Constants, first, end int64, @borrow_mut next usize) Result {
 		start := first
 		for i in first..end {
 			@borrow use := moves.at(i)?
-			if (use.action != Action.clear && use.action != Action.copy) || use.slot == 0 || use.indirect || use.offset != 0 {
+			if (use.action != Action.clear && use.action != Action.copy) || use.slot == 0 || use.indirect {
 				continue
 			}
 			home := this.homes.at(use.slot)?
-			if home.exposed || home.first == 0 || use.width != (slots.at(unchecked(use.slot - 1))?).width {
+			var lo int64
+			hi := home.count
+			if this.copies.part_at(next, usize.wrap(i)) {
+				@borrow part := this.copies.parts.at(next)?
+				lo = part.first
+				hi = part.end
+				unchecked(next++)
+			}
+			if home.exposed || home.first == 0 {
 				continue
 			}
 			begin := i
@@ -210,16 +235,18 @@ struct Storage {
 			}
 			@borrow input := moves.at(begin)?
 			this.expanded.extend(moves.slice(start, begin)?)?
-			for pos in int64(0)..home.count {
+			for pos in lo..hi {
 				field := this.regions.items.at(unchecked(home.first - 1 + pos))?
 				action := Action.clear
 				if use.action == Action.copy {
-					action = this.copy_field(constants, input, field.start, field.width(), pos)?
+					action = this.copy_field(constants, input, unchecked(field.start - use.offset), field.width(), pos)?
 				}
 				dst := unchecked(home.base_slot + pos)
 				this.expanded.append(Transfer{at: use.at, action: action, slot: dst, width: field.width()})?
-				@borrow_mut target := this.homes.at_mut(dst)?
-				unchecked(target.writes++)
+				if home.whole_write {
+					@borrow_mut target := this.homes.at_mut(dst)?
+					unchecked(target.writes++)
+				}
 			}
 			start = unchecked(i + 1)
 		}
@@ -232,21 +259,37 @@ struct Storage {
 	func expand_blocks(@borrow_mut frame Frame, constants Constants) Result {
 		this.expanded.clear()
 		var start int64
+		var next usize
 		for @borrow_mut block in frame.cold {
-			this.expand_range(frame.moves, frame.slots, constants, start, block.moves)?
+			this.expand_range(frame.moves, constants, start, block.moves, next)?
 			begin := this.expanded.len
-			this.expand_range(frame.moves, frame.slots, constants, block.moves, block.end)?
+			this.expand_range(frame.moves, constants, block.moves, block.end, next)?
 			start = block.end
 			block.moves = begin
 			block.end = this.expanded.len
 		}
-		this.expand_range(frame.moves, frame.slots, constants, start, frame.moves.len)?
+		this.expand_range(frame.moves, constants, start, frame.moves.len, next)?
 		swap_storage(this.expanded, frame.moves)
 	}
 
 	@private @no_heap
 	func replace(@borrow_mut moves List<Transfer>, slots List<Slot>) Result {
-		for @borrow_mut use in moves {
+		var next usize
+		for i, (@borrow_mut use) in moves {
+			if use.action == Action.copy && this.copies.part_at(next, i) {
+				// Record subrange definitions before expanding copies out
+				// of this local, including on an earlier loop back edge.
+				@borrow part := this.copies.parts.at(next)?
+				unchecked(next++)
+				home := this.homes.at(use.slot)?
+				if !home.exposed && home.first != 0 && !home.whole_write {
+					for pos in part.first..part.end {
+						@borrow_mut target := this.homes.at_mut(unchecked(home.base_slot + pos))?
+						unchecked(target.writes++)
+					}
+				}
+				continue
+			}
 			if use.slot == 0 {
 				continue
 			}
@@ -347,13 +390,14 @@ struct Storage {
 				}
 				if use.action == Action.copy {
 					@borrow source := frame.moves.at(unchecked(i - 1))?
-					if this.copies.record(frame.slots, source, use)? {
+					coverage := this.copies.record(frame.slots, source, use, i)?
+					if coverage != Coverage.none {
 						if source.indirect {
 							this.observe(frame.slots, source)?
 						}
 						@borrow_mut home := this.homes.at_mut(use.slot)?
 						unchecked(home.writes++)
-						home.whole_write = true
+						home.whole_write = home.whole_write || coverage == Coverage.whole
 						continue
 					}
 					this.observe(frame.slots, source)?
@@ -368,7 +412,7 @@ struct Storage {
 			return
 		}
 		if this.copies.members.len != 0 || this.regions.items.len != 0 {
-			this.partition_fields(frame.slots)?
+			this.partition_fields(frame.slots, frame.moves)?
 		}
 		this.classify(frame.slots)?
 		if this.split != 0 {

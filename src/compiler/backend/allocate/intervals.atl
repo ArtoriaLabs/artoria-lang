@@ -3,6 +3,8 @@
 
 // Live ranges follow incoming CFG edges. Related approach in Go's allocator
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/regalloc.go
+// Stop predecessor searches at reaching definitions as in LLVM LiveRangeCalc.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/LiveRangeCalc.cpp#L237-L270
 from compiler.ir.optimize.storage import Rewrite
 from compiler.backend.allocate.stack import Stack
 from compiler.ir.graph import Control
@@ -27,7 +29,8 @@ struct Access {
 
 @private
 struct Mark {
-	var defined, visited, depth int64
+	var leader, depth int64
+	var defined, first_def, visited int64
 }
 
 @private @no_copy
@@ -36,24 +39,29 @@ struct Liveness {
 	var marks List<Mark>
 	var work List<int64>
 
-	// Sparse backwards liveness. Visit a (slot, block) pair at most once,
-	// stopping at full definitions. Partial stores never kill other fields.
+	// Blocks in a run can only be entered through their immediate
+	// predecessor. Read the accesses in reverse order once, even for a
+	// long chain of fallible calls. Only a read before the first full
+	// definition needs a search beyond the leader.
 	func extend(control Control, @borrow_mut slot Span, stamp int64) Result {
 		cursor := slot.uses
 		var current int64 = -1
 		var reads bool
 		this.work.clear()
 		for cursor != 0 {
-			item := this.uses.at(unchecked(cursor - 1))?
-			if item.block != current {
+			@borrow item := this.uses.at(unchecked(cursor - 1))?
+			leader := (this.marks.at(item.block)?).leader
+			if leader != current {
 				if reads {
 					this.work.append(current)?
 				}
-				current = item.block
+				current = leader
 			}
 			reads = !item.definition || slot.pinned
 			if !reads {
-				(this.marks.at_mut(current)?).defined = stamp
+				@borrow_mut entry := this.marks.at_mut(current)?
+				entry.defined = stamp
+				entry.first_def = item.block
 			}
 			cursor = item.prev
 		}
@@ -62,22 +70,27 @@ struct Liveness {
 		}
 		for this.work.len != 0 {
 			id := this.work.pop()?
-			if (this.marks.at(id)?).visited == stamp {
+			@borrow_mut entry := this.marks.at_mut(id)?
+			if entry.visited == stamp {
 				continue
 			}
-			(this.marks.at_mut(id)?).visited = stamp
+			entry.visited = stamp
 			first := (control.graph.blocks.at(id)?).first
 			if first < slot.first {
 				slot.first = first
 			}
 			for pred in control.predecessors(id)? {
-				block := control.graph.blocks.at(pred.block)?
+				@borrow block := control.graph.blocks.at(pred.block)?
 				if block.end > slot.past {
 					slot.past = block.end
 				}
-				mark := this.marks.at(pred.block)?
-				if mark.defined != stamp && mark.visited != stamp {
-					this.work.append(pred.block)?
+				// A side exit before the run's first definition still
+				// needs the incoming value. Later exits are covered by
+				// the interval from the definition to this block's end.
+				leader := (this.marks.at(pred.block)?).leader
+				@borrow source := this.marks.at(leader)?
+				if source.visited != stamp && (source.defined != stamp || pred.block < source.first_def) {
+					this.work.append(leader)?
 				}
 			}
 		}
@@ -152,10 +165,16 @@ struct Intervals {
 			}
 		}
 		var depth int64
+		var leader int64
 		for id in int64(0)..this.rewrite.control.graph.blocks.len {
 			block := this.rewrite.control.graph.blocks.at(id)?
-			change := (this.liveness.marks.at(id)?).depth
-			depth = unchecked(depth + change)
+			incoming := this.rewrite.control.predecessors(id)?
+			if incoming.len != 1 || incoming[0].block != unchecked(id - 1) {
+				leader = id
+			}
+			@borrow_mut mark := this.liveness.marks.at_mut(id)?
+			mark.leader = leader
+			depth = unchecked(depth + mark.depth)
 			weight := depth > 0 ? int32(16) : int32(1)
 			this.range(p, block.first, block.end, id, weight)?
 		}
