@@ -1,9 +1,12 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Forward only from a reaching copy whose source is still available.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineCopyPropagation.cpp#L9-L26
 
 from compiler.ir.optimize.conditions import Conditions, result_replaced
 from compiler.ir.policy import Level
-from compiler.ir.lanes import Lane, vector
+from compiler.ir.lanes import Lane, input_bit, vector
 from compiler.ir.steps import unary
 from compiler.ir.graph import Control
 from std.codegen.program import Function, Program
@@ -30,7 +33,7 @@ func forward(@borrow write, read Step) Step {
 }
 
 @private @inline @pure
-func adjacent(@borrow write, read Step) bool =>
+func matches(@borrow write, read Step) bool =>
 	read.args == Args.local && (read.op == Operation.read || read.op == Operation.read_signed) &&
 		write.target == read.target && write.value == read.value && write.width == read.width &&
 		!vector(write.dst) && !vector(read.dst)
@@ -97,7 +100,7 @@ struct Rewrite {
 				// Unrolled groups and their tails may reuse a scratch
 				// home. If every read directly follows its own write,
 				// none of these values needs storage across an edge.
-				if slot.saved != i || i == block.first || !adjacent(program.steps.at(unchecked(i - 1))?, step) {
+				if slot.saved != i || i == block.first || !matches(program.steps.at(unchecked(i - 1))?, step) {
 					slot.saved = 0
 					slot.nonlocal_read = true
 				}
@@ -113,12 +116,48 @@ struct Rewrite {
 			}
 			after := unchecked(i + 1)
 			read := program.steps.at(after)?
-			if adjacent(write, read) {
+			if matches(write, read) {
 				program.steps.set(after, forward(write, read))?
 				unchecked(slot.reads--)
 			}
 			program.steps.set(i, Step{})?
 		}
+	}
+
+	// Several results can be saved together and consumed in another
+	// order. Index the last write to each slot, then visit each read
+	// once. A read that replaces a source lane ends its availability.
+	@private @no_heap
+	func forward_group(@borrow_mut steps List<Step>, start, end int64) Result<int64> {
+		pos := start
+		for pos < end {
+			@borrow write := steps.at(pos)?
+			if write.op != Operation.write || write.args != Args.local {
+				break
+			}
+			unchecked(pos++)
+			(this.slots.at_mut(unchecked(write.target - 1))?).saved = pos
+		}
+		past := pos
+		var changed int64
+		for pos < end {
+			read := steps.at(pos)?
+			if read.args != Args.local || (read.op != Operation.read && read.op != Operation.read_signed) {
+				break
+			}
+			@borrow slot := this.slots.at(unchecked(read.target - 1))?
+			if slot.saved > start && slot.saved <= past && slot.reads == 1 && !slot.exposed {
+				index := unchecked(slot.saved - 1)
+				write := steps.at(index)?
+				if matches(write, read) && (changed & input_bit(write.dst)) == 0 {
+					steps.set(pos, forward(write, read))?
+					steps.set(index, Step{})?
+				}
+			}
+			changed |= input_bit(read.dst)
+			unchecked(pos++)
+		}
+		return past
 	}
 
 	// Compact both tables in place. Number surviving slots in order
@@ -164,17 +203,35 @@ struct Rewrite {
 				continue
 			}
 			i := block.first
+			group_end := i
 			for i < block.end {
 				step := program.steps.at(i)?
+				if step.op == Operation.write && step.args == Args.local && i >= group_end &&
+						unchecked(i + 1) < block.end && (program.steps.at(unchecked(i + 1))?).op == Operation.write {
+					group_end = this.forward_group(program.steps, i, block.end)?
+					step = program.steps.at(i)?
+				}
 				unchecked(i++)
 				if step.op == Operation.write && step.args == Args.local {
 					slot := this.slots.at(unchecked(step.target - 1))?
 					if slot.reads == 0 {
 						continue
 					}
+					// A forwarded field copy can leave the result lane as
+					// a relay. Use the original lane when the next definition
+					// kills that copy before any other read.
+					if step.dst == Lane.result && this.cursor > first {
+						prior := program.steps.at(this.cursor - 1)?
+						if prior.op == Operation.copy && prior.args == Args.pair && prior.width == 8 &&
+								prior.dst == Lane.result && !vector(prior.src) &&
+								result_replaced(program.steps.slice(i, block.end)?, fn.output) {
+							step.dst = prior.src
+							this.cursor--
+						}
+					}
 					if i < block.end {
 						next := program.steps.at(i)?
-						if adjacent(step, next) {
+						if matches(step, next) {
 							if (slot.reads != 1 && slot.nonlocal_read) || slot.exposed {
 								this.emit(program, fn.slots, step)?
 							}

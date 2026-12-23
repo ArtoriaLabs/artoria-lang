@@ -998,7 +998,7 @@ def verify(compiler, work):
     ):
         expect_status([compiler, *args, "-o", listing, source], 1)
     checks = Path(__file__).parent / "fixtures" / "verify"
-    for suite in ("checks.atl", "amd64.atl", "conditions.atl"):
+    for suite in ("checks.atl", "amd64.atl", "conditions.atl", "bitwise.atl"):
         run([compiler, "test", "-force", "-O3", "-verify-ir", checks / suite])
     check_composition(compiler, listing)
     check_mutable_reuse(compiler, listing)

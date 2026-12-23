@@ -322,6 +322,9 @@ for a nonzero divisor.
   of optimization settings. For a direct call to a pure function returning
   one integer operation, the compiler can infer a range from the captured
   inputs. A virtual override may compute a different result.
+- Bitwise operations preserve provable bounds. For example, `x & 7` gives
+  0 through 7, `(x & 7) | 8` gives 8 through 15 and `x | 1` cannot be zero.
+  An unsigned `value / (x | 1)` needs no division guard.
 - `checked` and `unchecked` are global compiler expressions. Integer methods
   such as `wrap_mul` and `try_div` are ordinary inline ATL. Prefer expressions
   for arithmetic, especially when combining operations.
