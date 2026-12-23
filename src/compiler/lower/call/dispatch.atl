@@ -10,7 +10,7 @@ from compiler.lower.attributes.forwarding import forwarding_call, forward_call
 from compiler.lower.builtin.assertions import assertion
 from compiler.frontend.types.sequences import sequence_methods
 from compiler.ir.code import Code
-from compiler.ir.values.conversions import convert, checked_integer
+from compiler.ir.values.conversions import convert, checked_integer, fits_integer, integer_value
 from compiler.frontend.analysis.ranges import range_of
 from compiler.ir.values.floats import unary_float
 from compiler.ir.values.values import present
@@ -50,7 +50,7 @@ from compiler.frontend.types.model import Form, Mode, Model
 from compiler.frontend.types.resolve import type_member
 
 @private
-func conversion_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64) Result<Value, Error> {
+func conversion_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64, binary_input bool) Result<Value, Error> {
 	arity(m, token, args, 1)?
 	if m.typ(typ).form == Form.text {
 		// Distinct strings have an identical representation. Conversion
@@ -87,10 +87,18 @@ func conversion_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, args i
 			return out
 		}
 	}
+	// A binary operator only reads the operand. Reuse the same
+	// storage identity as an implicit lossless conversion. The caller
+	// snapshots the left operand before any effectful right operand.
+	if binary_input && !x.immediate && x.size == m.typ(typ).size && fits_integer(m, x, typ) {
+		return integer_value(m, c, x, typ)
+	}
 	return convert(m, c, x, typ, false, token)
 }
 
-func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, forward, in_unsafe bool, @borrow_mut use ResultUse) Result<Value, Error> {
+@private
+func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, in_unsafe bool, @borrow_mut context CallContext) Result<Value, Error> {
+	forward := context.result.forward
 	token := m.tree.node(target).token
 	if m.has_signatures {
 		local := local_id(m, c.flow, m.tree.text(token))
@@ -115,7 +123,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 	}
 	typ := m.conversion_target(fn, m.tree.text(token))
 	if typ != 0 {
-		return conversion_call(m, c, typ, token, args)
+		return conversion_call(m, c, typ, token, args, context.binary_input)
 	}
 	if fn != 0 {
 		return bound_call(m, c, fn, Value{}, Arguments{arg: args, forward: forward, callee: target, site: token, in_unsafe: in_unsafe})?
@@ -140,7 +148,7 @@ func named_call(@borrow_mut m Model, @borrow_mut c Code, target, args int64, for
 			display(m, c, args, newline, error_output)?
 			return Value{}
 		case "assert":
-			return assertion(m, c, token, args, use)
+			return assertion(m, c, token, args, context.result)
 	}
 	return_err m.tree.issue(token, Reason.unknown_function, f"unknown function {m.tree.text(token)}"?)
 }
@@ -156,6 +164,7 @@ struct CallContext {
 	var fallback int64
 	var borrow_element bool
 	var forward bool
+	var binary_input bool
 	var scan Scan
 }
 
@@ -215,7 +224,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 		return raw_call(m, c, n.intrinsic, target.token, types, args)
 	}
 	if callee.op == Op.name {
-		return named_call(m, c, n.left, args, forward, n.in_unsafe, context.result)
+		return named_call(m, c, n.left, args, n.in_unsafe, context)
 	}
 	explicit := callee.op == Op.generic
 	if explicit {
@@ -284,7 +293,7 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 				arg := eval(m, c, args, 0)?
 				return try_convert(m, c, arg, typ, context.result)
 			case .declared:
-				return static_call(m, c, typ, callee.token, n.left, args, forward, n.in_unsafe)
+				return static_call(m, c, typ, callee.token, n.left, args, n.in_unsafe, context)
 		}
 	}
 	before := c.next_slot
@@ -314,7 +323,9 @@ func call(@borrow_mut m Model, @borrow_mut c Code, n Node, @borrow_mut context C
 	return method(m, c, x, callee, args, context, n.left, before)
 }
 
-func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, target, args int64, forward, in_unsafe bool) Result<Value, Error> {
+@private
+func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, target, args int64,
+		in_unsafe bool, @borrow context CallContext) Result<Value, Error> {
 	if m.tree.node(target).op == Op.generic && m.node(m.field(typ, m.tree.text(token))).op != Op.function {
 		return_err m.tree.error_at(token, "expected a generic method")
 	}
@@ -336,7 +347,7 @@ func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, target, ar
 	fn := m.field(typ, m.tree.text(token))
 	if m.node(fn).op == Op.alias || m.node(fn).op == Op.associated {
 		alias := type_member(m, typ, token)?
-		return conversion_call(m, c, alias.typ, token, args)
+		return conversion_call(m, c, alias.typ, token, args, context.binary_input)
 	}
 	if m.node(fn).op != Op.function || !m.tree.has(m.node(fn).attrs, "static") {
 		return_err m.tree.error_at(token, "unknown static method")
@@ -345,7 +356,7 @@ func static_call(@borrow_mut m Model, @borrow_mut c Code, typ, token, target, ar
 		fn = method_instance(m, c, fn, target, args)?
 	}
 	return bound_call(m, c, fn, Value{}, Arguments{
-		arg: args, forward: forward, site: token, in_unsafe: in_unsafe, static_owner: typ,
+		arg: args, forward: context.result.forward, site: token, in_unsafe: in_unsafe, static_owner: typ,
 	})
 }
 
@@ -409,7 +420,7 @@ func method(@borrow_mut m Model, @borrow_mut c Code, x Value, callee Node, args 
 				Form.contract, Form.real, Form.enumeration, Form.union, Form.text:
 			fn := m.field(x.typ, m.tree.text(callee.token))
 			if fn == 0 && x.form.numeric() && m.typ(x.typ).representation == 0 {
-				return integer_method(m, c, x, callee.token, args, context.result)
+				return integer_method(m, c, x, callee.token, args)
 			}
 			if m.tree.text(callee.token) == "new" {
 				return_err m.tree.issue(callee.token, Reason.lifecycle, "call new on a type, or use a : base.new(...)? constructor clause")

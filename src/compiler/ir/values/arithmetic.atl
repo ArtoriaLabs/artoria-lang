@@ -1,18 +1,16 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
-//
-// Wide remainder reduction inspired by Go's math/bits.Rem64.
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/math/bits/bits.go#L587-L598
 
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.ir.code import Code
 from std.abi.status import Fault
-from compiler.ir.steps import Operation, Cond
+from compiler.ir.steps import Cond
 from compiler.ir.frame import Action
 from compiler.ir.lanes import Lane
 from compiler.ir.values.comparisons import compare
-from compiler.ir.values.machine import load, store, word, compare_words
+from compiler.ir.values.machine import store, word, compare_words
 from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.constants import fold_integer, integer_constant, float_operation
 from compiler.frontend.analysis.proofs import prove, success_range, ordered_difference
 from compiler.frontend.analysis.ranges import Interval, range_of, limits
@@ -133,26 +131,62 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 	}
 	out := c.temp(m, x.typ)
 	out.bounds = bounds
-	if op == Operator.sub && bounds.known {
-		c.flow.relations.subtracted(x, y, out)
+	if bounds.known {
+		derive_order(m, c.flow.relations, x, y, out, op)?
 	}
-	if bounds.known && (x.order_field > 0 || c.flow.relations.head != 0) {
-		fixed := y.immediate && y.bits > 0 && y.bits <= 0xffff_ffff
-		if fixed && (op == Operator.add || op == Operator.wrap_add) {
-			c.flow.relations.step(m, x, out, true, uint32.wrap(y.bits))?
-		} else if op == Operator.sub || op == Operator.wrap_sub {
+	c.compute(Action.binary, x, y, out, op)
+	return out
+}
+
+@private @inline @pure
+func nonnegative(@borrow value Value) bool =>
+	value.form == Form.unsigned_number || (value.bounds.known && int64.wrap(value.bounds.lo) >= 0)
+
+// Record symbolic bounds only after the arithmetic has been proven safe.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2970-L2986
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L2127-L2138
+@private
+func derive_order(m Model, @borrow_mut relations Relations, @borrow x, y Value, @borrow_mut out Value, op Operator) Result {
+	if op == Operator.sub {
+		relations.subtracted(x, y, out)
+	}
+	if op == Operator.mod && y.slot != 0 && nonnegative(y) {
+		// Even with no earlier facts, a remainder is below a positive
+		// divisor. A negative dividend need not yield a valid index.
+		relations.require(out, y, Operator.less, derived: true)?
+	}
+	if relations.head == 0 && x.order_field == 0 {
+		return
+	}
+	fixed := y.immediate && y.bits > 0 && y.bits <= 0xffff_ffff
+	switch op {
+		case .bit_and:
+			// Clearing bits cannot increase a nonnegative operand.
+			// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L1675-L1684
+			if nonnegative(x) {
+				relations.upper(m, out, x)?
+			}
+			if nonnegative(y) {
+				relations.upper(m, out, y)?
+			}
+		case .mod, .div, .shr:
+			if nonnegative(x) && nonnegative(y) {
+				relations.upper(m, out, x)?
+			}
+		case .add, .wrap_add:
+			if fixed {
+				relations.step(m, x, out, true, uint32.wrap(y.bits))?
+			}
+		case .sub, .wrap_sub:
 			if fixed {
 				if y.bits == 1 && x.bounds.remaining {
 					out.bounds.endpoint = x.bounds.endpoint
 				}
-				c.flow.relations.step(m, x, out, false, uint32.wrap(y.bits))?
-			} else if y.form == Form.unsigned_number || (y.bounds.known && int64.wrap(y.bounds.lo) >= 0) {
-				c.flow.relations.difference(m, x, y, out)?
+				relations.step(m, x, out, false, uint32.wrap(y.bits))?
+			} else if nonnegative(y) {
+				relations.difference(m, x, y, out)?
 			}
-		}
 	}
-	c.compute(Action.binary, x, y, out, op)
-	return out
 }
 
 // The representation and the declared interval impose independent
@@ -183,32 +217,6 @@ func bounded(m Model, @borrow_mut c Code, x, y Value, op Operator, token int64) 
 		}
 	}
 	return_err range_error(m.tree, token, t)?
-}
-
-// Wide division requires a one-word quotient. Reducing the high word
-// modulo the divisor preserves the remainder and makes the quotient fit.
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/math/bits/bits.go#L587-L598
-func mul_mod(@borrow_mut c Code, @borrow x, y, modulus, dst Value, zero int64) {
-	load(c, modulus, Lane.arg0)
-	c.pair(Operation.test, Lane.arg0, Lane.arg0, 8)
-	c.branch(Cond.equal, zero)
-	load(c, y, Lane.arg2)
-	load(c, x, Lane.result)
-	c.unary(Operation.wide_product, Lane.arg2, 8)
-	if x.size == 8 {
-		fits := c.label()
-		c.pair(Operation.compare, Lane.arg1, Lane.arg0, 8)
-		c.branch(Cond.below, fits)
-		c.pair(Operation.copy, Lane.arg2, Lane.result, 8)
-		c.pair(Operation.copy, Lane.result, Lane.arg1, 8)
-		c.pair(Operation.unsigned_remainder, Lane.result, Lane.arg0, 8)
-		c.pair(Operation.copy, Lane.arg1, Lane.result, 8)
-		c.pair(Operation.copy, Lane.result, Lane.arg2, 8)
-		c.mark(fits)
-	}
-	c.unary(Operation.wide_divide, Lane.arg0, 8)
-	c.pair(Operation.copy, Lane.result, Lane.arg1, 8)
-	store(c, dst)
 }
 
 // Validate before any target can mask the shift count. A negative

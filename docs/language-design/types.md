@@ -304,6 +304,11 @@ are unsupported.
 
 ## Integer arithmetic
 
+For unsigned words, `x.mul_high(y)` returns the high half of the full
+product. `x.mul_fold(y)` XORs the two halves. `x.try_mul_mod(y, n)?`
+reduces the full product modulo `n` and fails only when `n` is zero.
+Generic code can use all three through `UnsignedInteger`.
+
 Import `mul_wide` and `div_wide` from `std.math.bits` for unsigned 64-bit
 arithmetic with two-word intermediates. `mul_wide(x, y)` returns `low` and `high`.
 `div_wide(high, low, divisor)?` returns `quotient` and `remainder`.

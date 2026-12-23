@@ -238,9 +238,10 @@ next mutation. Its `keys()` and `values()` views skip vacant slots with
 `@iter_sparse_view(slots, mask)`. In `for slot, key in map.keys()` the
 index is the original slot. Neither hash order nor `hash.table(text)` is stable storage.
 
-`uint8[16].match_mask(byte)` and `.high_mask()` produce a `uint32` with
-bit i set for equal lanes or lanes with the high bit set, respectively.
-For two `uint64` values, `a.mul_fold(b)` XORs the halves of the full product.
+For `byte[N]` with `N <= 32`, `.match_mask(value)` compares each byte to
+one value, `.compare_mask(other)` compares two arrays of the same length
+and `.high_mask()` tests each byte's high bit. Bit `i` of the returned
+`uint32` is the result for byte `i`. Higher bits are zero.
 
 For an owning `Pool<T>`, call `pool.reserve_additional(n)?` before handing
 over resources. Then `pool.add_reserved(move(value))?` never grows the
