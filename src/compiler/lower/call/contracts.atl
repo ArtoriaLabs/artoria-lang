@@ -5,7 +5,7 @@ from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.loans import invalidate
 from compiler.frontend.analysis.invariants import bound_text
-from compiler.frontend.analysis.ranges import Interval
+from compiler.frontend.analysis.ranges import Interval, limits
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Mode, Form
@@ -20,6 +20,9 @@ enum Context: byte {
 
 @private @no_heap
 func project(m Model, @borrow_mut c Code, @borrow operand Input, value Value) Result<Value, Error> {
+	if operand.base_type != 0 {
+		value = shape(m, value.part(operand.base_offset, 0), operand.base_type)
+	}
 	if operand.source == Source.length {
 		return length(m, c, value)
 	}
@@ -56,7 +59,14 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	if operand.source == Source.returned {
 		// Check the evaluated expression on exit. At a call, name the
 		// destination that will hold the successful value after unwrapping.
-		return returned.form == Form.result ? payload(m, returned) : returned
+		var result Value = returned
+		if result.form == Form.result {
+			result = payload(m, returned)
+		}
+		if context == Context.success && result.slot != 0 {
+			result.bounds = c.flow.relations.bounds(m, result)?
+		}
+		return result
 	}
 	var argument Value = receiver
 	if operand.position != 0 {
@@ -140,6 +150,30 @@ func verify_exit(m Model, @borrow_mut c Code, site int64, @borrow returned Value
 	conditions(m, c, c.flow.fn, receiver, returned, 0, site, Context.success)?
 }
 
+// A by-value input is frozen at evaluation. Propagate only the tighter
+// endpoints it proves for the successful outcome, even if a later
+// argument writes the original variable. A mutable loan has no such
+// guarantee. These facts use the same success gate as the relation.
+@private
+func input_bounds(m Model, @borrow_mut c Code, @borrow target, input Value, op Operator) Result {
+	if target.slot == 0 || input.immediate || !input.bounds.known {
+		return
+	}
+	t := m.typ(input.typ)
+	domain := limits(t)
+	bound := domain.constrain(input.bounds.lo, input.bounds.hi, t.form == Form.signed_number, op)
+	if bound.lo == bound.hi {
+		c.flow.relations.require(target, integer_constant(m, input.typ, bound.lo), Operator.equal)?
+		return
+	}
+	if bound.lo != domain.lo {
+		c.flow.relations.require(target, integer_constant(m, input.typ, bound.lo), Operator.greater_equal)?
+	}
+	if bound.hi != domain.hi {
+		c.flow.relations.require(target, integer_constant(m, input.typ, bound.hi), Operator.less_equal)?
+	}
+}
+
 // No test or branch is emitted. The same declaration binds call arguments
 // at the use site and introduces their proven relation at function entry.
 func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returned Value,
@@ -160,6 +194,14 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, context)?
 		if context == Context.entry || context == Context.promise {
 			c.flow.relations.require(left, right, op, rule.maintained ? test.token : 0)?
+			if context == Context.promise {
+				if rule.right.by_value {
+					input_bounds(m, c, left, right, op)?
+				}
+				if rule.left.by_value {
+					input_bounds(m, c, right, left, op.swapped())?
+				}
+			}
 		} else if !c.flow.relations.proves(m, left, right, op)? {
 			if context == Context.direct || context == Context.success {
 				if (op == Operator.less || op == Operator.less_equal) &&

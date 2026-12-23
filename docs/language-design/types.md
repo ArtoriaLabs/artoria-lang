@@ -272,6 +272,12 @@ fields. Both `items := List<int32>.new(n)?` and `items.reserve(n)?` establish
 either operand invalidates that fact, even before inspecting the `Result`.
 A call that may change a global invalidates proofs about aliases of it.
 
+Use `return` in `@ensures` for an integer returned by value. For example,
+`@ensures(return < slots.len)` on a function returning `Result<usize>` lets
+the caller write `i := locate(slots, key)?` followed by `slots[i]`. Each
+successful exit must prove the bound. A nested field like `this.slots.len`
+must be accessible through stored fields.
+
 Wrap a restricted call in a function that proves its entry conditions before
 passing it as an unrestricted callback.
 
