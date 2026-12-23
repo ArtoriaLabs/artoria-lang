@@ -281,6 +281,9 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - `if pair := text.cut("=")` borrows `pair.before` and `pair.after` around
   the first match. `cut_prefix` and `cut_suffix` return the remaining text.
   All three return `null` on a miss. An empty result is still a match.
+- `count_byte(b)` counts matching bytes. `count(text)` counts
+  non-overlapping matches. The empty string matches before the first
+  scalar and after each scalar, including individual invalid bytes.
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
@@ -289,7 +292,7 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - On a cursor, `parts[i]` and `parts.get(i)` scan from the current position
   and return `null` for a missing part. `parts.at(i)?` reports `Bounds`.
   Lookups, `count()`, printing, and `join(separator)?` leave the cursor in place.
-- For repeated indexing, `to_array()?` scans once and owns an index of
+- For repeated indexing, `to_array()?` builds and owns an index of
   byte ranges. Its `StringArray` borrows the text. Use `.get(i)` or `.at(i)?`
   for dynamic indices and `[i]` for a proven index. Both cursors and arrays
   can `.clone()?` into a `List<@owned string>` independent of the input.
@@ -316,9 +319,11 @@ scoped key := f"user:{id}"?
 cache.set(key, value)?
 ```
 
-- A public `@readonly func repr(@borrow_mut out ReprWriter) Result`
-  writes directly to the destination with `out.write(...)?`. The compiler
-  checks the signature and selects the formatter statically.
+- Import `ReprWriter` from `std.text.format` to define
+  `@readonly func repr(@borrow_mut out ReprWriter) Result`. Its
+  `out.write(...)?` streams mixed values in order, stopping at the first
+  failure. For a custom destination, pass `ReprWriter{sink: buffer}`
+  where `buffer` implements `func append_text(text string) Result`.
 - `log(f"score {score}"?)` borrows the temporary until the end of the
   full expression, including early exits. An owning parameter takes it over.
   Named owners require ordinary cleanup or transfer.

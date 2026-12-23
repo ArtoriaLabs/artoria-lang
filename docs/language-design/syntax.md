@@ -359,12 +359,28 @@ if options.has(RenderOptions.Lighting) {
   least one. For an empty mask these return true and false respectively.
   `x.without(mask)` returns `x & ~mask` without modifying `x`.
 
+Import `BitFlags` to use the same methods and operators in generic code.
+Every flag set keeps its own type, including the mask for `~`. In an enum or
+bitflags method, `Self` names that type.
+
+```atl
+from std.generics import BitFlags
+
+@pure
+func missing<F BitFlags>(options, required F) F => required.without(options)
+```
+
 ## Generics
 
 Declare a bound for every type parameter, including on `oneof` and
 `interface`. Import `Any` from `std.generics` when no operations are needed.
 Use `&` for all requirements and `|` for alternatives. `&` binds more
 tightly. Only operations common to every alternative are available.
+
+`T Integer?` requires an optional with an integer payload. Use
+`T Integer | Integer?` to accept both forms. The same syntax works
+in a type test such as `if T is Integer?`. It selects a specialization
+even when the optional is empty.
 
 Prefer descriptive aliases for long or repeated bounds. Keep a local
 alias private and near the type it describes.

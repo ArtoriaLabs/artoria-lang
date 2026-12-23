@@ -1,0 +1,66 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// If a value can only be zero or C, equality with C is inequality
+// with zero. An AND with a single-bit mask gives exactly this proof.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineCompares.cpp#L7455-L7459
+
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.optimize.constants.domain import narrow
+from compiler.ir.optimize.numbering import Numbering
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, Value
+from compiler.ir.steps import Cond, Operation
+
+@private @pure
+func same_mask(g Graph, numbers Numbering, id int64, mask uint64, width byte) Result<bool> {
+	value := g.values.at(numbers.number(id)?)?
+	return (value.kind == Kind.literal || value.known) && value.width == width &&
+		narrow(uint64.wrap(value.bits), width, false) == mask
+}
+
+// Run before interning the literal. Its use is private to this comparison.
+// Keep the condition and its only consumer in sync, even for an inverted branch.
+@no_heap
+func fold_bit_test(@borrow_mut g Graph, @borrow_mut s Schedule, numbers Numbering,
+				id int64, @borrow literal Value) Result<bool> {
+	mask := narrow(uint64.wrap(literal.bits), literal.width, false)
+	if mask == 0 || (mask & unchecked(mask - 1)) != 0 {
+		return false
+	}
+	use := g.edges.at(literal.uses)?
+	test := g.values.at(use.user)?
+	if use.next_use != 0 || test.kind != Kind.predicate || test.width != literal.width ||
+			(test.op != Operator.equal && test.op != Operator.unequal) || test.uses == 0 {
+		return false
+	}
+	other := g.input(use.user, use.role == Role.right ? Role.left : Role.right)?
+	// The right operand may not have been numbered yet. Its reaching
+	// definition is already available in dominator order.
+	if (g.values.at(other)?).kind != Kind.load || (g.values.at(other)?).width != test.width {
+		return false
+	}
+	producer := numbers.number(g.input(other, Role.operand)?)?
+	source := g.values.at(producer)?
+	if source.kind != Kind.binary || source.op != Operator.bit_and || source.width != test.width ||
+			(!same_mask(g, numbers, g.input(producer, Role.right)?, mask, test.width)? &&
+			!same_mask(g, numbers, g.input(producer, Role.left)?, mask, test.width)?) {
+		return false
+	}
+	edge := g.edges.at(test.uses)?
+	if edge.next_use != 0 || edge.role != Role.condition {
+		return false
+	}
+	consumer := g.values.at(edge.user)?
+	@borrow_mut step := s.control.steps.at_mut(consumer.at)?
+	if (step.op != Operation.branch && step.op != Operation.set_if && step.op != Operation.move_if) ||
+			(step.cc != Cond.equal && step.cc != Cond.unequal) {
+		return false
+	}
+	step.cc = step.cc.inverse()
+	(g.values.at_mut(id)?).bits = 0
+	(g.values.at_mut(use.user)?).op = test.op.inverse()
+	(s.transfers.at_mut(unchecked(literal.origin - 1))?).offset = 0
+	(s.transfers.at_mut(unchecked(test.origin - 1))?).op = test.op.inverse()
+	return true
+}

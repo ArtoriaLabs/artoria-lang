@@ -109,6 +109,11 @@ time. It follows inline fields, variants, arrays and nullable values through
 generic specialization. Reading a scalar field is fine. A class parameter
 already borrows a pointer to the object.
 
+An automatic `@no_copy` struct can hold an exclusive slice or interface
+in a `@required @borrow_mut` field. Initialize it from writable storage.
+The struct keeps that storage borrowed for its scope and can write
+through the field. The field cannot be rebound.
+
 ```atl
 @no_copy
 struct Page {
