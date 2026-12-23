@@ -13,12 +13,12 @@ from std.errors import CommonError
 from std.internal.metadata.views import (
 	MutableDynamicView, destination, layout, DynamicView, source_address, source_descriptor,
 )
-from std.abi.storage import Text, Buffer
-from std.encoding.internal.buffer import Writer
+from std.abi.storage import Buffer
+from std.encoding.endian import append_le
 from std.encoding.internal.input import Input, input, depth_limit
 from std.encoding.internal.storage import Budget, store_bytes, read_fixed, store_scalar
-from std.encoding.internal.output import write, begin, write_byte, encoded, mark_size, patch_size
-from std.internal.metadata.records import Schema, location, element, present, mark, Field
+from std.encoding.internal.output import initial_capacity
+from std.internal.metadata.records import Schema, location, element, present, mark, text_at, Field
 from std.attributes.layout import Kind, Option
 from std.text.utf8 import validate
 
@@ -47,44 +47,42 @@ func number_span(schema Schema, @borrow first Field, @borrow_mut index int64, li
 
 // Ordered little-endian fields. Counts and byte lengths are uint32.
 // Embedded messages have a presence byte and a length-delimited body.
-@private @thread_safe
-func count(@borrow_mut writer Writer, value usize) Result {
-	encoded_length := uint32.try_from(value)?
-	unsafe {
-		write(writer, raw.address(encoded_length), 4)
-	}
-}
+@private @thread_safe @inline
+func count(@borrow_mut writer bytes, value usize) Result =>
+	append_le(writer, uint32.try_from(value)?)
 
 @private @thread_safe
-func write_one(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+func write_one(@borrow_mut writer bytes, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	if field.shape.kind == Kind.record || field.shape.options.has(Option.nullable) {
 		if !present(ptr, field) {
-			write_byte(writer, 0)
-			return
+			return writer.append(0)
 		}
-		write_byte(writer, 1)
+		writer.append(1)?
 	}
 	unsafe {
 		switch field.shape.kind {
 			case Kind.record:
-				start := mark_size(writer)
+				start := writer.len
+				append_le(writer, uint32(0))?
+				body := writer.len
 				write_record(writer, schema.child(field), ptr, unchecked(depth + 1))?
-				patch_size(writer, start)?
+				size := uint32.try_from(checked(writer.len - body)?)?
+				writer.write_le(start, size)?
 			case Kind.text, Kind.byte_buffer:
-				text := raw.load<Text>(ptr)
+				text := text_at(ptr)
 				if field.shape.kind == Kind.text {
-					validate(raw.view(text.data, text.len))?
+					validate(text)?
 				}
 				count(writer, text.len)?
-				write(writer, text.data, text.len)
+				writer.extend(text)?
 			default:
-				write(writer, ptr, usize(field.shape.width))
+				writer.extend(raw.view(ptr, usize(field.shape.width)))?
 		}
 	}
 }
 
 @private @thread_safe
-func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth int64) Result {
+func write_record(@borrow_mut writer bytes, schema Schema, source uint64, depth int64) Result {
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
 	}
@@ -96,12 +94,12 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 			i++
 			ptr := location(source, field)
 			if fixed_number(field) {
-				write(writer, ptr, number_span(schema, field, i, limit))
+				writer.extend(raw.view(ptr, number_span(schema, field, i, limit)))?
 			} else if field.shape.options.has(Option.repeated) {
 				list := raw.load<Buffer>(ptr)
 				count(writer, list.len)?
 				if field.shape.scalar() || field.shape.kind == Kind.decimal {
-					write(writer, list.data, unchecked(list.len * usize(field.shape.width)))
+					writer.extend(raw.view(list.data, checked(list.len * usize(field.shape.width))?))?
 				} else {
 					for j in usize(0)..list.len {
 						write_one(writer, schema, element(list, field, j), field, depth)?
@@ -117,11 +115,10 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 func write_binary(view DynamicView) Result<@owned string> {
 	source := source_address(view)
 	table := source_descriptor(view)
-	var text Text
 	schema := Schema{ptr: table}
-	writer := begin(text, schema)
-	status := write_record(writer, schema, source, 0)
-	return encoded(writer, move(status))
+	pending writer := bytes.new(initial_capacity(schema))?
+	write_record(writer, schema, source, 0)?
+	return move(writer).take_string()
 }
 
 @private @thread_safe @no_heap @inline

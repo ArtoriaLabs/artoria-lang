@@ -40,8 +40,10 @@ the current allocation.
   storage. Methods can grow that storage; operations requiring allocation expose
   failure through `Result`. Use `.append_reserved(x)` in `@no_heap` code. It reports
   `CommonError.CapacityExceeded` when `.len == .capacity`. Normal `.append(x)` grows as needed.
-- `items.extend(source)?` copies a view of plain, copyable elements.
-  The source must stay disjoint from the destination.
+- `items.extend(source)?` appends a view of plain, copyable elements.
+  `items.insert_slice(i, source)?` inserts before `i` and shifts the suffix once.
+  Both require a disjoint source. Insertion accepts `i == items.len` and
+  reports `Bounds` for a larger index.
 - `items.resize(length)?` and `items.take(i)?` require plain elements with
   a default or owned strings. Growing initializes every new slot, including
   previously truncated slots. Shrinking drops removed owners. Taking an

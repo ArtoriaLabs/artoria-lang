@@ -4,16 +4,15 @@
 import std.raw
 from std.errors import CommonError
 from std.internal.metadata.views import DynamicView, source_address, source_descriptor, empty
-from std.abi.storage import Text, Buffer
-from std.encoding.internal.buffer import Writer, write_text, claim
+from std.abi.storage import Buffer
 from std.internal.metadata.integers import bits, signed_value
-from std.text.digits import decimal_start
-from std.encoding.internal.base64 import base64_write
+from std.text.digits import decimal_into
+import std.encoding.base64
 from std.encoding.internal.input import depth_limit
 from std.encoding.internal.json.tokens import initial_depth
 from std.encoding.internal.json.fragment import write_fragment
 from std.encoding.internal.numbers import write_number
-from std.encoding.internal.output import begin, write_byte, encoded
+from std.encoding.internal.output import initial_capacity, BatchSize, batch_capacity
 from std.encoding.internal.json.keys import plain_key
 from std.encoding.internal.quoted import quote
 from std.internal.metadata.records import Schema, location, element, present, text_at, Field
@@ -21,7 +20,7 @@ from std.encoding.json.attributes import json_field, json_serializable
 from std.attributes.layout import Kind, Option
 
 @private @thread_safe
-func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+func write_item(@borrow_mut writer bytes, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	unsafe {
 		switch field.shape.kind {
 			case Kind.record:
@@ -32,14 +31,14 @@ func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow fi
 				}
 				quote(writer, text_at(ptr))?
 			case Kind.byte_buffer:
-				write_byte(writer, '"')
-				base64_write(writer, text_at(ptr))
-				write_byte(writer, '"')
+				writer.append('"')?
+				base64.append_encoded(writer, text_at(ptr).view())?
+				writer.append('"')?
 			default:
 				if raw.attribute<json_field>(field.args()).quoted {
-					write_byte(writer, '"')
+					writer.append('"')?
 					write_number(writer, ptr, field)?
-					write_byte(writer, '"')
+					writer.append('"')?
 				} else {
 					write_number(writer, ptr, field)?
 				}
@@ -47,78 +46,58 @@ func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow fi
 	}
 }
 
-// Emit a plain quoted key and its delimiter in one reservation.
 @private @thread_safe
-func write_key(@borrow_mut writer Writer, name string, comma, escape bool) Result {
+func write_key(@borrow_mut writer bytes, name string, comma, escape bool) Result {
 	if escape {
 		if comma {
-			write_byte(writer, ',')
+			writer.append(',')?
 		}
 		quote(writer, name)?
-		write_byte(writer, ':')
-		return
+		return writer.append(':')
 	}
-	count := name.len + (comma ? 4 : 3)
-	unsafe {
-		ptr := claim(writer, count)
-		if unlikely(ptr == 0) {
-			return_err CommonError.OutOfMemory
-		}
-		if comma {
-			raw.store(ptr, uint8(44))
-			unchecked(ptr++)
-		}
-		raw.store(ptr, uint8(34))
-		unchecked(ptr++)
-		raw.move_bytes(ptr, raw.data(name), name.len)
-		raw.store(unchecked(ptr + uint64.wrap(name.len)), uint16(0x3a22))
-	}
+	writer.extend(comma ? ",\"" : "\"")?
+	writer.extend(name)?
+	return writer.extend("\":")
 }
 
-// Each integer takes at most 20 digits including its sign, plus a
-// separator. Publish up to 16 integers in one write.
+// Reserve a separator and the entire decimal window before formatting
+// each integer, with one final byte for ']'. Flush a full batch at once.
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Text.Json/src/System/Text/Json/Writer/Utf8JsonWriter.WriteValues.SignedNumber.cs#L55-L73
 @private @thread_safe
-func write_integers(@borrow_mut writer Writer, @borrow list Buffer, @borrow field Field) Result {
+func write_integers(@borrow_mut writer bytes, @borrow list Buffer, @borrow field Field) Result {
 	if list.len == 0 {
-		write_text(writer, "[]")
-		return
+		return writer.extend("[]")
 	}
-	var scratch byte[337]
-	var digits byte[21]
+	var scratch byte[batch_capacity + 1]
+	var used BatchSize
 	signed := field.shape.kind == Kind.signed
 	width := field.shape.width
-	var used int64
 	for i in usize(0)..list.len {
+		if used > BatchSize(batch_capacity - 22) {
+			writer.extend(scratch[..usize(used)])?
+			used = 0
+		}
 		var n uint64
 		unsafe {
 			item := element(list, field, i)
 			n = signed ? uint64.wrap(signed_value(item, width)) : bits(item, width)
 		}
 		negative := signed && int64.wrap(n) < 0
-		first := decimal_start(digits, negative ? unchecked(uint64(0) - n) : n, negative)
-		scratch.set(used, i != 0 ? byte(',') : byte('['))?
-		unchecked(used++)
-		for digit in digits.text().drop(first) {
-			scratch.set(used, digit)?
-			unchecked(used++)
-		}
-		if (i & 15) == 15 && unchecked(i + 1) < list.len {
-			write_text(writer, scratch.text().prefix(used))
-			if writer.code != 0 {
-				return
-			}
-			used = 0
-		}
+		magnitude := negative ? unchecked(uint64(0) - n) : n
+		pos := usize(used)
+		scratch[pos] = i != 0 ? ',' : '['
+		count := decimal_into(scratch[pos + 1..+21], magnitude, negative)
+		used = BatchSize(pos + 1 + count)
 	}
-	scratch.set(used, ']')?
-	write_text(writer, scratch.text().prefix(unchecked(used + 1)))
+	scratch[usize(used)] = ']'
+	return writer.extend(scratch[..usize(used) + 1])
 }
 
 @private @thread_safe
-func write_field(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
+func write_field(@borrow_mut writer bytes, schema Schema, ptr uint64, @borrow field Field, depth int64) Result {
 	unsafe {
 		if !present(ptr, field) {
-			write_text(writer, "null")
+			writer.extend("null")?
 		} else if field.shape.options.has(Option.repeated) {
 			if depth >= depth_limit {
 				return_err CommonError.CapacityExceeded
@@ -128,14 +107,14 @@ func write_field(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow f
 				write_integers(writer, list, field)?
 				return
 			}
-			write_byte(writer, '[')
+			writer.append('[')?
 			for j in usize(0)..list.len {
 				if j != 0 {
-					write_byte(writer, ',')
+					writer.append(',')?
 				}
 				write_item(writer, schema, element(list, field, j), field, unchecked(depth + 1))?
 			}
-			write_byte(writer, ']')
+			writer.append(']')?
 		} else {
 			write_item(writer, schema, ptr, field, depth)?
 		}
@@ -143,7 +122,7 @@ func write_field(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow f
 }
 
 @private @thread_safe
-func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth int64) Result {
+func write_record(@borrow_mut writer bytes, schema Schema, source uint64, depth int64) Result {
 	@borrow header := schema.header()
 	if header.value {
 		return write_field(writer, schema, source, schema.field(0), depth)
@@ -154,7 +133,7 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 	inside := depth + 1
 	unsafe {
 		positional := raw.attribute<json_serializable>(schema.options()).array
-		write_byte(writer, positional ? '[' : '{')
+		writer.append(positional ? '[' : '{')?
 		var comma bool
 		for i in int64(0)..schema.count() {
 			@borrow field := schema.field(i)
@@ -164,7 +143,7 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 			}
 			if positional {
 				if comma {
-					write_byte(writer, ',')
+					writer.append(',')?
 				}
 			} else {
 				name := raw.attribute<json_field>(field.args()).name
@@ -173,7 +152,7 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 			comma = true
 			write_field(writer, schema, ptr, field, inside)?
 		}
-		write_byte(writer, positional ? ']' : '}')
+		writer.append(positional ? ']' : '}')?
 	}
 }
 
@@ -181,9 +160,8 @@ func write_json(view DynamicView, max_depth int64) Result<@owned string> {
 	depth := initial_depth(max_depth)?
 	source := source_address(view)
 	table := source_descriptor(view)
-	var text Text
 	schema := Schema{ptr: table}
-	writer := begin(text, schema)
-	status := write_record(writer, schema, source, depth)
-	return encoded(writer, move(status))
+	pending writer := bytes.new(initial_capacity(schema))?
+	write_record(writer, schema, source, depth)?
+	return move(writer).take_string()
 }

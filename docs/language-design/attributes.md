@@ -31,6 +31,12 @@ ceiling are 96. A limit outside 1–96 returns `CommonError.InvalidArgument`.
 Deeper input or output returns `CommonError.CapacityExceeded`. The same
 rules apply to `decode_into`, dynamic records and `wire.read_value`.
 
+JSON and INI encode byte buffers using standard padded Base64. For standalone
+data, import `std.encoding.base64`. Use `base64.encode(data)?` for a string or
+`base64.append_encoded(out, data)?` to append to an existing byte buffer.
+`base64.decode(text)?` returns owned `bytes` and rejects invalid characters,
+incorrect padding and nonzero trailing bits.
+
 ## Define a projection
 
 ```atl

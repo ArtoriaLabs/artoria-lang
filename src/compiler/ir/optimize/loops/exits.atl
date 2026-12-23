@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Fully expand a small bounded loop with one early exit. Retain that
+// exit once and preserve the induction update on every continuing path.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/LoopUnroll.cpp#L950-L1007
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/LoopUnrollPass.cpp#L793-L829
+
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.liveness import Lanes
+from compiler.ir.ssa.model import Graph
+from compiler.ir.steps import Operation, Step
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.optimize.loops.discover import Loop
+from compiler.ir.optimize.loops.induction import Induction
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.unroll import specialize_step
+from compiler.target.optimization import Costs
+
+// Header -> test -> early exit or continuation -> latch. Only these
+// edges may enter the copies. There is no nested cycle or side entry.
+@private @pure
+func single_entry(g Graph, block, source int64) Result<bool> {
+	incoming := g.cfg.predecessors(block)?
+	return incoming.len == 1 && incoming[0].block == source
+}
+
+// Count material operations, including the branch and the increment.
+// Local reads describe SSA inputs. Cloning exposes them to promotion
+// and the induction variable becomes a constant after the SSA rebuild.
+@private @pure
+func weight(s Schedule, first, end int64, @borrow costs Costs) Result<int64> {
+	var total int64
+	for at in first..end {
+		step := s.control.steps.at(at)?
+		switch step.op {
+			case .label, .branch, .jump, .jump_table, .direct, .call, .import_call, .dispatch, .ret, .location:
+				return 0
+		}
+		origin := s.origins.at(at)?
+		if origin == 0 {
+			if step.op != Operation.omit {
+				unchecked(total++)
+			}
+			continue
+		}
+		@borrow use := s.transfers.at(unchecked(origin - 1))?
+		switch use.action {
+			case .clear, .copy, .guarded:
+				return 0
+			case .read:
+				if !use.indirect && use.global_id == 0 && !use.reference {
+					continue
+				}
+			case .element:
+				total = unchecked(total + costs.address - 1)
+		}
+		unchecked(total++)
+	}
+	return total
+}
+
+@private
+func append_range(s Schedule, @borrow_mut plan Layout, at, first, end int64) Result {
+	for i in first..end {
+		plan.before(at, s.control.steps.at(i)?, s.origins.at(i)?)?
+	}
+}
+
+@pure @inline
+func candidate(@borrow loop Loop) bool =>
+	loop.test != 0 && unchecked(loop.latch - loop.header) == 4 && unchecked(loop.end - loop.first) <= 64
+
+func expand_exit(g Graph, @borrow_mut s Schedule, lanes Lanes, @borrow_mut plan Layout, @borrow loop Loop,
+		@borrow index Induction, @borrow costs Costs) Result<bool> {
+	if !index.constant || index.trips < 2 || index.trips > 12 || index.increment != index.update {
+		return false
+	}
+	test := unchecked(loop.header + 1)
+	exit := unchecked(test + 1)
+	body := unchecked(exit + 1)
+	if !single_entry(g, test, loop.header)? || !single_entry(g, exit, test)? ||
+			!single_entry(g, body, test)? || !single_entry(g, loop.latch, body)? ||
+			!lanes.free_at_entry(loop.header)? || !lanes.free_at_entry(test)? ||
+			!lanes.free_at_entry(unchecked(loop.latch + 1))? {
+		return false
+	}
+	check := g.cfg.graph.blocks.at(test)?
+	leave := g.cfg.graph.blocks.at(exit)?
+	work := g.cfg.graph.blocks.at(body)?
+	latch := g.cfg.graph.blocks.at(loop.latch)?
+	if unchecked(check.limit - check.edges) != 2 || g.cfg.graph.edges.at(check.edges)? != body ||
+			unchecked(leave.limit - leave.edges) != 1 || unchecked(work.limit - work.edges) != 1 ||
+			unchecked(latch.end - latch.first) != 3 || (g.values.at(index.update)?).at != unchecked(latch.first + 1) {
+		return false
+	}
+	target := g.cfg.graph.edges.at(leave.edges)?
+	if target >= loop.header && target <= loop.latch {
+		return false
+	}
+	branch := s.control.steps.at(unchecked(check.end - 1))?
+	label := s.control.steps.at(work.first)?
+	if branch.op != Operation.branch || label.op != Operation.label || branch.value != label.value ||
+			(s.control.steps.at(unchecked(leave.end - 1))?).op != Operation.jump ||
+			(s.control.steps.at(latch.first)?).op != Operation.label {
+		return false
+	}
+	for i in loop.first..loop.end {
+		if plan.changed(i)? {
+			return false
+		}
+	}
+	condition := weight(s, check.first, unchecked(check.end - 1), costs)?
+	continuation := weight(s, unchecked(work.first + 1), work.end, costs)?
+	if condition == 0 || continuation == 0 ||
+			unchecked((condition + continuation + 2) * int64(index.trips)) > costs.expansion {
+		return false
+	}
+
+	// Reuse the continuation's private label for the shared exit. The
+	// normal path falls through every copy, then skips the exit handler.
+	at := loop.first
+	plan.before(at, s.control.steps.at(at)?)?
+	branch.cc = branch.cc.inverse()
+	portion := Counted{loop: loop, index: index, first: unchecked(work.first + 1), end: work.end}
+	for i in uint64(0)..index.trips {
+		append_range(s, plan, at, check.first, unchecked(check.end - 1))?
+		plan.before(at, branch)?
+		value := index.at(i)
+		for pos in portion.first..portion.end {
+			specialize_step(g, s, plan, pos, portion, value)?
+		}
+		append_range(s, plan, at, unchecked(latch.first + 1), unchecked(latch.end - 1))?
+	}
+	end := s.control.steps.at(unchecked(loop.test + 1))?
+	plan.before(at, Step{op: Operation.jump, value: end.value})?
+	plan.before(at, label)?
+	append_range(s, plan, at, leave.first, leave.end)?
+	plan.erase(loop.first, loop.end)?
+	return true
+}

@@ -6,19 +6,19 @@
 
 import std.raw
 from std.errors import CommonError
+from std.generics import UnsignedInteger
 from std.encoding.protobuf.wire import zigzag
 from std.internal.metadata.views import DynamicView, source_address, source_descriptor
-from std.abi.storage import Text, Buffer, offset
-from std.encoding.internal.buffer import Writer, claim
+from std.abi.storage import Buffer
 from std.encoding.internal.input import depth_limit
 from std.internal.metadata.integers import bits
-from std.encoding.internal.output import write, encoded
 from std.encoding.internal.protobuf.wire import (
-	varint, delimited, fixed32, fixed64, wire_type, varint_size, write_pair, put, begin, finish,
+	varint, delimited, fixed32, fixed64, wire_type, write_tag, write_pair, put, begin, finish,
 )
 from std.internal.metadata.records import Schema, location, element, text_at, Field
 from std.encoding.protobuf.attributes import protobuf_field, Wire
 from std.attributes.layout import Kind, Option
+from std.encoding.internal.output import BatchSize, batch_capacity
 from std.text.utf8 import validate
 
 // Precompute the sign bit once per field. Flipping it and subtracting
@@ -47,53 +47,60 @@ func tag(@borrow field Field, wire uint32) uint64 {
 }
 
 @private @thread_safe
-func write_fixed(@borrow_mut writer Writer, ptr uint64, @borrow field Field) {
+func write_fixed(@borrow_mut writer bytes, ptr uint64, @borrow field Field) Result {
 	size := usize(field.shape.width)
-	key := tag(field, size == 4 ? fixed32 : fixed64)
+	write_tag(writer, tag(field, size == 4 ? fixed32 : fixed64))?
 	unsafe {
-		dst := claim(writer, unchecked(varint_size(key) + size))
-		if dst != 0 {
-			width := put(dst, key)
-			raw.move_bytes(offset(dst, width), ptr, size)
-		}
+		return writer.extend(raw.view(ptr, size))
 	}
 }
 
-// Batch packed varints in a fixed amount of stack storage. Keep enough
-// space for a full ten-byte value, even at the end of a batch.
+// Resolve the field representation once. Each list stores a contiguous
+// array of equally sized integers with the declared signedness.
 @private @thread_safe
-func write_packed(@borrow_mut writer Writer, @borrow list Buffer, @borrow field Field) {
-	width := field.shape.width
+func write_packed(@borrow_mut writer bytes, @borrow list Buffer, @borrow field Field) Result {
 	sign := sign_bit(field)
 	unsafe {
 		transform := raw.attribute<protobuf_field>(field.args()).wire == Wire.zigzag
-		var scratch uint8[256]
-		buffer := raw.address(scratch)
-		var used usize
-		src := list.data
-		for i in usize(0)..list.len {
-			value := integer(bits(src, width), sign, transform)
-			src = unchecked(src + uint64(width))
-			if value < 128 {
-				raw.store(offset(buffer, used), uint8.wrap(value))
-				unchecked(used++)
-			} else {
-				used = unchecked(used + put(offset(buffer, used), value))
-			}
-			if used > 246 {
-				write(writer, buffer, used)
-				if writer.code != 0 {
-					return
-				}
-				used = 0
-			}
+		switch field.shape.width {
+			case 1:
+				return pack(writer, raw.slice<uint8>(list, list.data, list.len), sign, transform)
+			case 2:
+				return pack(writer, raw.slice<uint16>(list, list.data, list.len), sign, transform)
+			case 4:
+				return pack(writer, raw.slice<uint32>(list, list.data, list.len), sign, transform)
+			case 8:
+				return pack(writer, raw.slice<uint64>(list, list.data, list.len), sign, transform)
+			default:
+				return_err CommonError.InvalidValue
 		}
-		write(writer, buffer, used)
 	}
 }
 
+// An entire ten-byte varint must fit at the end of each batch.
 @private @thread_safe
-func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow field Field, depth int64, omit_default bool) Result {
+func pack<T UnsignedInteger>(@borrow_mut writer bytes, items T[], sign uint64, transform bool) Result {
+	var scratch byte[batch_capacity]
+	var used BatchSize
+	for item in items {
+		if used > BatchSize(batch_capacity - 10) {
+			writer.extend(scratch[..usize(used)])?
+			used = 0
+		}
+		value := integer(uint64(item), sign, transform)
+		pos := usize(used)
+		if value < 128 {
+			scratch[pos] = byte(value)
+			used++
+		} else {
+			used = BatchSize(pos + put(scratch[pos..+10], value))
+		}
+	}
+	return writer.extend(scratch[..usize(used)])
+}
+
+@private @thread_safe
+func write_item(@borrow_mut writer bytes, schema Schema, ptr uint64, @borrow field Field, depth int64, omit_default bool) Result {
 	unsafe {
 		if field.shape.scalar() {
 			value := bits(ptr, field.shape.width)
@@ -102,12 +109,12 @@ func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow fi
 			}
 			wire := raw.attribute<protobuf_field>(field.args()).wire
 			if field.shape.kind == Kind.real || wire == Wire.fixed {
-				write_fixed(writer, ptr, field)
+				write_fixed(writer, ptr, field)?
 			} else {
-				write_pair(writer, tag(field, varint), integer(value, sign_bit(field), wire == Wire.zigzag))
+				write_pair(writer, tag(field, varint), integer(value, sign_bit(field), wire == Wire.zigzag))?
 			}
 		} else if field.shape.kind == Kind.record {
-			start := begin(writer, tag(field, delimited))
+			start := begin(writer, tag(field, delimited))?
 			options := raw.attribute<protobuf_field>(field.args())
 			write_record(writer, schema.child(field), ptr, unchecked(depth + 1), options.map_entries)?
 			finish(writer, start)?
@@ -122,25 +129,25 @@ func write_item(@borrow_mut writer Writer, schema Schema, ptr uint64, @borrow fi
 			if text.len > 2147483647 {
 				return_err CommonError.CapacityExceeded
 			}
-			write_pair(writer, tag(field, delimited), uint64.wrap(text.len))
-			write(writer, raw.data(text), text.len)
+			write_pair(writer, tag(field, delimited), uint64.wrap(text.len))?
+			writer.extend(text)?
 		}
 	}
 }
 
 @private @thread_safe
-func write_list(@borrow_mut writer Writer, schema Schema, @borrow list Buffer, @borrow field Field, depth int64) Result {
+func write_list(@borrow_mut writer bytes, schema Schema, @borrow list Buffer, @borrow field Field, depth int64) Result {
 	if list.len == 0 {
 		return
 	}
 	unsafe {
 		if field.shape.scalar() && !raw.attribute<protobuf_field>(field.args()).unpacked {
-			start := begin(writer, tag(field, delimited))
+			start := begin(writer, tag(field, delimited))?
 			wire := wire_type(field)
 			if wire == varint {
-				write_packed(writer, list, field)
+				write_packed(writer, list, field)?
 			} else {
-				write(writer, list.data, unchecked(list.len * usize(field.shape.width)))
+				writer.extend(raw.view(list.data, checked(list.len * usize(field.shape.width))?))?
 			}
 			finish(writer, start)?
 		} else {
@@ -152,7 +159,7 @@ func write_list(@borrow_mut writer Writer, schema Schema, @borrow list Buffer, @
 }
 
 @private @thread_safe
-func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth int64, defaults bool) Result {
+func write_record(@borrow_mut writer bytes, schema Schema, source uint64, depth int64, defaults bool) Result {
 	if depth >= depth_limit {
 		return_err CommonError.CapacityExceeded
 	}
@@ -177,10 +184,7 @@ func write_record(@borrow_mut writer Writer, schema Schema, source uint64, depth
 func write_protobuf(view DynamicView) Result<@owned string> {
 	source := source_address(view)
 	table := source_descriptor(view)
-	var text Text
-	unsafe {
-		writer := Writer{out: raw.address(text)}
-		status := write_record(writer, Schema{ptr: table}, source, 0, false)
-		return encoded(writer, move(status))
-	}
+	pending writer := bytes.new()?
+	write_record(writer, Schema{ptr: table}, source, 0, false)?
+	return move(writer).take_string()
 }

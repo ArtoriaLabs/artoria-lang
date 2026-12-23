@@ -1,0 +1,88 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A dynamic byte count can become constant after inlining and SSA.
+// Snapshot all bytes before writing, even for overlapping moves.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/rewrite.go#L455-L478
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/SelectionDAG/SelectionDAG.cpp#L10041-L10130
+
+from compiler.ir.legalize.blocks import block_width, tail_width
+from compiler.ir.lanes import Lane, input_words
+from compiler.ir.policy import Level
+from compiler.ir.steps import Args, Operation, Machine, Step, immediate, unary
+
+// Only remove a complete, adjacent count definition and machine call.
+// The address calculations, including any side effects, stay in place.
+@pure
+func fixed_count(@borrow count, call Step, level Level, strict, vector bool) bool {
+	if count.op != Operation.copy || count.args != Args.immediate || count.width != 8 || count.value < 0 {
+		return false
+	}
+	if call.value == int64(Machine.move_bytes) {
+		if count.dst != Lane.arg2 || call.target != input_words(3) {
+			return false
+		}
+	} else if call.value != int64(Machine.zero_bytes) || count.dst != Lane.arg1 || call.target != input_words(2) {
+		return false
+	}
+	size := count.value
+	if size <= 1 {
+		return true
+	}
+	// Neither pointer carries an alignment guarantee. Keep a byte-wise
+	// helper on strict targets. Limit expansion to two chunks elsewhere.
+	if strict || size > (vector ? 32 : 16) {
+		return false
+	}
+	return level != Level.size || (size & (size - 1)) == 0 && size <= (vector ? 16 : 8)
+}
+
+@private @pure
+func access(width, offset int64, last bool) Step {
+	lane := last ? Lane.arg3 : Lane.arg2
+	if width == 16 {
+		lane = last ? Lane.fp1 : Lane.fp0
+	}
+	return Step{
+		op: width == 16 ? Operation.copy_vector : Operation.copy, args: Args.load,
+		dst: lane, src: Lane.arg1, value: offset, width: byte.wrap(width),
+	}
+}
+
+@private
+func prepare(@borrow_mut out List<Step>, @borrow part Step, moving bool) Result {
+	if moving {
+		return out.append(part)
+	}
+	if part.width == 16 {
+		return out.append(unary(Operation.zero_fp, part.dst, 16))
+	}
+	return out.append(immediate(Operation.copy, part.dst, 0, 4))
+}
+
+func fixed_memory(@borrow_mut out List<Step>, size int64, moving, vector bool) Result {
+	if size == 0 {
+		return
+	}
+	width := block_width(size, vector)
+	first := access(width, 0, false)
+	prepare(out, first, moving)?
+	var last Step
+	if size > width {
+		tail := tail_width(size, width)
+		last = access(tail, unchecked(size - tail), true)
+		if moving || (tail < 16 && width == 16) {
+			prepare(out, last, moving)?
+		} else {
+			last.dst = first.dst
+		}
+	}
+	first.args = Args.store
+	first.src = Lane.arg0
+	out.append(first)?
+	if size > width {
+		last.args = Args.store
+		last.src = Lane.arg0
+		out.append(last)?
+	}
+}

@@ -659,6 +659,10 @@ def check_vector_shapes(compiler, listing):
 def check_induction(compiler, listing):
     initial = inspect(compiler, listing, "induction_test.atl", stage="initial")
     final = inspect(compiler, listing, "induction_test.atl")
+    remarks = {}
+    inspect(compiler, listing, "induction_test.atl", level="-O2", remarks=remarks)
+    if not remarks["fill_prefix"]["unrolled"] or remarks["wrap_before_exit"]["unrolled"]:
+        raise AssertionError("early exits require a non-wrapping upper bound")
     for name in ("descending", "ascending", "decreasing", "inclusive", "minimum_step", "fixed_partial", "add_bias"):
         if not live(initial, name, "phi") or live(final, name, "phi"):
             raise AssertionError(f"failed to specialize all iterations of {name}")

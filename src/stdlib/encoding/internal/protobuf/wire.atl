@@ -1,15 +1,13 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// Computing varint lengths from the high bit inspired by Go's protowire.
-// https://github.com/protocolbuffers/protobuf-go/blob/96a179180f0ad6bba9b1e7b6e38d0affb0168e9a/encoding/protowire/wire.go#L371-L398
+// Varint encoding follows the base-128 loop in Go's encoding/binary.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/encoding/binary/varint.go#L41-L60
 
 import std.raw
+from std.contracts import ensures
 from std.errors import CommonError
-from std.abi.storage import Text, offset
-from std.encoding.internal.buffer import Writer, claim
 from std.encoding.internal.input import Input, depth_limit
-from std.encoding.internal.output import position
 from std.encoding.protobuf.attributes import protobuf_field, Wire
 from std.internal.metadata.records import Field
 from std.attributes.layout import Kind
@@ -36,88 +34,92 @@ func wire_type(@borrow field Field) uint32 {
 	return varint
 }
 
-// Exactly 1 + floor(highest_bit / 7). For bit positions 0..63,
-// multiplying by 37/256 rounds down to the same quotient.
-@inline @pure
-func varint_size(value uint64) usize {
-	if value < 128 {
-		return 1
-	}
-	high := unchecked(usize(63) - usize.wrap(value.leading_zeros()))
-	return (unchecked(high * 37) >> 8) + 1
-}
-
+// A uint64 has at most nine continuation bytes and one final bit.
+// The fixed window proves every write, including a full-width value.
 @inline @thread_safe @no_heap
-func put(ptr uint64, value uint64) usize {
-	var at usize
-	unsafe {
-		for value >= 128 {
-			raw.store(offset(ptr, at), uint8.wrap(value) | 128)
-			unchecked(at++)
-			value = value >> 7
+@ensures(return >= 1 && return <= 10)
+func put(@borrow_mut dst byte[10], value uint64) usize {
+	for at in usize(0)..9 {
+		if value < 128 {
+			dst[at] = byte(value)
+			return at + 1
 		}
-		raw.store(offset(ptr, at), uint8.wrap(value))
+		dst[at] = byte.wrap(value) | 128
+		value = value >> 7
 	}
-	return unchecked(at + 1)
+	dst[9] = byte.wrap(value)
+	return 10
 }
 
-// Handwritten encoders share the same bounded varint writer. A single
-// extend publishes the complete value or leaves the caller's list intact.
+// Publish the complete value or leave the caller's list intact.
 @thread_safe
 func append_varint(@borrow_mut out bytes, value uint64) Result {
 	if value < 128 {
-		return out.append(uint8.wrap(value))
+		return out.append(byte(value))
 	}
-	var buffer uint8[10]
-	unsafe {
-		ptr := raw.address(buffer)
-		n := put(ptr, value)
-		return out.extend(raw.view(ptr, n))
-	}
+	var block byte[10]
+	width := put(block, value)
+	return out.extend(block[..width])
 }
 
-// A tag and its varint value (or byte length) share one output span.
-func write_pair(@borrow_mut writer Writer, tag, value uint64) {
-	count := unchecked(varint_size(tag) + varint_size(value))
-	unsafe {
-		dst := claim(writer, count)
-		if likely(dst != 0) {
-			width := put(dst, tag)
-			_ = put(offset(dst, width), value)
-		}
+// Only the first emitted field starts an allocation. A message whose
+// fields all have their default values has an empty wire representation.
+@private @inline @thread_safe
+func prepare(@borrow_mut writer bytes) Result {
+	if unlikely(writer.capacity == 0) {
+		writer.reserve(64)?
 	}
 }
 
-func begin(@borrow_mut writer Writer, tag uint64) usize {
-	write_pair(writer, tag, 0)
-	return unchecked(position(writer) - 1)
+@inline @thread_safe
+func write_tag(@borrow_mut writer bytes, tag uint64) Result {
+	prepare(writer)?
+	if likely(tag < 128) {
+		return writer.append(byte(tag))
+	}
+	return append_varint(writer, tag)
 }
 
-// Most nested messages need one byte for length. Grow the prefix only
-// when necessary, with no per-child encoder, allocation or second traversal.
 @thread_safe
-func finish(@borrow_mut writer Writer, start usize) Result {
-	if writer.code != 0 {
-		return_err CommonError.OutOfMemory
+func write_pair(@borrow_mut writer bytes, tag, value uint64) Result {
+	prepare(writer)?
+	if likely(tag < 128 && value < 128) {
+		writer.append(byte(tag))?
+		return writer.append(byte(value))
 	}
-	n := unchecked(position(writer) - start - 1)
-	if n > 2147483647 {
+	var block byte[20]
+	first := put(block[0..+10], tag)
+	second := put(block[first..+10], value)
+	return writer.extend(block[..first + second])
+}
+
+@thread_safe
+func begin(@borrow_mut writer bytes, tag uint64) Result<usize> {
+	write_tag(writer, tag)?
+	start := writer.len
+	writer.append(0)?
+	return start
+}
+
+// Most nested messages need one byte for length. Expand the prefix only
+// when needed, with no per-child allocation or second traversal.
+@thread_safe
+func finish(@borrow_mut writer bytes, start usize) Result {
+	if unlikely(start >= writer.len) {
+		return_err CommonError.Bounds
+	}
+	n := writer.len - start - 1
+	if n < 128 {
+		writer[start] = byte(n)
+		return
+	}
+	if unlikely(n > 2147483647) {
 		return_err CommonError.CapacityExceeded
 	}
-	unsafe {
-		if n < 128 {
-			raw.store(offset(raw.load<Text>(writer.out).data, start), uint8.wrap(n))
-			return
-		}
-		width := varint_size(uint64.wrap(n))
-		extra := unchecked(width - 1)
-		if claim(writer, extra) == 0 {
-			return_err CommonError.OutOfMemory
-		}
-		dst := offset(raw.load<Text>(writer.out).data, start)
-		raw.move_bytes(offset(dst, width), unchecked(dst + 1), n)
-		_ = put(dst, uint64.wrap(n))
-	}
+	var block byte[10]
+	width := put(block, uint64(n))
+	writer[start] = block[0]
+	return writer.insert_slice(start + 1, block[1..width])
 }
 
 @no_heap
