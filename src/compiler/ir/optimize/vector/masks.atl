@@ -1,0 +1,178 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Compare byte lanes and pack their predicates as in hashbrown's SSE2 group.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/hashbrown/src/control/group/sse2.rs#L47-L116
+// A sign-bit test needs no comparison before extraction.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Target/X86/X86ISelLowering.cpp#L47509-L47520
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.flow import local_id
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.integers import integer_bits
+from compiler.frontend.types.model import Model, Mode, Form
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane
+from compiler.ir.optimize.vector.prefix import comparison
+from compiler.ir.steps import Operation
+from compiler.ir.values.machine import load, store
+
+@private @pure
+func named(m Model, @borrow node Node, token int64) bool =>
+	node.op == Op.name && m.tree.text(node.token) == m.tree.text(token)
+
+// Resolve only a binding outside the loop. The loop variables have not
+// been installed in the scope yet.
+@private @pure
+func binding(m Model, c Code, @borrow item, node Node) Value {
+	if node.op != Op.name || named(m, node, item.token) || (item.third != 0 && named(m, node, item.third)) {
+		return Value{}
+	}
+	id := local_id(m, c.flow, m.tree.text(node.token))
+	if id > 0 {
+		if @borrow local := c.flow.locals.get(id - 1) {
+			if !local.dead {
+				return local.value
+			}
+		}
+	}
+	return Value{}
+}
+
+// Only a literal or an existing scalar home may supply the broadcast
+// value. Calls and projections can have effects on skipped iterations.
+@private
+func scalar(m Model, c Code, @borrow item, operand Node) Value {
+	if operand.op == Op.literal {
+		bits := integer_bits(m.tree, operand.token, m.typ(m.u8), false)
+		if bits is Result.Success {
+			return integer_constant(m, m.u8, bits.value)
+		}
+		bits.ignore_error()
+	} else {
+		v := binding(m, c, item, operand)
+		if v.typ == m.u8 && !v.indirect && !v.reference && v.global_id == 0 {
+			return v
+		}
+	}
+	return Value{}
+}
+
+@private @pure
+func accumulator(m Model, c Code, @borrow loop, item Node) Value {
+	guard := m.tree.node(m.tree.node(loop.right).left)
+	update := m.tree.node(m.tree.node(guard.right).left)
+	if update.op != Op.assign || update.next != 0 || update.attrs != 0 || m.tree.text(update.token) != "|=" {
+		return Value{}
+	}
+	shift := m.tree.node(update.right)
+	if shift.op != Op.binary || m.tree.token(shift.token).operator != Operator.shl ||
+			!named(m, m.tree.node(shift.right), item.third) {
+		return Value{}
+	}
+	one := m.tree.node(shift.left)
+	if one.op != Op.literal || m.tree.text(one.token) != "1" {
+		return Value{}
+	}
+	dst := binding(m, c, item, m.tree.node(update.left))
+	// A direct local cannot alias the bytes read by a later iteration.
+	if (dst.typ != m.u32 && dst.typ != m.u64) || dst.mode != Mode.plain || dst.indirect ||
+			dst.reference || dst.source.id != 0 || dst.slot == 0 || dst.immediate {
+		return Value{}
+	}
+	return dst
+}
+
+@private
+func collect(@borrow_mut c Code, @borrow data, needle, other, dst Value, lanes int64) {
+	load(c, data, Lane.arg0)
+	if other.typ != 0 {
+		load(c, other, Lane.arg1)
+	} else if needle.typ != 0 {
+		if needle.immediate && needle.bits == 0 {
+			c.unary(Operation.zero_fp, Lane.fp1, 16)
+		} else {
+			load(c, needle, Lane.result)
+			c.pair(Operation.splat, Lane.fp1, Lane.result, 1)
+		}
+	}
+	empty := dst.bounds.known && dst.bounds.lo == 0 && dst.bounds.hi == 0
+	if !empty {
+		load(c, dst, Lane.result)
+	}
+	for offset in int64(0)..(lanes >> 4) {
+		start := unchecked(offset * 16)
+		c.read(Operation.copy_vector, Lane.fp0, Lane.arg0, start, 16)
+		if other.typ != 0 {
+			c.read(Operation.copy_vector, Lane.fp1, Lane.arg1, start, 16)
+		}
+		if needle.typ != 0 || other.typ != 0 {
+			c.pair(Operation.equal_bytes, Lane.fp0, Lane.fp1, 16)
+		}
+		if empty && start == 0 {
+			c.pair(Operation.high_bits, Lane.result, Lane.fp0, 4)
+			continue
+		}
+		c.pair(Operation.high_bits, Lane.aux, Lane.fp0, 4)
+		if start != 0 {
+			c.immediate(Operation.shl, Lane.aux, start, 4)
+		}
+		c.pair(Operation.bit_or, Lane.result, Lane.aux, dst.size)
+	}
+	store(c, dst)
+}
+
+// A full reduction requires exactly one update and complete vectors.
+// Other equality guards can still skip a prefix before the first match.
+// The caller checks the original scalar body in either case.
+func byte_loop(m Model, @borrow_mut c Code, @borrow loop, item Node, @borrow data, count Value,
+			@borrow_mut needle Value) bool {
+	test := comparison(m, loop, Operator.equal)
+	var other Value
+	fixed := count.immediate && (count.bits == 16 || count.bits == 32) && item.third != 0
+	if test.op != Op.absent {
+		left := m.tree.node(test.left)
+		right := m.tree.node(test.right)
+		var operand Node
+		if named(m, left, item.token) {
+			operand = right
+		} else if named(m, right, item.token) {
+			operand = left
+		} else {
+			return false
+		}
+		if fixed && operand.op == Op.index && named(m, m.tree.node(operand.right), item.third) {
+			peer := binding(m, c, item, m.tree.node(operand.left))
+			if peer.form != Form.array || m.typ(peer.typ).elem != m.u8 || m.typ(peer.typ).count < count.bits {
+				return false
+			}
+			other = peer.ref()
+		} else {
+			needle = scalar(m, c, item, operand)
+			if !fixed || needle.typ == 0 {
+				return false
+			}
+		}
+	} else {
+		if !fixed {
+			return false
+		}
+		high := comparison(m, loop, Operator.greater_equal)
+		if high.op == Op.absent || !named(m, m.tree.node(high.left), item.token) {
+			return false
+		}
+		threshold := scalar(m, c, item, m.tree.node(high.right))
+		if !threshold.immediate || threshold.bits != 128 {
+			return false
+		}
+	}
+	dst := accumulator(m, c, loop, item)
+	if dst.typ == 0 {
+		return false
+	}
+	collect(c, data, needle, other, dst, count.bits)
+	needle = Value{}
+	return true
+}
