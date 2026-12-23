@@ -2,138 +2,90 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.ir.code import Code
-from compiler.ir.steps import Operation, Cond
-from compiler.ir.lanes import Lane, input_bit
-from compiler.target.abi.layout import writer_status
-from compiler.ir.values.blocks import zero, copy
-from compiler.ir.values.literals import text_constant
+from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.syntax.operators import Operator
-from compiler.ir.values.machine import address, load, store, branch_zero, branch_nonzero, compare_words, word
-from compiler.ir.values.values import unwrapped, flag, payload
-from compiler.frontend.analysis.bindings import shape, Value
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.loans import require_complete
 from compiler.frontend.analysis.flow import local_id
-from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.analysis.paths import Checkpoint, save
-from compiler.lower.call.targets import invoke_symbol, function_address
+from compiler.frontend.types.generics import Evidence, instantiate
+from compiler.frontend.types.model import Model, Form, Mode
+from compiler.ir.code import Code
+from compiler.ir.steps import Cond
+from compiler.ir.values.blocks import zero, copy
+from compiler.ir.values.literals import text_constant
+from compiler.ir.values.machine import constant, branch_zero, branch_nonzero, compare_words, word
+from compiler.ir.values.values import unwrapped, flag, payload, snapshot
+from compiler.lower.call.arguments import destination, direct_call, invoke_prepared
+from compiler.lower.call.targets import invoke_symbol
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.unions import tag
-from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.model import Model, Form, Mode
 
-@private
-func write_repr(m Model, @borrow_mut c Code, writer, v Value, id int64) Result<void, Error> {
-	fn := m.node(id)
-	info := m.info(id)
-	arg := m.first_param(id)
-	param := m.param_info(id, arg)
-	ret := m.typ(info.typ)
-	if info.requires_unsafe || info.unavailable || info.conditions != 0 {
-		return_err m.tree.issue(fn.token, Reason.representation, "implicit formatting requires a safe repr without extra conditions")
-	}
-	if m.tree.restricted(fn.attrs) || m.tree.has(fn.attrs, "static") ||
-		ret.form != Form.result || ret.elem != 0 || ret.failure != m.common ||
-		(!info.readonly && v.form != Form.enumeration) || m.tree.node(arg).next != 0 ||
-		param.typ != m.writer || param.mode != Mode.write || m.tree.has(m.tree.node(arg).attrs, "readonly") {
-		return_err m.tree.issue(fn.token, Reason.representation, "expected a public @readonly func repr(@borrow_mut out ReprWriter) Result")
-	}
-	require_complete(m, c.flow, v)?
-	start := c.args.len
-	status := c.temp(m, info.typ)
-	var dst Value = status
-	if ret.returns_buffer() {
-		c.push(status.buffer())?
-		dst = Value{}
-	}
-	if v.form == Form.object || v.form == Form.enumeration {
-		c.push(v)?
-	} else {
-		c.push(v.ref())?
-	}
-	c.push(writer.ref())?
-	invoke_symbol(m, c, id, start, dst)?
-	failed := c.label()
-	slot := writer.part(writer_status, 1)
-	branch_nonzero(c, slot, failed)
-	copy(c, slot, flag(m, status))
-	c.mark(failed)
-}
-
-func write_value(m Model, @borrow_mut c Code, writer, v Value, direct_text int64 = 0) Result<void, Error> {
+// Interpolation and print supply two already evaluated arguments. Use
+// normal specialization so each destination retains its own effects.
+func write_value(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status, v Value) Result<void, Error> {
 	if v.mode == Mode.owner && v.local == 0 && !v.temporary {
 		return_err m.tree.error_at(c.flow.step, "bind the owner before formatting it")
 	}
-	if v.typ == m.common {
-		address(c, writer, Lane.arg0)
-		load(c, v, Lane.arg1)
-		c.call(m.tree.find(m.tree.errors, "write_common"), 2)
+	require_complete(m, c.flow, v)?
+	if v.form == Form.union && v.typ != m.common && m.field(v.typ, "repr") == 0 {
+		return write_variant(m, c, sink, status, v)
+	}
+	if v.form == Form.optional && m.typ(m.typ(v.typ).elem).form == Form.union {
+		none := c.label()
+		end := c.label()
+		branch_zero(c, flag(m, v), none)
+		inner := unwrapped(m, c, v)
+		write_value(m, c, sink, status, inner)?
+		c.jump(end)
+		c.mark(none)
+		absent := text_constant(m, c, "null")
+		write_value(m, c, sink, status, absent)?
+		c.mark(end)
 		return
 	}
 	if m.typ(v.typ).decl != 0 {
 		repr := m.field(v.typ, "repr")
 		if m.node(repr).op == Op.function {
-			return write_repr(m, c, writer, v, repr)?
+			method := m.info(repr)
+			if method.requires_unsafe || method.unavailable || method.conditions != 0 ||
+				!method.readonly {
+				return_err m.tree.issue(m.node(repr).token, Reason.representation, "implicit formatting requires a safe public @readonly repr without extra conditions")
+			}
 		}
 	}
-	if v.form == Form.union {
-		return write_variant(m, c, writer, v)
+	var fn int64
+	if v.typ == m.text {
+		// A literal-only program needs just the selected sink.
+		fn = m.field(sink.typ, "append_text")
+	} else {
+		args := Evidence[2]{Evidence{typ: sink.typ}, Evidence{typ: v.typ, immutable: v.immutable}}
+		render := m.tree.find(m.tree.writing, "render")
+		fn = instantiate(m, render, c.flow.step, args.view())?
 	}
-	if v.form == Form.enumeration {
-		return write_value(m, c, writer, shape(m, v, m.typ(v.typ).elem))
+	start := c.args.len
+	if m.typ(status.typ).returns_buffer() {
+		c.push(status.buffer())?
 	}
-	if v.form == Form.optional {
-		none := c.label()
-		end := c.label()
-		branch_zero(c, flag(m, v), none)
-		inner := unwrapped(m, c, v)
-		write_value(m, c, writer, inner)?
-		c.jump(end)
-		c.mark(none)
-		absent := text_constant(m, c, "null")
-		write_value(m, c, writer, absent)?
-		c.mark(end)
-		return
+	c.push(sink.ref())?
+	// A borrow needs an address, including for literal machine words.
+	var value Value = v
+	if v.immediate {
+		value = snapshot(m, c, v)
 	}
-	address(c, writer, Lane.arg0)
-	switch v.form {
-		case Form.error:
-			load(c, v, Lane.arg1)
-			c.allocating(m.tree.find(m.tree.errors, "write_error"), 2)
-		case Form.text:
-			address(c, v, Lane.arg1)
-			c.call(direct_text != 0 ? direct_text : m.tree.find(m.tree.writing, "write_text"), 2)
-		case Form.boolean:
-			load(c, v, Lane.arg1)
-			c.call(m.tree.find(m.tree.numbers, "write_bool"), 2)
-		case Form.signed_number:
-			load(c, v, Lane.arg1)
-			c.call(m.tree.find(m.tree.numbers, "write_signed"), 2)
-		case Form.unsigned_number:
-			load(c, v, Lane.arg1)
-			c.call(m.tree.find(m.tree.numbers, "write_unsigned"), 2)
-		case Form.real:
-			load(c, v, Lane.fp1)
-			if v.size == 4 {
-				c.pair(Operation.convert_float, Lane.fp1, Lane.fp1, 4)
-			}
-			c.immediate(Operation.copy, Lane.arg2, v.size, 4)
-			inputs := input_bit(Lane.arg0) | input_bit(Lane.fp1) | input_bit(Lane.arg2)
-			c.direct(m.tree.find(m.tree.real_text, "write_float"), inputs)
-		default:
-			return_err m.tree.error_at(c.flow.step, "unsupported display value, define @readonly func repr(@borrow_mut out ReprWriter) Result")
-	}
+	c.push(value.form == Form.object ? value : value.ref())?
+	invoke_prepared(m, c, fn, start, destination(m, status))?
 }
 
 // An ordinary oneof exposes its active variant. Payload fields stay
 // private to the type unless it explicitly describes them with repr.
 @private
-func write_variant(m Model, @borrow_mut c Code, writer, v Value) Result<void, Error> {
+func write_variant(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status, v Value) Result<void, Error> {
 	owner := m.typ(v.typ).decl
 	shift := unchecked(owner - m.original(owner))
 	decl := m.node(owner)
-	name := m.tree.text(decl.token)
 	done := c.label()
 	current := decl.left
 	for current != 0 {
@@ -142,9 +94,9 @@ func write_variant(m Model, @borrow_mut c Code, writer, v Value) Result<void, Er
 			next := c.label()
 			compare_words(c, tag(m, v), word(m.info(unchecked(current + shift)).offset), Operator.unequal)
 			c.branch(Cond.unequal, next)
-			scoped label := f"{name}.{m.tree.text(variant.token)}"?
+			scoped label := f"{m.tree.text(decl.token)}.{m.tree.text(variant.token)}"?
 			text := text_constant(m, c, label)
-			write_value(m, c, writer, text)?
+			write_value(m, c, sink, status, text)?
 			c.jump(done)
 			c.mark(next)
 		}
@@ -195,51 +147,53 @@ func format(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<Value, 
 	if integer_text(m, c, first, out)? {
 		return out
 	}
-	text := payload(m, out)
-	zero(c, text)
-	// A nested interpolation may propagate before the writer finishes.
-	// Protect the partially built buffer until the Result takes ownership.
-	start := c.temps.len
-	c.protect_temp(m, text)?
-	writer := c.temp(m, m.writer)
-	zero(c, writer)
-	address(c, text, Lane.result)
-	store(c, writer.part(0, 8))
-	sink := function_address(m, c, m.tree.find(m.tree.writing, "to_memory"))?
-	copy(c, writer.part(16, 8), sink)
-	write_parts(m, c, writer, first, false)?
-	c.temps.truncate(start)?
-	address(c, writer, Lane.arg0)
-	c.allocating(m.tree.find(m.tree.writing, "finish"), 1)
-	store(c, flag(m, out))
-	return out
-}
-
-func write_result(@borrow_mut m Model, @borrow_mut c Code, writer Value, args int64) Result<Value, Error> {
-	// An arbitrary ReprWriter may grow its backing buffer. Plain console
-	// writes have no backing buffer and never enter the allocator.
-	c.heap = c.heap || args != 0
-	write_parts(m, c, writer, args, false)?
-	typ := m.result(0, Mode.plain)?
-	out := c.temp(m, typ)
-	copy(c, flag(m, out), writer.part(writer_status, 1))
+	initial := direct_call(m, c, m.tree.find(m.tree.writing, "begin"), Value{}, 0, false)?
+	done := c.label()
+	started := c.label()
+	branch_zero(c, flag(m, initial), started)
+	copy(c, flag(m, out), flag(m, initial))
+	c.jump(done)
+	c.mark(started)
+	// A nested expression may propagate before finish takes ownership.
+	buffer := payload(m, initial)
+	mark := c.temps.len
+	c.protect_temp(m, buffer)?
+	status_type := m.result(0, Mode.plain)?
+	status := c.temp(m, status_type)
+	zero(c, status)
+	write_parts(m, c, buffer, status, first, false)?
+	c.temps.truncate(mark)?
+	start := c.args.len
+	c.push(out.buffer())?
+	c.push(buffer.buffer())?
+	c.push(status.buffer())?
+	invoke_symbol(m, c, m.tree.find(m.tree.writing, "finish"), start, Value{})?
+	c.mark(done)
 	return out
 }
 
 func display(@borrow_mut m Model, @borrow_mut c Code, first int64, newline, error_output bool) Result<void, Error> {
-	writer := c.temp(m, m.writer)
-	zero(c, writer)
-	target := m.tree.find(m.tree.console, error_output ? "to_error" : "to_output")
-	sink := function_address(m, c, target)?
-	copy(c, writer.part(16, 8), sink)
-	write_parts(m, c, writer, first, newline, target)?
+	factory := m.tree.find(m.tree.console, "console")
+	sink := c.temp(m, m.info(factory).typ)
+	start := c.args.len
+	if m.typ(sink.typ).returns_buffer() {
+		c.push(sink.buffer())?
+	}
+	diagnostic := c.temp(m, m.boolean)
+	constant(c, diagnostic, error_output ? 1 : 0)
+	c.push(diagnostic)?
+	invoke_prepared(m, c, factory, start, destination(m, sink))?
+	status_type := m.result(0, Mode.plain)?
+	status := c.temp(m, status_type)
+	write_parts(m, c, sink, status, first, newline)?
 	if newline {
 		end := text_constant(m, c, "\n")
-		write_value(m, c, writer, end, target)?
+		write_value(m, c, sink, status, end)?
 	}
 }
 
-func write_parts(@borrow_mut m Model, @borrow_mut c Code, writer Value, first int64, spaced bool, direct_text int64 = 0) Result<void, Error> {
+@private
+func write_parts(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status Value, first int64, spaced bool) Result<void, Error> {
 	done := c.label()
 	arg := first
 	for arg != 0 {
@@ -247,7 +201,7 @@ func write_parts(@borrow_mut m Model, @borrow_mut c Code, writer Value, first in
 		conditional := arg != first && !spaced
 		changes := conditional && !m.tree.node(arg).stable
 		if conditional {
-			branch_nonzero(c, writer.part(writer_status, 1), done)
+			branch_nonzero(c, flag(m, status), done)
 			// A failed write skips later expressions. Ownership must be
 			// valid whether a later call executes or not.
 			if changes {
@@ -258,9 +212,9 @@ func write_parts(@borrow_mut m Model, @borrow_mut c Code, writer Value, first in
 		value := eval(m, c, arg, 0)?
 		if arg != first && spaced {
 			space := text_constant(m, c, " ")
-			write_value(m, c, writer, space, direct_text)?
+			write_value(m, c, sink, status, space)?
 		}
-		write_value(m, c, writer, value, direct_text)?
+		write_value(m, c, sink, status, value)?
 		release(c, start)?
 		if changes {
 			skipped.join(m, c.flow)?
