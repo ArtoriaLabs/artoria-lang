@@ -119,27 +119,35 @@ def macho(image, hosted):
 def execute_fixture(runner, path, entry, regions, exit_slot, expected):
     """Preserve linked addresses and instructions. Supply only process entry and exit."""
     page = 4096
-    origin = min(address for address, _, _ in regions) - page
-    program = bytearray(page)
-    ident = b"\x7fELF\x02\x01\x01"
-    struct.pack_into("<16sHHI3QI6H", program, 0, ident,
-                     2, 183, 1, origin + 512, 64, 0, 0, 64, 56, len(regions) + 1, 0, 0, 0)
+    header = struct.Struct("<16sHHI3QI6H")
     segment = struct.Struct("<II6Q")
-    segment.pack_into(program, 64, 1, 5, 0, origin, origin, page, page, page)
+    launcher = struct.Struct("<III")
+    # Each debug section adds another program header. Place instructions
+    # after the entire table, including the launcher's own segment.
+    count = len(regions) + 1
+    start = header.size + count * segment.size
+    size = (start + launcher.size + page - 1) & -page
+    origin = min(address for address, _, _ in regions) - size
+    program = bytearray(size)
+    ident = b"\x7fELF\x02\x01\x01"
+    launch_pc = origin + start
+    header.pack_into(program, 0, ident, 2, 183, 1, launch_pc, header.size, 0, 0,
+                     header.size, segment.size, count, 0, 0, 0)
+    segment.pack_into(program, header.size, 1, 5, 0, origin, origin, size, size, page)
     # Mach-O returns to the launcher. Windows must call ExitProcess
     # through its IAT. Both pass the process status in w0 to exit_group.
     opcode = 0x94000000 if exit_slot is None else 0x14000000  # bl / b
-    branch = opcode | ((entry - origin - 512) // 4)
-    struct.pack_into("<III", program, 512, branch, 0xD2800BC8, 0xD4000001)
+    branch = opcode | ((entry - launch_pc) // 4)
+    launcher.pack_into(program, start, branch, 0xD2800BC8, 0xD4000001)
     for index, (address, size, content) in enumerate(regions, 1):
         program.extend(bytes(-len(program) % page))
         permissions = 5 if address <= entry < address + size else 6
-        segment.pack_into(program, 64 + index * segment.size, 1, permissions,
+        segment.pack_into(program, header.size + index * segment.size, 1, permissions,
                           len(program), address, address, len(content), size, page)
-        start = len(program)
+        file_offset = len(program)
         program.extend(content)
         if exit_slot is not None and address <= exit_slot < address + size:
-            struct.pack_into("<Q", program, start + exit_slot - address, origin + 516)
+            struct.pack_into("<Q", program, file_offset + exit_slot - address, launch_pc + 4)
     wrapper = path.with_suffix(".elf")
     wrapper.write_bytes(program)
     wrapper.chmod(0o755)
