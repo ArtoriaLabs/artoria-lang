@@ -175,9 +175,12 @@ An unproven range is a compile error.
   Borrowed storage still needs the exact type. Mixed integer operands use
   one of their existing types, preferring the wider type and then signed
   when both operands fit. A shift keeps the left operand's type.
-- `Type.try_from(value)` performs a checked conversion and returns `Result<Type>`.
-  `Type.wrap(value)` explicitly selects integer wrapping to the destination width;
-  e.g. converting a `uint32` value of 300 with `uint8.wrap(...)` yields 44.
+- `IntegerLike` from `std.generics` accepts integers, bounded IDs, enums and
+  bitflags. It promises an integer representation. Use `Integer` for arithmetic.
+  `Type.wrap(value)` takes an `IntegerLike` and keeps the low bits, so
+  `uint8.wrap(300)` yields 44. `Type.try_from(value)` accepts `NumberLike`
+  (`IntegerLike | Number`) and returns `Result<Type>`. Both are inline ATL
+  methods using `unchecked(Type(value))` and `checked(Type(value))`.
 - Ordinary integer arithmetic must be proved safe from overflow/underflow.
   Otherwise require a checked operation returning `Result` or an explicitly named
   wrapping operation. Wrapping must remain visible in source for code review.

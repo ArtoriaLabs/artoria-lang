@@ -479,15 +479,11 @@ struct Packet {
 	type Item = uint16
 
 	@pure
-	func read() Item {
-		return 7
-	}
+	func read() Item => 7
 }
 
 @pure
-func first<S Source>(source S) S.Item {
-	return source.read()
-}
+func first<S Source>(source S) S.Item => source.read()
 ```
 
 `type Item UnsignedInteger` requires a public type alias satisfying
@@ -497,6 +493,11 @@ implementing type. `Integer` declares `func try_add(other Self) Result<Self>`
 so both operands and the successful result share the same type. Its static
 `parse` method also returns `Result<Self>`, so a function with `T Integer`
 can return `T.parse(text)` directly as `Result<T>`.
+
+A static interface method may declare independent type parameters, as in
+`static func wrap<N IntegerLike>(value N) Self`. The implementation must
+accept every input the interface permits. It may rename `N` or use a
+broader constraint. The call `T.wrap(value)` resolves at specialization.
 
 Use `S.Item` wherever the exact type matters. A bound `U S.Item` requires
 `U` to be that type, including its immutable qualification. If `S.Item`

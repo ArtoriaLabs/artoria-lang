@@ -8,20 +8,24 @@ from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.model import Model, Info, Form, Mode
 
-// A method can return a slice field directly, or project an address
-// and count with the same layout. Their byte offsets establish identity
-// independently of the inliner's profitability decision.
 @private @pure
-func view_pair(m Model, fn Node, typ, result int64, mutable bool) uint32 {
+func returned(m Model, fn Node) Node {
 	id := m.tree.node(fn.third).left
 	for m.tree.node(id).op == Op.block && m.tree.node(id).next == 0 {
 		id = m.tree.node(id).left
 	}
 	statement := m.tree.node(id)
 	if statement.op != Op.returned || statement.next != 0 {
-		return 0
+		return Node{}
 	}
-	call := m.tree.node(statement.left)
+	return m.tree.node(statement.left)
+}
+
+// A method can return a slice field directly, or project an address
+// and count with the same layout. Their byte offsets establish identity
+// independently of the inliner's profitability decision.
+@private @pure
+func view_pair(m Model, @borrow call Node, typ, result int64, mutable bool) uint32 {
 	if !mutable && call.op == Op.member && receiver_field(m, call) {
 		member := m.field(typ, m.tree.text(call.token))
 		field := m.info(member)
@@ -55,7 +59,45 @@ func view_pair(m Model, fn Node, typ, result int64, mutable bool) uint32 {
 @private @pure
 func receiver_field(m Model, field Node) bool {
 	root := m.tree.node(field.left)
-	return root.op == Op.name && m.tree.text(root.token) == "this"
+	return field.op == Op.member && root.op == Op.name && m.tree.text(root.token) == "this"
+}
+
+// A fixed array sliced from zero to a stored count exposes exactly that
+// count. Keep the actual field separate from the descriptor: a compact
+// counter may be narrower than usize and can live anywhere in the record.
+@private @pure
+func count_field(m Model, typ int64, expr Node, prefix bool) uint32 {
+	if prefix {
+		if expr.op != Op.subslice || expr.right != 0 || expr.third == 0 {
+			return 0
+		}
+		data := m.tree.node(expr.left)
+		if !receiver_field(m, data) {
+			return 0
+		}
+		id := m.field(typ, m.tree.text(data.token))
+		if m.node(id).op != Op.field || m.info(id).receiver != typ || m.typ(m.info(id).typ).form != Form.array {
+			return 0
+		}
+		expr = m.tree.node(expr.third)
+	} else if expr.op == Op.call {
+		cast := m.tree.node(expr.left)
+		if cast.op != Op.name || m.builtin(m.tree.text(cast.token)) != m.index_type || m.tree.node(expr.right).next != 0 {
+			return 0
+		}
+		expr = m.tree.node(expr.right)
+	}
+	if !receiver_field(m, expr) {
+		return 0
+	}
+	field := m.field(typ, m.tree.text(expr.token))
+	info := m.info(field)
+	t := m.typ(info.typ)
+	if m.node(field).op != Op.field || info.receiver != typ || info.mode != Mode.plain ||
+		t.form != Form.unsigned_number || t.parameter || t.size > m.typ(m.index_type).size {
+		return 0
+	}
+	return uint32.wrap(field)
 }
 
 func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, instance, attribute int64) Result<void, Error> {
@@ -112,7 +154,11 @@ func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, inst
 			return_err m.tree.error_at(fn.token, "duplicate view operator")
 		}
 		if owner.form != Form.object && !info.locked {
-			info.view_pair = view_pair(m, fn, info.receiver, info.typ, mutable)
+			body := returned(m, fn)
+			info.view_pair = view_pair(m, body, info.receiver, info.typ, mutable)
+			if info.view_pair == 0 {
+				info.count_field = count_field(m, info.receiver, body, true)
+			}
 		}
 		if mutable {
 			owner.view_mut = uint32.try_from(instance)?
@@ -133,6 +179,9 @@ func register_operator(@borrow_mut m Model, fn Node, @borrow_mut info Info, inst
 		}
 		if m.tree.text(fn.token) != "len" && m.field(info.receiver, "len") != 0 {
 			return_err m.tree.error_at(fn.token, "@operator(len) conflicts with an existing len member")
+		}
+		if owner.form != Form.object && !info.locked {
+			info.count_field = count_field(m, info.receiver, returned(m, fn), false)
 		}
 		owner.length_op = uint32.try_from(instance)?
 		return m.types.set(info.receiver, owner)?

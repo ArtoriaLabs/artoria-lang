@@ -239,6 +239,26 @@ def sdk_receivers(compiler, root):
     sdk = root / "stdlib"
     write(app / "atl.mod", "module numbers\nrequire ../stdlib\n")
     write(app / "types.atl", "type Sample = int32\n")
+    # A scalar cast needs no float methods or associated integer types.
+    # Keep the consumer isolated from imports in other test files.
+    methods = sdk / "numeric/floats.atl"
+    original = methods.read_bytes()
+    write(methods, "unused floating point methods\n")
+    write(app / "main.atl", """var raw float64 = 34.75
+
+@no_heap
+func main() int32 {
+	result := int32.try_from(raw)
+	if result is Result.Err(_) {
+		return -1
+	}
+	return result.value
+}
+""")
+    if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+        raise AssertionError("A checked numeric conversion differs from a fresh build")
+    methods.write_bytes(original)
+    build(compiler, app, cache, out, hit=True)
     floats = sdk / "internal/numeric/parse.atl"
     original = floats.read_bytes()
     write(floats, "unused floating point parser\n")
@@ -265,8 +285,17 @@ func main() int32 {{
     integers = sdk / "numeric/integers.atl"
     original = integers.read_bytes()
     write(integers, """from std.numeric.words import as_word
+from std.generics import IntegerLike
+
+struct int16 {
+	@static @pure
+	func wrap<T IntegerLike>(value T) int16 => unchecked(int16(value + value))
+}
 
 struct int32 {
+	@static @pure
+	func wrap<T IntegerLike>(value T) int32 => unchecked(int32(value))
+
 	@pure
 	func wrap_add(other int32) int32 => unchecked(this + other)
 
@@ -274,12 +303,25 @@ struct int32 {
 	func from_bits(value uint32) int32 => as_word(value)
 }
 """)
-    write(sdk / "numeric/words.atl", "@pure\nfunc as_word(value uint32) int32 => int32.wrap(value)\n")
+    write(sdk / "numeric/words.atl", "@pure\nfunc as_word(value uint32) int32 => unchecked(int32(value))\n")
     write(app / "main.atl", """@pure
 func main() int32 => int32.from_bits(float32.from_bits(3).bits()).wrap_add(2)
 """)
     if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
         raise AssertionError("A method outside its contract lost a body dependency")
+    # The unused int16 body above is invalid for the full constraint.
+    # It must stay dormant for int32, then be verified even though this
+    # particular int16 invocation supplies an arithmetic type.
+    write(app / "main.atl", "@pure\nfunc main() int32 => int32.wrap(42)\n")
+    build(compiler, app, cache, out, hit=False)
+    write(app / "main.atl", "@pure\nfunc main() int32 => int32(int16.wrap(42))\n")
+    try:
+        run([compiler, "build", "-cache", cache, "-o", out, app], capture=True)
+    except subprocess.CalledProcessError as error:
+        if b"integers.atl" not in error.stderr:
+            raise
+    else:
+        raise AssertionError("The selected generic body escaped its independent proof")
     integers.write_bytes(original)
 
 
