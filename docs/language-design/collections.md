@@ -194,6 +194,21 @@ exhaustive `switch` inside `for { ... }` for states such as `Item`,
 
 ## Maps
 
+A nonempty const map infers its type without an import. Import `FrozenMap`
+when spelling the type, including for an empty map. Entries live in static
+storage and iterate in declaration order. A missing key returns
+`CommonError.NotFound` from indexing and `null` from `find(key)?`.
+
+```atl
+from std.collections.frozen import FrozenMap
+
+const commands := {"run": 1, "stop": 2}
+const empty FrozenMap<string, int32> = {}
+
+@pure
+func lookup(table FrozenMap<string, int32>, key string) Result<int32> => table[key]
+```
+
 Import `Map` from `std.collections.map`. Keys can be integers, enums, booleans
 or strings. Values can be plain values or strings. `Map<string, int64>.new()?`
 creates an empty owner. Use `defer counts.destroy()` as for lists.
@@ -220,8 +235,10 @@ creates an empty owner. Use `defer counts.destroy()` as for lists.
   value. The method names are arbitrary. Plain returns (`T` or `void`)
   need no error handling. A `Result` keeps its declared errors.
   `@requires(key < this.my_length)` can impose a compile-time constraint.
-  `@operator(len)` supplies `x.len` independently. Use `x.view().len` for
-  the projected length when the two differ.
+  `@operator(len)` supplies `x.len` independently. Its contracts apply to
+  that expression too. For example, `@ensures(return == this.count)` lets a
+  guard on `x.len` establish the same fact about `x.count`. Use `x.view().len`
+  for the projected length when the two differ.
 
 Use `SparseTable<T, Row>` from `std.collections.maps.sparse` for a growing
 range of integer IDs. `Row` defaults to `usize`. A `uint8` row saves space

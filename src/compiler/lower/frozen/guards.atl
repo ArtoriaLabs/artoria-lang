@@ -1,0 +1,95 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Thread the two known search outcomes through a guard at inline time.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/SimplifyCFG.cpp#L3601-L3642
+
+from compiler.frontend.syntax.operators import Operator
+from compiler.ir.code import Code
+from compiler.ir.frame import Action, Transfer
+from compiler.ir.steps import Operation, Cond
+from compiler.target.abi.layout import view_size
+
+@private @pure
+func operand(@borrow use Transfer, slot int64) bool =>
+	use.action == Action.operand && use.slot == slot && use.global_id == 0 &&
+	use.offset == 0 && !use.indirect && !use.reference && !use.signed && use.width == 8
+
+// Two typed comparisons, each with two operands and a predicate.
+@private @pure
+func checks(uses Transfer[], id, receiver, start int64) bool {
+	if uses.len != 6 {
+		return false
+	}
+	for i, (@borrow use) in uses {
+		if use.at != (i < 3 ? start : unchecked(start + 1)) || use.width != 8 || use.signed {
+			return false
+		}
+	}
+	@borrow bound := uses[4]
+	return operand(uses[0], id) && uses[1].literal() && uses[1].offset == 0 &&
+		uses[2].action == Action.predicate && uses[2].op == Operator.equal &&
+		operand(uses[3], id) && bound.action == Action.operand && bound.indirect && !bound.reference &&
+		bound.slot == receiver && bound.offset == view_size + view_size / 2 &&
+		uses[5].action == Action.predicate && uses[5].op == Operator.greater
+}
+
+// Both literal columns have the same length. A hit is in 1..count,
+// a miss is zero. Skip the guard only when the miss exits separately
+// and the only remaining use of the ID is the zero-based index.
+@no_heap
+func fuse_index(@borrow_mut c Code) Result<int64> {
+	if c.frame.cold.len != 1 || c.success_exit == 0 || c.cleanup.actions.len != 0 || c.mixed_exit {
+		return 0
+	}
+	cold := c.frame.cold[0]
+	@readonly tag := c.exits.tag_moves
+	if cold.first != unchecked(c.header + 2) || cold.moves != unchecked(c.parameters + 6) ||
+		cold.end < cold.moves || tag < 9 || usize.wrap(unchecked(cold.end + 3)) > tag {
+		return 0
+	}
+	first := c.frame.body.at(c.header)?
+	second := c.frame.body.at(unchecked(c.header + 1))?
+	miss := c.frame.body.at(cold.first)?
+	last := c.frame.body.at(unchecked(cold.limit - 1))?
+	if first.op != Operation.branch || first.cc != Cond.equal || second.op != Operation.branch ||
+		second.cc != Cond.above || miss.op != Operation.label || miss.value != first.value ||
+		miss.value != second.value || last.op != Operation.jump || last.value != c.done ||
+		!checks(c.frame.moves.slice(c.parameters, cold.moves)?, c.derived_input, c.receiver.slot, c.header) {
+		return 0
+	}
+	id := c.frame.moves.at(cold.end)?
+	one := c.frame.moves.at(unchecked(cold.end + 1))?
+	index := c.frame.moves.at(unchecked(cold.end + 2))?
+	if !operand(id, c.derived_input) || !one.literal() || one.offset != 1 || one.width != 8 ||
+		index.action != Action.binary || index.op != Operator.sub || index.width != 8 || index.slot == 0 ||
+		index.indirect || index.offset != 0 || one.at != id.at || index.at != id.at {
+		return 0
+	}
+	for i, (@borrow use) in c.frame.moves {
+		if (use.slot == c.derived_input && i >= usize.wrap(cold.moves) && i != usize.wrap(cold.end)) ||
+			(use.slot == index.slot && i < usize.wrap(cold.end)) {
+			return 0
+		}
+	}
+
+	// Drop the two comparisons and the subtraction in one pass.
+	// Preserve the cold block and the successful return's tag.
+	out := c.parameters
+	@borrow_mut moves := c.frame.moves.view_mut()
+	for i in usize.wrap(cold.moves)..moves.len {
+		if i < usize.wrap(cold.end) || i >= usize.wrap(unchecked(cold.end + 3)) {
+			entry := moves[i]
+			moves.set(out, entry)?
+			unchecked(out++)
+		}
+	}
+	c.frame.moves.truncate(usize.try_from(out)?)?
+	cold.moves = c.parameters
+	cold.end = unchecked(cold.end - 6)
+	c.frame.cold.set(0, cold)?
+	c.header = cold.first
+	c.exits.tag_moves = tag - 9
+	c.derived_input = index.slot
+	return miss.value
+}
