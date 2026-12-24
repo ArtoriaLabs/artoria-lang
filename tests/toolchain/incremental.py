@@ -105,6 +105,35 @@ func score() int32 => 42
         compile_copy(9)
 
 
+def windows_replacement(compiler, root):
+    source = root / "locked.atl"
+    output = root / "locked.exe"
+    cache = root / "publish"
+    write(source, "@pure\nfunc main() {}\n")
+    expected = build(compiler, source, cache, output, hit=False)
+    write(source, "@pure\nfunc main() int32 => 7\n")
+    # A Windows reader without FILE_SHARE_DELETE temporarily bars renames.
+    # A lasting lock must preserve the previous executable and identify it.
+    with output.open("rb") as reader:
+        command = [compiler, "build", "-cache", cache, "-o", output, source]
+        failure = subprocess.run(command, capture_output=True, timeout=10)
+        if failure.returncode != 1 or output.name.encode() not in failure.stderr:
+            raise AssertionError(f"Missing output diagnostic for a locked executable: {failure}")
+        if reader.read() != expected:
+            raise AssertionError("Failed replacement altered the old executable")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with output.open("rb"):
+            pending = pool.submit(build, compiler, source, cache, output, hit=True)
+            try:
+                pending.result(timeout=0.05)
+            except TimeoutError:
+                pass
+        published = pending.result()
+    if published != build(compiler, source, root / "fresh", root / "fresh.exe", hit=False):
+        raise AssertionError("A temporary reader changed the published program")
+
+
 def syntax_inputs(compiler, root):
     app = root / "rules"
     cache = root / "syntax-cache"
@@ -598,6 +627,8 @@ def verify(compiler, work):
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         exercise(compiler, root)
+        if os.name == "nt":
+            windows_replacement(compiler, root)
         erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")

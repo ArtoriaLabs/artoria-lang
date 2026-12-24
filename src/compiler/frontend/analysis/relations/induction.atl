@@ -1,0 +1,160 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Prove a second induction variable only when a bound needs it.
+// Like an affine recurrence, require the base and every back edge.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L5671-L5701
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L199-L227
+
+from compiler.frontend.analysis.bindings import Local, Value
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.facts import Place, place
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model
+
+struct CountedLoop {
+	var first, entry usize
+	var end Place
+	var enabled bool
+}
+
+@private
+struct Counter {
+	var value, ceiling Place
+	var ordinal, site int64
+}
+
+// Preserve the actual storage for invalidation at later writes. The
+// incoming scalar bounds do not apply to the next iteration.
+@private @pure
+func location(m Model, @borrow p Place) Value {
+	v := p.value(m, m.index_type)
+	v.source = p.root
+	v.private_slot = !p.shared
+	v.local = int64(p.binding)
+	return v
+}
+
+// A computed address could name a different element on the next trip.
+@private @pure
+func local_counter(@borrow p Place) bool =>
+	p.slot > 0 && !p.indirect && p.root.id > 0 && p.root.field >= 0
+
+struct Induction {
+	@private_set var active CountedLoop
+	@private var counters List<Counter>
+
+	@no_heap
+	func new() {
+		this.counters = List<Counter>.new()?
+	}
+
+	@no_heap
+	func destroy() => this.counters.destroy()
+
+	@no_heap
+	func reset() {
+		this.active = CountedLoop{}
+		this.counters.clear()
+	}
+
+	@pure @inline
+	func tracking() bool => this.counters.len != this.active.first
+
+	@no_heap
+	func enter(paths usize) CountedLoop {
+		outer := this.active
+		this.active = CountedLoop{first: this.counters.len, entry: paths}
+		return outer
+	}
+
+	// A counted loop runs once per ordinal in 0..end. Require a stable
+	// endpoint so the loop's captured limit keeps its meaning on exit.
+	@no_heap
+	func count(m Model, locals Local[], fn int64, @borrow limit Value) {
+		if limit.typ != m.index_type {
+			return
+		}
+		endpoint := place(limit)
+		if limit.immediate || (endpoint.root.field >= 0 && endpoint.stable_in_loop(locals, m.info(fn))) {
+			this.active.end = endpoint
+			this.active.enabled = true
+		}
+	}
+
+	// The saved incoming path loses a fact on any write, even in a
+	// sibling branch. Use it only before either location can change.
+	func prove(m Model, @borrow_mut facts Relations, @borrow x, y Value, site int64) Result<bool> {
+		if !this.active.enabled || x.typ != m.index_type || y.typ != m.index_type {
+			return false
+		}
+		end := location(m, this.active.end)
+		a := place(x)
+		b := place(y)
+		if !local_counter(a) || (!b.same(this.active.end) && !y.immediate && !local_counter(b)) {
+			return false
+		}
+		entry := facts.incoming(this.active.entry)
+		if entry == 0 {
+			return false
+		}
+		head := facts.head
+		facts.restore(entry)?
+		starts := facts.proves(m, location(m, a), integer_constant(m, m.index_type, 0), Operator.equal)? &&
+			facts.ordered(m, end, location(m, b))?
+		facts.restore(head)?
+		if !starts {
+			return false
+		}
+
+		// Use a frozen ordinal even if the optimized loop advances a
+		// pointer. No address or counter is emitted for the proof.
+		ordinal := facts.ordinal(m, x)?
+		facts.require(ordinal, end, Operator.less)?
+		facts.require(x, end, Operator.less)?
+		if !b.same(this.active.end) {
+			facts.require(end, y, Operator.less_equal)?
+		}
+		this.counters.append(Counter{value: a, ceiling: b, ordinal: ordinal.slot, site: site})?
+		return true
+	}
+
+	// An earlier continue did not see obligations discovered later.
+	// Require every active counter to advance exactly once, without
+	// wrapping. Since ordinal < end, ordinal + 1 always fits.
+	func back_edge(m Model, facts Relations, jumping bool = false) Result<void, Error> {
+		if jumping {
+			this.active.enabled = false
+		}
+		if this.active.first == this.counters.len {
+			return
+		}
+		end := location(m, this.active.end)
+		one := integer_constant(m, m.index_type, 1)
+		for i in this.active.first..this.counters.len {
+			@borrow counter := this.counters[i]
+			index := Place{slot: counter.ordinal}.value(m, m.index_type)
+			if !facts.proves_sum(m, index, one, location(m, counter.value), Operator.equal)? ||
+					!facts.ordered(m, end, location(m, counter.ceiling))? {
+				return_err m.tree.issue(counter.site, Reason.invariant,
+					"this bound requires the counter to advance by one and the limit to cover the loop on every iteration")
+			}
+		}
+	}
+
+	func exit(m Model, @borrow_mut facts Relations, outer CountedLoop, early bool) Result {
+		for this.counters.len > this.active.first {
+			counter := this.counters.pop()?
+			if !early {
+				end := location(m, this.active.end)
+				facts.require(location(m, counter.value), end, Operator.equal)?
+				if !counter.ceiling.same(this.active.end) {
+					facts.require(end, location(m, counter.ceiling), Operator.less_equal)?
+				}
+			}
+		}
+		this.active = outer
+	}
+}

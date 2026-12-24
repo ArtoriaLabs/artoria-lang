@@ -148,6 +148,36 @@ func simulate() Result {
   Use `from_rows` and `to_list` to convert layouts, or `copy_from_rows`
   and `copy_to_rows` on equal-length views to reuse existing storage.
 
+## Sets of integer IDs
+
+`BitSet` from `std.collections.bitset` stores one bit per possible ID,
+rounded up to whole `usize` words. It works best for a bounded domain.
+
+```atl
+from std.collections.bitset import BitSet
+
+func visit() Result {
+	scoped active := BitSet.new(128)?
+	if active.insert(42)? {
+		println("first visit")
+	}
+	for id in active {
+		println(id)
+	}
+}
+```
+
+- `insert` and `remove` report whether membership changed or return
+  `Bounds` for IDs outside `0..limit`. `contains` returns false outside it.
+- Iteration visits set IDs in ascending order, taking time proportional
+  to the word count plus the number of set bits. `count()` scans the words.
+- `resize(n)` keeps the common prefix and clears newly exposed IDs.
+  `reset(n)` reuses storage for an empty set. `clear`, `fill` and `complement`
+  keep the current limit. `clone()` makes an independent copy.
+- `union_with`, `intersect_with`, `subtract` and `symmetric_difference_with`
+  update the receiver and require equal limits, returning `LengthMismatch`
+  on a mismatch.
+
 ## Iteration
 
 - `for element in collection` iterates fixed arrays, slices, and lists;
