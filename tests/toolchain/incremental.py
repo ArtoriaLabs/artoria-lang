@@ -435,6 +435,57 @@ func seed() U32x4 => add(initial(), offsets)
         raise AssertionError("Failed to relocate a cached vector permutation")
 
 
+def erased_payloads(compiler, root):
+    # The unchanged producer needs a tag or a callback address depending
+    # on how another file uses the result. Both directions must survive
+    # reuse of its optimized and native functions.
+    source = root / "diagnostics"
+    cache = root / "diagnostics-cache"
+    out = root / "diagnostics.exe"
+    flags = ("-O2", "-verify-ir")
+    write(source / "atl.mod", "module diagnostics\n")
+    write(source / "detail.atl", """from std.text.format import ReprWriter
+from std.generics import type_name
+
+struct PrivateDecodeFailure {
+	var code int32
+
+	@readonly
+	func repr(@borrow_mut out ReprWriter) Result => out.write("decoder status ", this.code)
+}
+
+func failure() Result<Error> => Error.box(PrivateDecodeFailure{code: 41})
+
+@pure
+func label() string => type_name<PrivateDecodeFailure>()
+""")
+    for expression, expected in (
+        ("println(view.code)", b"41"),
+        ("println(err)", b"decoder status 41"),
+        ("println(label())", b"PrivateDecodeFailure"),
+        ("println(unchecked(view.code + 1))", b"42"),
+    ):
+        write(source / "main.atl", f"""from diagnostics.detail import PrivateDecodeFailure, failure{', label' if 'label()' in expression else ''}
+
+func inspect() Result {{
+	scoped err := failure()?
+	if view := err.get<PrivateDecodeFailure>() {{
+		{expression}
+	}}
+}}
+
+func main() => inspect().ignore_error()
+""")
+        image = build(compiler, source, cache, out, *flags)
+        if image != reference(compiler, source, root, flags):
+            raise AssertionError("A payload tag or callback depends on the previous consumer")
+        if run([out], capture=True).stdout.strip() != expected:
+            raise AssertionError(f"Wrong diagnostic after changing the consumer to {expression}")
+        for marker in (b"PrivateDecodeFailure", b"decoder status "):
+            if (marker in image) != (marker in expected):
+                raise AssertionError(f"Unexpected diagnostic dependency on {marker!r} for {expression}")
+
+
 def revisions(compiler, root, *flags):
     source = root / "world"
     cache = root / ("revisions" + flags[0])
@@ -547,6 +598,7 @@ def verify(compiler, work):
     with TemporaryDirectory(dir=work) as directory:
         root = Path(directory)
         exercise(compiler, root)
+        erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
         sdk_methods(compiler, root)

@@ -242,6 +242,9 @@ if result is Result.Success {
 - `Error.box(value, move(cause))?` attaches a cause explicitly. Inspect the
   public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
   are borrowed from the diagnostic. Boxing a bare common code needs no heap.
+- A boxed value uses its ordinary formatter when available. Other payloads
+  display `unprintable error`. Inspecting or dropping a box requires no
+  type name or formatter. Cleanup still runs for owned values.
 - Debug results include a bounded trace of up to eight propagation sites.
   Use `result.print_trace()` after proving failure. Release results contain
   no trace storage.

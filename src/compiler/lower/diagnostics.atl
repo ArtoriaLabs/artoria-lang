@@ -1,68 +1,97 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.ir.values.literals import text_constant
-from compiler.ir.code import Code
-from compiler.ir.steps import Operation
-from compiler.ir.lanes import Lane
-from compiler.ir.values.machine import branch_zero, store
-from compiler.lower.emission import finish, location
-from compiler.frontend.analysis.bindings import Value, shape
-from compiler.lower.ownership import destroy
-from compiler.lower.call.targets import invoke_symbol
-from compiler.lower.value.format import write_value
-from compiler.frontend.types.model import Model, Mode
+// Enqueue only operations with a reachable caller. Like interface
+// dispatch, both the implementation and the call can be discovered late.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/link/internal/ld/deadcode.go#L405-L476
 
-// A non-null writer requests formatting. A null writer requests the
-// type's ordinary destruction, including the active variant of a oneof.
-func diagnostic(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<void, Error> {
-	info := m.info(id)
-	m.begin_body()
-	c.reset(id, m.tree.file_of(info.offset))
-	c.flow.step = info.offset
-	location(m, c, info.offset)
-	info.calls = c.calls.len
-	source := c.allocate(8)
-	target := c.allocate(8)
-	c.pair(Operation.copy, Lane.result, Lane.arg0, 8)
-	store(c, source)
-	c.pair(Operation.copy, Lane.result, Lane.arg1, 8)
-	store(c, target)
-	source.indirect = true
-	item := shape(m, source, info.typ)
-	context := m.tree.find(m.tree.errors, "DiagnosticSink")
-	writer := shape(m, target, m.info(context).typ)
-	status_type := m.result(0, Mode.plain)?
-	status := c.temp(m, status_type)
-	writer.indirect = true
-	item.mode = Mode.read
-	release := c.label()
-	branch_zero(c, target, release)
-	if item.form.record_like() && m.field(info.typ, "repr") == 0 {
-		decl := m.node(m.typ(info.typ).decl)
-		name := text_constant(m, c, m.tree.text(decl.token))
-		write_value(m, c, writer, status, name)?
-	} else {
-		write_value(m, c, writer, status, item)?
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.edges import Dependency, Usage
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.types.capabilities import supported
+from compiler.frontend.types.constraints import satisfies
+from compiler.frontend.types.generics import Evidence, instantiate
+from compiler.frontend.types.model import Model
+from compiler.frontend.types.payloads import Payload, PayloadMethod
+from compiler.frontend.types.requirements.environment import ProofContext
+from compiler.ir.code import Code
+from compiler.ir.data.schema import Handler
+from compiler.ir.values.machine import word
+from compiler.lower.attributes.applications import matches
+from compiler.lower.call.targets import symbol_address
+
+@private @pure
+func operation(m Model, signature, body string) PayloadMethod =>
+	PayloadMethod{signature: m.tree.find(m.tree.errors, signature), template: m.tree.find(m.tree.errors, body)}
+
+@private
+func register(@borrow_mut m Model, typ, token int64) Result<int64, Error> {
+	if slot := m.payloads.by_type.find(typ)? {
+		return (m.payloads.items.at(slot)?).symbol
 	}
-	start := c.args.len
-	c.push(writer.ref())?
-	c.push(status.buffer())?
-	invoke_symbol(m, c, m.tree.find(m.tree.errors, "capture"), start, Value{})?
-	c.jump(c.done)
-	c.mark(release)
-	if m.typ(info.typ).resource() {
-		item.mode = Mode.owner
-		destroy(m, c, item)?
+	if m.payloads.items.len == 0 {
+		m.payloads.cleanup = operation(m, "PayloadDrop", "discard_payload")
+		m.payloads.display = operation(m, "PayloadDisplay", "display_payload")
 	}
-	c.mark(c.done)
-	info.limit = c.calls.len
-	info.effect = c.effect
-	info.heap = c.heap
-	info.uses_external = c.external
-	info.uses_backing = c.backing
-	m.details.set(id, info)?
-	if !c.checking {
-		finish(m, c, id, f"atl_diagnostic_{c.unit.obj.symbols.len}"?, false, true)?
+	symbol := m.details.allocate()?
+	m.payloads.by_type.set(typ, m.payloads.items.len)?
+	m.payloads.items.append(Payload{typ: typ, token: token, symbol: symbol})?
+	return symbol
+}
+
+func payload_tag(@borrow_mut m Model, @borrow_mut c Code, typ, token int64) Result<Value, Error> {
+	// Type-only probes of discarded branches must not register a payload.
+	if !m.proving && (!c.checking || c.checking_all) {
+		symbol := register(m, typ, token)?
+		if !c.checking {
+			return symbol_address(m, c, symbol)?
+		}
+	}
+	return word(0)
+}
+
+// Each operation has its own cursor. A callback can box more values,
+// including a value of its own type, without rescanning existing types.
+@private
+func bind_operation(@borrow_mut m Model, @borrow_mut c Code, method PayloadMethod, display bool) Result<usize, Error> {
+	if method.next == m.payloads.items.len || (!c.checking && !m.info(method.signature).live) {
+		return method.next
+	}
+	// The library declares the printable domain on the callback. Only
+	// test that bound when there is a reachable display operation.
+	bound := m.tree.node(m.node(method.template).left).third
+	end := m.payloads.items.len
+	for index in method.next..end {
+		row := m.payloads.items.at(index)?
+		if display {
+			if !satisfies(m, row.typ, bound, supported(m, row.typ), ProofContext{})? {
+				continue
+			}
+		} else if !m.typ(row.typ).resource() {
+			continue
+		}
+		args := Evidence[1]{Evidence{typ: row.typ}}
+		fn := instantiate(m, method.template, row.token, args.view())?
+		if !matches(m, fn, method.signature) {
+			return_err m.tree.issue(m.node(fn).token, Reason.attribute_signature,
+				"payload handler does not match its callback signature", m.node(method.signature).token)
+		}
+		c.constants.schemas.handlers.append(Handler{target: fn, signature: method.signature, offset: -1})?
+		if !c.checking {
+			c.calls.append(Dependency{target: fn, usage: Usage.identity})?
+		}
+		if display {
+			(m.payloads.items.at_mut(index)?).display = fn
+		} else {
+			(m.payloads.items.at_mut(index)?).cleanup = fn
+		}
+	}
+	return end
+}
+
+func bind_payloads(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
+	if m.payloads.items.len != 0 {
+		m.payloads.cleanup.next = bind_operation(m, c, m.payloads.cleanup, false)?
+		m.payloads.display.next = bind_operation(m, c, m.payloads.display, true)?
 	}
 }

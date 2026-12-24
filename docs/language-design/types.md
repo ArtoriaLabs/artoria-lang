@@ -93,11 +93,17 @@ by its signature and contracts. The same function can take runtime inputs.
 
 `@comptime @pure` requires a free function to run during compilation.
 It has no runtime address. Use it in expressions, array lengths and contracts.
-Both forms support integers, floats, booleans, enums, bitflags, scalar locals, arithmetic,
+Both forms support integers, floats, booleans, enums, bitflags, static strings,
+scalar locals, arithmetic,
 bit casts, `if`, integer range loops, conditional and `switch` expressions
 and nested calls. Ordinary `@pure` functions can update scalar locals and
 parameters. A postcondition still sees the original arguments. Fixed-array
 limits apply after specialization.
+
+Import `type_name` from `std.generics` for a compile-time diagnostic string.
+`type_name<byte>()` yields `"uint8"`. Aliases resolve to the same type.
+Names can coincide or be abbreviated, so use type checks for identity.
+Only names used as runtime strings need storage in the executable.
 
 ```atl
 from std.generics import Any

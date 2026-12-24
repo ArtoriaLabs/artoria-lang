@@ -6,7 +6,9 @@ import std.raw
 from std.internal.format.sinks import console
 from std.abi.status import Fault as Code
 from std.abi.storage import Text, offset
-from std.text.format import TextSink
+from std.text.format import TextSink, Printable
+from std.generics import Owned
+from std.internal.format.writer import render
 from std.internal.format.integer import write_signed
 from std.platform.heap import alloc, free
 from std.errors import CommonError
@@ -14,24 +16,80 @@ from std.errors import CommonError
 // All supported ABIs align both heap allocations and static text descriptors
 // to at least four bytes. Only the compiler and this module create handles.
 // 00 node, 01 common code, 10 static text descriptor, 11 native int32.
-// The inline payload follows this header. A zero dispatcher identifies
-// an operation label backed by static text. All other nodes own a value.
+// The inline payload follows this header.
 @private
 struct Diagnostic {
-	var next, dispatch uint64
+	var next, tag usize
 }
 
 @private @inline @pure
-func data(ptr uint64) uint64 => offset(ptr, size_of<Diagnostic>())
+func data(ptr usize) usize => offset(ptr, size_of<Diagnostic>())
 
 @private @pure
-func is_node(handle uint64) bool => handle != 0 && (handle & 3) == 0
+func is_node(handle usize) bool => handle != 0 && (handle & 3) == 0
 
 @private @pure
-func exhausted(handle uint64) bool => handle == uint64(Code.memory) * 4 + 1
+func exhausted(handle usize) bool => handle == usize(Code.memory) * 4 + 1
 
-func box_value(out, source uint64, size usize, dispatch, cause uint64) uint8 {
-	var ptr uint64
+// A node is either a label (zero), a plain type ID (odd) or a pointer
+// to an aligned record of payload operations. The first word of the
+// record holds the type ID and the presence bits for the two callbacks.
+// Only reachable operations occupy slots, in cleanup then display order.
+@private type PayloadDrop = func(source usize)
+@private type PayloadDisplay = func(source usize, @borrow_mut out TextSink) Result
+
+@private
+func discard_payload<T Owned>(source usize) {
+	unsafe {
+		scoped value := raw.take<T>(source)
+	}
+}
+
+@private
+func display_payload<T Printable>(source usize, @borrow_mut out TextSink) Result {
+	unsafe {
+		@borrow value := raw.borrow<T>(source, source)
+		return render(out, value)
+	}
+}
+
+@private @inline @no_heap
+func payload_type(tag usize) usize {
+	if tag & 1 != 0 {
+		return tag >> 1
+	}
+	unsafe {
+		return raw.load<usize>(tag) >> 2
+	}
+}
+
+@private @inline
+func release_payload(tag, source usize) {
+	unsafe {
+		if tag & 1 == 0 && raw.load<usize>(tag) & 1 != 0 {
+			drop := raw.load<PayloadDrop>(offset(tag, size_of<usize>()))
+			drop(source)
+		}
+	}
+}
+
+@private
+func write_payload<S TextSink>(@borrow_mut out S, tag, source usize) Result {
+	if tag & 1 == 0 {
+		unsafe {
+			header := raw.load<usize>(tag)
+			if header & 2 != 0 {
+				slot := (1 + (header & 1)) * size_of<usize>()
+				display := raw.load<PayloadDisplay>(offset(tag, slot))
+				return display(source, out)
+			}
+		}
+	}
+	return out.append_text("unprintable error")
+}
+
+func box_value(out, source, size, tag, cause usize) uint8 {
+	var ptr usize
 	unsafe {
 		if !exhausted(cause) {
 			ptr = alloc(unchecked(size_of<Diagnostic>() + size))
@@ -39,14 +97,14 @@ func box_value(out, source uint64, size usize, dispatch, cause uint64) uint8 {
 		if unlikely(ptr == 0) {
 			// Ownership was transferred into the operation. A secondary
 			// failure must neither leak the payload nor replace its cause.
-			raw.invoke(dispatch, source, uint64(0))
+			release_payload(tag, source)
 			if cause != 0 {
 				raw.store(out, cause)
 				return 0
 			}
 			return uint8(Code.memory)
 		}
-		raw.store(ptr, Diagnostic{next: cause, dispatch: dispatch})
+		raw.store(ptr, Diagnostic{next: cause, tag: tag})
 		raw.move_bytes(data(ptr), source, size)
 		raw.store(out, ptr)
 	}
@@ -55,20 +113,20 @@ func box_value(out, source uint64, size usize, dispatch, cause uint64) uint8 {
 
 // A CommonError only needs a node when it has an explicit cause.
 // Reporting OOM must work even if allocating a diagnostic is impossible.
-func box_common(out uint64, code uint8, dispatch, cause uint64) uint8 {
+func box_common(out usize, code uint8, tag, cause usize) uint8 {
 	unsafe {
 		if unlikely(code == uint8(Code.memory)) {
 			drop_error(cause)
-			raw.store(out, uint64(code) * 4 + 1)
+			raw.store(out, usize(code) * 4 + 1)
 			return 0
 		}
-		return box_value(out, raw.address(code), 1, dispatch, cause)
+		return box_value(out, raw.address(code), 1, tag, cause)
 	}
 }
 
-func wrap(root uint64, message string) uint8 {
+func wrap(root usize, message string) uint8 {
 	unsafe {
-		old := raw.load<uint64>(root)
+		old := raw.load<usize>(root)
 		if exhausted(old) {
 			return uint8(Code.memory)
 		}
@@ -86,12 +144,12 @@ func wrap(root uint64, message string) uint8 {
 
 // Context adds to the display only. It never changes the public identity.
 @no_heap
-func identity(root uint64) uint64 {
+func identity(root usize) usize {
 	current := root
 	unsafe {
 		for is_node(current) {
 			item := raw.load<Diagnostic>(current)
-			if item.dispatch != 0 {
+			if item.tag != 0 {
 				break
 			}
 			current = item.next
@@ -101,10 +159,10 @@ func identity(root uint64) uint64 {
 }
 
 @no_heap
-func error_value(root, dispatch uint64) uint64 {
+func error_value(root, expected usize) usize {
 	current := identity(root)
 	unsafe {
-		if is_node(current) && raw.load<Diagnostic>(current).dispatch == dispatch {
+		if is_node(current) && payload_type(raw.load<Diagnostic>(current).tag) == expected {
 			return data(current)
 		}
 	}
@@ -114,13 +172,13 @@ func error_value(root, dispatch uint64) uint64 {
 // Zero is the absent tag in CommonError?. Both representations expose
 // the same public code, even when wrapped in display-only context.
 @no_heap
-func error_common(root, dispatch uint64) uint8 {
+func error_common(root, expected usize) uint8 {
 	current := identity(root)
 	if current & 3 == 1 {
 		return uint8.wrap(current >> 2)
 	}
 	unsafe {
-		if is_node(current) && raw.load<Diagnostic>(current).dispatch == dispatch {
+		if is_node(current) && payload_type(raw.load<Diagnostic>(current).tag) == expected {
 			return raw.load<uint8>(data(current))
 		}
 	}
@@ -128,7 +186,7 @@ func error_common(root, dispatch uint64) uint8 {
 }
 
 @no_heap
-func has_cause(root, target uint64) bool {
+func has_cause(root, target usize) bool {
 	current := identity(root)
 	wanted := identity(target)
 	unsafe {
@@ -146,46 +204,17 @@ func has_cause(root, target uint64) bool {
 	return false
 }
 
-func drop_error(root uint64) {
+func drop_error(root usize) {
 	current := root
 	unsafe {
 		for is_node(current) {
 			item := raw.load<Diagnostic>(current)
-			if item.dispatch != 0 {
-				raw.invoke(item.dispatch, data(current), uint64(0))
+			if item.tag != 0 {
+				release_payload(item.tag, data(current))
 			}
 			free(current)
 			current = item.next
 		}
-	}
-}
-
-// The type-erased diagnostic dispatcher receives an address and returns
-// no value. Keep failures on this one invocation, even if the same sink
-// is used again after the caller handles the error.
-@no_copy
-struct DiagnosticSink {
-	@required @borrow_mut var target TextSink
-	var failure CommonError?
-
-	func append_text(text string) Result => this.target.append_text(text)
-}
-
-@no_heap
-func capture(@borrow_mut out DiagnosticSink, @owned status Result) {
-	if status is Result.Err(reason) {
-		out.failure = reason
-	}
-}
-
-@private
-func dispatch_text<S TextSink>(@borrow_mut out S, dispatch, source uint64) Result {
-	context := DiagnosticSink{target: out}
-	unsafe {
-		raw.invoke(dispatch, source, raw.address(context))
-	}
-	if reason := context.failure {
-		return_err reason
 	}
 }
 
@@ -199,18 +228,18 @@ func write_common<S TextSink>(@borrow_mut writer S, code uint8) Result {
 
 func write_error<S TextSink>(@borrow_mut writer S, @borrow value Error) Result {
 	unsafe {
-		return write_chain(writer, raw.load<uint64>(raw.address(value)))
+		return write_chain(writer, raw.load<usize>(raw.address(value)))
 	}
 }
 
 @private
-func write_chain<S TextSink>(@borrow_mut writer S, root uint64) Result {
+func write_chain<S TextSink>(@borrow_mut writer S, root usize) Result {
 	ptr := root
 	unsafe {
 		for is_node(ptr) {
 			item := raw.load<Diagnostic>(ptr)
-			if item.dispatch != 0 {
-				dispatch_text(writer, item.dispatch, data(ptr))?
+			if item.tag != 0 {
+				write_payload(writer, item.tag, data(ptr))?
 			} else {
 				message := raw.load<Text>(data(ptr))
 				writer.append_text(raw.view(message.data, message.len))?
@@ -236,29 +265,29 @@ func write_chain<S TextSink>(@borrow_mut writer S, root uint64) Result {
 // Sources are static text descriptors in the debug application. The
 // caller supplies the capacity of its result trailer. No TLS or heap.
 @no_heap
-func add_trace(out, source, site uint64, limit usize) {
+func add_trace(out, source, site usize, limit usize) {
 	var count usize
 	unsafe {
 		if source != 0 {
 			count = raw.load<usize>(source)
 			if out != source {
-				raw.move_bytes(offset(out, 8), offset(source, 8), unchecked(count * 8))
+				raw.move_bytes(offset(out, size_of<usize>()), offset(source, size_of<usize>()), unchecked(count * size_of<usize>()))
 			}
 		}
 		if count < limit && site != 0 {
 			count++
-			raw.store(offset(out, unchecked(count * 8)), site)
+			raw.store(offset(out, unchecked(count * size_of<usize>())), site)
 		}
 		raw.store(out, count)
 	}
 }
 
-func print_trace(trace uint64) {
+func print_trace(trace usize) {
 	writer := console(true)
 	unsafe {
 		count := raw.load<usize>(trace)
 		for i in 0..count {
-			address := raw.load<uint64>(offset(trace, unchecked((i + 1) * 8)))
+			address := raw.load<usize>(offset(trace, unchecked((i + 1) * size_of<usize>())))
 			text := raw.load<Text>(address)
 			writer.append_text("    at ").ignore_error()
 			writer.append_text(raw.view(text.data, text.len)).ignore_error()
@@ -273,7 +302,7 @@ func report_common(code uint8) {
 	writer.append_text("\n").ignore_error()
 }
 
-func report(root uint64) {
+func report(root usize) {
 	writer := console(true)
 	write_chain(writer, root).ignore_error()
 	writer.append_text("\n").ignore_error()
