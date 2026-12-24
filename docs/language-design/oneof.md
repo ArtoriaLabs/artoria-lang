@@ -32,6 +32,9 @@ done := DownloadState.Finished("game.pak")
 `done.variant_name()` returns the static string `"DownloadState.Finished"`
 without reading or moving the payload. Import `OneOf` from `std.generics`
 to write `func label<T OneOf>(@borrow value T) string => value.variant_name()`.
+`done.variant_tag()` returns the current layout tag as `usize` without needing
+a name table. Tags can change as cases change. Use explicit codes for storage
+or a wire protocol.
 Formatting uses a declared `repr` first. Otherwise it displays the case name.
 
 - Outside switch arms, qualify variants with the type name. Empty variants

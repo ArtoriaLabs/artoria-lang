@@ -31,6 +31,12 @@ attached to handles and access tokens. No global registration is needed.
 
 ## Declared lifetime dependencies
 
+- `@static message string` borrows read-only storage for the life of the
+  program. A string literal, a `const` string, `type_name<T>()` or another
+  `@static` parameter works. A local copy can have a stack descriptor even
+  when its bytes are static. A readonly global array also has stable storage.
+  Callbacks and interface methods must match the restriction.
+
 - `@depends(source, symbols)` on a constructor or factory permits the
   returned owner to retain those borrows. Persistent borrowed fields are
   readonly. `@borrow(left, right)` on a return lists its possible origins.

@@ -3,53 +3,38 @@
 
 from std.memory.layout import size_of
 import std.raw
-from std.internal.format.sinks import console
 from std.abi.status import Fault as Code
-from std.abi.storage import Text, offset
-from std.text.format import TextSink, Printable
+from std.abi.storage import offset
 from std.generics import Owned
-from std.internal.format.writer import render
-from std.internal.format.integer import write_signed
 from std.platform.heap import alloc, free
-from std.errors import CommonError
 
 // All supported ABIs align both heap allocations and static text descriptors
 // to at least four bytes. Only the compiler and this module create handles.
 // 00 node, 01 common code, 10 static text descriptor, 11 native int32.
 // The inline payload follows this header.
-@private
 struct Diagnostic {
 	var next, tag usize
 }
 
-@private @inline @pure
+@inline @pure
 func data(ptr usize) usize => offset(ptr, size_of<Diagnostic>())
 
-@private @pure
+@pure
 func is_node(handle usize) bool => handle != 0 && (handle & 3) == 0
 
 @private @pure
 func exhausted(handle usize) bool => handle == usize(Code.memory) * 4 + 1
 
-// A node is either a label (zero), a plain type ID (odd) or a pointer
+// A node holds a static label (10), a plain type ID (odd) or a pointer
 // to an aligned record of payload operations. The first word of the
 // record holds the type ID and the presence bits for the two callbacks.
 // Only reachable operations occupy slots, in cleanup then display order.
 @private type PayloadDrop = func(source usize)
-@private type PayloadDisplay = func(source usize, @borrow_mut out TextSink) Result
 
 @private
 func discard_payload<T Owned>(source usize) {
 	unsafe {
 		scoped value := raw.take<T>(source)
-	}
-}
-
-@private
-func display_payload<T Printable>(source usize, @borrow_mut out TextSink) Result {
-	unsafe {
-		@borrow value := raw.borrow<T>(source, source)
-		return render(out, value)
 	}
 }
 
@@ -71,21 +56,6 @@ func release_payload(tag, source usize) {
 			drop(source)
 		}
 	}
-}
-
-@private
-func write_payload<S TextSink>(@borrow_mut out S, tag, source usize) Result {
-	if tag & 1 == 0 {
-		unsafe {
-			header := raw.load<usize>(tag)
-			if header & 2 != 0 {
-				slot := (1 + (header & 1)) * size_of<usize>()
-				display := raw.load<PayloadDisplay>(offset(tag, slot))
-				return display(source, out)
-			}
-		}
-	}
-	return out.append_text("unprintable error")
 }
 
 func box_value(out, source, size, tag, cause usize) uint8 {
@@ -124,19 +94,27 @@ func box_common(out usize, code uint8, tag, cause usize) uint8 {
 	}
 }
 
-func wrap(root usize, message string) uint8 {
+@inline @pure
+func is_label(tag usize) bool => tag & 3 == 2
+
+@inline @no_heap
+func label(@static message string) usize {
+	unsafe {
+		return raw.address(message) | 2
+	}
+}
+
+func wrap(root usize, @static message string) uint8 {
 	unsafe {
 		old := raw.load<usize>(root)
 		if exhausted(old) {
 			return uint8(Code.memory)
 		}
-		ptr := alloc(size_of<Diagnostic>() + size_of<Text>())
+		ptr := alloc(size_of<Diagnostic>())
 		if unlikely(ptr == 0) {
 			return uint8(Code.memory)
 		}
-		text := Text{data: raw.data(message), len: message.len}
-		raw.store(ptr, Diagnostic{next: old})
-		raw.store(data(ptr), text)
+		raw.store(ptr, Diagnostic{next: old, tag: label(message)})
 		raw.store(root, ptr)
 		return 0
 	}
@@ -149,7 +127,7 @@ func identity(root usize) usize {
 	unsafe {
 		for is_node(current) {
 			item := raw.load<Diagnostic>(current)
-			if item.tag != 0 {
+			if !is_label(item.tag) {
 				break
 			}
 			current = item.next
@@ -209,109 +187,11 @@ func drop_error(root usize) {
 	unsafe {
 		for is_node(current) {
 			item := raw.load<Diagnostic>(current)
-			if item.tag != 0 {
+			if !is_label(item.tag) {
 				release_payload(item.tag, data(current))
 			}
 			free(current)
 			current = item.next
 		}
 	}
-}
-
-@private
-func write_common<S TextSink>(@borrow_mut writer S, code uint8) Result {
-	unsafe {
-		value := raw.load<CommonError>(raw.address(code))
-		return writer.append_text(value.message())
-	}
-}
-
-func write_error<S TextSink>(@borrow_mut writer S, @borrow value Error) Result {
-	unsafe {
-		return write_chain(writer, raw.load<usize>(raw.address(value)))
-	}
-}
-
-@private
-func write_chain<S TextSink>(@borrow_mut writer S, root usize) Result {
-	ptr := root
-	unsafe {
-		for is_node(ptr) {
-			item := raw.load<Diagnostic>(ptr)
-			if item.tag != 0 {
-				write_payload(writer, item.tag, data(ptr))?
-			} else {
-				message := raw.load<Text>(data(ptr))
-				writer.append_text(raw.view(message.data, message.len))?
-			}
-			ptr = item.next
-			if ptr != 0 {
-				writer.append_text(": ")?
-			}
-		}
-		switch ptr & 3 {
-			case 1:
-				write_common(writer, uint8.wrap(ptr >> 2))?
-			case 2:
-				text := raw.load<Text>(unchecked(ptr - 2))
-				writer.append_text(raw.view(text.data, text.len))?
-			case 3:
-				writer.append_text("native error ")?
-				write_signed(writer, int64(int32.wrap(ptr >> 2)))?
-		}
-	}
-}
-
-// Sources are static text descriptors in the debug application. The
-// caller supplies the capacity of its result trailer. No TLS or heap.
-@no_heap
-func add_trace(out, source, site usize, limit usize) {
-	var count usize
-	unsafe {
-		if source != 0 {
-			count = raw.load<usize>(source)
-			if out != source {
-				raw.move_bytes(offset(out, size_of<usize>()), offset(source, size_of<usize>()), unchecked(count * size_of<usize>()))
-			}
-		}
-		if count < limit && site != 0 {
-			count++
-			raw.store(offset(out, unchecked(count * size_of<usize>())), site)
-		}
-		raw.store(out, count)
-	}
-}
-
-func print_trace(trace usize) {
-	writer := console(true)
-	unsafe {
-		count := raw.load<usize>(trace)
-		for i in 0..count {
-			address := raw.load<usize>(offset(trace, unchecked((i + 1) * size_of<usize>())))
-			text := raw.load<Text>(address)
-			writer.append_text("    at ").ignore_error()
-			writer.append_text(raw.view(text.data, text.len)).ignore_error()
-			writer.append_text("\n").ignore_error()
-		}
-	}
-}
-
-func report_common(code uint8) {
-	writer := console(true)
-	write_common(writer, code).ignore_error()
-	writer.append_text("\n").ignore_error()
-}
-
-func report(root usize) {
-	writer := console(true)
-	write_chain(writer, root).ignore_error()
-	writer.append_text("\n").ignore_error()
-	drop_error(root)
-}
-
-func announce(name string) {
-	writer := console(false)
-	writer.append_text("test ").ignore_error()
-	writer.append_text(name).ignore_error()
-	writer.append_text("\n").ignore_error()
 }
