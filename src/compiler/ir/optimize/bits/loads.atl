@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Load bits in their consumer's register class. Keep the memory access
+// in place, preserve its exact width and require a single-use path.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineLoadStoreAlloca.cpp#L675-L736
+
+from compiler.frontend.types.model import Form
+from compiler.ir.frame import Action
+from compiler.ir.lanes import Lane, vector
+from compiler.ir.schedule import Schedule, access
+from compiler.ir.ssa.liveness import Lanes
+from compiler.ir.ssa.model import Graph, Kind, Role, Value, all_memory
+from compiler.ir.steps import Operation, Step
+
+// Scan a use list only for its first consumer, even when a popular
+// definition has thousands of dead uses. Forwarded loads are linked
+// to their actual storage by value numbering.
+@private @pure
+func exclusive(g Graph, @borrow node Value, user int64) Result<bool> {
+	if !node.live || node.observable || node.folded || node.uses == 0 {
+		return false
+	}
+	@borrow first := g.edges.at(node.uses)?
+	if first.user != user {
+		return false
+	}
+	next := first.next_use
+	for next != 0 {
+		@borrow edge := g.edges.at(next)?
+		if (g.values.at(edge.user)?).live {
+			return false
+		}
+		next = edge.next_use
+	}
+	return true
+}
+
+@private @pure
+func producer(g Graph, user int64) Result<int64> {
+	@borrow node := g.values.at(user)?
+	return node.replacement != 0 ? node.replacement : g.input(user, Role.operand)?
+}
+
+// An inlined aggregate copy can leave a chain of private scalar homes.
+// Follow only unique full-width definitions. The load feeding each
+// store or cast must be adjacent, keeping the new lane lifetime local.
+@private
+func memory_input(g Graph, s Schedule, @borrow_mut lanes Lanes, @borrow_mut analyzed bool,
+		id int64, @borrow cast Value) Result<int64> {
+	user := id
+	for {
+		input := g.input(user, Role.operand)?
+		@borrow load := g.values.at(input)?
+		if load.kind != Kind.load || load.origin == 0 || load.width != cast.width || load.block != cast.block ||
+				unchecked(load.at + 1) != (g.values.at(user)?).at || !exclusive(g, load, user)? {
+			return 0
+		}
+		@borrow read := s.transfers.at(unchecked(load.origin - 1))?
+		if read.action != Action.read || read.reference || read.width != cast.width ||
+				(s.origins.at(load.at)?) != load.origin {
+			return 0
+		}
+		// The final read is adjacent to the cast that overwrites the
+		// result lane. Earlier copies need an independent liveness proof.
+		if user != id {
+			if !analyzed {
+				lanes.analyze(g, true)?
+				analyzed = true
+			}
+			if !lanes.available_after(load.at, cast.name)? {
+				return 0
+			}
+		}
+		if read.indirect || read.global_id != 0 {
+			return input
+		}
+		if read.slot == 0 {
+			return 0
+		}
+		@borrow home := g.storage.homes.at(read.slot)?
+		if home.exposed {
+			return input
+		}
+		if read.offset != 0 || home.indirect || home.writes != 1 {
+			return 0
+		}
+		user = producer(g, input)?
+		@borrow store := g.values.at(user)?
+		if store.kind != Kind.assign || store.origin == 0 || store.name != unchecked(all_memory + read.slot) ||
+				store.replacement != 0 || store.block != cast.block || store.at >= load.at ||
+				store.width != cast.width || !exclusive(g, store, input)? {
+			return 0
+		}
+		@borrow write := s.transfers.at(unchecked(store.origin - 1))?
+		if write.action != Action.write || write.indirect || write.offset != 0 ||
+				write.width != cast.width || write.slot != read.slot || (s.origins.at(store.at)?) != store.origin {
+			return 0
+		}
+	}
+}
+
+@private @no_heap
+func retarget(@borrow_mut s Schedule, @borrow value Value, result Lane) Result {
+	@borrow_mut use := s.transfers.at_mut(unchecked(value.origin - 1))?
+	use.lane = result
+	use.typ = 0
+	use.form = vector(result) ? Form.real : Form.unsigned_number
+	use.signed = false
+	s.control.steps.set(value.at, access(use))?
+}
+
+func fold_loads(g Graph, @borrow_mut s Schedule, @borrow_mut lanes Lanes) Result<bool> {
+	var analyzed, changed bool
+	for id in g.casts {
+		@borrow cast := g.values.at(id)?
+		if !cast.live || cast.folded || cast.replacement != 0 || (cast.width != 4 && cast.width != 8) {
+			continue
+		}
+		step := s.control.steps.at(cast.at)?
+		if step.op != Operation.bit_cast || step.dst == Lane.none || vector(step.src) == vector(step.dst) {
+			continue
+		}
+		first := memory_input(g, s, lanes, analyzed, id, cast)?
+		if first == 0 {
+			continue
+		}
+		next := id
+		for next != first {
+			next = producer(g, next)?
+			retarget(s, g.values.at(next)?, step.dst)?
+		}
+		s.control.steps.set(cast.at, Step{})?
+		changed = true
+	}
+	return changed
+}

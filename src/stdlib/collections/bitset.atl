@@ -1,0 +1,226 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Skip empty words and enumerate only the remaining set bits.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/sbitmap.h#L160-L233
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/BitVector.h#L214-L253
+
+from std.contracts import ensures
+from std.errors import CommonError
+from std.generics import Integer
+from std.iter import Step
+from std.memory.layout import size_of
+from std.memory.ownership import transferable
+
+@private const word_bits usize = size_of<usize>() * 8
+@private const low_mask usize = word_bits - 1
+
+// Round up without adding to the largest possible index.
+@private @pure @inline
+func word_count(limit usize) usize => limit == 0 ? 0 : unchecked((limit - 1) / word_bits + 1)
+
+@ensures(return > 0)
+@private @pure @inline
+func mask(index usize) usize => usize(1) << (index & low_mask)
+
+struct BitCursor {
+	@readonly @required var words usize[]
+	@private var next_word, remaining usize
+
+	@no_heap @inline
+	func next() Step<usize> {
+		for this.remaining == 0 {
+			if this.next_word >= this.words.len {
+				return Step<usize>.End
+			}
+			this.remaining = this.words[this.next_word]
+			this.next_word++
+		}
+		offset := this.remaining.trailing_zeros()
+		this.remaining &= unchecked(this.remaining - 1)
+		index := unchecked((this.next_word - 1) * word_bits + offset)
+		return Step<usize>.Item(index)
+	}
+}
+
+// The limit is exclusive. Bits past it in the last word stay zero,
+// including after shrinking and growing within the same word.
+@iter_cursor(cursor)
+@transferable @thread_safe @no_copy
+struct BitSet {
+	@private var words List<usize>
+	@private_set var limit usize
+
+	@ensures(this.limit == initial_limit)
+	func new(initial_limit usize = 0) {
+		n := word_count(initial_limit)
+		pending this.words = List<usize>.new(n)?
+		this.words.resize(n)?
+		this.limit = initial_limit
+	}
+
+	@no_heap
+	func destroy() => this.words.destroy()
+
+	@ensures(this.limit == old(this.limit))
+	@private @no_heap
+	func trim_tail() {
+		if (this.limit & low_mask) != 0 && this.words.len != 0 {
+			this.words[this.words.len - 1] &= mask(this.limit) - 1
+		}
+	}
+
+	@ensures(this.limit == new_limit)
+	func resize(new_limit usize) Result {
+		this.words.resize(word_count(new_limit))?
+		this.limit = new_limit
+		this.trim_tail()
+	}
+
+	// Reuse the allocation for a fresh domain. Growing initializes the
+	// new suffix, so only the old prefix still needs clearing.
+	@ensures(this.limit == new_limit)
+	func reset(new_limit usize) Result {
+		before := this.words.len
+		this.words.resize(word_count(new_limit))?
+		this.limit = new_limit
+		if before < this.words.len {
+			for @borrow_mut word in this.words[..before] {
+				word = 0
+			}
+		} else {
+			this.clear()
+		}
+	}
+
+	@ensures(this.limit == old(this.limit))
+	@no_heap
+	func clear() {
+		for @borrow_mut word in this.words {
+			word = 0
+		}
+	}
+
+	@no_heap
+	func fill() {
+		for @borrow_mut word in this.words {
+			word = ~usize(0)
+		}
+		this.trim_tail()
+	}
+
+	@no_heap
+	func complement() {
+		for @borrow_mut word in this.words {
+			word = ~word
+		}
+		this.trim_tail()
+	}
+
+	@no_heap @inline
+	func insert<I Integer>(id I) Result<bool> {
+		if unlikely(id < 0 || usize(id) >= this.limit) {
+			return_err CommonError.Bounds
+		}
+		index := usize(id)
+		@borrow_mut word := this.words.at_mut(index / word_bits)?
+		bit := mask(index)
+		fresh := (word & bit) == 0
+		word |= bit
+		return fresh
+	}
+
+	@no_heap @inline
+	func remove<I Integer>(id I) Result<bool> {
+		if unlikely(id < 0 || usize(id) >= this.limit) {
+			return_err CommonError.Bounds
+		}
+		index := usize(id)
+		@borrow_mut word := this.words.at_mut(index / word_bits)?
+		bit := mask(index)
+		present := (word & bit) != 0
+		word &= ~bit
+		return present
+	}
+
+	@pure @inline
+	func contains<I Integer>(id I) bool {
+		if id < 0 {
+			return false
+		}
+		index := usize(id)
+		// Zero padding also covers out-of-domain IDs in the last word.
+		word := this.words.get(index / word_bits) ?? 0
+		return (word & mask(index)) != 0
+	}
+
+	@pure
+	func count() usize {
+		var total usize
+		for word in this.words {
+			total = unchecked(total + word.count_ones())
+		}
+		return total
+	}
+
+	@pure
+	func is_empty() bool {
+		for word in this.words {
+			if word != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	@pure @inline
+	func cursor() @borrow(this) BitCursor => BitCursor{words: this.words.view()}
+
+	@readonly
+	func clone() Result<@owned BitSet> {
+		pending out := BitSet.new()?
+		out.words.extend(this.words.view())?
+		out.limit = this.limit
+		return move(out)
+	}
+
+	@no_heap
+	func union_with(other BitSet) Result {
+		if this.limit != other.limit {
+			return_err CommonError.LengthMismatch
+		}
+		for (@borrow_mut dst), src in zip_equal(this.words, other.words)? {
+			dst |= src
+		}
+	}
+
+	@no_heap
+	func intersect_with(other BitSet) Result {
+		if this.limit != other.limit {
+			return_err CommonError.LengthMismatch
+		}
+		for (@borrow_mut dst), src in zip_equal(this.words, other.words)? {
+			dst &= src
+		}
+	}
+
+	@no_heap
+	func subtract(other BitSet) Result {
+		if this.limit != other.limit {
+			return_err CommonError.LengthMismatch
+		}
+		for (@borrow_mut dst), src in zip_equal(this.words, other.words)? {
+			dst &= ~src
+		}
+	}
+
+	@no_heap
+	func symmetric_difference_with(other BitSet) Result {
+		if this.limit != other.limit {
+			return_err CommonError.LengthMismatch
+		}
+		for (@borrow_mut dst), src in zip_equal(this.words, other.words)? {
+			dst ^= src
+		}
+	}
+}

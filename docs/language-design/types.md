@@ -334,11 +334,14 @@ For unsigned integers, `@requires` and `@ensures` can bound a two-term sum
 with `<`, `<=` or `==`. The condition above means `this.len + items.len <=
 this.capacity`. A guard on the remaining space proves that the addition fits.
 
-Use `return` in `@ensures` for an integer returned by value. For example,
+Use `return` in `@ensures` for a value or a projection of the result. For example,
 `@ensures(return < slots.len)` on a function returning `Result<usize>` lets
 the caller write `i := locate(slots, key)?` followed by `slots[i]`. Each
 successful exit must prove the bound. A nested field like `this.slots.len`
-must be accessible through stored fields.
+must be accessible through stored fields. `@ensures(return.len == items.len)`
+proves the returned collection has the input length. It can describe either
+the length of a slice or an integer field stored in the result. As with other
+postconditions, a later write to either side can invalidate the fact.
 
 Wrap a restricted call in a function that proves its entry conditions before
 passing it as an unrestricted callback.

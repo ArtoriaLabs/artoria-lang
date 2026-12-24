@@ -624,6 +624,8 @@ def check_vector_shapes(compiler, listing):
         # same disjointness proof. Unrelated descriptors need a guard.
         source = Path(__file__).resolve().parents[1] / "collections" / "soa_test.atl"
         columns = inspect(compiler, listing, source, target=target, remarks=remarks)
+        if live(columns, "gather_bits", "bit_cast"):
+            raise AssertionError(f"{target} loaded a column into the wrong register class")
         for name, guards in (("advance", 0), ("advance_columns", 0), ("advance_pair", 1)):
             if not live(columns, name, "vector_fadd") or remarks[name]["alias-checks"] != guards:
                 raise AssertionError(f"{target} incorrect column vectorization for {name} in {remarks[name]}")
@@ -758,6 +760,10 @@ def check_floating(compiler, listing):
         raise AssertionError("reordered floating-point operands")
     if count(after, "signed_zero", "+") != 1:
         raise AssertionError("folded a signed-zero-sensitive addition")
+    for name, shape in (("read_payload", "u64"), ("decode_value", "f32")):
+        reads = live(after, name, "load")
+        if live(after, name, "bit_cast") or not any(shape in read for read in reads):
+            raise AssertionError(f"expected a direct {shape} load in {name}")
 
 
 def check_typed_joins(compiler, listing):

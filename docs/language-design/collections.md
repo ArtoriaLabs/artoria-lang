@@ -92,6 +92,62 @@ the current allocation.
   elements left. `.swap_remove(i)` fills the gap with the last element in constant
   time. Both return the removed element, including its ownership.
 
+## Structs of arrays
+
+Use column storage when a loop touches a few fields of many rows. Keep an
+ordinary `T[]` when you mostly fetch complete rows at scattered positions.
+The choice belongs to the collection. The row type keeps its usual layout.
+
+```atl
+from std.collections.soa import SoAArray, SoASlice, SoAList
+
+struct Particle {
+	var x, speed, life float32
+}
+
+@no_heap
+func advance(@borrow_mut rows SoASlice<Particle>, dt float32) {
+	for @borrow_mut p in rows {
+		p.x += p.speed * dt
+	}
+}
+
+func simulate() Result {
+	var fixed SoAArray<Particle, 64>
+	fixed[0] = Particle{speed: 2.0}
+	advance(fixed[..], 0.5)
+	scoped live := SoAList<Particle>.copy_of(fixed)?
+	advance(live.view_mut(), 0.5)
+	@borrow_mut lives := live.columns.life
+	for @borrow_mut life in lives {
+		life -= 1.0
+	}
+}
+```
+
+- `SoARow` from `std.collections.soa` accepts plain, copyable structs with
+  defaults and independent fields. A row cannot retain borrows, own resources
+  or impose a cross-field `@always`. Each top-level field has a contiguous
+  column. Nested structs and fixed arrays stay intact. `column_bytes<T>()`
+  gives the storage per row, excluding padding between columns.
+- `SoAArray<T, N>` holds `N` rows inline. `SoASlice<T>` borrows a range
+  such as `rows[1..]` without repacking. `rows.columns.x` lends an ordinary
+  slice of that range. Separate columns can be borrowed independently.
+  A live column loan prevents replacing or growing the whole collection.
+- `rows[i].x` accesses one field. `p := rows[i]` gathers a copy and
+  `rows[i] = p` writes all fields. A local `@borrow_mut p := rows[i]`
+  captures the index once. There is no single address for that row.
+  To pass it to a function expecting `@borrow_mut Particle`, edit a copy
+  and write it back, or pass a column or field directly.
+- Brackets require the usual bounds proofs. Use `.get(i)`, `.at(i)?`,
+  `.set(i, value)?`, `.slice(a, b)?` or `.slice_mut(a, b)?` for dynamic input.
+- `SoAList<T>` shares one length, capacity and allocation across all columns.
+  `reserve` copies the live prefix of each column before releasing the old
+  block. `push` requires proven spare capacity. `append_reserved` can fail
+  and `append` can grow. `swap_remove` fills a hole with the last row.
+  Use `from_rows` and `to_list` to convert layouts, or `copy_from_rows`
+  and `copy_to_rows` on equal-length views to reuse existing storage.
+
 ## Iteration
 
 - `for element in collection` iterates fixed arrays, slices, and lists;

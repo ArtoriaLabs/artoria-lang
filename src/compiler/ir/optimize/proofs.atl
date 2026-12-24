@@ -8,11 +8,13 @@ from compiler.frontend.analysis.proofs import prove
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Form, Type
 from compiler.ir.ssa.model import Graph, Kind, Role, Value
-from compiler.ir.steps import Cond, Operation
+from compiler.ir.steps import Cond
 from compiler.ir.schedule import Schedule
 from compiler.ir.optimize.constants.domain import narrow
 from compiler.ir.optimize.numbering import Numbering
 from compiler.ir.optimize.stats import Statistics
+from std.collections.bitset import BitSet
+from compiler.ir.optimize.proofs.demand import collect
 from compiler.ir.optimize.proofs.relations import Fact, Relation, advance, ordered, sign_clear
 
 // An explicitly wrapping operation still has a useful interval if every
@@ -28,7 +30,7 @@ func arithmetic(@borrow node Value, left, right Interval) Interval {
 		.wrap_mul => Operator.mul,
 		_ => node.op,
 	}
-	if op == Operator.add || op == Operator.sub || op == Operator.mul ||
+	if op == Operator.add || op == Operator.sub || op == Operator.mul || op == Operator.shl || op == Operator.shr ||
 		op == Operator.bit_and || op == Operator.bit_or || op == Operator.bit_xor {
 		numeric := Type{form: node.form, size: int64(node.width)}
 		if result := prove(numeric, left, right, op) {
@@ -61,12 +63,13 @@ func implied(g Graph, s Schedule, branch, current int64) Result<bool?> {
 
 @no_copy
 struct Proofs {
+	@private var needed BitSet
 	@private var facts List<Fact>
 	@private var relations List<Relation>
 	@private var next_block int64
 
-	@no_heap
 	func new() {
+		pending this.needed = BitSet.new()?
 		pending this.facts = List<Fact>.new()?
 		pending this.relations = List<Relation>.new()?
 	}
@@ -75,6 +78,7 @@ struct Proofs {
 	func destroy() {
 		this.relations.destroy()
 		this.facts.destroy()
+		this.needed.destroy()
 	}
 
 	@private @pure
@@ -235,9 +239,9 @@ struct Proofs {
 	// changes from unknown to known once, even at high fan-in joins.
 	@private
 	func infer(@borrow_mut g Graph, s Schedule, ranges List<Interval>) Result {
-		g.work.clear()
-		for id in int64(1)..g.values.len {
-			@borrow node := g.values[id]
+		for index in this.needed {
+			id := int64.wrap(index)
+			@borrow node := g.values.at(id)?
 			if node.origin != 0 || node.kind == Kind.literal {
 				bounds := this.interval(g, s, ranges, id, node)?
 				(this.facts.at_mut(id)?).bounds = bounds
@@ -245,7 +249,7 @@ struct Proofs {
 		}
 		for id in g.joins {
 			@borrow node := g.values.at(id)?
-			if node.uses == 0 || !node.form.numeric() || node.width > 8 {
+			if node.uses == 0 || !node.form.numeric() || node.width > 8 || !this.needed.contains(id) {
 				continue
 			}
 			var missing int64
@@ -284,7 +288,7 @@ struct Proofs {
 					if target.missing == 0 {
 						g.work.append(edge.user)?
 					}
-				} else if user.origin != 0 && !target.bounds.known {
+				} else if user.origin != 0 && !target.bounds.known && this.needed.contains(edge.user) {
 					g.work.append(edge.user)?
 				}
 			}
@@ -293,24 +297,26 @@ struct Proofs {
 
 	func run(@borrow_mut g Graph, s Schedule, ranges List<Interval>, numbers Numbering,
 			@borrow_mut stats Statistics) Result {
+		if g.checks.len == 0 {
+			return
+		}
 		this.facts.clear()
 		this.relations.clear()
 		this.next_block = 1
 		this.facts.resize(g.values.len)?
+		collect(g, numbers, this.needed)?
 		this.infer(g, s, ranges)?
-		for id in int64(1)..g.values.len {
+		for id in g.checks {
 			node := g.values.at(id)?
 			if node.kind == Kind.control {
-				if (s.control.steps.at(node.at)?).op == Operation.branch {
-					if result := this.branch(g, s, numbers, id)? {
-						(g.values.at_mut(id)?).folded = true
-						(g.values.at_mut(id)?).bits = result ? int64(1) : int64(0)
-						if (g.values.at(g.input(id, Role.condition)?)?).kind == Kind.bounds {
-							unchecked(stats.checks++)
-						}
+				if result := this.branch(g, s, numbers, id)? {
+					(g.values.at_mut(id)?).folded = true
+					(g.values.at_mut(id)?).bits = result ? int64(1) : int64(0)
+					if (g.values.at(g.input(id, Role.condition)?)?).kind == Kind.bounds {
+						unchecked(stats.checks++)
 					}
 				}
-			} else if node.kind == Kind.guarded && (this.facts.at(id)?).bounds.known {
+			} else if (this.facts.at(id)?).bounds.known {
 				// A checked operation projects only its failure bit.
 				status := (g.sites.at(node.at)?).predicate
 				if !(g.values.at(status)?).folded {
