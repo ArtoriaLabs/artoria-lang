@@ -3,6 +3,8 @@
 //
 // Endpoints for a variable left shift without lost high bits.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L1750-L1786
+// Clipping interval endpoints on successful checked operations.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L1954-L2018
 
 from compiler.frontend.analysis.ranges import Interval, singleton, limits, range_of, less
 from compiler.frontend.analysis.ranges.bitwise import bitwise
@@ -18,31 +20,49 @@ func product(a, b uint64, signed bool) Result<uint64> {
 	return checked(a * b)
 }
 
-@pure
+@private @pure @inline
+func combine(a, b uint64, signed bool, op Operator) Result<uint64> {
+	if signed {
+		if op == Operator.add {
+			return uint64.wrap(checked(int64.wrap(a) + int64.wrap(b))?)
+		}
+		return uint64.wrap(checked(int64.wrap(a) - int64.wrap(b))?)
+	}
+	if op == Operator.add {
+		return checked(a + b)
+	}
+	return checked(a - b)
+}
+
+// The corners give the extreme products, not all possible products.
+// In particular, zero can lie inside either input interval even when
+// none of the four corners is zero.
+@private @pure
+func product_range(a, b Interval, first, last, left, right uint64) Interval {
+	out := singleton(first).union(singleton(last), true)
+	out = out.union(singleton(left), true)
+	out = out.union(singleton(right), true)
+	out.nonzero = !a.contains(0, true) && !b.contains(0, true)
+	return out
+}
+
+@private @pure
 func endpoints(a, b Interval, signed bool, op Operator) Result<Interval> {
 	out := Interval{known: true}
 	switch op {
 		case Operator.add:
-			if signed {
-				out.lo = uint64.wrap(checked(int64.wrap(a.lo) + int64.wrap(b.lo))?)
-				out.hi = uint64.wrap(checked(int64.wrap(a.hi) + int64.wrap(b.hi))?)
-			} else {
-				out.lo = checked(a.lo + b.lo)?
-				out.hi = checked(a.hi + b.hi)?
-			}
+			out.lo = combine(a.lo, b.lo, signed, op)?
+			out.hi = combine(a.hi, b.hi, signed, op)?
 		case Operator.sub:
-			if signed {
-				out.lo = uint64.wrap(checked(int64.wrap(a.lo) - int64.wrap(b.hi))?)
-				out.hi = uint64.wrap(checked(int64.wrap(a.hi) - int64.wrap(b.lo))?)
-			} else {
-				out.lo = checked(a.lo - b.hi)?
-				out.hi = checked(a.hi - b.lo)?
-			}
+			out.lo = combine(a.lo, b.hi, signed, op)?
+			out.hi = combine(a.hi, b.lo, signed, op)?
 		case Operator.mul:
-			out = singleton(product(a.lo, b.lo, signed)?)
-			out = out.union(singleton(product(a.lo, b.hi, signed)?), signed)
-			out = out.union(singleton(product(a.hi, b.lo, signed)?), signed)
-			out = out.union(singleton(product(a.hi, b.hi, signed)?), signed)
+			out.lo = product(a.lo, b.lo, signed)?
+			out.hi = product(a.hi, b.hi, signed)?
+			if signed {
+				return product_range(a, b, out.lo, out.hi, product(a.lo, b.hi, true)?, product(a.hi, b.lo, true)?)
+			}
+			out.nonzero = !a.contains(0, false) && !b.contains(0, false)
 	}
 	return out
 }
@@ -167,28 +187,48 @@ func prove(t Type, left, right Interval, op Operator) Interval? {
 	return Interval{}
 }
 
-// A successful checked operation has already excluded the failing
-// inputs. Only publish this interval on its success edge.
+// An endpoint can exceed both the source type and the compiler's
+// 64-bit arithmetic. On overflow the sign selects the exceeded limit.
+@private @pure
+func clipped(a, b uint64, signed bool, op Operator, domain Interval) uint64 {
+	result := op == Operator.mul ? product(a, b, signed) : combine(a, b, signed, op)
+	if result is Result.Err {
+		result.ignore_error()
+		if !signed {
+			return op == Operator.sub ? domain.lo : domain.hi
+		}
+		negative := (int64.wrap(a) < 0) != (op == Operator.mul && int64.wrap(b) < 0)
+		return negative ? domain.lo : domain.hi
+	}
+	n := result.value
+	if less(n, domain.lo, signed) {
+		return domain.lo
+	}
+	return less(domain.hi, n, signed) ? domain.hi : n
+}
+
+// Only the success edge excludes overflow. Clipping is conservative
+// even when some endpoint pairs cannot produce a successful result.
 @pure
 func success_range(t Type, left, right Interval, op Operator) Interval {
-	if value := prove(t, left, right, op) {
-		return value
-	}
-	if t.form != Form.unsigned_number {
-		return Interval{}
-	}
 	a := range_of(left, t)
 	b := range_of(right, t)
+	signed := t.form == Form.signed_number
+	domain := limits(t)
 	switch op {
 		case Operator.div, Operator.mod:
-			return reduced(a, b, false, op)
+			return reduced(a, b, signed, op)
 		case Operator.sub:
-			if a.hi >= b.lo {
-				return Interval{known: true, hi: a.hi - b.lo}
+			return Interval{known: true, lo: clipped(a.lo, b.hi, signed, op, domain),
+				hi: clipped(a.hi, b.lo, signed, op, domain)}
+		case Operator.add, Operator.mul:
+			first := clipped(a.lo, b.lo, signed, op, domain)
+			last := clipped(a.hi, b.hi, signed, op, domain)
+			if signed && op == Operator.mul {
+				return product_range(a, b, first, last,
+					clipped(a.lo, b.hi, true, op, domain), clipped(a.hi, b.lo, true, op, domain))
 			}
-		case Operator.add:
-			// A successful unsigned sum cannot be less than either input.
-			return Interval{known: true, lo: a.lo > b.lo ? a.lo : b.lo, hi: limits(t).hi}
+			return Interval{known: true, lo: first, hi: last}
 	}
-	return Interval{}
+	return prove(t, left, right, op) ?? Interval{}
 }

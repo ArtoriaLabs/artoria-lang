@@ -3,12 +3,35 @@
 
 """Link a program against two independent libraries in either order."""
 
+import struct
 import sys
 from pathlib import Path
 
 from native import expect_status, run
 
 SOURCE = Path(__file__).resolve().parent / "fixtures/objects"
+
+
+def incomplete_tables(program):
+    """Keep the target header intact and make one declared table run past its boundary."""
+    data = bytearray(program.read_bytes())
+    if data.startswith(b"\x7fELF"):
+        # e_shoff fits in a signed file offset. Adding even one section header overflows.
+        struct.pack_into("<Q", data, 40, (1 << 63) - 8)
+    elif data.startswith(b"\xcf\xfa\xed\xfe"):
+        # A load command must fit inside sizeofcmds even when the file has room.
+        size, = struct.unpack_from("<I", data, 20)
+        struct.pack_into("<I", data, 32 + 4, size + 8)
+    else:
+        # COFF counts auxiliary records in NumberOfSymbols. The last symbol
+        # cannot claim the first bytes of the string table as an extra record.
+        first, count = struct.unpack_from("<II", data, 8)
+        end = first + count * 18
+        data[end - 1] = 1
+        yield data
+        data[end - 1] = 0
+        struct.pack_into("<I", data, end, 3)
+    yield data
 
 
 def verify(compiler, work, target=None, runner=()):
@@ -33,8 +56,12 @@ def verify(compiler, work, target=None, runner=()):
     # A failed link must leave the previously published file runnable.
     expect_status([compiler, "link", program, *libraries, libraries[0], binary], 1)
     expect_status([compiler, "link", program, libraries[0], binary], 1)
+    invalid = directory / "incomplete.o"
+    for contents in incomplete_tables(program):
+        invalid.write_bytes(contents)
+        expect_status([compiler, "link", invalid, *libraries, binary], 1)
     run([*runner, binary])
-    print("Verified cross-object calls, native imports and symbol resolution")
+    print("Verified cross-object calls, native imports, symbol resolution and table boundaries")
 
 
 if __name__ == "__main__":

@@ -66,7 +66,7 @@ def package(stream, build, compiler, targets):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("paths", nargs="*", help="test files or directories, default full suite")
+    parser.add_argument("paths", nargs="*", help="ATL paths or native checks like tests/toolchain/objects.py, default full suite")
     parser.add_argument("--compiler", type=Path, default=ROOT / ".local-build/toolchain/atl")
     parser.add_argument("--host", help="OpenSSH destination instead of the private VM configuration")
     parser.add_argument("--target", default="both",
@@ -99,6 +99,8 @@ def main():
         targets = ["linux"]
     else:
         targets = ["linux", "macos"] if args.target == "both" else [args.target]
+    if cross and any(path.endswith(".py") for path in paths):
+        parser.error("Toolchain scripts require a native VM target (linux, macos or both)")
     modes = ["release", "debug"] if args.mode == "both" else [args.mode]
     flags = ["-" + args.opt] if args.opt else []
     if args.verify_ir:

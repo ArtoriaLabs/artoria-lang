@@ -2,16 +2,52 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.analysis.bindings import Value, Progress
+from compiler.frontend.analysis.bindings import Local, Value, Progress, Storage
 from compiler.frontend.analysis.flow import Flow
-from compiler.frontend.analysis.dependencies import Constraint
+from compiler.frontend.analysis.dependencies import Constraint, Dependencies
 from compiler.frontend.analysis.loans import source_name
 from compiler.frontend.analysis.ranges import Interval
 from compiler.frontend.analysis.paths import Checkpoint, merge
 from compiler.frontend.types.model import Model, Form, Mode
 
-func begin_range(m Model, @borrow_mut flow Flow, @borrow index, limit, stop Value) Result {
-	facts := flow.relations.range_facts(m, flow.locals, flow.fn, index, limit, stop)?
+@private @no_heap
+func exclude_alias(@borrow_mut locals List<Local>, sets Dependencies, source Storage) Result {
+	for i in int64(0)..source.count() {
+		root := sets.entry(source, i).root
+		if root.id > 0 {
+			(locals.at_mut(root.id - 1)?).loop_input = false
+		}
+	}
+}
+
+// Keep a private scalar's current definition across nested loops when
+// every remaining use only reads its value. Use the same name index
+// as borrow checking. No walk over the body per variable or loop.
+func loop_inputs(m Model, @borrow_mut flow Flow, token int64) Result {
+	if !flow.names.indexed() {
+		flow.names.prepare(m, flow.fn, flow.locals)?
+	}
+	for @borrow_mut local in flow.locals {
+		local.loop_input = false
+		if local.field == 0 && !local.dead && !local.value.readonly && local.value.form.numeric() &&
+				local.value.mode == Mode.plain && !local.value.indirect && local.value.source.id == 0 &&
+				local.locked == 0 && local.token > 0 && local.token < token {
+			local.loop_input = flow.names.value_only(m.tree, local.token, token)
+		}
+	}
+	// A loan created before the loop may be written without another
+	// mention of its source. Exclude its roots, including retained loans.
+	for span in flow.aliases {
+		alias := flow.locals.at(span.index)?
+		if !alias.dead {
+			exclude_alias(flow.locals, flow.sets, alias.value.source)?
+			exclude_alias(flow.locals, flow.sets, alias.value.depends)?
+		}
+	}
+}
+
+func begin_range(m Model, @borrow_mut flow Flow, @borrow index, limit, stop Value, variable_start bool = false) Result {
+	facts := flow.relations.range_facts(m, flow.locals, flow.fn, index, limit, stop, variable_start)?
 	save_entry(m, flow, facts)?
 }
 
@@ -31,7 +67,7 @@ func save_entry(m Model, @borrow_mut flow Flow, header int64) Result {
 		if !watching && !local.dead && m.typ(local.value.typ).may_retain() {
 			watching = true
 		}
-		if !local.value.readonly {
+		if !local.value.readonly && !local.loop_input {
 			// A local slice owns its descriptor. Lending elements for
 			// mutation cannot rebind the pointer or change the count.
 			if !local.value.form.slice_view() || local.value.indirect || local.field != 0 {

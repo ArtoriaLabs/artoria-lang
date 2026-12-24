@@ -6,6 +6,7 @@
 import fcntl
 import filecmp
 import hashlib
+import importlib
 import json
 import os
 import select
@@ -15,6 +16,8 @@ import sys
 import tarfile
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from itertools import batched
 from pathlib import Path
 
 ROOT = Path("/var/tmp") / f"atl-test-vm-{os.getuid()}"
@@ -26,6 +29,10 @@ ANDROID = ROOT / "android"
 PREFIX = ROOT / "darling"
 CACHE_BUDGET = 128 * 1024 * 1024
 MAX_IDLE = 7 * 24 * 60 * 60
+TOOLCHAIN = (
+    "arithmetic", "cleanup", "encoding", "incremental", "network", "objects",
+    "optimizer", "providers", "specialization", "standalone", "backends",
+)
 
 
 def test(target, config):
@@ -34,6 +41,7 @@ def test(target, config):
 
     print(f"Testing {target}")
     paths = config["paths"]
+    full = not paths
     seed = WORK / target
     (seed / "atl").chmod(0o755)
     # The SDK path participates in ATL's cache key. A focused run can
@@ -64,8 +72,23 @@ def test(target, config):
         program = WORK / (target + "-diagnostics")
         if not program.is_file():
             atl("build", "-O2", "-cache", cache, "-o", program, WORK / "tests/toolchain/diagnostics")
-        pairs = sum(1 for _ in folder.rglob("*.atl"))
-        run([program, folder, WORK / "src/stdlib"], timeout=max(180, 4 * pairs))
+        files = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*.atl"))
+        if not files:
+            raise RuntimeError(f"Empty diagnostic corpus in {folder}")
+
+        # Bound silent failures to one batch, even under Darling where the
+        # shell buffers output. Only the Linux checks run concurrently.
+        def verify(batch):
+            run([program, folder, WORK / "src/stdlib", *batch], timeout=120)
+            return batch
+
+        workers = 1 if target == "macos" else min(2, len(os.sched_getaffinity(0)))
+        print(f"{target} checking {len(files)} diagnostic pairs, concurrency {workers}")
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for batch in pool.map(verify, batched(files, 16)):
+                done += len(batch)
+                print(f"{target} diagnostics {done}/{len(files)} through {batch[-1]}")
 
     if config["cross"]:
         import cross
@@ -81,11 +104,25 @@ def test(target, config):
             cross.hosted(compiler, WORK, cache, guest, runner, config)
         return
 
-    if not paths:
+    # Give each top-level suite its own timeout and flush its output
+    # before starting the next one. Include any tests at the root too.
+    if full:
         atl("check", WORK / "src/compiler")
-
-    for name in paths or ["tests", process_exit.FIXTURE]:
+        root = WORK / "tests"
+        entries = {p.relative_to(root).parts[0] for p in root.rglob("*_test.atl")}
+        if not entries:
+            raise RuntimeError("No test entries")
+        paths = [f"tests/{name}" for name in sorted(entries)] + [process_exit.FIXTURE]
+    checks = list(TOOLCHAIN) if full else []
+    if full and target == "linux":
+        checks.append("cross")
+    for name in paths:
         source = WORK / name
+        if source.parent == WORK / "tests/toolchain" and source.suffix == ".py":
+            if source.stem not in TOOLCHAIN and not (target == "linux" and source.stem == "cross"):
+                raise ValueError(f"Unsupported {target} toolchain check {name}")
+            checks.append(source.stem)
+            continue
         if source.is_relative_to(WORK / "tests/rejected"):
             folder = source if source.is_dir() else source.parent
             diagnostics(folder)
@@ -98,27 +135,14 @@ def test(target, config):
             force = ["-force"] if config["force"] else []
             atl("test", "-" + mode, *config["flags"], *force, "-cache", cache, source)
 
-    if not paths:
-        import arithmetic
-        import backends
-        import cleanup
-        import cross
-        import encoding
-        import incremental
-        import network
-        import objects
-        import optimizer
-        import providers
-        import specialization
-        import standalone
-
+    if full:
         diagnostics(WORK / "tests/rejected")
+    if checks:
         scratch = WORK / (target + "-checks")
         scratch.mkdir()
-        for check in (arithmetic, cleanup, encoding, incremental, network, objects, optimizer, providers, specialization, standalone, backends):
-            check.verify(compiler, scratch)
-        if target == "linux":
-            cross.verify(compiler, scratch)
+        for check in checks:
+            print(target, check)
+            importlib.import_module(check).verify(compiler, scratch)
     print(f"{target} passed")
 
 

@@ -215,13 +215,44 @@ struct Relations {
 		return loop_header(this.entries, this.head, this.permanent, locals, m.info(fn))
 	}
 
+	// Every index is at least the value captured before evaluating the
+	// stop. Walk its incoming lower bounds once. Only immutable peers
+	// can be used without having to check the loop back edges.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L77-L99
+	@private
+	func range_floor(m Model, locals Local[], fn int64, @borrow index Value, header int64) Result<int64> {
+		at := place(index)
+		info := m.info(fn)
+		scoped queue := Worklist.new()?
+		this.neighbors(queue, at, index.typ, reverse: true)?
+		for !queue.empty() {
+			low := queue.next()?
+			// A popular literal connects unrelated components. Its range
+			// is already part of the captured index interval.
+			if low.slot == 0 || low.same(at) {
+				continue
+			}
+			this.neighbors(queue, low, index.typ, reverse: true)?
+			if low.slot < 0 || low.stable_in_loop(locals, info) {
+				op := low.strength == Strength.sufficient ? Operator.less : Operator.less_equal
+				low.strength = Strength.weak
+				this.entries.append(Comparison{a: low, b: at, op: op, typ: index.typ, previous: header})?
+				header = this.entries.len
+			}
+		}
+		return header
+	}
+
 	// Capture i < stop <= length before dropping the incoming path.
 	// The loop compares against a snapshot, so stop itself may change.
 	// Only the upper bound retained in the body must be invariant.
 	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L77-L99
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/InductiveRangeCheckElimination.cpp#L235-L251
-	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit, saved Value) Result<int64> {
+	func range_facts(m Model, locals Local[], fn int64, @borrow index, limit, saved Value, variable_start bool) Result<int64> {
 		header := this.loop_facts(m, locals, fn)?
+		if variable_start && this.head != 0 {
+			header = this.range_floor(m, locals, fn, index, header)?
+		}
 		if limit.slot == 0 || limit.origin().field < 0 {
 			return header
 		}
@@ -294,6 +325,17 @@ struct Relations {
 			this.enclosing.append(this.permanent)?
 		}
 		entry := this.enclosing.at(path)?
+		entry = this.append_interval(m, value, entry)?
+		this.enclosing.set(path, entry)?
+	}
+
+	// Keep the same range facts when a loop proof identifies a live
+	// location with the value captured at the loop entry.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L294-L304
+	@private
+	func append_interval(m Model, @borrow value Value, entry int64) Result<int64> {
+		bounds := value.bounds
+		full := numeric_limits(m.typ(value.typ))
 		if bounds.lo == bounds.hi {
 			v := integer_constant(m, value.typ, bounds.lo)
 			entry = this.append_fact(value, v, Operator.equal, entry, 0, false)?
@@ -311,7 +353,7 @@ struct Relations {
 				entry = this.append_fact(value, zero, Operator.unequal, entry, 0, false)?
 			}
 		}
-		this.enclosing.set(path, entry)?
+		return entry
 	}
 
 	@pure
@@ -378,6 +420,7 @@ struct Relations {
 		}
 		var equality Comparison
 		var test Comparison
+		var current Value
 		location := this.original_place(limit)?
 		for i in 0..this.limits.len {
 			bound := this.limits[i]
@@ -400,6 +443,8 @@ struct Relations {
 			}
 			test = bound.test
 			test.previous = this.head
+			current = test.b.location(m, test.typ)
+			current.bounds = bound.bounds
 			equality = Comparison{
 				a: place(saved), b: bound.test.b, typ: index.typ, op: Operator.equal,
 				same_order: bound.test.same_order,
@@ -414,7 +459,11 @@ struct Relations {
 		this.entries.append(test)?
 		equality.previous = this.entries.len
 		this.entries.append(equality)?
-		this.restore(this.entries.len)?
+		header := int64(this.entries.len)
+		if current.bounds.known {
+			header = this.append_interval(m, current, header)?
+		}
+		this.restore(header)?
 		return true
 	}
 
@@ -475,6 +524,29 @@ struct Relations {
 			remaining := scope.surviving(this.entries, this.head, Value{}, false, temporaries: true)?
 			this.links.bind(scope.binding, scope.first_bound)?
 			this.restore(remaining)?
+		}
+	}
+
+	// Remove dead definitions from the top of the path on block exit.
+	// A local with another use can still connect two surviving values.
+	// Stop there, without scanning or copying the enclosing path.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/Local.cpp#L565-L597
+	func leave_block(scope ExpressionScope) Result {
+		head := this.head
+		for head > scope.first {
+			@borrow fact := this.entries.at(head - 1)?
+			if !fact.derived || fact.gate != 0 {
+				break
+			}
+			if (fact.a.slot > scope.slots && this.links.first_use(this.entries, head, fact.previous, fact.a.slot)?) ||
+					(fact.b.slot > scope.slots && this.links.first_use(this.entries, head, fact.previous, fact.b.slot)?) {
+				head = fact.previous
+			} else {
+				break
+			}
+		}
+		if head != this.head {
+			this.restore(head)?
 		}
 	}
 
@@ -632,6 +704,10 @@ struct Relations {
 	}
 
 	func remember_gap(m Model, @borrow x, y Value, op Operator) Result<uint32> {
+		// count <= end - start implies start + count <= end in
+		// either domain when all three terms are nonnegative.
+		nonnegative := y.form == Form.unsigned_number || (y.bounds.known && int64.wrap(y.bounds.lo) >= 0)
+		can_add := nonnegative && x.typ == y.typ && identifiable(y)
 		var test Comparison
 		if x.local != 0 {
 			width := y.bits
@@ -641,7 +717,7 @@ struct Relations {
 			if gap := retained_difference(this.entries, this.links, this.head, x)? {
 				if y.immediate && width > 0 && width <= 0xffff_ffff {
 					test = Comparison{a: gap.low, b: gap.high, typ: gap.typ, op: op, distance: uint32(width)}
-				} else if x.form == Form.unsigned_number && x.typ == y.typ && identifiable(y) {
+				} else if can_add {
 					return this.stage_pair(0, gap.low, place(y), gap.high, gap.typ, op.swapped(), place(x))
 				} else {
 					return 0
@@ -651,8 +727,7 @@ struct Relations {
 			}
 		} else if gap := this.subtraction.test(x, y, op) {
 			test = gap
-		} else if this.subtraction.matches(x) && this.subtraction.nonnegative &&
-			x.form == Form.unsigned_number && x.typ == y.typ && identifiable(y) {
+		} else if this.subtraction.matches(x) && this.subtraction.nonnegative && can_add {
 			return this.stage_pair(0, this.subtraction.low, place(y), this.subtraction.high, x.typ, op.swapped(), Place{})
 		} else if this.has_offsets && x.slot > 0 && y.slot != 0 && x.typ == y.typ && y.origin().field >= 0 {
 			// (start + k) < end means (end - start) > k. No
@@ -818,13 +893,7 @@ struct Relations {
 			}
 			this.has_offsets = this.has_offsets || test.exact
 		} else if test.op == Operator.greater || test.op == Operator.greater_equal {
-			tmp := test.a
-			test.a = test.b
-			test.b = tmp
-			zeros := test.zeros_a
-			test.zeros_a = test.zeros_b
-			test.zeros_b = zeros
-			test.op = test.op == Operator.greater ? Operator.less : Operator.less_equal
+			test.reverse_order()
 		}
 		test.previous = this.head
 		this.entries.append(test)?
@@ -1027,12 +1096,7 @@ struct Relations {
 			test.zeros_b = known_zeros(b)
 		}
 		if op == Operator.greater || op == Operator.greater_equal {
-			test.a = place(b)
-			test.b = place(a)
-			zeros := test.zeros_a
-			test.zeros_a = test.zeros_b
-			test.zeros_b = zeros
-			test.op = op == Operator.greater ? Operator.less : Operator.less_equal
+			test.reverse_order()
 		}
 		if guard != 0 {
 			test.guard = uint32.try_from(guard)?
@@ -1354,18 +1418,25 @@ struct Relations {
 					return true
 				}
 				if (a.slot != 0 || a.immediate) && (b.slot != 0 || b.immediate) {
-					x := place(a)
-					y := place(b)
-					links := this.links.incident(this.head, x)
-					for links.at != 0 {
-						@borrow fact := this.entries.at(unchecked(links.at - 1))?
-						if fact.gate == 0 && fact.typ == a.typ && fact.op == Operator.unequal &&
-							((x.same(fact.a) && y.same(fact.b)) || (x.same(fact.b) && y.same(fact.a))) {
-							return true
-						}
-						links.advance(fact)
-					}
+					return this.distinct(m, place(a), place(b), a.typ)?
 				}
+		}
+		return false
+	}
+
+	// A disequality at either end of a weak path makes the order
+	// strict. Query the live facts, including contracts and joins,
+	// without materializing an edge for every implied comparison.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2569-L2607
+	@private @pure
+	func distinct(m Model, a, b Place, typ int64) Result<bool> {
+		links := this.links.incident(this.head, a.slot == 0 ? b : a)
+		for links.at > 0 {
+			@borrow edge := this.entries.at(links.at - 1)?
+			links.advance(edge)
+			if edge.op == Operator.unequal && edge.relation() && edge.applies(m, typ) && edge.connects(a, b) {
+				return true
+			}
 		}
 		return false
 	}
@@ -1391,29 +1462,38 @@ struct Relations {
 		if !strict && covers(m, a, b) {
 			return true
 		}
-		var indirect bool
+		var indirect, weak bool
 		links := this.links.incident(this.head, a)
-		for links.at != 0 {
-			@borrow fact := this.entries.at(unchecked(links.at - 1))?
+		for links.at > 0 {
+			@borrow fact := this.entries.at(links.at - 1)?
 			links.advance(fact)
 			if !fact.relation() || !fact.applies(m, x.typ) {
 				continue
 			}
 			if fact.op == Operator.unequal {
-				if strict && declared(m, a, b) && ((a.same(fact.a) && b.same(fact.b)) || (a.same(fact.b) && b.same(fact.a))) {
-					return true
+				if strict && fact.connects(a, b) {
+					if weak || hi == lo || covers(m, a, b) {
+						return true
+					}
+					strict = false
 				}
 				continue
 			}
 			if a.same(fact.a) {
-				if (!strict || fact.op == Operator.less) && covers(m, fact.b, b) {
-					return true
+				if covers(m, fact.b, b) {
+					if !strict || fact.op == Operator.less {
+						return true
+					}
+					weak = true
 				}
 				indirect = true
 			}
 			if fact.op == Operator.equal && a.same(fact.b) {
-				if !strict && covers(m, fact.a, b) {
-					return true
+				if covers(m, fact.a, b) {
+					if !strict {
+						return true
+					}
+					weak = true
 				}
 				indirect = true
 			}
@@ -1461,6 +1541,10 @@ struct Relations {
 		queue.add(end)?
 		for !queue.empty() {
 			current := queue.next()?
+			if strict && current.strength == Strength.weak && current.slot != 0 &&
+					this.distinct(m, current, Place{offset: int64.wrap(threshold)}, typ)? {
+				current.strength = Strength.sufficient
+			}
 			lo := current.slot == 0 ? uint64.wrap(current.offset) : minimum
 			if current.field > 0 && m.info(current.field).typ == typ {
 				id := m.info(current.field).field_range
@@ -1542,6 +1626,9 @@ struct Relations {
 	func reaches(m Model, @borrow_mut queue Worklist, end Place, typ int64, strict bool, minimum uint64) Result<bool> {
 		for !queue.empty() {
 			current := queue.next()?
+			if strict && current.strength == Strength.weak && current.slot != 0 && this.distinct(m, current, end, typ)? {
+				current.strength = Strength.sufficient
+			}
 			enough := !strict || current.strength == Strength.sufficient
 			if enough && current.same(end) {
 				return true

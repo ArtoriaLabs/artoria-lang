@@ -20,26 +20,30 @@ def run(command, *, timeout=60, capture=False):
     ]
     # Darling can start a background service on first use. Let it inherit
     # neither the SSH connection nor a pipe whose reader waits for EOF.
-    with tempfile.TemporaryFile() as log:
+    with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as errors:
         try:
             result = subprocess.run(
                 ["darling", "shell", *args],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
-                stderr=subprocess.STDOUT,
-                check=True,
+                stderr=errors if capture else subprocess.STDOUT,
                 timeout=timeout,
             )
         except BaseException:
-            log.seek(0)
-            shutil.copyfileobj(log, sys.stdout.buffer)
+            for stream in (log, errors):
+                stream.seek(0)
+                shutil.copyfileobj(stream, sys.stderr.buffer)
             raise
         log.seek(0)
         if capture:
+            errors.seek(0)
             result.stdout = log.read()
-            result.stderr = b""
+            result.stderr = errors.read()
         else:
             shutil.copyfileobj(log, sys.stdout.buffer)
+        # CalledProcessError must carry the same output as a successful
+        # capture. Several tests check the diagnostic of a rejected input.
+        result.check_returncode()
         return result
 
 

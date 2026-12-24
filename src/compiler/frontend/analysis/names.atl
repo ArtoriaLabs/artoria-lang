@@ -2,18 +2,19 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.analysis.bindings import Local
-from compiler.frontend.syntax.tree import Op, Syntax
+from compiler.frontend.syntax.tree import Op, Syntax, NodeFlags
 from compiler.frontend.types.model import Model
 from std.hash.fnv import fnv1a32
 
 @private
 struct Name {
-	var token, last, local int64
+	var token, last, last_place, local int64
 }
 
 @private
 struct Loop {
 	var start, end int64
+	var parent usize
 }
 
 // Built once on the first borrow or when straight-line lookup grows
@@ -87,15 +88,20 @@ struct Names {
 			n := m.tree.node(i)
 			if n.op == Op.name {
 				at := this.slot(m.tree, m.tree.text(n.token))
-				used := this.slots.at(at)?
+				@borrow_mut used := this.slots.at_mut(at)?
 				if n.token > used.last {
-					this.slots.set(at, Name{token: n.token, last: n.token})?
+					used.token = n.token
+					used.last = n.token
+				}
+				if !n.flags.has(NodeFlags.value_operand) && n.token > used.last_place {
+					used.last_place = n.token
 				}
 			} else if n.op == Op.loop {
 				end := m.tree.node(n.right).third
 				this.loops.append(Loop{start: n.token, end: end})?
 			}
 		}
+		this.nest()?
 		for item in locals {
 			if item.field == 0 && item.token != 0 {
 				_ = this.declare(m.tree, item.token, item.value.local)?
@@ -103,21 +109,67 @@ struct Names {
 		}
 	}
 
+	// The parser finishes a loop after its children. Walking backwards
+	// visits the parent first. Each link is pushed and popped at most once.
+	@private @no_heap
+	func nest() Result {
+		parent := this.loops.len
+		for step in 0..this.loops.len {
+			i := this.loops.len - 1 - step
+			start := this.loops[i].start
+			for parent < this.loops.len && this.loops[parent].start > start {
+				parent = this.loops[parent].parent
+			}
+			this.loops[i].parent = parent
+			parent = i
+		}
+	}
+
+	// The first loop closing after a use either contains it or is a
+	// later sibling. Only its ancestors can further extend the loan.
+	@private @pure
+	func through(token, last int64) int64 {
+		var first usize
+		end := this.loops.len
+		for first < end {
+			mid := first + (end - first) / 2
+			if this.loops[mid].end <= last {
+				first = mid + 1
+			} else {
+				end = mid
+			}
+		}
+		for first < this.loops.len {
+			@borrow loop := this.loops[first]
+			if loop.start <= token {
+				break
+			}
+			if loop.start <= last {
+				last = loop.end
+			}
+			first = loop.parent
+		}
+		return last
+	}
+
+	// Only a private scalar can use this shortcut. Every unknown use
+	// counts as an address use, including calls and reference bindings.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp#L66-L103
+	@pure
+	func value_only(tree Syntax, token, start int64) bool {
+		if @borrow item := this.slots.get(this.slot(tree, tree.text(token))) {
+			return item.token == token && item.last_place < start
+		}
+		return false
+	}
+
 	@no_heap
-	func declare(tree Syntax, token, local int64) Result<int64> {
+	func declare(tree Syntax, token, local int64, loan bool = false) Result<int64> {
 		at := this.slot(tree, tree.text(token))
 		name := this.slots.at(at)?
 		name.token = token
 		name.local = local
 		this.slots.set(at, name)?
-		last := name.last
-		// Loops are stored in postorder. A use in a nested loop can extend
-		// the live interval through every enclosing back edge.
-		for loop in this.loops {
-			if token < loop.start && last >= loop.start && last < loop.end {
-				last = loop.end
-			}
-		}
-		return last
+		return loan && name.last > token ? this.through(token, name.last) : name.last
 	}
 }

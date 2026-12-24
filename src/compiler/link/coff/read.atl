@@ -7,53 +7,60 @@ from compiler.link.coff.format import (
 	inline_name_size, header_size, section_size, symbol_size,
 	relocation_size, extended_count, extended_flag,
 )
+from compiler.link.tables import name_at
 from compiler.link.object import Object, Part, Relocation, Symbol
 
-// COFF section and symbol names occupy eight bytes, or reference a
-// NUL-terminated spelling in the string table after the symbol records.
+// Offsets in long names are relative to the table, including its size
+// word. Do not let a name run past the declared end of that table.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Object/COFFObjectFile.cpp#L416-L459
 @private @pure
-func inline_name(data string, at int64) Result<@borrow(data) string> {
-	text := data.slice(at, unchecked(at + inline_name_size))?
-	return text.slice(0, text.index_byte(0) ?? inline_name_size)
-}
-
-@private @pure
-func name_at(data string, at, strings int64) Result<@borrow(data) string, Error> {
-	if data.read_le<uint32>(at)? != 0 {
-		return inline_name(data, at)?
+func string_table(data string, at int64) Result<@borrow(data) string, Error> {
+	if at == 0 {
+		return ""
 	}
-	index := int64(data.read_le<uint32>(unchecked(at + 4))?)
-	return table_name(data, strings, index)
+	size := int64(data.read_le<uint32>(at)?)
+	if size < 4 {
+		return_err Error.literal("invalid COFF string table")
+	}
+	return data.slice(at, checked(at + size)?)?
 }
 
 @private @pure
-func table_name(data string, strings, index int64) Result<@borrow(data) string, Error> {
-	start := unchecked(strings + index)
-	text := data.slice(start, data.len)?
-	count := text.index_byte(0)
-	if index < 4 || count == null {
+func inline_name(record string) @borrow(record) string {
+	text := record.prefix(inline_name_size)
+	return text.prefix(text.index_byte(0) ?? text.len)
+}
+
+@private @pure
+func table_name(strings string, index int64) Result<@borrow(strings) string, Error> {
+	if index < 4 {
 		return_err Error.literal("invalid COFF name")
 	}
-	return text.slice(0, count)?
+	return name_at(strings, index)
+}
+
+@private @pure
+func symbol_name(record, strings string) Result<@borrow(record, strings) string, Error> {
+	if record.read_le<uint32>(0)? != 0 {
+		return inline_name(record)
+	}
+	return table_name(strings, int64(record.read_le<uint32>(4)?))
 }
 
 @private @no_heap
-func section_name(data string, at int64) Result<@borrow(data) string, Error> {
-	name := inline_name(data, at)?
-	if (name.get(0) ?? 0) != '/' {
+func section_name(header, strings string) Result<@borrow(header, strings) string, Error> {
+	name := inline_name(header)
+	if !name.starts_with("/") {
 		return name
 	}
-	offset := int64.parse(name.slice(1, name.len)?)?
-	symbol_offset := int64(data.read_le<uint32>(8)?)
-	count := int64(data.read_le<uint32>(12)?)
-	return table_name(data, symbol_offset + count * symbol_size, offset)
+	return table_name(strings, int64.parse(name.drop(1))?)
 }
 
 @private
-func section(@borrow_mut obj Object, data string, at int64) Result<Part, Error> {
-	name := section_name(data, at)?
-	size := int64(data.read_le<uint32>(unchecked(at + 16))?)
-	offset := int64(data.read_le<uint32>(unchecked(at + 20))?)
+func section(@borrow_mut obj Object, data, header, strings string) Result<Part, Error> {
+	name := section_name(header, strings)?
+	size := int64(header.read_le<uint32>(16)?)
+	offset := int64(header.read_le<uint32>(20)?)
 	if name == ".bss" {
 		obj.zeroed = size
 		return Part.zeroed
@@ -63,58 +70,65 @@ func section(@borrow_mut obj Object, data string, at int64) Result<Part, Error> 
 }
 
 @private
-func relocations(@borrow_mut obj Object, data string, part Part, at int64, arch Arch) Result<void, Error> {
-	position := int64(data.read_le<uint32>(unchecked(at + 24))?)
-	count := int64(data.read_le<uint16>(unchecked(at + 32))?)
-	if count == extended_count && (data.read_le<uint32>(unchecked(at + 36))? & extended_flag) != 0 {
+func relocations(@borrow_mut obj Object, data, header string, part Part, arch Arch) Result<void, Error> {
+	position := int64(header.read_le<uint32>(24)?)
+	count := int64(header.read_le<uint16>(32)?)
+	if count == extended_count && (header.read_le<uint32>(36)? & extended_flag) != 0 {
 		total := int64(data.read_le<uint32>(position)?)
+		if total == 0 {
+			return_err Error.literal("invalid COFF relocation count")
+		}
 		count = total - 1
 		position = position + relocation_size
 	}
-	if count < 0 || count * relocation_size > data.len - position {
-		return_err Error.literal("invalid COFF relocations")
+	if count == 0 {
+		return
 	}
+	records := data.slice(position, position + count * relocation_size)?
 	for i in int64(0)..count {
-		offset := int64(data.read_le<uint32>(position)?)
-		target := int64(data.read_le<uint32>(unchecked(position + 4))?)
-		tag := data.read_le<uint16>(unchecked(position + 8))?
+		at := i * relocation_size
+		offset := int64(records.read_le<uint32>(at)?)
+		target := int64(records.read_le<uint32>(at + 4)?)
+		tag := records.read_le<uint16>(at + 8)?
 		kind := relocation(arch, tag)?
 		obj.fixups.append(Relocation{part: part, kind: kind, offset: offset, target: target})?
-		position = unchecked(position + relocation_size)
 	}
 }
 
-// Auxiliary records occupy indices in the same symbol namespace. Placeholder
-// entries keep relocation targets valid without a second index mapping.
+// Auxiliary records occupy indices in the same symbol namespace. Count
+// them within the table so a trailing auxiliary run cannot cross it.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/debug/pe/symbol.go#L62-L95
 @private
-func symbols(@borrow_mut obj Object, data string, parts List<Part>) Result<void, Error> {
-	at := int64(data.read_le<uint32>(8)?)
-	count := int64(data.read_le<uint32>(12)?)
-	strings := at + count * symbol_size
-	if strings > data.len {
-		return_err Error.literal("invalid COFF symbol table")
-	}
+func symbols(@borrow_mut obj Object, records, strings string, parts List<Part>) Result<void, Error> {
+	count := records.len / symbol_size
 	obj.symbols.reserve(count)?
-	for obj.symbols.len < count {
-		section_number := data.read_le<int16>(unchecked(at + 12))?
-		value := int64(data.read_le<uint32>(unchecked(at + 8))?)
-		storage := data.at(unchecked(at + 16))?
-		extra := int64(data.at(unchecked(at + 17))?)
+	var extra byte
+	for i in int64(0)..count {
+		if extra != 0 {
+			extra--
+			obj.symbols.append(Symbol{})?
+			continue
+		}
+		at := i * symbol_size
+		record := records.slice(at, at + symbol_size)?
+		section_number := record.read_le<int16>(12)?
+		value := int64(record.read_le<uint32>(8)?)
+		storage := record.at(16)?
+		extra = record.at(17)?
 		if section_number < 0 {
 			obj.symbols.append(Symbol{})?
+			continue
+		}
+		part := parts.at(int64(section_number))?
+		if storage == 2 || (obj.info.len != 0 && part == Part.code) {
+			name := symbol_name(record, strings)?
+			_ = obj.define(name, part, value, storage == 2)?
 		} else {
-			part := parts.at(int64(section_number))?
-			if storage == 2 || (obj.info.len != 0 && part == Part.code) {
-				name := name_at(data, at, strings)?
-				_ = obj.define(name, part, value, storage == 2)?
-			} else {
-				obj.symbols.append(Symbol{part: part, value: value})?
-			}
+			obj.symbols.append(Symbol{part: part, value: value})?
 		}
-		for i in int64(0)..extra {
-			obj.symbols.append(Symbol{})?
-		}
-		at = unchecked(at + (extra + 1) * symbol_size)
+	}
+	if extra != 0 {
+		return_err Error.literal("incomplete COFF auxiliary records")
 	}
 }
 
@@ -122,13 +136,22 @@ func read_object(data string, arch Arch) Result<@owned Object, Error> {
 	if data.read_le<uint16>(0)? != machine(arch)? || data.read_le<uint16>(16)? != 0 {
 		return_err Error.literal("expected a matching Windows COFF object")
 	}
+	first := int64(data.read_le<uint32>(8)?)
+	symbol_count := int64(data.read_le<uint32>(12)?)
+	if first == 0 && symbol_count != 0 {
+		return_err Error.literal("missing COFF symbol table")
+	}
+	end := first + symbol_count * symbol_size
+	records := data.slice(first, end)?
+	strings := string_table(data, end)?
 	pending obj := Object.new()?
 	count := int64(data.read_le<uint16>(2)?)
 	scoped parts := List<Part>.new(count + 1)?
 	parts.append(Part.absent)?
 	for i in int64(0)..count {
 		at := i * section_size + header_size
-		part := section(obj, data, at)?
+		header := data.slice(at, at + section_size)?
+		part := section(obj, data, header, strings)?
 		if part == Part.procedures {
 			stride := int64(12)
 			if arch == Arch.arm64 {
@@ -144,8 +167,8 @@ func read_object(data string, arch Arch) Result<@owned Object, Error> {
 			}
 		}
 		parts.append(part)?
-		relocations(obj, data, part, at, arch)?
+		relocations(obj, data, header, part, arch)?
 	}
-	symbols(obj, data, parts)?
+	symbols(obj, records, strings, parts)?
 	return obj
 }
