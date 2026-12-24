@@ -1,0 +1,107 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Reuse the CFG and the SSA liveness worklist after slot allocation.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/LivePhysRegs.cpp#L67-L104
+from compiler.backend.arm64.encoding import register, result
+from compiler.backend.arm64.select.word import bit
+from compiler.ir.analysis.liveness import Liveness
+from compiler.ir.graph import Control
+from compiler.ir.lanes import Lane, vector
+from std.codegen.program import Function, Output
+from std.codegen.steps import Args, Step
+
+// Only expression lanes are candidates for removal. The allocator
+// supplies separate lifetimes for register-backed locals.
+const lanes uint32 = 0xf | (7 << 9)
+const flags uint32 = 1 << 30
+
+@private @pure @inline
+func lane_mask(lane Lane) uint32 => lane == Lane.none || vector(lane) ? 0 : bit(register(lane))
+
+@private
+struct Access {
+	var uses, writes uint32
+}
+
+@private @pure
+func access(@borrow step Step, output Output) Access {
+	dst := lane_mask(step.dst)
+	args := lane_mask(step.src) | lane_mask(step.index)
+	switch step.op {
+		case .omit, .label, .jump, .location, .pause:
+			return Access{}
+		case .branch:
+			return Access{uses: flags}
+		case .ret:
+			if output == Output.pair {
+				return Access{uses: bit(result) | bit(1)}
+			}
+			return Access{uses: output == Output.integer ? bit(result) : 0}
+		case .write:
+			return Access{uses: args | dst}
+		case .copy, .sign_extend, .zero_extend, .address, .read, .read_signed, .reference, .call_buffer:
+			if step.args == Args.store || step.args == Args.memory_immediate {
+				return Access{uses: args | dst}
+			}
+			return Access{uses: args, writes: dst}
+		case .compare, .compare_values, .test, .compare_float:
+			return Access{uses: args | dst, writes: flags}
+		case .add, .sub, .inc, .dec:
+			return Access{uses: args | dst, writes: dst | flags}
+		case .bit_and, .bit_or, .bit_xor, .shl, .shr, .sar, .neg, .invert:
+			return Access{uses: args | dst, writes: dst}
+		default:
+			// An instruction with implicit operands (including ABI
+			// arguments) keeps every input until classified explicitly.
+			return Access{uses: lanes | flags}
+	}
+}
+
+@no_copy
+struct Uses {
+	@private var live Liveness
+	@private var points List<Access>
+	@private var first int64
+
+	@no_heap
+	func new() {
+		pending this.live = Liveness.new()?
+		pending this.points = List<Access>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.points.destroy()
+		this.live.destroy()
+	}
+
+	func analyze(cfg Control, steps List<Step>, fn Function) Result {
+		this.first = fn.first
+		this.live.begin(cfg)?
+		this.points.clear()
+		this.points.reserve(checked(usize(fn.end - fn.first))?)?
+		for id, (@borrow block) in cfg.graph.blocks {
+			@borrow_mut state := this.live.blocks.at_mut(id)?
+			for @borrow step in steps.slice(block.first, block.end)? {
+				part := access(step, fn.output)
+				state.record(part.uses, part.writes)
+				this.points.append_reserved(part)?
+			}
+		}
+		this.live.solve(cfg)?
+		for id, (@borrow block) in cfg.graph.blocks {
+			needed := (this.live.blocks.at(id)?).outgoing
+			i := block.end
+			for i > block.first {
+				i--
+				@borrow_mut part := this.points.at_mut(checked(i - fn.first)?)?
+				needed = (needed & ~part.writes) | part.uses
+				part.uses = needed
+			}
+		}
+	}
+
+	@pure
+	func before(at int64) Result<uint32> => (this.points.at(checked(at - this.first)?)?).uses
+}

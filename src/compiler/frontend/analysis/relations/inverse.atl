@@ -15,10 +15,12 @@ from compiler.frontend.analysis.relations.equalities import narrow
 from compiler.frontend.analysis.relations.facts import Comparison, FactKind, Place
 from compiler.frontend.analysis.relations.index import Index
 from compiler.frontend.syntax.operators import Operator
-from compiler.frontend.types.model import Form, Model
+from compiler.frontend.types.integers import maximum
+from compiler.frontend.types.model import Form, Model, Type
 
 struct Definition {
 	var left, right Place
+	var source_type int64
 	var op Operator
 }
 
@@ -42,6 +44,7 @@ func definition(entries List<Comparison>, index Index, head, typ int64, output P
 			right = true
 		} else {
 			value.left = fact.a
+			value.source_type = fact.source_type
 			left = true
 		}
 		value.op = fact.op
@@ -52,19 +55,24 @@ func definition(entries List<Comparison>, index Index, head, typ int64, output P
 	return null
 }
 
-// Flipping the sign bit maps signed order to unsigned order. For a
-// match the free bits can vary independently. For a mismatch only a
-// prefix or suffix excluded by the mask can shrink the interval.
+// A test on a widened word may constrain the input sign bit several
+// times. All such tests must agree. A zero-extended high bit is fixed.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/Support/KnownBits.h#L165-L186
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/range-op.cc#L3409-L3448
 @private @pure
 func bit_range(m Model, typ int64, expression Definition, expected uint64, test Operator) Interval {
 	if test != Operator.equal && test != Operator.unequal {
 		return Interval{}
 	}
-	full := limits(m.typ(typ))
-	sign := full.lo & unchecked(-full.lo)
-	word := full.hi | sign
-	selected := uint64.wrap(expression.right.offset) & word
-	bits := expected & word
+	domain := m.typ(typ)
+	source := expression.source_type != 0 ? expression.source_type : typ
+	input := m.typ(source)
+	if domain.parameter || input.parameter || !input.numeric() || input.bounded {
+		return Interval{}
+	}
+	output := maximum(Type{form: Form.unsigned_number, size: domain.size})
+	selected := uint64.wrap(expression.right.offset) & output
+	bits := expected & output
 	switch expression.op {
 		case .bit_and:
 			if (bits & ~selected) != 0 {
@@ -74,11 +82,37 @@ func bit_range(m Model, typ int64, expression Definition, expected uint64, test 
 			if (bits & selected) != selected {
 				return Interval{}
 			}
-			selected = ~selected & word
+			selected = ~selected & output
+			bits &= selected
 		case .bit_xor:
 			bits = bits ^ selected
-			selected = word
+			selected = output
+		default:
+			return Interval{}
 	}
+	word := maximum(Type{form: Form.unsigned_number, size: input.size})
+	sign := input.form == Form.signed_number ? word ^ (word >> 1) : 0
+	high := selected & ~word
+	if high != 0 {
+		ones := bits & high
+		if ones != 0 && (sign == 0 || ones != high) {
+			return Interval{}
+		}
+		if sign != 0 {
+			wanted := ones == 0 ? uint64(0) : sign
+			if (selected & sign) != 0 && (bits & sign) != wanted {
+				return Interval{}
+			}
+			selected |= sign
+			bits |= wanted
+		}
+		selected &= word
+	}
+	if selected == 0 {
+		return Interval{}
+	}
+	// Flipping the sign bit maps signed order to unsigned order.
+	// For a mismatch, trim only a contiguous excluded prefix or suffix.
 	required := (bits ^ sign) & selected
 	lo := required
 	hi := required | (word & ~selected)
@@ -89,8 +123,8 @@ func bit_range(m Model, typ int64, expression Definition, expected uint64, test 
 	}
 	return Interval{
 		known: true,
-		lo: uint64.wrap(integer_constant(m, typ, lo ^ sign).bits),
-		hi: uint64.wrap(integer_constant(m, typ, hi ^ sign).bits),
+		lo: uint64.wrap(integer_constant(m, source, lo ^ sign).bits),
+		hi: uint64.wrap(integer_constant(m, source, hi ^ sign).bits),
 	}
 }
 
@@ -98,6 +132,9 @@ func bit_range(m Model, typ int64, expression Definition, expected uint64, test 
 func preimage(m Model, typ int64, expression Definition, bits uint64, op Operator) Interval {
 	if expression.op.bitwise() && expression.right.slot == 0 {
 		return bit_range(m, typ, expression, bits, op)
+	}
+	if expression.op != Operator.mod && expression.op != Operator.div && expression.op != Operator.shr {
+		return Interval{}
 	}
 	// The magnitude of a remainder never exceeds its dividend.
 	// Division by a nonzero integer cannot increase magnitude either.
@@ -139,7 +176,7 @@ func refine(m Model, @borrow_mut locals List<Local>, @borrow_mut entries List<Co
 		return
 	}
 	reversed := test.a.slot == 0
-	expression := Definition{left: saved.a, right: saved.b, op: saved.op}
+	expression := Definition{left: saved.a, right: saved.b, op: saved.op, source_type: saved.source_type}
 	input := expression.left
 	if input.slot <= 0 {
 		return
@@ -150,17 +187,18 @@ func refine(m Model, @borrow_mut locals List<Local>, @borrow_mut entries List<Co
 	if !bounds.known {
 		return
 	}
-	full := limits(m.typ(test.typ))
+	typ := saved.source_type != 0 ? saved.source_type : test.typ
+	full := limits(m.typ(typ))
 	if bounds.lo == bounds.hi {
-		return publish(m, locals, entries, input, test.typ, bounds.lo, Operator.equal)
+		return publish(m, locals, entries, input, typ, bounds.lo, Operator.equal)
 	}
 	if bounds.lo != full.lo {
-		publish(m, locals, entries, input, test.typ, bounds.lo, Operator.greater_equal)?
+		publish(m, locals, entries, input, typ, bounds.lo, Operator.greater_equal)?
 	}
 	if bounds.hi != full.hi {
-		publish(m, locals, entries, input, test.typ, bounds.hi, Operator.less_equal)?
+		publish(m, locals, entries, input, typ, bounds.hi, Operator.less_equal)?
 	}
 	if bounds.nonzero {
-		publish(m, locals, entries, input, test.typ, 0, Operator.unequal)?
+		publish(m, locals, entries, input, typ, 0, Operator.unequal)?
 	}
 }

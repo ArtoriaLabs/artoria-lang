@@ -1,0 +1,117 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Convert a single-entry diamond only if both arms operate entirely
+// on registers. No loads, stores or arithmetic guards are speculated.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/EarlyIfConversion.cpp#L205-L249
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L1204-L1213
+from compiler.backend.arm64.conditions import Condition
+from compiler.backend.arm64.encoding import binary, result
+from compiler.backend.arm64.select.liveness import Uses, flags
+from compiler.backend.arm64.select.word import bit
+from compiler.backend.risc.frame import Frame
+from compiler.backend.risc.text import Text
+from compiler.ir.lanes import Lane
+from std.codegen.steps import Args, Step, Operation, Cond
+
+@private
+struct Assignment {
+	var dst, src uint32
+	var increment bool
+}
+
+@private @pure
+func assignment(frame Frame, steps Step[]) Result<Assignment?> {
+	if steps.len < 2 || steps.len > 3 {
+		return null
+	}
+	load := steps[0]
+	store := steps[steps.len - 1]
+	if load.op != Operation.read || load.args != Args.local || load.dst != Lane.result || load.value != 0 ||
+			store.op != Operation.write || store.args != Args.local || store.dst != Lane.result || store.value != 0 ||
+			load.width != 8 || store.width != 8 {
+		return null
+	}
+	if steps.len == 3 {
+		add := steps[1]
+		if add.op != Operation.inc || add.args != Args.single || add.dst != Lane.result ||
+				add.width != 8 || add.cc != Cond.none {
+			return null
+		}
+	}
+	src := (frame.home(load.target)?).reg
+	dst := (frame.home(store.target)?).reg
+	if src == 0 || dst == 0 {
+		return null
+	}
+	return Assignment{dst: dst, src: src, increment: steps.len == 3}
+}
+
+@private
+func choose(@borrow_mut t Text, dst, yes, no, code uint32, increment bool) {
+	// CSINC increments the false operand, CSEL copies it unchanged.
+	op := increment ? uint32(0x9a800400) : uint32(0x9a800000)
+	t.emit(binary(op | (code << 12), dst, yes, no))
+}
+
+@private
+func update(@borrow_mut t Text, change Assignment, code uint32) {
+	if change.increment || change.dst != change.src {
+		choose(t, change.dst, change.dst, change.src, code ^ 1, change.increment)
+	}
+}
+
+// The fallthrough has no label. The taken label must be private to this
+// edge. The join itself remains a valid target for all other predecessors.
+func diamond(@borrow_mut t Text, uses Uses, steps List<Step>, first int64,
+		branch Step, mode Condition, @borrow_mut indexed bool) Result<int64?, Error> {
+	target := t.frame.live.rewrite.control.graph.target(branch.value)?
+	taken := t.frame.live.rewrite.control.graph.blocks.at(target)?
+	if taken.first <= first || taken.end <= taken.first {
+		return null
+	}
+	skip := steps.at(taken.first - 1)?
+	if skip.op != Operation.jump {
+		return null
+	}
+	join := t.frame.live.rewrite.control.graph.target(skip.value)?
+	if (t.frame.live.rewrite.control.graph.blocks.at(join)?).first != taken.end {
+		return null
+	}
+	no := assignment(t.frame, steps.slice(first, taken.first - 1)?)?
+	if no == null {
+		return null
+	}
+	yes := assignment(t.frame, steps.slice(taken.first + 1, taken.end)?)?
+	if yes == null {
+		return null
+	}
+	if yes.dst == no.dst && yes.increment && no.increment {
+		return null
+	}
+	changed := bit(result) | (yes.increment || no.increment ? flags : uint32(0))
+	if (uses.before(taken.end)? & changed) != 0 {
+		return null
+	}
+	if !indexed {
+		t.frame.live.rewrite.control.index()?
+		indexed = true
+	}
+	if (t.frame.live.rewrite.control.predecessors(target)?).len != 1 {
+		return null
+	}
+	code := mode.code(branch.cc)?
+	if yes.dst == no.dst {
+		if yes.increment {
+			choose(t, yes.dst, no.src, yes.src, code ^ 1, true)
+		} else {
+			choose(t, yes.dst, yes.src, no.src, code, no.increment)
+		}
+	} else {
+		// Each update preserves its previous value on the other arm,
+		// even when one destination is the other update's source.
+		update(t, yes, code)
+		update(t, no, code ^ 1)
+	}
+	return taken.end
+}

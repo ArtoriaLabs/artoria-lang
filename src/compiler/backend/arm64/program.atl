@@ -10,6 +10,11 @@ from compiler.backend.arm64.primitives import entry, memory_helpers
 from compiler.backend.arm64.macos import macos_start
 from compiler.backend.arm64.linux import kernel_calls
 from compiler.backend.arm64.vector import floating
+from compiler.backend.arm64.select.diamond import diamond
+from compiler.backend.arm64.select.word import Word, select
+from compiler.backend.arm64.select.region import flush
+from compiler.backend.arm64.select.liveness import Uses, lanes
+from compiler.ir.policy import Level
 from compiler.backend.arm64.windows import Unwind, probe
 from compiler.target.platform import System
 from compiler.backend.risc.frame import Registers, stack_argument
@@ -113,7 +118,8 @@ func instruction(@borrow_mut t Text, @borrow step Step, output Output, @borrow_m
 }
 
 @private
-func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, @borrow_mut unwind Unwind) Result<void, Error> {
+func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function,
+		@borrow_mut unwind Unwind, @borrow_mut words List<Word>, @borrow_mut uses Uses) Result<void, Error> {
 	var start int64 = t.code.len
 	// X8 and X17 are never live through a call. Windows uses its
 	// fixed unwind prologue and only the volatile bank.
@@ -148,7 +154,33 @@ func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, @borrow_mut 
 	if u.settings.debug {
 		t.writer.prologue_end(u.obj)?
 	}
-	for @borrow step in u.program.steps.slice(fn.first, fn.end)? {
+	optimize := u.settings.level != Level.off
+	precise := u.settings.level.scalar()
+	if precise {
+		uses.analyze(t.frame.live.rewrite.control, u.program.steps, fn)?
+	}
+	indexed := t.frame.live.rewrite.control.graph.backward
+	at := fn.first
+	for at < fn.end {
+		@borrow step := u.program.steps.at(at)?
+		position := at
+		at++
+		if optimize {
+			if word := select(t.frame, step)? {
+				words.append(word)?
+				continue
+			}
+			if words.len != 0 {
+				needed := precise ? uses.before(position)? : lanes
+				flush(t, words, position, needed, mode)?
+			}
+			if precise && step.op == Operation.branch {
+				if join := diamond(t, uses, u.program.steps, at, step, mode, indexed)? {
+					at = join
+					continue
+				}
+			}
+		}
 		if step.op == Operation.location {
 			t.location(u.cache, u.obj, step.target, step.value)?
 			continue
@@ -158,6 +190,9 @@ func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, @borrow_mut 
 			unwind.exits.append(int64(t.code.len) - 8)?
 		}
 	}
+	if words.len != 0 {
+		flush(t, words, fn.end, lanes, mode)?
+	}
 	unwind.record(u.obj, t, start)?
 }
 
@@ -165,6 +200,8 @@ func encode(@borrow_mut u Unit) Result<void, Error> {
 	settings := u.settings
 	system := settings.target.system
 	scoped t := Text.new(u)?
+	scoped words := List<Word>.new()?
+	scoped uses := Uses.new()?
 	scoped unwind := Unwind.new(u.obj, system == System.windows)?
 	linux := system.linux_kernel()
 	if !settings.library {
@@ -189,7 +226,7 @@ func encode(@borrow_mut u Unit) Result<void, Error> {
 		references := t.relocations.len
 		metadata := u.obj.unwind.len
 		fn := t.prepare(u, i)?
-		procedure(t, u, fn, unwind)?
+		procedure(t, u, fn, unwind, words, uses)?
 		if u.cache.active {
 			patch(t)?
 			t.branches.clear()

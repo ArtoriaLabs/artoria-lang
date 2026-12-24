@@ -14,6 +14,7 @@ from compiler.frontend.analysis.proofs import prove
 from compiler.frontend.analysis.relations.distance import Distance, separation, retained_difference
 from compiler.frontend.analysis.relations.index import Index
 from compiler.frontend.analysis.relations.equalities import peer as equal_peer, propagate as propagate_equals
+from std.contracts import ensures
 from compiler.frontend.analysis.relations.inverse import definition, refine as refine_inputs
 from compiler.frontend.analysis.relations.monotone import upper_sums
 from compiler.frontend.analysis.relations.residues import clearance, remainder_facts
@@ -36,7 +37,7 @@ struct Relations {
 	@private var subtraction Difference
 	@private var enclosing List<int64>
 	@private var limits List<CapturedLimit>
-	@private var has_projected_counts, has_complements, has_offsets, has_definitions, has_field_sums, has_residues bool
+	@private var has_projections, has_complements, has_offsets, has_definitions, has_field_sums, has_residues bool
 	@private_set var has_sums bool
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
@@ -70,7 +71,7 @@ struct Relations {
 		this.permanent = 0
 		this.subtraction.result = 0
 		this.shared_guard = 0
-		this.has_projected_counts = false
+		this.has_projections = false
 		this.has_complements = false
 		this.has_offsets = false
 		this.has_definitions = false
@@ -222,7 +223,7 @@ struct Relations {
 			return header
 		}
 		info := m.info(fn)
-		stop := this.count_place(limit)?
+		stop := this.original_place(limit)?
 		fact := Comparison{a: place(index), b: stop, op: Operator.less, typ: index.typ, previous: header}
 		// A signed range with a nonnegative start has a positive
 		// stop in the body. Unsigned stops must fit the signed domain.
@@ -348,7 +349,7 @@ struct Relations {
 		}
 		var equality Comparison
 		var test Comparison
-		location := this.count_place(limit)?
+		location := this.original_place(limit)?
 		for i in 0..this.limits.len {
 			bound := this.limits[i]
 			if !bound.matches(m, index, limit, location) {
@@ -462,7 +463,7 @@ struct Relations {
 		for links.at != 0 {
 			fact := this.entries.at(unchecked(links.at - 1))?
 			links.advance(fact)
-			if !fact.relation() || fact.typ != input.typ || fact.projected_count {
+			if !fact.relation() || fact.typ != input.typ || fact.source_type != 0 {
 				continue
 			}
 			if fact.a.same(current) {
@@ -673,6 +674,7 @@ struct Relations {
 		}
 		a := place(x)
 		b := place(y)
+		var source_type int64
 		if op.bitwise() {
 			if x.immediate {
 				a = place(y)
@@ -680,13 +682,22 @@ struct Relations {
 			} else if !y.immediate {
 				return
 			}
+			if a.root.id == 0 && this.has_projections {
+				id := this.projection(a, x.typ)?
+				if id > 0 {
+					@borrow origin := this.entries.at(id - 1)?
+					a = origin.b
+					source_type = origin.source_type
+				}
+			}
 		}
 		if a.slot <= 0 {
 			return
 		}
 		result := place(output)
 		this.entries.append(Comparison{
-			a: a, b: result, typ: output.typ, op: op, previous: this.head, derived: true, kind: FactKind.left_operand,
+			a: a, b: result, typ: output.typ, op: op, previous: this.head,
+			derived: true, kind: FactKind.left_operand, source_type: source_type,
 		})?
 		this.entries.append(Comparison{
 			a: b, b: result, typ: output.typ, op: op, previous: this.entries.len, derived: true, kind: FactKind.right_operand,
@@ -704,7 +715,9 @@ struct Relations {
 			if test.distance != 0 && (inputs.op != Operator.mod || !inputs.right.same(test.b)) {
 				return
 			}
-			this.entries.append(Comparison{a: inputs.left, b: inputs.right, typ: test.typ, op: inputs.op})?
+			this.entries.append(Comparison{
+				a: inputs.left, b: inputs.right, typ: test.typ, op: inputs.op, source_type: inputs.source_type,
+			})?
 			test.previous = this.entries.len
 		}
 	}
@@ -887,7 +900,7 @@ struct Relations {
 		// Signed arithmetic may already fit without a stable endpoint.
 		// Do not require stability just to compute the difference.
 		if y.bounds.endpoint != 0 && !y.bounds.remaining && this.limits.len != 0 {
-			location := this.count_place(x)?
+			location := this.original_place(x)?
 			for @borrow bound in this.limits {
 				if int64(y.bounds.endpoint) == bound.slot && bound.matches(m, y, x, location) {
 					result.bounds.endpoint = y.bounds.endpoint
@@ -999,42 +1012,51 @@ struct Relations {
 		return this.entries.len
 	}
 
-	// Only the snapshot has usize width. The original field retains its
-	// physical width for invalidation when a neighboring field is written.
-	func project_count(@borrow saved, count Value) Result {
-		if saved.slot == 0 || saved.origin().field < 0 || count.origin().field < 0 {
+	// A value-preserving conversion keeps the original place and its
+	// physical width for invalidation. The two places are equal in the
+	// destination domain, never interchangeable as storage.
+	func project_integer(@borrow saved, source Value) Result {
+		if saved.slot == 0 || source.slot == 0 || saved.origin().field < 0 || source.origin().field < 0 {
 			return
 		}
 		this.entries.append(Comparison{
-			a: place(saved), b: place(count), typ: saved.typ, op: Operator.equal,
-			previous: this.head, derived: true, projected_count: true,
+			a: place(saved), b: place(source), typ: saved.typ, op: Operator.equal,
+			previous: this.head, derived: true, source_type: source.typ,
 		})?
-		this.has_projected_counts = true
+		this.has_projections = true
 		this.restore(this.entries.len)?
 	}
 
-	@pure
-	func count_place(@borrow v Value) Result<Place> {
-		location := place(v)
-		if !this.has_projected_counts || location.slot == 0 || this.head == 0 {
-			return location
+	@private @pure @ensures(return >= 0)
+	func projection(location Place, typ int64) Result<int64> {
+		if !this.has_projections || location.slot <= 0 || this.head == 0 {
+			return 0
 		}
 		links := this.links.incident(this.head, location, equal_only: true)
-		for links.at != 0 {
-			@borrow fact := this.entries.at(unchecked(links.at - 1))?
-			if fact.projected_count && fact.op == Operator.equal && fact.typ == v.typ && location.same(fact.a) {
-				return fact.b
-			}
+		for links.at > 0 {
+			id := links.at
+			@borrow fact := this.entries.at(id - 1)?
 			links.advance(fact)
+			if fact.source_type != 0 && fact.op == Operator.equal && fact.typ == typ &&
+					fact.relation() && location.same(fact.a) {
+				return id
+			}
 		}
-		return location
+		return 0
+	}
+
+	@private @pure
+	func original_place(@borrow v Value) Result<Place> {
+		location := place(v)
+		id := this.projection(location, v.typ)?
+		return id == 0 ? location : (this.entries.at(id - 1)?).b
 	}
 
 	// A mutable slice permits writes to the elements, never to the
 	// length that describes them. Only follow a verified projection.
 	@readonly @no_heap
 	func payload_write(@borrow count Value, @borrow_mut target Value) Result {
-		location := this.count_place(count)?
+		location := this.original_place(count)?
 		if location.slot > 0 && location.slot <= 0xffffffff && location.offset >= 0 && location.offset <= 0xffffffff {
 			target.length_slot = uint32(location.slot)
 			target.length_offset = uint32(location.offset)
