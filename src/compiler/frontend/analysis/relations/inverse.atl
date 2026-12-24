@@ -1,0 +1,166 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Transfer a predicate on the result back to an input. Use the two
+// live operand edges of one definition, never an expression spelling.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/LazyValueInfo.cpp#L1436-L1458
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/range-op.cc#L4091-L4133
+
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/range-op.cc#L4732-L4756
+
+from compiler.frontend.analysis.bindings import Local
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.ranges import Interval, limits
+from compiler.frontend.analysis.relations.equalities import narrow
+from compiler.frontend.analysis.relations.facts import Comparison, FactKind, Place
+from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form, Model
+
+struct Definition {
+	var left, right Place
+	var op Operator
+}
+
+@no_heap
+func definition(entries List<Comparison>, index Index, head, typ int64, output Place) Result<Definition?> {
+	if output.slot <= 0 {
+		return null
+	}
+	links := index.incident(head, output)
+	var value Definition
+	var left, right bool
+	for links.at > 0 {
+		@borrow fact := entries.at(links.at - 1)?
+		links.advance(fact)
+		if fact.gate != 0 || fact.typ != typ || !fact.b.same(output) ||
+				(fact.kind != FactKind.left_operand && fact.kind != FactKind.right_operand) {
+			continue
+		}
+		if fact.kind == FactKind.right_operand {
+			value.right = fact.a
+			right = true
+		} else {
+			value.left = fact.a
+			left = true
+		}
+		value.op = fact.op
+		if left && right {
+			return value
+		}
+	}
+	return null
+}
+
+// Flipping the sign bit maps signed order to unsigned order. For a
+// match the free bits can vary independently. For a mismatch only a
+// prefix or suffix excluded by the mask can shrink the interval.
+@private @pure
+func bit_range(m Model, typ int64, expression Definition, expected uint64, test Operator) Interval {
+	if test != Operator.equal && test != Operator.unequal {
+		return Interval{}
+	}
+	full := limits(m.typ(typ))
+	sign := full.lo & unchecked(-full.lo)
+	word := full.hi | sign
+	selected := uint64.wrap(expression.right.offset) & word
+	bits := expected & word
+	switch expression.op {
+		case .bit_and:
+			if (bits & ~selected) != 0 {
+				return Interval{}
+			}
+		case .bit_or:
+			if (bits & selected) != selected {
+				return Interval{}
+			}
+			selected = ~selected & word
+		case .bit_xor:
+			bits = bits ^ selected
+			selected = word
+	}
+	required := (bits ^ sign) & selected
+	lo := required
+	hi := required | (word & ~selected)
+	if test == Operator.unequal {
+		unit := selected & unchecked(-selected)
+		lo = required == 0 ? unit : 0
+		hi = required == selected ? unchecked(word - unit) : word
+	}
+	return Interval{
+		known: true,
+		lo: uint64.wrap(integer_constant(m, typ, lo ^ sign).bits),
+		hi: uint64.wrap(integer_constant(m, typ, hi ^ sign).bits),
+	}
+}
+
+@private @pure
+func preimage(m Model, typ int64, expression Definition, bits uint64, op Operator) Interval {
+	if expression.op.bitwise() && expression.right.slot == 0 {
+		return bit_range(m, typ, expression, bits, op)
+	}
+	// The magnitude of a remainder never exceeds its dividend.
+	// Division by a nonzero integer cannot increase magnitude either.
+	t := m.typ(typ)
+	full := limits(t)
+	signed := t.form == Form.signed_number
+	result := full.narrow(bits, signed, op)
+	if !signed {
+		return Interval{known: true, lo: result.lo, hi: full.hi}
+	}
+	if expression.op == Operator.mod {
+		if int64.wrap(result.lo) > 0 {
+			return Interval{known: true, lo: result.lo, hi: full.hi}
+		}
+		if int64.wrap(result.hi) < 0 {
+			return Interval{known: true, lo: full.lo, hi: result.hi}
+		}
+	}
+	return Interval{known: true, lo: full.lo, hi: full.hi, nonzero: !result.contains(0, signed)}
+}
+
+@private
+func publish(m Model, @borrow_mut locals List<Local>, @borrow_mut entries List<Comparison>,
+		p Place, typ int64, bits uint64, op Operator) Result {
+	narrow(m, locals, p, typ, bits, op)
+	constant := Place{offset: int64.wrap(bits)}
+	fact := Comparison{a: p, b: constant, typ: typ, op: op, previous: entries.len}
+	if op == Operator.greater_equal {
+		fact.a = constant
+		fact.b = p
+		fact.op = Operator.less_equal
+	}
+	entries.append(fact)?
+}
+
+func refine(m Model, @borrow_mut locals List<Local>, @borrow_mut entries List<Comparison>,
+		saved, test Comparison) Result {
+	if (test.a.slot == 0) == (test.b.slot == 0) {
+		return
+	}
+	reversed := test.a.slot == 0
+	expression := Definition{left: saved.a, right: saved.b, op: saved.op}
+	input := expression.left
+	if input.slot <= 0 {
+		return
+	}
+	bits := uint64.wrap(reversed ? test.a.offset : test.b.offset)
+	op := reversed ? test.op.swapped() : test.op
+	bounds := preimage(m, test.typ, expression, bits, op)
+	if !bounds.known {
+		return
+	}
+	full := limits(m.typ(test.typ))
+	if bounds.lo == bounds.hi {
+		return publish(m, locals, entries, input, test.typ, bounds.lo, Operator.equal)
+	}
+	if bounds.lo != full.lo {
+		publish(m, locals, entries, input, test.typ, bounds.lo, Operator.greater_equal)?
+	}
+	if bounds.hi != full.hi {
+		publish(m, locals, entries, input, test.typ, bounds.hi, Operator.less_equal)?
+	}
+	if bounds.nonzero {
+		publish(m, locals, entries, input, test.typ, 0, Operator.unequal)?
+	}
+}

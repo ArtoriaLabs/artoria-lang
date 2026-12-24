@@ -3,17 +3,19 @@
 
 from compiler.frontend.analysis.ranges import Interval, less, limits
 from compiler.frontend.types.invariants.propagation import propagate
+from compiler.frontend.types.invariants.sums import field_sum, index_sum, validate_sum
+from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.bounds import Bound
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
-from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.tree import Op, Syntax
 from compiler.frontend.types.model import Model, Form
 
 // Each concrete layout names its own fields. Only the compiler keeps
 // this list. Instances carry no flags or extra storage.
 struct FieldRange {
 	var bounds Interval
-	var incoming, outgoing int64
+	var incoming, outgoing, sums int64
 	var signed, visited bool
 }
 
@@ -22,12 +24,18 @@ struct FieldOrder {
 	// resolved after global declarations, before any function is checked.
 	var lower, upper, token, next int64
 	var next_in, next_out int64
+	var addend, next_limit int64
+	var strict bool
 	var source, target uint32
 	var operand int64
 	var bits uint64
 
 	@pure
 	func field() int64 => this.lower != 0 ? this.lower : this.upper
+
+	@pure @inline
+	func next_sum(id int64) int64 =>
+		id == this.lower ? this.next_out : (id == this.addend ? this.next_in : this.next_limit)
 }
 
 @pure
@@ -57,16 +65,27 @@ func comparison(@borrow_mut m Model, typ, clause int64) Result<FieldOrder, Error
 	relation := m.tree.node(clause)
 	left := m.tree.node(relation.left)
 	right := m.tree.node(relation.right)
-	op := m.tree.text(relation.token)
-	if (op != "<=" && op != ">=") || left.op != Op.name {
-		return_err m.tree.issue(relation.token, Reason.invariant, "a struct relation compares fields or bounds with <= or >=")
+	if left.op == Op.binary {
+		if sum := field_sum(m, typ, relation, true)? {
+			return sum
+		}
+	}
+	if right.op == Op.binary {
+		if sum := field_sum(m, typ, relation, false)? {
+			return sum
+		}
+	}
+	op := m.tree.token(relation.token).operator
+	strict := op == Operator.less || op == Operator.greater
+	if (!strict && op != Operator.less_equal && op != Operator.greater_equal) || left.op != Op.name {
+		return_err m.tree.issue(relation.token, Reason.invariant, "expected an ordered comparison of fields or bounds")
 	}
 	field := m.field(typ, m.tree.text(left.token))
 	info := m.info(field)
 	if field == 0 || m.node(field).op != Op.field || info.receiver != typ || !m.typ(info.typ).numeric() {
 		return_err m.tree.issue(left.token, Reason.invariant, "expected an integer field of this struct")
 	}
-	edge := FieldOrder{lower: field, token: relation.token, operand: relation.right}
+	edge := FieldOrder{lower: field, token: relation.token, operand: relation.right, strict: strict}
 	if right.op == Op.name {
 		peer := m.field(typ, m.tree.text(right.token))
 		if peer != 0 {
@@ -77,7 +96,7 @@ func comparison(@borrow_mut m Model, typ, clause int64) Result<FieldOrder, Error
 			edge.upper = peer
 		}
 	}
-	if m.tree.text(relation.token) == ">=" {
+	if op == Operator.greater_equal || op == Operator.greater {
 		edge.lower = edge.upper
 		edge.upper = field
 	}
@@ -88,33 +107,33 @@ func comparison(@borrow_mut m Model, typ, clause int64) Result<FieldOrder, Error
 // at a destination, so a repeated pair is adjacent on its incoming list.
 // A zero endpoint is the one constant bound allowed on that side.
 @private
-func duplicate(m Model, a, b int64) Result<void, Error> {
-	first := (m.invariants.at(unchecked(a - 1))?).token
-	second := (m.invariants.at(unchecked(b - 1))?).token
-	return_err m.tree.issue(first < second ? second : first, Reason.invariant,
+func duplicate(tree Syntax, orders FieldOrder[], a, b int64) Result<void, Error> {
+	first := (orders.at(unchecked(a - 1))?).token
+	second := (orders.at(unchecked(b - 1))?).token
+	return_err tree.issue(first < second ? second : first, Reason.invariant,
 		"duplicate field relation", first < second ? first : second)
 }
 
 @private
-func index_targets(@borrow_mut m Model, start usize) Result<void, Error> {
-	for i in start..m.field_ranges.len {
-		index := (m.field_ranges.at(i)?).outgoing
+func index_targets(tree Syntax, @borrow_mut orders FieldOrder[], @borrow_mut domains FieldRange[], start usize) Result<void, Error> {
+	for i in start..domains.len {
+		index := domains[i].outgoing
 		var bound int64
 		for index != 0 {
-			edge := m.invariants.at(unchecked(index - 1))?
+			edge := orders.at(unchecked(index - 1))?
 			if edge.target == 0 {
 				if bound != 0 {
-					return duplicate(m, index, bound)
+					return duplicate(tree, orders, index, bound)
 				}
 				bound = index
 			} else {
 				field := unchecked(edge.target - 1)
-				previous := (m.field_ranges.at(field)?).incoming
-				if previous != 0 && (m.invariants.at(unchecked(previous - 1))?).source == edge.source {
-					return duplicate(m, index, previous)
+				previous := (domains.at(field)?).incoming
+				if previous != 0 && (orders.at(unchecked(previous - 1))?).source == edge.source {
+					return duplicate(tree, orders, index, previous)
 				}
-				(m.invariants.at_mut(unchecked(index - 1))?).next_in = previous
-				(m.field_ranges.at_mut(field)?).incoming = index
+				(orders.at_mut(unchecked(index - 1))?).next_in = previous
+				(domains.at_mut(field)?).incoming = index
 			}
 			index = edge.next_out
 		}
@@ -124,7 +143,8 @@ func index_targets(@borrow_mut m Model, start usize) Result<void, Error> {
 @private
 func validate(@borrow_mut m Model, start usize) Result<void, Error> {
 	var bounded bool
-	var pairs usize
+	var pair FieldOrder?
+	var multiple bool
 	for i in start..m.invariants.len {
 		edge := m.invariants.at(i)?
 		field := m.info(edge.field())
@@ -133,16 +153,34 @@ func validate(@borrow_mut m Model, start usize) Result<void, Error> {
 			bound := Bound{typ: field.typ, receiver: field.receiver}
 			edge.bits = bound.evaluate(m, edge.operand, m.typ(field.receiver).decl)?
 			(m.invariants.at_mut(i)?).bits = edge.bits
-		} else {
-			unchecked(pairs++)
+		} else if edge.addend == 0 {
+			if pair == null {
+				pair = edge
+			} else {
+				multiple = true
+			}
 		}
 		lo := edge.lower == 0 ? edge.bits : initial_bits(m, edge.lower)
 		hi := edge.upper == 0 ? edge.bits : initial_bits(m, edge.upper)
-		if less(hi, lo, signed) {
+		if edge.addend != 0 {
+			validate_sum(m, edge, lo, initial_bits(m, edge.addend), hi)?
+			bounded = bounded || edge.upper == 0
+			continue
+		}
+		if less(hi, lo, signed) || (edge.strict && lo == hi) {
 			return_err m.tree.issue(edge.token, Reason.invariant, "default field values violate the declared relation")
 		}
 		if edge.lower == 0 || edge.upper == 0 {
 			bounded = true
+			// A valid default witnesses that a strict endpoint is
+			// representable. Endpoints are encoded as unsigned bits.
+			if edge.strict {
+				if edge.lower == 0 {
+					lo = unchecked(lo + 1)
+				} else {
+					hi = unchecked(hi - 1)
+				}
+			}
 			@borrow_mut domain := (m.field_ranges.at_mut(unchecked(field.field_range - 1))?).bounds
 			if edge.lower == 0 && less(domain.lo, lo, signed) {
 				domain.lo = lo
@@ -152,8 +190,10 @@ func validate(@borrow_mut m Model, start usize) Result<void, Error> {
 			}
 		}
 	}
-	if bounded && pairs != 0 {
-		propagate(m, start, pairs)?
+	if bounded {
+		if single := pair {
+			propagate(m, start, single, multiple)?
+		}
 	}
 }
 
@@ -182,21 +222,30 @@ func field_orders(@borrow_mut m Model, typ, attrs int64) Result<int64, Error> {
 		for clause != 0 {
 			edge := comparison(m, typ, clause)?
 			index := checked(int64(m.invariants.len) + 1)?
-			if edge.lower != 0 {
-				edge.source = register(m, edge.lower)?
-				@borrow_mut source := m.field_ranges.at_mut(unchecked(edge.source - 1))?
-				edge.next_out = source.outgoing
-				source.outgoing = index
-			}
-			if edge.upper != 0 {
-				edge.target = register(m, edge.upper)?
-				if edge.lower == 0 {
-					target := m.field_ranges.at(unchecked(edge.target - 1))?
-					if target.incoming != 0 {
-						previous := (m.invariants.at(unchecked(target.incoming - 1))?).token
-						return_err m.tree.issue(edge.token, Reason.invariant, "duplicate field relation", previous)
+			if edge.addend != 0 {
+				_ = register(m, edge.lower)?
+				_ = register(m, edge.addend)?
+				if edge.upper != 0 {
+					_ = register(m, edge.upper)?
+				}
+				index_sum(m, edge, index)?
+			} else {
+				if edge.lower != 0 {
+					edge.source = register(m, edge.lower)?
+					@borrow_mut source := m.field_ranges.at_mut(unchecked(edge.source - 1))?
+					edge.next_out = source.outgoing
+					source.outgoing = index
+				}
+				if edge.upper != 0 {
+					edge.target = register(m, edge.upper)?
+					if edge.lower == 0 {
+						target := m.field_ranges.at(unchecked(edge.target - 1))?
+						if target.incoming != 0 {
+							previous := (m.invariants.at(unchecked(target.incoming - 1))?).token
+							return_err m.tree.issue(edge.token, Reason.invariant, "duplicate field relation", previous)
+						}
+						(m.field_ranges.at_mut(unchecked(edge.target - 1))?).incoming = index
 					}
-					(m.field_ranges.at_mut(unchecked(edge.target - 1))?).incoming = index
 				}
 			}
 			edge.next = first
@@ -207,7 +256,7 @@ func field_orders(@borrow_mut m Model, typ, attrs int64) Result<int64, Error> {
 		id = applied(m.tree, item.next, m.tree.always_marker)
 	}
 	if first != 0 {
-		index_targets(m, start)?
+		index_targets(m.tree, m.invariants.view_mut(), m.field_ranges.view_mut(), start)?
 	}
 	return first
 }

@@ -7,13 +7,16 @@
 from compiler.frontend.analysis.bindings import Local, Value, shape
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.relations.facts import (
-	Place, Comparison, Difference, ExpressionScope, Offset, Strength, Summand, place, known_zeros,
+	Place, Comparison, FactKind, Difference, ExpressionScope, Offset, Strength, Summand, place, known_zeros,
 )
 from compiler.frontend.analysis.relations.sums import snapshot_slot, ordinal_slot, identifiable, find_sum, find_difference, record_sum
 from compiler.frontend.analysis.proofs import prove
 from compiler.frontend.analysis.relations.distance import Distance, separation, retained_difference
 from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.equalities import peer as equal_peer, propagate as propagate_equals
+from compiler.frontend.analysis.relations.inverse import definition, refine as refine_inputs
 from compiler.frontend.analysis.relations.monotone import upper_sums
+from compiler.frontend.analysis.relations.residues import clearance, remainder_facts
 from compiler.frontend.analysis.relations.reassociation import regroup
 from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
@@ -33,7 +36,7 @@ struct Relations {
 	@private var subtraction Difference
 	@private var enclosing List<int64>
 	@private var limits List<CapturedLimit>
-	@private var has_projected_counts, has_complements, has_offsets bool
+	@private var has_projected_counts, has_complements, has_offsets, has_definitions, has_field_sums, has_residues bool
 	@private_set var has_sums bool
 	// Function invariants form an immutable prefix. Loop headers and
 	// branch joins can discard all other facts without rechecking it.
@@ -70,6 +73,9 @@ struct Relations {
 		this.has_projected_counts = false
 		this.has_complements = false
 		this.has_offsets = false
+		this.has_definitions = false
+		this.has_field_sums = false
+		this.has_residues = false
 		this.has_sums = false
 		this.conflict = 0
 		this.ranges.clear()
@@ -134,7 +140,7 @@ struct Relations {
 		for index != prefix {
 			fact := this.entries.at(unchecked(index - 1))?
 			index = fact.previous
-			if fact.gate != 0 {
+			if !fact.relation() {
 				continue
 			}
 			// A write can rebuild the chain while leaving an earlier sum
@@ -242,7 +248,7 @@ struct Relations {
 		for links.at != 0 {
 			edge := this.entries.at(unchecked(links.at - 1))?
 			links.advance(edge)
-			if edge.typ != index.typ || edge.gate != 0 || edge.op == Operator.unequal {
+			if edge.typ != index.typ || !edge.ordered() {
 				continue
 			}
 			if stop.same(edge.a) {
@@ -272,18 +278,36 @@ struct Relations {
 		return fact.previous
 	}
 
-	// A constant on the incoming path is valid for the zero-trip
-	// case. A write before the first use invalidates it as usual.
-	func initial_value(path usize, @borrow value Value) Result {
+	// Keep ranges on the saved path only. A use in the body has to
+	// prove the relevant endpoints again on every back edge.
+	func initial_value(m Model, path usize, @borrow value Value) Result {
+		bounds := value.bounds
+		full := numeric_limits(m.typ(value.typ))
+		if bounds.lo == full.lo && bounds.hi == full.hi && !bounds.nonzero {
+			return
+		}
 		if this.enclosing.len == path {
 			this.enclosing.append(this.permanent)?
 		}
 		entry := this.enclosing.at(path)?
-		this.entries.append(Comparison{
-			a: place(value), b: Place{offset: int64.wrap(value.bounds.lo)},
-			typ: value.typ, op: Operator.equal, previous: entry,
-		})?
-		this.enclosing.set(path, this.entries.len)?
+		if bounds.lo == bounds.hi {
+			v := integer_constant(m, value.typ, bounds.lo)
+			entry = this.append_fact(value, v, Operator.equal, entry, 0, false)?
+		} else {
+			if bounds.lo != full.lo {
+				lo := integer_constant(m, value.typ, bounds.lo)
+				entry = this.append_fact(lo, value, Operator.less_equal, entry, 0, false)?
+			}
+			if bounds.hi != full.hi {
+				hi := integer_constant(m, value.typ, bounds.hi)
+				entry = this.append_fact(value, hi, Operator.less_equal, entry, 0, false)?
+			}
+			if bounds.nonzero && full.lo != 0 {
+				zero := integer_constant(m, value.typ, 0)
+				entry = this.append_fact(value, zero, Operator.unequal, entry, 0, false)?
+			}
+		}
+		this.enclosing.set(path, entry)?
 	}
 
 	@pure
@@ -297,7 +321,7 @@ struct Relations {
 		for links.at > 0 {
 			@borrow edge := this.entries.at(links.at - 1)?
 			links.advance(edge)
-			if edge.typ == typ && edge.gate == 0 && edge.op != Operator.unequal {
+			if edge.typ == typ && edge.ordered() {
 				queue.follow(current, edge, reverse, strict)?
 			}
 		}
@@ -379,7 +403,7 @@ struct Relations {
 	@pure @inline
 	func tracking() bool => this.head != this.permanent || this.enclosing.len != 0 || this.limits.len != 0
 
-	func forget(@borrow target Value, shared bool = false) Result {
+	func forget(@borrow target Value, shared bool = false, redefine bool = false) Result {
 		if !this.tracking() {
 			return
 		}
@@ -391,7 +415,14 @@ struct Relations {
 		}
 		scope := ExpressionScope{first: this.links.unaffected(this.head, this.permanent, target, shared)}
 		if this.head != scope.first {
-			remaining := scope.surviving(this.entries, this.head, target, shared)?
+			// Only a direct, private scalar can acquire a fresh definition.
+			// A borrowed write or a possible alias still kills its facts.
+			var version int64
+			if redefine && !shared && target.local > 0 && target.slot > 0 && !target.indirect &&
+					target.origin().id == target.local && target.origin().field == 0 {
+				version = snapshot_slot(this.entries.len)
+			}
+			remaining := scope.surviving(this.entries, this.head, target, shared, version: version)?
 			this.restore(remaining)?
 		}
 		// A saved exit describes another path, outside the active index.
@@ -431,7 +462,7 @@ struct Relations {
 		for links.at != 0 {
 			fact := this.entries.at(unchecked(links.at - 1))?
 			links.advance(fact)
-			if fact.gate != 0 || fact.typ != input.typ || fact.projected_count {
+			if !fact.relation() || fact.typ != input.typ || fact.projected_count {
 				continue
 			}
 			if fact.a.same(current) {
@@ -507,8 +538,8 @@ struct Relations {
 
 	// The new field and its source denote the same integer until either
 	// is changed. Do not retain a comparison to overwritten storage.
-	func assigned(@borrow target, value Value, track bool = false) Result {
-		this.forget(target)?
+	func assigned(@borrow target, value Value, track bool = false, redefine bool = false) Result {
+		this.forget(target, redefine: redefine)?
 		if (target.order_field > 0 || (track && target.form.numeric())) && target.slot != 0 && value.typ == target.typ &&
 			(value.slot != 0 || value.immediate) && value.origin().field >= 0 && target.origin().field >= 0 {
 			src := place(value)
@@ -601,6 +632,9 @@ struct Relations {
 		} else {
 			return 0
 		}
+		if this.has_definitions && test.distance != 0 {
+			this.capture_inputs(test)?
+		}
 		this.entries.append(test)?
 		return uint32.try_from(this.entries.len)
 	}
@@ -631,6 +665,50 @@ struct Relations {
 		return p
 	}
 
+	// Both edges lead to the same fresh result slot. A write or
+	// discarded temporary removes the affected input from the path.
+	func define(@borrow x, y, output Value, op Operator) Result {
+		if !identifiable(x) || !identifiable(y) || x.typ != output.typ || y.typ != output.typ {
+			return
+		}
+		a := place(x)
+		b := place(y)
+		if op.bitwise() {
+			if x.immediate {
+				a = place(y)
+				b = place(x)
+			} else if !y.immediate {
+				return
+			}
+		}
+		if a.slot <= 0 {
+			return
+		}
+		result := place(output)
+		this.entries.append(Comparison{
+			a: a, b: result, typ: output.typ, op: op, previous: this.head, derived: true, kind: FactKind.left_operand,
+		})?
+		this.entries.append(Comparison{
+			a: b, b: result, typ: output.typ, op: op, previous: this.entries.len, derived: true, kind: FactKind.right_operand,
+		})?
+		this.has_definitions = true
+		this.restore(this.entries.len)?
+	}
+
+	// A short-circuit join pops the RHS expression. Keep the live
+	// inputs with its detached predicate, subject to the same write
+	// checks as the predicate itself.
+	@private
+	func capture_inputs(@borrow_mut test Comparison) Result {
+		if inputs := definition(this.entries, this.links, this.head, test.typ, test.a)? {
+			if test.distance != 0 && (inputs.op != Operator.mod || !inputs.right.same(test.b)) {
+				return
+			}
+			this.entries.append(Comparison{a: inputs.left, b: inputs.right, typ: test.typ, op: inputs.op})?
+			test.previous = this.entries.len
+		}
+	}
+
 	func remember(@borrow x, y Value, domain int64, op Operator, track bool) Result<uint32> {
 		if (x.slot == 0 && !x.immediate) || (y.slot == 0 && !y.immediate) ||
 			x.origin().field < 0 || y.origin().field < 0 {
@@ -638,16 +716,23 @@ struct Relations {
 		}
 		a := this.comparison_place(x)?
 		b := this.comparison_place(y)?
-		if !track && a.slot == x.slot && b.slot == y.slot {
-			return 0
-		}
-		this.entries.append(Comparison{
+		test := Comparison{
 			a: a, b: b, typ: domain, op: op, zeros_a: known_zeros(x), zeros_b: known_zeros(y),
-		})?
+		}
+		if this.has_definitions && x.typ == domain && y.immediate {
+			this.capture_inputs(test)?
+		}
+		if !track && test.previous == 0 && a.slot == x.slot && b.slot == y.slot {
+			links := this.links.incident(this.head, a, equal_only: true)
+			if !y.immediate || equal_peer(this.entries, links, a, domain)? == null {
+				return 0
+			}
+		}
+		this.entries.append(test)?
 		return uint32.try_from(this.entries.len)?
 	}
 
-	func assume(id uint32, yes, shared_stale bool) Result {
+	func assume(m Model, @borrow_mut locals List<Local>, id uint32, yes, shared_stale bool) Result {
 		test := this.entries.at(unchecked(id - 1))?
 		if shared_stale && (test.a.shared || test.b.shared) {
 			return
@@ -673,8 +758,17 @@ struct Relations {
 			}
 			test = Comparison{a: terms.b, b: test.a, typ: test.typ, op: test.op}
 		}
+		var saved Comparison
+		if test.previous > 0 {
+			saved = this.entries.at(test.previous - 1)?
+			if shared_stale && (saved.a.shared || saved.b.shared) {
+				saved = Comparison{}
+			}
+		}
+		residue := saved.op == Operator.mod && m.typ(test.typ).form == Form.unsigned_number
 		if test.distance != 0 {
-			if !test.resolve_distance() {
+			// A defined unsigned remainder is strictly below its divisor.
+			if !test.resolve_distance(residue ? uint32(1) : uint32(0)) {
 				return
 			}
 			this.has_offsets = this.has_offsets || test.exact
@@ -689,6 +783,16 @@ struct Relations {
 		}
 		test.previous = this.head
 		this.entries.append(test)?
+		if this.head != 0 && test.distance == 0 {
+			propagate_equals(m, locals, this.entries, this.links, this.head, test)?
+		}
+		if saved.op != Operator.none && test.distance == 0 {
+			refine_inputs(m, locals, this.entries, saved, test)?
+		}
+		if residue {
+			remainder_facts(m, this.entries, saved, test)?
+			this.has_residues = true
+		}
 		this.restore(this.entries.len)?
 	}
 
@@ -700,6 +804,12 @@ struct Relations {
 	// building a table. A function reset invalidates every saved ID.
 	@no_heap
 	func bounds(m Model, @borrow v Value) Result<Interval> {
+		if !this.has_field_sums && v.order_field > 0 {
+			index := m.info(v.order_field).field_range
+			if index > 0 {
+				this.has_field_sums = (m.field_ranges.at(index - 1)?).sums != 0
+			}
+		}
 		links := this.links.incident(this.head, place(v))
 		summary := reduce(m, this.entries, links, v, this.ranges)
 		if links.mask != 0 && links.at != 0 {
@@ -954,12 +1064,14 @@ struct Relations {
 	}
 
 	@readonly
-	func sum_limits(@borrow a, b Value, @borrow_mut bounds Worklist) Result {
-		if (!this.has_sums && !this.has_complements) || this.head == 0 || a.typ != b.typ ||
-				!identifiable(a) || !identifiable(b) {
+	func sum_limits(m Model, @borrow a, b Value, @borrow_mut bounds Worklist) Result {
+		if !this.has_field_sums && ((!this.has_sums && !this.has_complements) || this.head == 0) {
 			return
 		}
-		upper_sums(this.entries, this.links, this.head, a.typ, place(a), place(b), bounds)?
+		if a.typ != b.typ || !identifiable(a) || !identifiable(b) {
+			return
+		}
+		upper_sums(m, this.entries, this.links, this.head, a.typ, place(a), place(b), bounds)?
 	}
 
 	// Keep the length of a half-open slice tied to the operands as
@@ -1022,7 +1134,7 @@ struct Relations {
 		}
 		if (op == Operator.less || op == Operator.less_equal) && bound.typ == a.typ && identifiable(bound) {
 			scoped queue := Worklist.new()?
-			this.sum_limits(a, b, queue)?
+			this.sum_limits(m, a, b, queue)?
 			minimum := range_of(bound.bounds, m.typ(bound.typ)).lo
 			if !queue.empty() && this.reaches(m, queue, place(bound), a.typ, op == Operator.less, minimum)? {
 				return true
@@ -1228,7 +1340,7 @@ struct Relations {
 		for links.at != 0 {
 			@borrow fact := this.entries.at(unchecked(links.at - 1))?
 			links.advance(fact)
-			if fact.gate != 0 || !fact.applies(m, x.typ) {
+			if !fact.relation() || !fact.applies(m, x.typ) {
 				continue
 			}
 			if fact.op == Operator.unequal {
@@ -1331,6 +1443,9 @@ struct Relations {
 			return false
 		}
 		query := GapQuery{width: uint64(amount.bits)}
+		if this.has_residues && clearance(m, this.entries, this.links, this.head, start.typ, place(start), query.width)? {
+			return true
+		}
 		return gap_path(m, this.entries, this.links, this.head, start.typ, place(start), query)
 	}
 
@@ -1342,6 +1457,10 @@ struct Relations {
 			return exact ? bound.width == width : bound.width >= width
 		}
 		if !exact && bound.width >= width {
+			return true
+		}
+		if this.has_residues && !exact && width > 1 && start.typ == end.typ &&
+				clearance(m, this.entries, this.links, this.head, start.typ, place(start), width, place(end))? {
 			return true
 		}
 		if !bound.indirect || start.typ != end.typ {
@@ -1387,23 +1506,13 @@ struct Relations {
 					less(field.bounds.hi, minimum, field.signed)) {
 					return true
 				}
-				link := field.outgoing
-				for link != 0 {
-					edge := m.invariants.at(unchecked(link - 1))?
-					link = edge.next_out
-					if edge.upper != 0 {
-						peer := current
-						peer.offset = unchecked(current.offset - info.offset + m.info(edge.upper).offset)
-						peer.field = edge.upper
-						queue.add(peer)?
-					}
-				}
+				queue.follow_fields(m, current, field.outgoing)?
 			}
 			links := this.links.incident(this.head, current)
 			for links.at != 0 {
 				@borrow fact := this.entries.at(unchecked(links.at - 1))?
 				links.advance(fact)
-				if fact.gate != 0 || !fact.applies(m, typ) || fact.op == Operator.unequal {
+				if !fact.ordered() || !fact.applies(m, typ) {
 					continue
 				}
 				queue.follow(current, fact, strict: strict)?

@@ -8,13 +8,15 @@
 
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.constants import integer_constant
-from compiler.frontend.analysis.ranges import limits
+from compiler.frontend.analysis.numeric_diagnostics import arithmetic_reason
+from compiler.frontend.analysis.proofs import prove as prove_operation
+from compiler.frontend.analysis.ranges import Interval, limits, range_of
 from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.analysis.relations.facts import Place, Strength, place
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
-from compiler.frontend.types.model import Model
+from compiler.frontend.types.model import Model, Form
 
 struct LoopState {
 	var first, entry usize
@@ -26,7 +28,12 @@ struct LoopState {
 struct Obligation {
 	var value, ceiling Place
 	var ordinal, site, typ int64
-	var strict, optional, discarded bool
+	var op, operation Operator
+	var optional, discarded, unresolved bool
+
+	@readonly
+	func proven(m Model, facts Relations) Result<bool> =>
+		facts.proves(m, this.value.location(m, this.typ), this.ceiling.location(m, this.typ), this.op)
 }
 
 // A computed address could name a different element on the next trip.
@@ -80,6 +87,16 @@ func bound(m Model, @borrow_mut facts Relations, entry, typ int64, x, y Place, s
 	}
 	facts.restore(head)?
 	return candidate
+}
+
+@private @pure
+func incoming_range(m Model, facts Relations, @borrow v Value) Interval {
+	p := place(v)
+	if v.immediate || !local_place(p) {
+		return v.bounds
+	}
+	prior := facts.refined(m, p.location(m, v.typ))
+	return v.bounds.intersect(prior, v.form == Form.signed_number)
 }
 
 struct Induction {
@@ -160,7 +177,7 @@ struct Induction {
 				facts.require(x, y, strict ? Operator.less : Operator.less_equal, derived: true)?
 			}
 			this.obligations.append(Obligation{
-				value: middle, ceiling: b, site: site, typ: x.typ, strict: strict_bound,
+				value: middle, ceiling: b, site: site, typ: x.typ, op: strict_bound ? Operator.less : Operator.less_equal,
 			})?
 			if this.active.guarded {
 				this.exit_bounds(facts, prior, middle, b, x.typ)?
@@ -181,10 +198,61 @@ struct Induction {
 		for !body.empty() {
 			current := body.next()?
 			if local_place(current) && !current.same(middle) && !current.same(ceiling) && prior.seen(current)? != null {
-				this.obligations.append(Obligation{value: current, ceiling: ceiling, typ: typ, optional: true})?
+				this.obligations.append(Obligation{value: current, ceiling: ceiling, typ: typ, op: Operator.less_equal, optional: true})?
 			}
 			facts.neighbors(body, current, typ, reverse: true, strict: false)?
 		}
+	}
+
+	// Try the incoming intervals only on an unresolved operation.
+	// A write removes the corresponding facts from the saved path.
+	// Publish just the endpoints used by this proof, never every
+	// entry interval as an unconditional loop invariant.
+	func arithmetic(m Model, @borrow_mut facts Relations, @borrow x, y Value, op Operator, site int64) Result<Interval?> {
+		if this.active.closed {
+			return null
+		}
+		entry := facts.incoming(this.active.entry)
+		if entry == 0 {
+			return null
+		}
+		head := facts.head
+		facts.restore(entry)?
+		a := incoming_range(m, facts, x)
+		b := incoming_range(m, facts, y)
+		facts.restore(head)?
+		if result := prove_operation(m.typ(x.typ), a, b, op) {
+			this.preserve_range(m, facts, x, a, op, site)?
+			this.preserve_range(m, facts, y, b, op, site)?
+			return result
+		}
+		return null
+	}
+
+	@private
+	func preserve_range(m Model, @borrow_mut facts Relations, @borrow value Value, bounds Interval, operation Operator, site int64) Result {
+		if !bounds.known || !local_place(place(value)) {
+			return
+		}
+		now := range_of(value.bounds, m.typ(value.typ))
+		if bounds.lo != now.lo {
+			this.preserve(facts, integer_constant(m, value.typ, bounds.lo), value, Operator.less_equal, operation, site)?
+		}
+		if bounds.hi != now.hi {
+			this.preserve(facts, value, integer_constant(m, value.typ, bounds.hi), Operator.less_equal, operation, site)?
+		}
+		if bounds.nonzero && !now.nonzero && now.contains(0, value.form == Form.signed_number) {
+			this.preserve(facts, value, integer_constant(m, value.typ, 0), Operator.unequal, operation, site)?
+		}
+	}
+
+	@private
+	func preserve(@borrow_mut facts Relations, @borrow lower, upper Value, op, operation Operator, site int64) Result {
+		facts.require(lower, upper, op)?
+		this.obligations.append(Obligation{
+			value: place(lower), ceiling: place(upper), typ: lower.typ,
+			site: site, op: op, operation: operation,
+		})?
 	}
 
 	@private
@@ -219,7 +287,7 @@ struct Induction {
 	// An earlier continue did not see obligations discovered later.
 	// Require every active counter to advance exactly once, without
 	// wrapping. Since ordinal < end, ordinal + 1 always fits.
-	func back_edge(m Model, facts Relations, jumping bool = false) Result<void, Error> {
+	func back_edge(m Model, @borrow_mut facts Relations, jumping bool = false) Result<void, Error> {
 		if jumping {
 			this.active.closed = true
 		}
@@ -228,22 +296,15 @@ struct Induction {
 		}
 		end := this.active.end.location(m, m.index_type)
 		one := integer_constant(m, m.index_type, 1)
+		var pending_entry bool
 		for i in this.active.first..this.obligations.len {
 			@borrow_mut obligation := this.obligations[i]
 			if obligation.discarded {
 				continue
 			}
 			if obligation.ordinal == 0 {
-				left := obligation.value.location(m, obligation.typ)
-				right := obligation.ceiling.location(m, obligation.typ)
-				if !facts.ordered(m, left, right, obligation.strict)? {
-					if obligation.optional {
-						obligation.discarded = true
-						continue
-					}
-					return_err m.tree.issue(obligation.site, Reason.invariant,
-						"this bound holds on loop entry but is not proven on every path to the next iteration")
-				}
+				obligation.unresolved = !obligation.proven(m, facts)?
+				pending_entry = pending_entry || obligation.unresolved
 				continue
 			}
 			index := Place{slot: obligation.ordinal}.value(m, m.index_type)
@@ -252,6 +313,35 @@ struct Induction {
 				return_err m.tree.issue(obligation.site, Reason.invariant,
 					"this bound requires the counter to advance by one and the limit to cover the loop on every iteration")
 			}
+		}
+		// A fact first needed inside one arm need not have been
+		// published in the other. Recheck unresolved obligations
+		// together on the entry path stripped of every possible write.
+		if pending_entry {
+			head := facts.head
+			facts.restore(facts.incoming(this.active.entry))?
+			this.verify_entry(m, facts)?
+			facts.restore(head)?
+		}
+	}
+
+	@private
+	func verify_entry(m Model, facts Relations) Result<void, Error> {
+		for i in this.active.first..this.obligations.len {
+			@borrow_mut obligation := this.obligations[i]
+			if !obligation.unresolved || obligation.discarded || obligation.proven(m, facts)? {
+				continue
+			}
+			if obligation.optional {
+				obligation.discarded = true
+				continue
+			}
+			if obligation.operation != Operator.none {
+				return_err m.tree.issue(obligation.site, arithmetic_reason(obligation.operation),
+					"the operands are safe on loop entry but may leave the required range on a later iteration")
+			}
+			return_err m.tree.issue(obligation.site, Reason.invariant,
+				"this bound holds on loop entry but is not proven on every path to the next iteration")
 		}
 	}
 
@@ -270,7 +360,7 @@ struct Induction {
 			} else if this.active.guarded {
 				left := obligation.value.location(m, obligation.typ)
 				right := obligation.ceiling.location(m, obligation.typ)
-				facts.require(left, right, obligation.strict ? Operator.less : Operator.less_equal)?
+				facts.require(left, right, obligation.op)?
 			}
 		}
 		this.active = outer

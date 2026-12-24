@@ -20,6 +20,19 @@ struct Place {
 	func same(other Place) bool =>
 		this.slot == other.slot && this.offset == other.offset && this.indirect == other.indirect
 
+	// Declaration edges are relative to one particular instance.
+	// Keep the root of a containing object for nested fields.
+	@pure
+	func sibling(m Model, id int64) Result<Place> {
+		p := this
+		p.offset = checked(this.offset - m.info(this.field).offset + m.info(id).offset)?
+		if p.root.field == this.field {
+			p.root.field = id
+		}
+		p.field = id
+		return p
+	}
+
 	// Reading a field through a fixed incoming pointer still names
 	// the same storage even when writes can change its contents.
 	@pure
@@ -152,8 +165,8 @@ struct ExpressionScope {
 	// Copying from storage that predates this expression establishes
 	// equality until either location changes. A temporary does not.
 	@pure @inline
-	func copies(@borrow source Value) bool =>
-		source.order_field > 0 || (source.slot != 0 && (source.readonly || source.slot <= this.slots))
+	func copies(@borrow source Value, placed bool = false) bool =>
+		source.order_field > 0 || (!placed && source.slot != 0 && (source.readonly || source.slot <= this.slots))
 
 	// A temporary promoted to a local keeps its slot. Attach the local
 	// to new facts so loop headers can check its actual mutability.
@@ -171,12 +184,13 @@ struct ExpressionScope {
 	// Copy only the part of the active chain above the oldest invalidated
 	// fact. A saved sibling branch still owns its original chain.
 	func surviving(@borrow_mut entries List<Comparison>, head int64, @borrow target Value, shared bool,
-				temporaries bool = false) Result<int64> {
+				temporaries bool = false, version int64 = 0) Result<int64> {
 		if target.origin().field < 0 {
 			return this.first
 		}
 		index := head
 		prefix := index
+		var observed, connected bool
 		for index > this.first {
 			@borrow_mut fact := entries.at_mut(unchecked(index - 1))?
 			if this.binding != 0 {
@@ -185,6 +199,10 @@ struct ExpressionScope {
 			}
 			if temporaries ? this.discards(fact) : fact.affected(target, shared) {
 				prefix = fact.previous
+				if version != 0 && fact.gate == 0 {
+					connected = observed
+					observed = true
+				}
 			}
 			index = fact.previous
 		}
@@ -193,7 +211,8 @@ struct ExpressionScope {
 		for index != prefix {
 			fact := entries.at(unchecked(index - 1))?
 			index = fact.previous
-			if !(temporaries ? this.discards(fact) : fact.affected(target, shared)) {
+			remove := temporaries ? this.discards(fact) : fact.affected(target, shared)
+			if !remove || (connected && fact.rename(target, version)) {
 				fact.previous = head
 				entries.append(fact)?
 				head = entries.len
@@ -216,6 +235,10 @@ enum Summand: byte {
 	@default none, first, second, pending_pair
 }
 
+enum FactKind: byte {
+	@default comparison, left_operand, right_operand, multiple, clearance
+}
+
 struct Comparison {
 	var a, b Place
 	var typ, previous int64
@@ -227,6 +250,36 @@ struct Comparison {
 	var zeros_a, zeros_b byte
 	var guard, gate, distance, complement uint32
 	var same_order, derived, exact, projected_count bool
+	var kind FactKind
+
+	// An expression links its operands to the result for inverse
+	// propagation. Neither input necessarily bounds that result.
+	@pure @inline
+	func relation() bool => this.gate == 0 && this.kind == FactKind.comparison && this.op.comparison()
+
+	@pure @inline
+	func ordered() bool => this.relation() && this.op != Operator.unequal
+
+	// When a scalar is reassigned, earlier reads still denote its
+	// previous definition. Rename the shared vertex in the path copy,
+	// leaving sibling paths and pending postconditions untouched.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp#L1311-L1338
+	@no_heap
+	func rename(@borrow target Value, version int64) bool {
+		if this.gate != 0 || this.typ != target.typ || this.projected_count || this.guard != 0 {
+			return false
+		}
+		point := place(target)
+		if this.a.same(point) && !this.b.overlaps(target) {
+			this.a = Place{slot: version}
+		} else if this.b.same(point) && !this.a.overlaps(target) {
+			this.b = Place{slot: version}
+		} else {
+			return false
+		}
+		this.complement = 0
+		return true
+	}
 
 	@pure @inline
 	func same_limits(@borrow other Comparison) bool =>
@@ -236,10 +289,10 @@ struct Comparison {
 	// Before a branch a distance test means (b - a) op distance.
 	// On the taken path turn it into a strict edge with a known gap.
 	@no_heap
-	func resolve_distance() bool {
+	func resolve_distance(minimum uint32 = 0) bool {
 		if this.op == Operator.equal {
 			this.exact = true
-		} else if this.op == Operator.greater {
+		} else if this.op == Operator.greater || (this.op == Operator.unequal && this.distance == minimum) {
 			if this.distance < 0xffff_ffff {
 				this.distance++
 			}
@@ -273,7 +326,7 @@ struct Comparison {
 
 	@pure @inline
 	func same(@borrow other Comparison) bool {
-		if this.typ != other.typ || this.op != other.op || this.term != other.term {
+		if this.typ != other.typ || this.op != other.op || this.term != other.term || this.kind != other.kind {
 			return false
 		}
 		if this.a.same(other.a) && this.b.same(other.b) {
