@@ -1,0 +1,156 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Reassociate only live, proven nonwrapping sums. Collect coefficients
+// in dependency order so repeated doubling never expands into a tree.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L701-L731
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-ssa-reassoc.cc#L59-L83
+// https://github.com/igraph/igraph/blob/4936580c091b47ec4d6c5c91c1d6d212b709fe66/src/properties/dag.c#L78-L113
+
+from compiler.frontend.analysis.relations.facts import Comparison, Place
+from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.sums import is_sum, operands, sum_key
+from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.syntax.operators import Operator
+
+@private
+struct Coefficients {
+	var needed, available uint64
+
+	@no_heap
+	func include(other Coefficients, scale uint64 = 1) Result {
+		this.needed = checked(this.needed + other.needed * scale)?
+		this.available = checked(this.available + other.available * scale)?
+	}
+}
+
+@private
+struct Term {
+	var weights Coefficients
+	var parents usize
+	var children usize[2]
+	var expanded bool
+	var number uint64?
+}
+
+@private
+struct Expression {
+	var places Worklist
+	var terms List<Term>
+
+	@no_heap
+	func new() {
+		pending this.places = Worklist.new()?
+		this.terms = List<Term>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.terms.destroy()
+		this.places.destroy()
+	}
+
+	func intern(p Place) Result<usize> {
+		id := this.places.intern(p)?
+		if id == this.terms.len {
+			this.terms.append(Term{})?
+		}
+		return id
+	}
+
+	// Only the three roots need a coefficient before propagation.
+	func root(p Place, need bool) Result {
+		id := this.intern(p)?
+		@borrow_mut term := this.terms.at_mut(id)?
+		if need {
+			term.weights.needed = checked(term.weights.needed + 1)?
+		} else {
+			term.weights.available = 1
+		}
+	}
+
+	@private
+	func child(entries List<Comparison>, index Index, head, typ int64, p Place) Result<usize> {
+		id := this.intern(sum_key(entries, index, head, typ, p)?)?
+		@borrow_mut term := this.terms.at_mut(id)?
+		term.parents = checked(term.parents + 1)?
+		return id
+	}
+
+	func expand(entries List<Comparison>, index Index, head, typ int64) Result {
+		var id usize
+		for !this.places.empty() {
+			p := this.places.next()?
+			if p.slot == 0 {
+				(this.terms.at_mut(id)?).number = uint64.wrap(p.offset)
+			} else if parts := operands(entries, index, head, typ, p)? {
+				a := this.child(entries, index, head, typ, parts.first)?
+				b := this.child(entries, index, head, typ, parts.second)?
+				@borrow_mut term := this.terms.at_mut(id)?
+				term.expanded = true
+				term.children[0] = a
+				term.children[1] = b
+			}
+			id = checked(id + 1)?
+		}
+	}
+
+	// A surplus occurrence of an unsigned term is nonnegative. Only a
+	// surplus constant can establish a strict inequality on its own.
+	// A cycle or unrepresentable coefficient gives no proof.
+	func satisfies(op Operator) Result<bool> {
+		scoped ready := List<usize>.new()?
+		for i, (@borrow term) in this.terms {
+			if term.parents == 0 {
+				ready.append(i)?
+			}
+		}
+		var constant Coefficients
+		var cursor usize
+		for cursor < ready.len {
+			term := this.terms.at(ready[cursor])?
+			cursor++
+			if term.expanded {
+				for child_id in term.children {
+					@borrow_mut child := this.terms.at_mut(child_id)?
+					if child.weights.include(term.weights) is Result.Err {
+						return false
+					}
+					child.parents = checked(child.parents - 1)?
+					if child.parents == 0 {
+						ready.append(child_id)?
+					}
+				}
+			} else if value := term.number {
+				if constant.include(term.weights, value) is Result.Err {
+					return false
+				}
+			} else if term.weights.needed > term.weights.available ||
+					(op == Operator.equal && term.weights.needed != term.weights.available) {
+				return false
+			}
+		}
+		if cursor != this.terms.len {
+			return false
+		}
+		return switch op {
+			.less => constant.needed < constant.available,
+			.less_equal => constant.needed <= constant.available,
+			.equal => constant.needed == constant.available,
+			_ => false,
+		}
+	}
+}
+
+func regroup(entries List<Comparison>, index Index, head, typ int64, x, y, bound Place, op Operator) Result<bool> {
+	total := sum_key(entries, index, head, typ, bound)?
+	if !is_sum(total) {
+		return false
+	}
+	scoped expression := Expression.new()?
+	expression.root(total, false)?
+	expression.root(sum_key(entries, index, head, typ, x)?, true)?
+	expression.root(sum_key(entries, index, head, typ, y)?, true)?
+	expression.expand(entries, index, head, typ)?
+	return expression.satisfies(op)
+}

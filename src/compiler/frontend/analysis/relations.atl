@@ -13,11 +13,13 @@ from compiler.frontend.analysis.relations.sums import snapshot_slot, ordinal_slo
 from compiler.frontend.analysis.proofs import prove
 from compiler.frontend.analysis.relations.distance import Distance, separation, retained_difference
 from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.analysis.relations.monotone import upper_sum
+from compiler.frontend.analysis.relations.reassociation import regroup
 from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.analysis.ranges import Interval, range_of, less
+from compiler.frontend.analysis.ranges import Interval, range_of, limits as numeric_limits, less
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Form
 
@@ -285,6 +287,56 @@ struct Relations {
 	@pure
 	func incoming(path usize) int64 => this.enclosing.get(path) ?? 0
 
+	@private @readonly
+	func neighbors(@borrow_mut queue Worklist, current Place, typ int64, reverse bool) Result {
+		links := this.links.incident(this.head, current)
+		for links.at != 0 {
+			@borrow edge := this.entries.at(unchecked(links.at - 1))?
+			links.advance(edge)
+			if edge.typ == typ && edge.gate == 0 && edge.op != Operator.unequal {
+				queue.follow(current, edge, reverse)?
+			}
+		}
+	}
+
+	// Join x <= h on the current path with h <= y on loop entry.
+	// Visit each reachable edge at most twice on either path instead
+	// of trying a separate entry proof for every possible intermediate.
+	// The caller must verify h <= y again at every back edge.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L1351-L1409
+	func inductive_bound(entry, typ int64, x, y Place, strict bool) Result<Place?> {
+		scoped live := Worklist.new()?
+		live.add(x)?
+		for !live.empty() {
+			current := live.next()?
+			this.neighbors(live, current, typ, false)?
+		}
+		head := this.head
+		this.restore(entry)?
+		scoped prior := Worklist.new()?
+		prior.add(y)?
+		var candidate Place?
+		for !prior.empty() {
+			current := prior.next()?
+			if current.slot > 0 && !current.indirect && current.root.id > 0 && current.root.field >= 0 &&
+					!current.same(y) {
+				if path := live.seen(current)? {
+					if !strict || path == Strength.sufficient {
+						current.strength = Strength.weak
+						candidate = current
+						break
+					}
+					if current.strength == Strength.sufficient {
+						candidate = current
+					}
+				}
+			}
+			this.neighbors(prior, current, typ, true)?
+		}
+		this.restore(head)?
+		return candidate
+	}
+
 	func ordinal(m Model, @borrow target Value) Result<Value> {
 		index := shape(m, Value{slot: ordinal_slot(this.entries.len)}, m.index_type)
 		this.require(target, index, Operator.equal)?
@@ -393,11 +445,6 @@ struct Relations {
 
 	func finish(scope ExpressionScope) Result {
 		if this.head > scope.first {
-			if scope.binding != 0 {
-				if this.subtraction.result == scope.keep && this.subtraction.nonnegative {
-					this.retain_difference()?
-				}
-			}
 			remaining := scope.surviving(this.entries, this.head, Value{}, false, temporaries: true)?
 			this.links.bind(scope.binding, scope.first_bound)?
 			this.restore(remaining)?
@@ -699,10 +746,10 @@ struct Relations {
 	// n - (n >> 2) needs (n >> 2) <= n. A temporary such as len - 1
 	// can expire before a later use of the result, so retain its bound.
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2978-L2986
-	func reduced(m Model, @borrow result, source Value) Result {
+	func reduced(m Model, @borrow result, source Value, strict bool = false) Result {
 		if source.slot != 0 {
 			this.upper(m, result, source)?
-			this.require(result, source, Operator.less_equal, derived: true)?
+			this.require(result, source, strict ? Operator.less : Operator.less_equal, derived: true)?
 		}
 	}
 
@@ -762,11 +809,15 @@ struct Relations {
 				op: Operator.less_equal, derived: true,
 				same_order: x.bounds.nonnegative_in_both(x.size) && result.bounds.nonnegative_in_both(result.size),
 			})?
-			return this.restore(this.entries.len)
+			this.restore(this.entries.len)?
+		} else {
+			// Subtracting a nonnegative value without overflow always gives
+			// result <= x, even if y == x or y == 0 is possible.
+			this.reduced(m, result, x)?
 		}
-		// Subtracting a nonnegative value without overflow always gives
-		// result <= x, even if y == x or y == 0 is possible.
-		this.reduced(m, result, x)?
+		if this.subtraction.matches(result) && this.subtraction.nonnegative {
+			this.retain_difference()?
+		}
 	}
 
 	// Record an exact, non-wrapping step. Expanding i < n into
@@ -827,9 +878,18 @@ struct Relations {
 			return previous
 		}
 		test := Comparison{a: place(a), b: place(b), typ: a.typ, op: op, previous: previous, derived: derived}
+		// A derived comparison concerns the values just read. Staged
+		// postconditions can describe different values after a call.
+		if derived {
+			test.zeros_a = known_zeros(a)
+			test.zeros_b = known_zeros(b)
+		}
 		if op == Operator.greater || op == Operator.greater_equal {
 			test.a = place(b)
 			test.b = place(a)
+			zeros := test.zeros_a
+			test.zeros_a = test.zeros_b
+			test.zeros_b = zeros
 			test.op = op == Operator.greater ? Operator.less : Operator.less_equal
 		}
 		if guard != 0 {
@@ -906,6 +966,15 @@ struct Relations {
 		return null
 	}
 
+	@readonly
+	func sum_limit(@borrow a, b Value) Result<Place?> {
+		if (!this.has_sums && !this.has_complements) || this.head == 0 || a.typ != b.typ ||
+				!identifiable(a) || !identifiable(b) {
+			return null
+		}
+		return upper_sum(this.entries, this.links, this.head, a.typ, place(a), place(b))
+	}
+
 	// Keep the length of a half-open slice tied to the operands as
 	// evaluated. This is an equality only, never a storage projection.
 	func range_length(@borrow saved, start, stop Value, prefix, guaranteed bool) Result {
@@ -960,7 +1029,21 @@ struct Relations {
 			if op == Operator.less {
 				unchecked(width++)
 			}
-			return this.distance(m, a, bound, width, op == Operator.equal)
+			if this.distance(m, a, bound, width, op == Operator.equal)? {
+				return true
+			}
+		}
+		if op == Operator.less || op == Operator.less_equal {
+			if total := this.sum_limit(a, b)? {
+				strict := op == Operator.less && total.strength != Strength.sufficient
+				if this.ordered(m, total.value(m, a.typ), bound, strict)? {
+					return true
+				}
+			}
+		}
+		if this.has_sums && a.form == Form.unsigned_number && a.typ == b.typ && a.typ == bound.typ &&
+				identifiable(a) && identifiable(b) && identifiable(bound) {
+			return regroup(this.entries, this.links, this.head, a.typ, place(a), place(b), place(bound), op)
 		}
 		return false
 	}
@@ -1183,6 +1266,11 @@ struct Relations {
 		if direct {
 			return false
 		}
+		// A literal need not occur in the graph. For example, 0 < n
+		// follows from 1 <= saved == n without inserting 0 < 1 edges.
+		if x.immediate && b.slot != 0 && this.head != 0 && this.above(m, b, x.typ, hi, strict)? {
+			return true
+		}
 		if this.has_offsets && this.head != 0 {
 			if prev := this.neighbor(m, a, x.typ, false) {
 				if this.separated(m, prev.origin.value(m, x.typ), y, prev.amount, strict)? {
@@ -1199,6 +1287,30 @@ struct Relations {
 			return false
 		}
 		return this.follow(m, a, b, x.typ, strict, lo)
+	}
+
+	@private @readonly
+	func above(m Model, end Place, typ int64, threshold uint64, strict bool) Result<bool> {
+		t := m.typ(typ)
+		minimum := numeric_limits(t).lo
+		scoped queue := Worklist.new()?
+		queue.add(end)?
+		for !queue.empty() {
+			current := queue.next()?
+			lo := current.slot == 0 ? uint64.wrap(current.offset) : minimum
+			if current.field > 0 && m.info(current.field).typ == typ {
+				id := m.info(current.field).field_range
+				if @borrow field := m.field_ranges.get(unchecked(id - 1)) {
+					lo = range_of(field.bounds, t).lo
+				}
+			}
+			if less(threshold, lo, t.form == Form.signed_number) ||
+					(threshold == lo && (!strict || current.strength == Strength.sufficient)) {
+				return true
+			}
+			this.neighbors(queue, current, typ, true)?
+		}
+		return false
 	}
 
 	// i + 1 <= n reduces to i < n. A strict comparison always asks
@@ -1228,7 +1340,7 @@ struct Relations {
 		if !bound.indirect || start.typ != end.typ {
 			return false
 		}
-		return this.follow(m, place(start), place(end), start.typ, true, 0, width)
+		return this.follow(m, place(start), place(end), start.typ, true, range_of(end.bounds, m.typ(end.typ)).lo, width)
 	}
 
 	// Follow only edges that still hold on this path. Each place is
@@ -1278,23 +1390,7 @@ struct Relations {
 				if fact.gate != 0 || !fact.applies(m, typ) || fact.op == Operator.unequal {
 					continue
 				}
-				if current.same(fact.a) {
-					next := fact.b
-					next.strength = current.strength
-					if strict && fact.op == Operator.less {
-						if current.strength != Strength.weak || width == 1 || fact.distance >= width {
-							next.strength = Strength.sufficient
-						} else if width == 2 || uint64(fact.distance) + 1 == width {
-							next.strength = Strength.one_short
-						}
-					}
-					queue.add(next)?
-				}
-				if fact.op == Operator.equal && current.same(fact.b) {
-					next := fact.a
-					next.strength = current.strength
-					queue.add(next)?
-				}
+				queue.follow(current, fact, strict: strict, width: width)?
 			}
 		}
 		return false

@@ -1,10 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Project only direct loads of known immutable fields. Compare LLVM GlobalOpt.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/GlobalOpt.cpp#L331-L372
 
 from compiler.ir.data.schema import Schemas
 from compiler.target.abi.layout import view_size
 from compiler.ir.frame import Action, Transfer
 from compiler.backend.unit import Unit
+from std.collections.map import Map
 from std.collections.string_table import StringTable
 
 // Hold relocatable data until all uses are known. A lookup resolved to a
@@ -34,22 +38,32 @@ enum Use: uint8 {
 	@default omitted, reserved, values, whole
 }
 
+@private
+struct Descriptors {
+	var start, count usize
+}
+
 struct Constants {
 	var schemas Schemas
 	@private var uses List<Use>
 	var tables List<@owned TableData>
 	@private var atoms StringTable<bool>
+	@private var descriptors Map<int64, Descriptors>
+	@private var lengths List<int64>
 
-	@no_heap
 	func new() {
 		pending this.schemas = Schemas.new()?
 		pending this.atoms = StringTable<bool>.new()?
 		pending this.uses = List<Use>.new()?
 		pending this.tables = List<@owned TableData>.new()?
+		pending this.descriptors = Map<int64, Descriptors>.new()?
+		pending this.lengths = List<int64>.new()?
 	}
 
 	@no_heap
 	func destroy() {
+		this.lengths.destroy()
+		this.descriptors.destroy()
 		this.tables.destroy()
 		this.uses.destroy()
 		this.atoms.destroy()
@@ -61,17 +75,40 @@ struct Constants {
 	@pure
 	func data(id int64) Result<@borrow(this) string> => this.atoms.key(usize.wrap(id))
 
-	// A literal descriptor consists of a relocation followed by the
-	// byte count. Only the second word is an immediate. Never fold a
-	// named global, even when its initializer was a literal.
+	// Register immutable view descriptors before emitting callers. The
+	// backing data may be assembled much later, after reachability.
+	func view_lengths(id int64, counts int64[]) Result {
+		this.descriptors.set(id, Descriptors{start: this.lengths.len, count: counts.len})?
+		this.lengths.extend(counts)?
+	}
+
+	// The first word is a relocation. Only the second is an immediate.
 	@readonly @no_heap
 	func project(@borrow_mut part Transfer) Result {
-		if part.global_id < 0 && part.action == Action.operand && !part.reference && !part.indirect &&
-				part.offset == 8 && part.width == 8 {
-			part.offset = (this.data(unchecked(-part.global_id))?).len
-			part.global_id = 0
-			part.fact = 0
+		if (part.action != Action.operand && part.action != Action.read) || part.reference || part.indirect ||
+			part.width != 8 || part.offset < 0 || part.offset % view_size != 8 {
+			return
 		}
+		if part.global_id < 0 {
+			if part.offset != 8 {
+				return
+			}
+			part.offset = (this.data(unchecked(-part.global_id))?).len
+		} else if index := this.descriptors.find(part.global_id)? {
+			columns := this.descriptors.values().at(index)?
+			column := usize(part.offset / view_size)
+			if column >= columns.count {
+				return
+			}
+			part.offset = this.lengths.at(checked(columns.start + column)?)?
+		} else {
+			return
+		}
+		if part.action == Action.read {
+			part.action = Action.constant
+		}
+		part.global_id = 0
+		part.fact = 0
 	}
 
 	// Specializations that use the same data share its declaration ID.
@@ -89,8 +126,12 @@ struct Constants {
 
 	// Track the machine operands, including those copied by inlining.
 	// A direct lookup only reads the base pointer of the value column.
-	func reference(@borrow use Transfer) Result {
+	func reference(@borrow_mut use Transfer) Result {
+		this.project(use)?
 		id := use.global_id
+		if id == 0 {
+			return
+		}
 		if id < 0 {
 			return this.atoms.set(usize.wrap(unchecked(-id)), true)
 		}

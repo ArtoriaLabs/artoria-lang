@@ -12,6 +12,7 @@ from compiler.ir.values.comparisons import compare
 from compiler.ir.values.machine import store, word, compare_words
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.facts import Place, Strength
 from compiler.frontend.analysis.constants import fold_integer, integer_constant, float_operation
 from compiler.frontend.analysis.proofs import prove, success_range, ordered_difference
 from compiler.frontend.analysis.ranges import Interval, range_of, limits
@@ -84,6 +85,7 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 		}
 	}
 	var bounds Interval
+	var ceiling Place?
 	if op.wrapping() {
 		// Wrapping permits overflow. A range remains useful if neither
 		// endpoint can actually wrap, including inside unchecked(...).
@@ -98,15 +100,32 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 		if proof := prove(t, x.bounds, y.bounds, op) {
 			bounds = proof
 			safe = true
-		} else if op == Operator.add && t.form == Form.unsigned_number && c.flow.relations.has_sums {
-			if sum := c.flow.relations.known_sum(m, x, y)? {
-				bounds = range_of(c.flow.relations.refined(m, sum), t)
-				safe = true
-			}
 		} else if op == Operator.sub && (c.flow.relations.ordered(m, y, x)? ||
 			(!c.math.active && c.flow.relations.captured(m, y, x, token, strict: false, publish: true)?)) {
 			bounds = ordered_difference(t, x.bounds, y.bounds)
 			safe = bounds.known
+		}
+		if op == Operator.add && nonnegative(x) && nonnegative(y) {
+			if !safe {
+				if sum := c.flow.relations.known_sum(m, x, y)? {
+					bounds = range_of(c.flow.relations.refined(m, sum), t)
+					safe = true
+				}
+			}
+			// Preserve a symbolic ceiling even when intervals alone prove
+			// the machine addition. A later index may need the ordering.
+			if !safe || (!x.immediate && !y.immediate) {
+				ceiling = c.flow.relations.sum_limit(x, y)?
+				if total := ceiling {
+					if !safe {
+						bounds = Interval{known: true, hi: limits(t).hi}
+						safe = true
+					}
+					if total.strength == Strength.sufficient && bounds.hi == limits(t).hi && bounds.hi > 0 {
+						bounds.hi--
+					}
+				}
+			}
 		}
 		if !safe && c.math.active && !c.math.wrapping {
 			if op == Operator.shl || op == Operator.shr {
@@ -141,11 +160,14 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 	out := c.temp(m, x.typ)
 	out.bounds = bounds
 	if bounds.known {
-		if op == Operator.add && t.form == Form.unsigned_number &&
-			(c.flow.track_sums() || c.math.propagate || (!x.immediate && !y.immediate)) {
+		if op == Operator.add && t.form == Form.unsigned_number {
 			c.flow.relations.require_sum(x, y, out, Operator.equal, derived: true)?
 		}
 		derive_order(m, c.flow.relations, x, y, out, op)?
+		if total := ceiling {
+			order := total.strength == Strength.sufficient ? Operator.less : Operator.less_equal
+			c.flow.relations.require(out, total.location(m, x.typ), order, derived: true)?
+		}
 	}
 	if op == Operator.bit_or && before >= 0 && c.optimizing && !c.checking && !c.failed() {
 		combined := rotation(c.frame, before, x, y)?
@@ -173,6 +195,20 @@ func product_bounds(@borrow_mut relations Relations, @borrow x, y, result Value)
 @private @inline @pure
 func nonnegative(@borrow value Value) bool =>
 	value.form == Form.unsigned_number || (value.bounds.known && int64.wrap(value.bounds.lo) >= 0)
+
+// For x >= 0 both operations are monotone reductions. They decrease
+// strictly only when x cannot be zero and every divisor exceeds one.
+@private @pure
+func decreases(@borrow x, y Value, op Operator) bool {
+	if !x.bounds.nonzero && (!x.bounds.known || x.bounds.lo == 0) {
+		return false
+	}
+	return switch op {
+		.div => y.bounds.known && y.bounds.lo > 1,
+		.shr => y.bounds.nonzero || (y.bounds.known && y.bounds.lo > 0),
+		_ => false,
+	}
+}
 
 // Record symbolic bounds only after the arithmetic has been proven safe.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2970-L2986
@@ -204,7 +240,7 @@ func derive_order(m Model, @borrow_mut relations Relations, @borrow x, y Value, 
 			}
 		case .mod, .div, .shr:
 			if nonnegative(x) && nonnegative(y) {
-				relations.reduced(m, out, x)?
+				relations.reduced(m, out, x, decreases(x, y, op))?
 			}
 		case .add, .wrap_add:
 			if fixed && (relations.head != 0 || x.order_field != 0) {

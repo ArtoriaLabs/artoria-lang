@@ -9,32 +9,22 @@
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.relations import Relations
-from compiler.frontend.analysis.relations.facts import Place, place
+from compiler.frontend.analysis.relations.facts import Place, Strength, place
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model
 
-struct CountedLoop {
+struct LoopState {
 	var first, entry usize
 	var end Place
-	var enabled bool
+	var counted, closed bool
 }
 
 @private
-struct Counter {
+struct Obligation {
 	var value, ceiling Place
-	var ordinal, site int64
-}
-
-// Preserve the actual storage for invalidation at later writes. The
-// incoming scalar bounds do not apply to the next iteration.
-@private @pure
-func location(m Model, @borrow p Place) Value {
-	v := p.value(m, m.index_type)
-	v.source = p.root
-	v.private_slot = !p.shared
-	v.local = int64(p.binding)
-	return v
+	var ordinal, site, typ int64
+	var strict bool
 }
 
 // A computed address could name a different element on the next trip.
@@ -43,30 +33,30 @@ func local_counter(@borrow p Place) bool =>
 	p.slot > 0 && !p.indirect && p.root.id > 0 && p.root.field >= 0
 
 struct Induction {
-	@private_set var active CountedLoop
-	@private var counters List<Counter>
+	@private_set var active LoopState
+	@private var obligations List<Obligation>
 
 	@no_heap
 	func new() {
-		this.counters = List<Counter>.new()?
+		this.obligations = List<Obligation>.new()?
 	}
 
 	@no_heap
-	func destroy() => this.counters.destroy()
+	func destroy() => this.obligations.destroy()
 
 	@no_heap
 	func reset() {
-		this.active = CountedLoop{}
-		this.counters.clear()
+		this.active = LoopState{}
+		this.obligations.clear()
 	}
 
 	@pure @inline
-	func tracking() bool => this.counters.len != this.active.first
+	func tracking() bool => this.obligations.len != this.active.first
 
 	@no_heap
-	func enter(paths usize) CountedLoop {
+	func enter(paths usize) LoopState {
 		outer := this.active
-		this.active = CountedLoop{first: this.counters.len, entry: paths}
+		this.active = LoopState{first: this.obligations.len, entry: paths}
 		return outer
 	}
 
@@ -80,30 +70,59 @@ struct Induction {
 		endpoint := place(limit)
 		if limit.immediate || (endpoint.root.field >= 0 && endpoint.stable_in_loop(locals, m.info(fn))) {
 			this.active.end = endpoint
-			this.active.enabled = true
+			this.active.counted = true
 		}
 	}
 
 	// The saved incoming path loses a fact on any write, even in a
 	// sibling branch. Use it only before either location can change.
-	func prove(m Model, @borrow_mut facts Relations, @borrow x, y Value, site int64) Result<bool> {
-		if !this.active.enabled || x.typ != m.index_type || y.typ != m.index_type {
-			return false
-		}
-		end := location(m, this.active.end)
-		a := place(x)
-		b := place(y)
-		if !local_counter(a) || (!b.same(this.active.end) && !y.immediate && !local_counter(b)) {
+	func prove(m Model, @borrow_mut facts Relations, locals Local[], fn int64, @borrow x, y Value,
+			site int64, strict bool) Result<bool> {
+		if this.active.closed || x.typ != y.typ || !x.form.numeric() {
 			return false
 		}
 		entry := facts.incoming(this.active.entry)
 		if entry == 0 {
 			return false
 		}
+		if this.active.counted && x.typ == m.index_type && this.counter(m, facts, x, y, site, entry)? {
+			return true
+		}
+		a := place(x)
+		b := place(y)
+		if (!x.immediate && a.slot == 0) || a.root.field < 0 || b.root.field < 0 ||
+				(!y.immediate && !b.fixed_location(locals) && !b.stable_in_loop(locals, m.info(fn))) {
+			return false
+		}
+		if middle := facts.inductive_bound(entry, x.typ, a, b, strict)? {
+			strict_bound := middle.strength == Strength.sufficient
+			value := middle.location(m, x.typ)
+			facts.require(value, y, strict_bound ? Operator.less : Operator.less_equal)?
+			// The result of an earlier read keeps its own bound even
+			// when a subsequent assignment replaces the intermediate.
+			if !a.same(middle) {
+				facts.require(x, y, strict ? Operator.less : Operator.less_equal, derived: true)?
+			}
+			this.obligations.append(Obligation{
+				value: middle, ceiling: b, site: site, typ: x.typ, strict: strict_bound,
+			})?
+			return true
+		}
+		return false
+	}
+
+	@private
+	func counter(m Model, @borrow_mut facts Relations, @borrow x, y Value, site, entry int64) Result<bool> {
+		end := this.active.end.location(m, m.index_type)
+		a := place(x)
+		b := place(y)
+		if !local_counter(a) || (!b.same(this.active.end) && !y.immediate && !local_counter(b)) {
+			return false
+		}
 		head := facts.head
 		facts.restore(entry)?
-		starts := facts.proves(m, location(m, a), integer_constant(m, m.index_type, 0), Operator.equal)? &&
-			facts.ordered(m, end, location(m, b))?
+		starts := facts.proves(m, a.location(m, m.index_type), integer_constant(m, m.index_type, 0), Operator.equal)? &&
+			facts.ordered(m, end, b.location(m, m.index_type))?
 		facts.restore(head)?
 		if !starts {
 			return false
@@ -117,7 +136,7 @@ struct Induction {
 		if !b.same(this.active.end) {
 			facts.require(end, y, Operator.less_equal)?
 		}
-		this.counters.append(Counter{value: a, ceiling: b, ordinal: ordinal.slot, site: site})?
+		this.obligations.append(Obligation{value: a, ceiling: b, ordinal: ordinal.slot, site: site})?
 		return true
 	}
 
@@ -126,32 +145,41 @@ struct Induction {
 	// wrapping. Since ordinal < end, ordinal + 1 always fits.
 	func back_edge(m Model, facts Relations, jumping bool = false) Result<void, Error> {
 		if jumping {
-			this.active.enabled = false
+			this.active.closed = true
 		}
-		if this.active.first == this.counters.len {
+		if this.active.first == this.obligations.len {
 			return
 		}
-		end := location(m, this.active.end)
+		end := this.active.end.location(m, m.index_type)
 		one := integer_constant(m, m.index_type, 1)
-		for i in this.active.first..this.counters.len {
-			@borrow counter := this.counters[i]
-			index := Place{slot: counter.ordinal}.value(m, m.index_type)
-			if !facts.proves_sum(m, index, one, location(m, counter.value), Operator.equal)? ||
-					!facts.ordered(m, end, location(m, counter.ceiling))? {
-				return_err m.tree.issue(counter.site, Reason.invariant,
+		for i in this.active.first..this.obligations.len {
+			@borrow obligation := this.obligations[i]
+			if obligation.ordinal == 0 {
+				left := obligation.value.location(m, obligation.typ)
+				right := obligation.ceiling.location(m, obligation.typ)
+				if !facts.ordered(m, left, right, obligation.strict)? {
+					return_err m.tree.issue(obligation.site, Reason.invariant,
+						"this bound holds on loop entry but is not proven on every path to the next iteration")
+				}
+				continue
+			}
+			index := Place{slot: obligation.ordinal}.value(m, m.index_type)
+			if !facts.proves_sum(m, index, one, obligation.value.location(m, m.index_type), Operator.equal)? ||
+					!facts.ordered(m, end, obligation.ceiling.location(m, m.index_type))? {
+				return_err m.tree.issue(obligation.site, Reason.invariant,
 					"this bound requires the counter to advance by one and the limit to cover the loop on every iteration")
 			}
 		}
 	}
 
-	func exit(m Model, @borrow_mut facts Relations, outer CountedLoop, early bool) Result {
-		for this.counters.len > this.active.first {
-			counter := this.counters.pop()?
-			if !early {
-				end := location(m, this.active.end)
-				facts.require(location(m, counter.value), end, Operator.equal)?
-				if !counter.ceiling.same(this.active.end) {
-					facts.require(end, location(m, counter.ceiling), Operator.less_equal)?
+	func exit(m Model, @borrow_mut facts Relations, outer LoopState, early bool) Result {
+		for this.obligations.len > this.active.first {
+			obligation := this.obligations.pop()?
+			if !early && obligation.ordinal != 0 {
+				end := this.active.end.location(m, m.index_type)
+				facts.require(obligation.value.location(m, m.index_type), end, Operator.equal)?
+				if !obligation.ceiling.same(this.active.end) {
+					facts.require(end, obligation.ceiling.location(m, m.index_type), Operator.less_equal)?
 				}
 			}
 		}
