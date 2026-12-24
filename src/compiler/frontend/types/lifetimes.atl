@@ -1,0 +1,122 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Propagate changes only to dependents, as in rustc's dataflow solver.
+// The lattice here has five one-way flags, so no priority ordering is needed.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_mir_dataflow/src/framework/mod.rs#L307-L348
+
+from compiler.frontend.types.model import Form, Type
+
+enum LifetimeUse: byte {
+	@default field, argument, owned_argument, result, base_part, descendant
+}
+
+struct LifetimeEdge {
+	var parent, child int64
+	var next uint32
+	var use LifetimeUse
+	var immutable bool
+
+	// A forward reference has no final layout yet. Use exactly the same
+	// rules for those edges as for fields whose types were already known.
+	@readonly @no_heap
+	func apply(@borrow_mut outer Type, @borrow inner Type) bool {
+		// A borrow on a derived class reaches a base-typed owner, but
+		// never becomes a field on a sibling's concrete base subobject.
+		if this.use == LifetimeUse.descendant {
+			if outer.descendant_loans || !inner.may_retain() {
+				return false
+			}
+			outer.descendant_loans = true
+			return true
+		}
+		var changed bool
+		parameter := this.use == LifetimeUse.argument || this.use == LifetimeUse.owned_argument
+		loans := this.use == LifetimeUse.base_part ? inner.stored_loans : inner.may_retain()
+		if !outer.stored_loans && (loans || (parameter && inner.form == Form.result)) {
+			outer.stored_loans = true
+			changed = true
+		}
+		if outer.transferable && !inner.can_transfer() {
+			outer.transferable = false
+			changed = true
+		}
+		if parameter && outer.thread_safe && !this.immutable && !inner.synchronized &&
+			!inner.thread_safe && !inner.plain() && inner.form != Form.text &&
+			!(inner.automatic && !inner.custom_lifetime && !inner.may_retain()) {
+			outer.thread_safe = false
+			changed = true
+		}
+		storage := this.use == LifetimeUse.field || this.use == LifetimeUse.owned_argument
+		if storage && !outer.custom_lifetime && inner.resource() && inner.requires_call() {
+			outer.custom_lifetime = true
+			changed = true
+		}
+		return changed
+	}
+}
+
+// Read the child before updating the parent. They can be the same
+// type in a recursive specialization.
+@private
+func propagate(@borrow_mut types Type[], edge LifetimeEdge, users uint32[], @borrow_mut work List<uint32>) Result {
+	child := types.at(edge.child)?
+	@borrow_mut parent := types.at_mut(edge.parent)?
+	if edge.apply(parent, child) {
+		first := users.at(edge.parent)?
+		if first != 0 {
+			work.append(first)?
+		}
+	}
+}
+
+// One-based links make zero the empty list. Keep the index separate from
+// Type so ordinary type queries never load or copy temporary graph state.
+struct LifetimeGraph {
+	var edges List<LifetimeEdge>
+	@private var users List<uint32>
+	@private var work List<uint32>
+
+	@no_heap
+	func new() {
+		pending this.edges = List<LifetimeEdge>.new()?
+		pending this.users = List<uint32>.new()?
+		this.work = List<uint32>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.work.destroy()
+		this.users.destroy()
+		this.edges.destroy()
+	}
+
+	func resolve(@borrow_mut types Type[]) Result {
+		// Grow once across batches and reset only touched heads below.
+		if this.users.len < types.len {
+			this.users.resize(types.len)?
+		}
+		for i, (@borrow_mut edge) in this.edges {
+			edge.next = this.users.at(edge.child)?
+			this.users.set(edge.child, uint32.try_from(i + 1)?)?
+		}
+		// Each edge runs once initially and at most once per change of a
+		// child flag. Cycles converge in O(types + edges) total work.
+		for edge in this.edges {
+			propagate(types, edge, this.users.view(), this.work)?
+		}
+		for this.work.len != 0 {
+			id := this.work.pop()?
+			for id != 0 {
+				edge := this.edges.at(id - 1)?
+				propagate(types, edge, this.users.view(), this.work)?
+				id = edge.next
+			}
+		}
+		for edge in this.edges {
+			this.users.set(edge.child, 0)?
+			(types.at_mut(edge.parent)?).pending_lifetime = false
+		}
+		this.edges.clear()
+	}
+}

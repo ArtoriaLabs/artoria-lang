@@ -6,6 +6,7 @@ from compiler.frontend.types.requirements.methods import guaranteed_method
 from compiler.frontend.types.requirements.index import MemberSet
 from compiler.frontend.types.requirements.environment import ProofContext, Refinement
 from compiler.frontend.types.requirements.conditions import SignatureJob
+from compiler.frontend.types.lifetimes import LifetimeEdge, LifetimeGraph, LifetimeUse
 from compiler.frontend.types.records import layout
 from compiler.frontend.types.repetition import Repetition
 from compiler.frontend.types.compounds import CompoundIndex, CompoundKey
@@ -80,8 +81,8 @@ struct Type {
 	var default_member int64
 	var mask uint64
 	var register_result, no_copy, thread_safe, transferable, padded, bounded, factory_only, nonzero, type_key bool
-	var niche, flags, custom_default, needs_value, borrows, carries, exclusive_view bool
-	var immutable, subclassed, needs_init, needs_drop, observable, synchronized, shared_reads bool
+	var niche, flags, custom_default, needs_value, borrows, stored_loans, exclusive_view bool
+	var immutable, subclassed, descendant_loans, needs_init, needs_drop, observable, synchronized, shared_reads bool
 
 	@pure
 	func numeric() bool => this.form.numeric()
@@ -167,9 +168,14 @@ struct Type {
 		_ => true,
 	}
 
+	// A base-typed owner can hold a descendant whose constructor
+	// retains a loan. The base subobject itself has a fixed layout.
+	@pure @inline
+	func may_retain() bool => this.stored_loans || this.descendant_loans
+
 	@pure
 	func self_contained() bool =>
-		!this.carries && !this.borrows && !this.opaque && (this.plain() || this.resource())
+		!this.may_retain() && !this.borrows && !this.opaque && (this.plain() || this.resource())
 
 	// Moving an owner to a different thread is independent of allowing
 	// concurrent reads. Neither borrows nor dependencies travel with it.
@@ -273,38 +279,6 @@ func access(tree Syntax, attrs int64, fallback Mode) Mode {
 	return fallback
 }
 
-@private
-struct LifetimeEdge {
-	var parent, child int64
-	var parameter, immutable, storage bool
-
-	// A forward reference has no final layout yet. Use exactly the same
-	// rules for those edges as for fields whose types were already known.
-	@readonly @no_heap
-	func apply(@borrow_mut outer Type, @borrow inner Type) bool {
-		var changed bool
-		if !outer.carries && (inner.carries || (this.parameter && inner.form == Form.result)) {
-			outer.carries = true
-			changed = true
-		}
-		if outer.transferable && !inner.can_transfer() {
-			outer.transferable = false
-			changed = true
-		}
-		if this.parameter && outer.thread_safe && !this.immutable && !inner.synchronized &&
-			!inner.thread_safe && !inner.plain() && inner.form != Form.text &&
-			!(inner.automatic && !inner.custom_lifetime && !inner.carries) {
-			outer.thread_safe = false
-			changed = true
-		}
-		if this.storage && !outer.custom_lifetime && inner.resource() && inner.requires_call() {
-			outer.custom_lifetime = true
-			changed = true
-		}
-		return changed
-	}
-}
-
 // Each new root accounts for analysis storage reserved by the instances it
 // discovers. Existing specializations contribute no further work.
 struct Specialization {
@@ -371,7 +345,7 @@ class Model {
 	var phantom_layouts StringTable<int64>
 	var generic_functions, generic_proofs, generic_signatures usize
 	var instance_key bytes
-	@private var unresolved List<LifetimeEdge>
+	@private var lifetimes LifetimeGraph
 	@private var resolving_elements bool
 	var contracts, tables, families, services List<int64>
 	var keys TypeKeys
@@ -423,7 +397,7 @@ class Model {
 		pending this.instance_key = bytes.new()?
 		pending this.functions = List<int64>.new()?
 		pending this.constant_bodies = List<int64>.new()?
-		pending this.unresolved = List<LifetimeEdge>.new()?
+		pending this.lifetimes = LifetimeGraph.new()?
 		pending this.records = List<int64>.new()?
 		pending this.pending_ranges = List<int64>.new()?
 		pending this.refinements = List<Refinement>.new()?
@@ -504,7 +478,7 @@ class Model {
 		this.refinements.destroy()
 		this.pending_ranges.destroy()
 		this.records.destroy()
-		this.unresolved.destroy()
+		this.lifetimes.destroy()
 		this.constant_bodies.destroy()
 		this.functions.destroy()
 		this.instance_key.destroy()
@@ -538,15 +512,19 @@ class Model {
 		return arg
 	}
 
+	// A class has a pointer layout before the resolver has visited its
+	// fields. Defer its lifetime edges just like incomplete inline records.
+	@private @pure
+	func needs_fields(t Type) bool =>
+		t.decl != 0 && (t.align == 0 || (t.form == Form.object && this.info(t.decl).size <= 0))
+
 	func inherit_lifetime(@borrow_mut parent Type, typ, child int64,
-			parameter bool = false, immutable bool = false, storage bool = true) Result {
+			use LifetimeUse = LifetimeUse.field, immutable bool = false) Result {
 		inner := this.typ(child)
-		edge := LifetimeEdge{
-			parent: typ, child: child, parameter: parameter, immutable: immutable, storage: storage,
-		}
-		if inner.pending_lifetime || (inner.align == 0 && inner.decl != 0) {
+		edge := LifetimeEdge{parent: typ, child: child, use: use, immutable: immutable}
+		if inner.pending_lifetime || this.needs_fields(inner) {
 			parent.pending_lifetime = true
-			this.unresolved.append(edge)?
+			this.lifetimes.edges.append(edge)?
 		} else {
 			_ = edge.apply(parent, inner)
 		}
@@ -556,39 +534,20 @@ class Model {
 	// first so a recursive element type can refer back to its container.
 	func finish_lifetimes() Result<void, Error> {
 		finish_orders(this)?
-		if this.layout_depth != 0 || this.resolving_elements || this.unresolved.len == 0 {
+		if this.layout_depth != 0 || this.resolving_elements || this.lifetimes.edges.len == 0 {
 			return
 		}
 		this.resolving_elements = true
 		var next usize
-		for next < this.unresolved.len {
-			child := this.typ(this.unresolved[next].child)
-			if child.align == 0 && child.decl != 0 {
+		for next < this.lifetimes.edges.len {
+			child := this.typ(this.lifetimes.edges[next].child)
+			if this.needs_fields(child) {
 				layout(this, child.decl)?
 			}
 			next += 1
 		}
 		this.resolving_elements = false
-		var changed bool = true
-		for changed {
-			changed = false
-			for edge in this.unresolved {
-				child := this.typ(edge.child)
-				parent := this.typ(edge.parent)
-				if edge.apply(parent, child) {
-					this.types.set(edge.parent, parent)?
-					changed = true
-				}
-			}
-		}
-		for edge in this.unresolved {
-			parent := this.typ(edge.parent)
-			if parent.pending_lifetime {
-				parent.pending_lifetime = false
-				this.types.set(edge.parent, parent)?
-			}
-		}
-		this.unresolved.clear()
+		this.lifetimes.resolve(this.types.view_mut())?
 	}
 
 	func define(t Type) Result<int64> {
@@ -930,7 +889,12 @@ class Model {
 		switch form {
 			case Form.result:
 				error := this.typ(failure)
-				t.carries = (mode == Mode.owner && inner.carries) || error.carries
+				if mode == Mode.owner {
+					this.inherit_lifetime(t, this.types.len, elem, LifetimeUse.result)?
+				}
+				if error.resource() {
+					this.inherit_lifetime(t, this.types.len, failure, LifetimeUse.result)?
+				}
 				by_address := inner.returns_address(mode)
 				t.align = by_address ? int64(8) : inner.align
 				t.count = by_address ? int64(8) : inner.size
@@ -967,7 +931,6 @@ class Model {
 				}
 			case Form.optional:
 				t.no_copy = mode != Mode.read && mode != Mode.write && inner.no_copy
-				t.carries = mode == Mode.owner && inner.carries
 				// A copied view can be an all-zero value. Store its tag separately
 				// so that returning it never takes the address of a temporary.
 				if (mode == Mode.read || mode == Mode.write) && !inner.copied_view() {
