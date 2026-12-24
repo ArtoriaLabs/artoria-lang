@@ -83,6 +83,10 @@ slot. Store handles for cyclic links, and keep direct borrows short.
   owned fields in reverse order, including fields omitted from every codec.
   Keep explicit methods for custom invariants. The caller still transfers or
   destroys the owner, e.g. `scoped player := Player.new()?`.
+- A struct with `destroy` but no `new` can build an owner with a literal
+  inside its own methods, e.g. `static func issue(n int32) @owned Ticket => Ticket{id: n}`.
+  Callers must use a factory. Required fields and defaults still apply.
+  Borrowed or owning fields need an explicit constructor.
 - `Type.new(...)` always produces `Result<T, CommonError>`, even for an
   infallible body. `T` is the constructed type with its ownership mode,
   e.g. `@owned Player` for a class. `base.new(...)` initializes the existing

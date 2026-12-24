@@ -4,58 +4,25 @@
 from compiler.frontend.analysis.copies import check_copy
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.ir.code import Code
-from compiler.ir.steps import Operation
 from compiler.ir.lanes import Lane
 from compiler.ir.values.blocks import copy, zero
-from compiler.ir.values.machine import address, load, store, word, branch_zero, constant
+from compiler.ir.values.machine import load, store, word, branch_zero, constant
 from compiler.ir.values.values import allocating_result, begin_result, flag, payload, snapshot
 from compiler.frontend.analysis.bindings import Value, shape
-from compiler.frontend.analysis.loans import writable
-from compiler.lower.call.arguments import arity, exact
+from compiler.lower.call.arguments import arity
 from compiler.lower.diagnostics import payload_tag
 from compiler.frontend.types.resolve import resolve_type
-from compiler.lower.ownership import consume, destroy
+from compiler.lower.ownership import consume
 from compiler.lower.value.expressions import eval
-from compiler.lower.value.failures import rich_common
+from compiler.lower.value.failures import convert_failure
 from compiler.frontend.types.model import Model, Mode, Form
 
-func make_error(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value, Error> {
-	if m.tree.text(token) == "box" {
-		return box(m, c, token, args)
-	}
-	arity(m, token, args, 1)?
-	out := c.temp(m, m.error_type)
-	switch m.tree.text(token) {
-		case "Common":
-			code := exact(m, c, args, m.common)?
-			rich_common(c, out, code)
-		case "Native":
-			code := exact(m, c, args, m.i32)?
-			load(c, code, Lane.result)
-			c.immediate(Operation.shl, Lane.result, 2, 8)
-			c.immediate(Operation.bit_or, Lane.result, 3, 8)
-			store(c, out)
-		case "literal":
-			text := exact(m, c, args, m.text)?
-			if !text.static_storage {
-				return_err m.tree.error_at(token, "Error.literal requires static text")
-			}
-			address(c, text, Lane.result)
-			c.immediate(Operation.bit_or, Lane.result, 2, 8)
-			store(c, out)
-		default:
-			return_err m.tree.error_at(token, "unknown Error constructor")
-	}
-	return out
-}
-
-@private
 func box(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Value, Error> {
 	second := m.tree.node(args).next
 	arity(m, token, args, second != 0 ? int32(2) : int32(1))?
 	value := eval(m, c, args, 0)?
 	t := m.typ(value.typ)
-	if value.depends.id != 0 || value.transient || value.pool != 0 || value.immutable || value.form == Form.error ||
+	if value.depends.id != 0 || value.transient || value.pool != 0 || value.immutable || value.typ == m.error_type ||
 		(!t.plain() && (!t.resource() || value.mode != Mode.owner)) || value.size == 0 {
 		return_err m.tree.issue(token, Reason.boxed_borrow, "box requires a plain value or a self-contained owner")
 	}
@@ -71,7 +38,7 @@ func box(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Valu
 	if value.typ == m.common && second == 0 {
 		typ := m.result(m.error_type, Mode.owner)?
 		status := c.temp(m, typ)
-		rich_common(c, payload(m, status), value)
+		convert_failure(m, c, payload(m, status), value)?
 		constant(c, flag(m, status), 0)
 		return status
 	}
@@ -82,8 +49,8 @@ func box(@borrow_mut m Model, @borrow_mut c Code, token, args int64) Result<Valu
 	if second != 0 {
 		cause = eval(m, c, second, 0)?
 		if cause.typ == m.common {
-			handle := c.temp(m, m.u64)
-			rich_common(c, handle, cause)
+			handle := c.temp(m, m.error_type)
+			convert_failure(m, c, handle, cause)?
 			cause = handle
 		} else if cause.typ == m.error_type && cause.local == 0 {
 			consume(m, c, cause)?
@@ -118,8 +85,7 @@ func error_value(@borrow_mut m Model, @borrow_mut c Code, handle Value, token, t
 	}
 	typ := resolve_type(m, types)?
 	t := m.typ(typ)
-	if !t.plain() && t.form != Form.object && t.form != Form.resource && t.form != Form.text &&
-		!(t.form == Form.union && t.needs_drop) {
+	if typ == m.error_type || (!t.plain() && !t.resource()) {
 		return_err m.tree.error_at(token, "expected a self-contained diagnostic type")
 	}
 	by_value := t.plain() && !t.no_copy
@@ -157,46 +123,4 @@ func error_value(@borrow_mut m Model, @borrow_mut c Code, handle Value, token, t
 	}
 	c.mark(end)
 	return out
-}
-
-func error_method(@borrow_mut m Model, @borrow_mut c Code, value Value, token, args int64) Result<Value, Error> {
-	arity(m, token, args, 1)?
-	switch m.tree.text(token) {
-		case "wrap":
-			if value.mode != Mode.owner && value.mode != Mode.write {
-				return_err m.tree.error_at(token, "wrap needs a writable error")
-			}
-			writable(m, c.flow, value)?
-			message := exact(m, c, args, m.text)?
-			if !message.static_storage {
-				return_err m.tree.error_at(token, "wrap requires static text")
-			}
-			typ := m.result(0, Mode.plain)?
-			out := c.temp(m, typ)
-			address(c, value, Lane.arg0)
-			address(c, message, Lane.arg1)
-			c.allocating(m.tree.find(m.tree.errors, "wrap"), 2)
-			store(c, flag(m, out))
-			return out
-		case "has_cause":
-			arg := eval(m, c, args, 0)?
-			if arg.typ == m.common {
-				handle := c.temp(m, m.u64)
-				rich_common(c, handle, arg)
-				arg = handle
-			} else if arg.typ != m.error_type {
-				return_err m.tree.error_at(token, "has_cause expects a CommonError or Error")
-			}
-			out := c.temp(m, m.boolean)
-			load(c, value, Lane.arg0)
-			load(c, arg, Lane.arg1)
-			c.call(m.tree.find(m.tree.errors, "has_cause"), 2)
-			store(c, out)
-			if arg.typ == m.error_type && arg.local == 0 && arg.mode == Mode.owner {
-				consume(m, c, arg)?
-				destroy(m, c, arg)?
-			}
-			return out
-	}
-	return_err m.tree.error_at(token, "unknown Error method")
 }

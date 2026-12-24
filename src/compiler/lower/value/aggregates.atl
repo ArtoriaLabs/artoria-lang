@@ -1,9 +1,12 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Aggregate literals need default initialization only for omitted fields.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/CodeGen/CGExprAgg.cpp#L1713-L1750
+
 from compiler.ir.code import Code, InitialPlace
 from compiler.frontend.analysis.invariants import Initializers
-from compiler.ir.values.blocks import copy
+from compiler.ir.values.blocks import copy, zero
 from compiler.lower.value.defaults import initialize
 from compiler.lower.value.static_casts import fill_cast
 from compiler.frontend.types.defaults import defaults
@@ -17,7 +20,7 @@ from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.types.capabilities import has_numeric_layout
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.types.model import Model, Form, Mode
+from compiler.frontend.types.model import Model, Form, Mode, Type
 
 @private
 struct Element {
@@ -27,7 +30,30 @@ struct Element {
 }
 
 @private
-func element(m Model, c Code, @borrow_mut inputs Initializers, typ, item, index int64) Result<Element, Error> {
+func index_fields(m Model, c Code, typ int64, n Node) Result<@owned Initializers, Error> {
+	if m.typ(typ).form == Form.array {
+		return Initializers.new(0)?
+	}
+	pending inputs := Initializers.new(usize.try_from(n.third)?)?
+	var slot usize
+	item := n.right
+	for item != 0 {
+		arg := m.tree.node(item)
+		id := field_id(m, c, typ, arg.token, false)?
+		if m.private_set(id, m.info(c.flow.fn).receiver) {
+			return_err m.tree.issue(arg.token, Reason.readonly, "only the declaring type may initialize this field", m.node(id).token)
+		}
+		inputs.register(m, id, arg.token, slot)?
+		if m.info(id).field_range != 0 {
+			unchecked(slot++)
+		}
+		item = arg.next
+	}
+	return inputs
+}
+
+@private
+func element(m Model, inputs Initializers, typ, item, index int64) Result<Element, Error> {
 	t := m.typ(typ)
 	arg := m.tree.node(item)
 	var field, ordered int64
@@ -35,13 +61,9 @@ func element(m Model, c Code, @borrow_mut inputs Initializers, typ, item, index 
 	var offset int64
 	var mode Mode
 	if t.form != Form.array {
-		id := field_id(m, c, typ, arg.token, false)?
-		inputs.register(m, id, arg.token)?
+		id := inputs.field_at(usize.try_from(index)?)?
 		info := m.info(id)
 		slot = info.descriptor_slot
-		if m.private_set(id, m.info(c.flow.fn).receiver) {
-			return_err m.tree.issue(arg.token, Reason.readonly, "only the declaring type may initialize this field", m.node(id).token)
-		}
 		field = info.typ
 		if info.field_range != 0 {
 			ordered = id
@@ -75,17 +97,22 @@ func initializer(@borrow_mut m Model, @borrow_mut c Code, id, typ int64, @borrow
 	return value
 }
 
+// The field index rejects unknown and duplicate names, so a full count
+// leaves no missing or required fields.
+@private @pure @inline
+func complete(t Type, count int64) bool =>
+	!t.parameter && !t.opaque && count == (t.form == Form.array ? t.count : t.field_count)
+
 func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Result<Value, Error> {
 	typ := aggregate_type(m, c, n)?
 	v := c.destination(m, typ, forward)
 	t := m.typ(typ)
 	v.literal = t.form == Form.array && has_numeric_layout(m, typ)
-	// A complete literal writes every byte, except for any padding
-	// between fields or at the end. Preserve default validation.
-	complete := (t.form == Form.array && n.third == t.count) ||
-		(t.form != Form.array && !t.padded && n.third == t.field_count)
-	if !complete || t.custom_default {
-		initialize(m, c, v, n.token, n.right)?
+	scoped inputs := index_fields(m, c, typ, n)?
+	if !complete(t, n.third) {
+		initialize(m, c, v, n.token, n.third, inputs)?
+	} else if t.padded {
+		zero(c, v)
 	}
 	if t.exclusive_view {
 		v.mode = Mode.write
@@ -93,12 +120,11 @@ func composite(@borrow_mut m Model, @borrow_mut c Code, n Node, forward bool) Re
 		v.mode = Mode.read
 	}
 	@readonly mark := c.flow.loans.len
-	scoped inputs := Initializers.new()?
 	item := n.right
 	var index int64
 	for item != 0 {
 		arg := m.tree.node(item)
-		part := element(m, c, inputs, typ, item, index)?
+		part := element(m, inputs, typ, item, index)?
 		field := part.typ
 		dst := v.part(part.offset, m.typ(field).size)
 		exclusive := part.mode == Mode.write
@@ -160,13 +186,15 @@ func write_scalar(@borrow_mut buffer bytes, offset int64, @borrow value Value) R
 }
 
 func fill_data(@borrow_mut m Model, @borrow_mut c Code, n Node, typ, start int64, @borrow_mut buffer bytes) Result<void, Error> {
-	defaults(m, typ, n.token, n.right, start, buffer)?
-	scoped inputs := Initializers.new()?
+	scoped inputs := index_fields(m, c, typ, n)?
+	if !complete(m.typ(typ), n.third) {
+		defaults(m, typ, n.token, n.third, start, buffer, inputs)?
+	}
 	item := n.right
 	var index int64
 	for item != 0 {
 		arg := m.tree.node(item)
-		part := element(m, c, inputs, typ, item, index)?
+		part := element(m, inputs, typ, item, index)?
 		offset := unchecked(start + part.offset)
 		expr := m.tree.node(arg.left)
 		if expr.op == Op.composite {

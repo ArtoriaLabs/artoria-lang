@@ -1,20 +1,43 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Prefer direct stores when few defaults are missing, bulk copies for
+// dense images. Omitted array elements always form a single suffix.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/walk/complit.go#L72-L82
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/CodeGen/CGExprAgg.cpp#L1949-L1965
+
 from compiler.ir.values.literals import literal
 from compiler.ir.code import Code
 from compiler.ir.values.blocks import copy, zero
 from compiler.ir.values.machine import constant
 from compiler.ir.values.values import indirect
 from compiler.frontend.analysis.bindings import Value, shape
+from compiler.frontend.analysis.invariants import Initializers
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.defaults import defaults
+from compiler.frontend.types.defaults import check_omitted, defaults
 from compiler.frontend.types.model import Model, Form, Mode
 
-func initialize(m Model, @borrow_mut c Code, dst Value, token, supplied int64) Result<void, Error> {
+func initialize(m Model, @borrow_mut c Code, dst Value, token, supplied int64,
+				@borrow fields Initializers? = null) Result<void, Error> {
 	t := m.typ(dst.typ)
+	// A scalar immediate and its store typically cost less than setting
+	// up a copy from a constant pool for up to four missing fields.
+	if fields != null && !t.parameter && !t.opaque && !t.padded &&
+		(t.form == Form.record || t.form == Form.resource) && unchecked(t.field_count - supplied) <= 4 {
+		return initialize_fields(m, c, dst.typ, dst, fields, token)
+	}
+	var skip int64
+	place := dst
+	if t.form == Form.array && supplied > 0 {
+		if supplied > t.count {
+			return_err m.tree.error_at(token, "too many array elements")
+		}
+		skip = unchecked(supplied * m.typ(t.elem).size)
+		place = dst.part(skip, unchecked(t.size - skip))
+		place.form = Form.array
+	}
 	if !t.custom_default {
-		zero(c, dst)
+		zero(c, place)
 		return
 	}
 	if t.form == Form.enumeration {
@@ -24,31 +47,22 @@ func initialize(m Model, @borrow_mut c Code, dst Value, token, supplied int64) R
 		constant(c, dst, m.info(t.default_member).offset)
 		return
 	}
-	data := initial_image(m, c, dst.typ, token, supplied)?
-	if !c.checking {
-		copy(c, dst, data)
-	}
-}
-
-// Keep large defaults in the constant image.
-@private
-func initial_image(m Model, @borrow_mut c Code, typ, token, supplied int64) Result<Value, Error> {
 	c.decoded.clear()
-	c.decoded.resize(usize.try_from(m.typ(typ).size)?)?
-	defaults(m, typ, token, supplied, 0, c.decoded)?
-	if c.checking {
-		return Value{}
+	c.decoded.resize(usize.try_from(t.size)?)?
+	defaults(m, dst.typ, token, supplied, 0, c.decoded, fields)?
+	if !c.checking && place.size != 0 {
+		label := c.constants.intern(c.decoded.drop(skip).text())?
+		descriptor := Value{global_id: unchecked(-label), size: 8}
+		data := indirect(c, descriptor)
+		data.size = place.size
+		copy(c, place, data)
 	}
-	label := c.constants.intern(c.decoded.text())?
-	descriptor := Value{global_id: unchecked(-label), size: 8}
-	data := indirect(c, descriptor)
-	data.size = m.typ(typ).size
-	return data
 }
 
-// Constructor storage is already zeroed. Fields without defaults are
-// tracked separately by definite initialization in the constructor.
-func initialize_fields(m Model, @borrow_mut c Code, typ int64, @borrow storage Value) Result<void, Error> {
+// A constructor starts with zeroed storage and tracks required writes
+// separately. A literal must initialize every omitted field here.
+func initialize_fields(m Model, @borrow_mut c Code, typ int64, @borrow storage Value,
+					@borrow fields Initializers? = null, token int64 = 0) Result<void, Error> {
 	t := m.typ(typ)
 	if t.parent != 0 && m.typ(t.parent).custom_default {
 		initialize_fields(m, c, t.parent, storage)?
@@ -58,7 +72,14 @@ func initialize_fields(m Model, @borrow_mut c Code, typ int64, @borrow storage V
 	for member != 0 {
 		field := m.tree.node(member)
 		if field.op == Op.field && !m.tree.has(field.attrs, "static") {
-			info := m.info(unchecked(member + shift))
+			index := unchecked(member + shift)
+			if selected := fields {
+				if selected.includes(index)? {
+					member = field.next
+					continue
+				}
+			}
+			info := m.info(index)
 			target := m.typ(info.typ)
 			if field.right != 0 {
 				dst := shape(m, storage.part(info.offset, 0), info.typ)
@@ -68,6 +89,10 @@ func initialize_fields(m Model, @borrow_mut c Code, typ int64, @borrow storage V
 				} else {
 					constant(c, dst, m.info(unchecked(field.right + shift)).offset)
 				}
+			} else if fields != null {
+				check_omitted(m, token, member)?
+				dst := shape(m, storage.part(info.offset, 0), info.typ)
+				initialize(m, c, dst, token, 0)?
 			} else if target.custom_default && !target.needs_value && (info.mode == Mode.plain || t.automatic) {
 				dst := shape(m, storage.part(info.offset, 0), info.typ)
 				initialize(m, c, dst, field.token, 0)?

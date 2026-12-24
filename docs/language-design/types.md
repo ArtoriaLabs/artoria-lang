@@ -141,7 +141,7 @@ of `int32`. Apply `@range` to the declaration to restrict its values. Both
 endpoints are inclusive compile-time integers.
 
 ```atl
-from std.attributes import range
+from std.contracts import range
 
 @range(min: 1, max: 10**5)
 type UserId int32
@@ -321,6 +321,8 @@ struct Operations<T Any> {
 `T is Bound` strengthens the bound only inside that function or method.
 Other methods of the same type remain available. Import `Any` and `Comparable`
 from `std.generics`. Prefer aliases for long bounds using `&` and `|`.
+For a closed choice such as `A | B`, the `else` branch of `if T is A`
+can use the value as `B`. A third possible type would need another test.
 
 ## Exponentiation
 

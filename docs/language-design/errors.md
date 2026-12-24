@@ -235,10 +235,9 @@ if result is Result.Success {
   occupies 8 bytes in release builds.
 - `Result<void, CommonError>` occupies one byte in release builds. A raw
   `Result<void, uint8>` has 257 states and needs more than one byte.
-- On AMD64, `Error` occupies a single word. Two low bits distinguish an
-  aligned owner, a common code, a static literal descriptor and a native
-  `int32`. Zero encodes success in
-  `Result<void, Error>`.
+- When `E` is a bounded integer excluding zero or a single-field wrapper
+  around one, `Result<void, E>` uses zero for success. This keeps both
+  `Error` and `Result<void, Error>` to one word in release builds.
 - `Error.box(value, move(cause))?` attaches a cause explicitly. Inspect the
   public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
   are borrowed from the diagnostic. Boxing a bare common code needs no heap.

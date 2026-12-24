@@ -59,9 +59,13 @@ def test(target, config):
         run([compiler, *args], timeout=timeout)
 
     def diagnostics(folder):
-        # Each pair compiles both variants in both modes for every hosted target.
-        atl("run", "-cache", cache, WORK / "tests/toolchain/diagnostics",
-            "--", folder, WORK / "src/stdlib", timeout=900)
+        # Run the binary directly so a timeout stops it before workspace
+        # cleanup. Each pair checks both variants in both modes on every target.
+        program = WORK / (target + "-diagnostics")
+        if not program.is_file():
+            atl("build", "-O2", "-cache", cache, "-o", program, WORK / "tests/toolchain/diagnostics")
+        pairs = sum(1 for _ in folder.rglob("*.atl"))
+        run([program, folder, WORK / "src/stdlib"], timeout=max(180, 4 * pairs))
 
     if config["cross"]:
         import cross

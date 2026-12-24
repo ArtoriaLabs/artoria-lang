@@ -84,9 +84,16 @@ def verify(compiler, work):
         raise AssertionError(f"missing provider path {lines}")
 
     # A custom console must replace both streams on a supported OS.
-    build("custom.atl", "CAPTURE")
+    build("custom.atl", "CAPTURE", "NO_HEAP")
     if invoke([binary]):
         raise AssertionError("custom console leaked output to the host")
+    build("custom.atl", "CAPTURE", "BUFFERED")
+    if invoke([binary]):
+        raise AssertionError("buffered console leaked output to the host")
+    lines = invoke([compiler, "check", "-D", "CAPTURE", "-D", "BUFFERED", "-D", "NO_HEAP",
+                    SOURCE / "custom.atl"], 1)
+    if lines is not None and not any("E3301" in line and "custom.atl" in line for line in lines):
+        raise AssertionError(f"missing allocation diagnostic on the application caller in {lines}")
     # An assertion with a message can be the only console use.
     build("custom.atl", "CAPTURE", "MESSAGE")
     if invoke([binary]):
