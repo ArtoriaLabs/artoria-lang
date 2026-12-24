@@ -87,6 +87,24 @@ struct Unit {
 	var end_methods usize
 }
 
+// Every file emits at least an EOF, even when #platform excludes it.
+// A page records the file at its first token and one bit for each
+// subsequent file start. Counting the bits through a token gives the
+// file index in constant time without a mutable last-lookup cache.
+@private struct FilePage {
+	var first int64
+	var starts uint64
+
+	@pure @inline
+	func locate(token int64) int64 {
+		if likely(this.starts == 0) {
+			return this.first
+		}
+		shift := 63 - (uint64.wrap(token) & 63)
+		return unchecked(this.first + int64((this.starts << shift).count_ones()))
+	}
+}
+
 // File and record scopes are immutable after binding. Use the existing
 // source spans as keys so an alias doesn't allocate an extra string.
 struct Symbol {
@@ -102,6 +120,7 @@ class Syntax {
 	var in_unsafe, has_paths bool
 	var nodes List<Node>
 	var files List<Unit>
+	@private var pages List<FilePage>
 	var symbols List<Symbol>
 	// A positive token introduces a name. A negative entry closes
 	// that many bindings. File declarations are indexed before replay
@@ -151,6 +170,7 @@ class Syntax {
 		pending this.qualified = bytes.new()?
 		pending this.nodes = List<Node>.new()?
 		pending this.files = List<Unit>.new()?
+		pending this.pages = List<FilePage>.new()?
 		pending this.symbols = List<Symbol>.new()?
 		pending this.lexical = List<int64>.new()?
 		pending this.methods = List<MethodUse>.new()?
@@ -170,6 +190,7 @@ class Syntax {
 		this.methods.destroy()
 		this.lexical.destroy()
 		this.symbols.destroy()
+		this.pages.destroy()
 		this.files.destroy()
 		this.nodes.destroy()
 		this.qualified.destroy()
@@ -209,7 +230,22 @@ class Syntax {
 	func finish_file(start, stop int64, excluded bool) Result {
 		added := this.tokens.view().drop(this.cursor).len
 		reserve_space(this.nodes, added >> 1)?
-		this.files.append(Unit{path_start: start, path_end: stop, first: this.cursor, excluded: excluded})?
+		this.add_file(Unit{path_start: start, path_end: stop, first: this.cursor, excluded: excluded})?
+	}
+
+	// Parsing, snapshot restoration and generated files share one index.
+	func add_file(file Unit) Result {
+		index := isize(this.files.len)
+		offset := uint64.wrap(file.first) & 63
+		if offset != 0 {
+			@borrow_mut page := this.pages.at_mut(file.first >> 6)?
+			page.starts |= uint64(1) << offset
+		}
+		end := (this.tokens.len + 63) >> 6
+		for this.pages.len < end {
+			this.pages.append(FilePage{first: index})?
+		}
+		this.files.append(file)?
 	}
 
 	@readonly
@@ -284,24 +320,17 @@ class Syntax {
 
 	@pure
 	func file_of(token int64) int64 {
-		var lo int64
-		var hi isize = this.files.len
-		for unchecked(hi - lo) > 1 {
-			middle := unchecked(lo + hi) >> 1
-			if this.unit(middle).first > token {
-				hi = middle
-			} else {
-				lo = middle
-			}
+		if @borrow page := this.pages.get(token >> 6) {
+			return page.locate(token)
 		}
-		return lo
+		return token < 0 || this.files.len == 0 ? int64(0) : isize(this.files.len) - 1
 	}
 
 	@pure
 	func attr(attrs int64, kind Modifier) int64 {
 		current := attrs
-		for current != 0 {
-			item := this.node(current)
+		for current > 0 && current < this.nodes.len {
+			@borrow item := this.nodes[current]
 			if item.modifier == kind {
 				return current
 			}

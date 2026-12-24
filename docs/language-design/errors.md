@@ -223,8 +223,10 @@ if result is Result.Success {
 ## Rich errors and storage
 
 - `Error.Common(code)`, `Error.Native(code)` and `Error.literal("message")`
-  need no allocation. `Error.box(value)?` explicitly requests fallible
-  storage for a typed value.
+  need no allocation. `Error.box(value)?` and `Error.with_cause(value, cause)?`
+  accept `T Transferable` because the resulting error can cross threads.
+  An owner that retains a borrow or must stay on one thread fails this
+  check at the boxing call. Use a typed failure for a local-only payload.
   `err.wrap("operation")` returns a `Result` and updates the owner only on
   success. Failure leaves the original error intact. Reporting and
   destruction walk the chain iteratively.
@@ -238,9 +240,10 @@ if result is Result.Success {
 - When `E` is a bounded integer excluding zero or a single-field wrapper
   around one, `Result<void, E>` uses zero for success. This keeps both
   `Error` and `Result<void, Error>` to one word in release builds.
-- `Error.with_cause(value, move(cause))?` attaches a cause explicitly. Inspect the
-  public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
-  are borrowed from the diagnostic. Boxing a bare common code needs no heap.
+- `Error.with_cause(value, move(cause))?` takes ownership of the cause.
+  Inspect the outer payload with `err.get<T>()`. A different type gives
+  `null`. Borrowed results stay tied to the diagnostic. Boxing a bare
+  common code needs no heap.
 - A boxed value uses its ordinary formatter when available. Other payloads
   display `unprintable error`. Inspecting or dropping a box requires no
   type name or formatter. Cleanup still runs for owned values.

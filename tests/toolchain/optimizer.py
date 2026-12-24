@@ -1002,6 +1002,13 @@ def verify(compiler, work):
         ("ir", "-cpu", "amd64-v2"),
     ):
         expect_status([compiler, *args, "-o", listing, source], 1)
+    # Checking alone does not inline. A captured callback must keep its
+    # effects after replaying the inlined owner into the caller.
+    callback = Path(__file__).parents[1] / "rejected" / "effects" / "inline_callback.atl"
+    for level in ("-O2", "-O3"):
+        command = [compiler, "obj", level, "-verify-ir", "-o", directory / "callback.o"]
+        expect_status([*command, callback], 1)
+        run([*command, "-D", "ACCEPT", callback])
     checks = Path(__file__).parent / "fixtures" / "verify"
     for suite in ("checks.atl", "amd64.atl", "conditions.atl", "bitwise.atl"):
         run([compiler, "test", "-force", "-O3", "-verify-ir", checks / suite])

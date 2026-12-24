@@ -19,10 +19,14 @@ of a transferable owner also excludes reads. A borrowed worker must finish withi
 the starting function, even with `@depends`. It can hold a local descriptor.
 
 Import `transferable` from `std.memory.ownership` and apply `@transferable`
-to a struct or oneof to allow ownership to cross threads. Stored types must
-also transfer and the value cannot retain loans. Both success and failure
-payloads are checked. This permission does not grant concurrent read access.
-For raw storage the author must ensure another thread may use and release it.
+to a struct, oneof or `@sealed` class to allow ownership to cross threads.
+Stored types must also transfer. Both success and failure payloads are
+checked. Concurrent access requires a separate guarantee. For raw storage
+the author must ensure another thread may use and release it.
+
+Use `SelfContained` from `std.generics` when a type must retain no outside
+loans. Use `Transferable` when it must also be safe to move to another
+thread. Plain values and owned strings satisfy both.
 
 `thread.join(move(job))` consumes the owner and returns the worker's typed
 result. Destruction waits and releases any result. A pending job therefore
