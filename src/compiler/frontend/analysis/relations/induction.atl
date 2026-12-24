@@ -6,7 +6,7 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L5671-L5701
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/loopbce.go#L199-L227
 
-from compiler.frontend.analysis.bindings import Local, Value
+from compiler.frontend.analysis.bindings import Local, Value, Progress
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.numeric_diagnostics import arithmetic_reason
 from compiler.frontend.analysis.proofs import prove as prove_operation
@@ -21,6 +21,8 @@ from compiler.frontend.types.model import Model, Form
 struct LoopState {
 	var first, entry usize
 	var end Place
+	var serial uint32
+	var steps uint64
 	var counted, closed, guarded bool
 }
 
@@ -28,6 +30,7 @@ struct LoopState {
 struct Obligation {
 	var value, ceiling Place
 	var ordinal, site, typ int64
+	var growth uint64
 	var op, operation Operator
 	var optional, discarded, unresolved bool
 
@@ -101,6 +104,7 @@ func incoming_range(m Model, facts Relations, @borrow v Value) Interval {
 
 struct Induction {
 	@private_set var active LoopState
+	@private var serial uint32
 	@private var obligations List<Obligation>
 
 	@no_heap
@@ -114,6 +118,7 @@ struct Induction {
 	@no_heap
 	func reset() {
 		this.active = LoopState{}
+		this.serial = 0
 		this.obligations.clear()
 	}
 
@@ -121,9 +126,10 @@ struct Induction {
 	func tracking() bool => this.obligations.len != this.active.first
 
 	@no_heap
-	func enter(paths usize, guarded bool) LoopState {
+	func enter(paths usize, guarded bool) Result<LoopState> {
 		outer := this.active
-		this.active = LoopState{first: this.obligations.len, entry: paths, guarded: guarded}
+		checked(this.serial++)?
+		this.active = LoopState{first: this.obligations.len, entry: paths, guarded: guarded, serial: this.serial}
 		return outer
 	}
 
@@ -136,6 +142,7 @@ struct Induction {
 	// endpoint so the loop's captured limit keeps its meaning on exit.
 	@no_heap
 	func count(m Model, locals Local[], fn int64, @borrow limit Value) {
+		this.active.steps = range_of(limit.bounds, m.typ(limit.typ)).hi
 		if limit.typ != m.index_type {
 			return
 		}
@@ -218,11 +225,89 @@ struct Induction {
 		}
 	}
 
+	// Track the greatest change in one traversal of the body. A known
+	// nonwrapping offset survives temporaries and all assignment syntaxes.
+	// A write through a different name or a nested loop loses the fact.
+	@pure
+	func update(m Model, facts Relations, local Local, @borrow target, source Value) Progress {
+		progress := local.progress
+		if progress.loop != this.active.serial || target.slot != local.value.slot ||
+				target.typ != source.typ || target.indirect || target.offset != 0 {
+			return Progress{}
+		}
+		if source.bounds.known && source.bounds.lo == 0 && source.bounds.hi == 0 {
+			return Progress{loop: progress.loop}
+		}
+		if place(source).same(place(target)) {
+			return progress
+		}
+		if step := facts.neighbor(m, place(source), target.typ, false) {
+			if step.origin.same(place(target)) && step.amount <= 0xffffffff - progress.growth {
+				progress.growth += step.amount
+				return progress
+			}
+		}
+		return Progress{}
+	}
+
+	// If the body runs at most N times, a zero-based recurrence can
+	// advance by floor(MAX / N) each time. Use the bound only on demand.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L7051-L7066
+	@private
+	func increase(m Model, locals Local[], @borrow x, amount Value, site int64) Result<Interval?> {
+		if !amount.immediate || amount.bits <= 0 || x.local <= 0 || x.indirect ||
+				x.offset != 0 || x.origin().id != x.local || this.active.steps == 0 {
+			return null
+		}
+		@borrow local := locals.at(x.local - 1)?
+		if local.progress.loop != this.active.serial || local.value.slot != x.slot ||
+				local.value.typ != x.typ || local.field != 0 {
+			return null
+		}
+		max := limits(m.typ(x.typ)).hi
+		allowance := max / this.active.steps
+		step := uint64(amount.bits)
+		change := uint64(local.progress.growth) + step
+		if change > allowance {
+			return null
+		}
+		this.obligations.append(Obligation{
+			value: place(x), typ: x.typ, site: site, growth: allowance, operation: Operator.add,
+		})?
+		return Interval{known: true, lo: step, hi: max - (allowance - change)}
+	}
+
+	// The saved back-edge path joins fallthrough and every continue,
+	// even one before the operation that needed this proof. Breaks and
+	// returns cannot feed another iteration.
+	func verify_growth(m Model, paths List<Local>, entry usize) Result<void, Error> {
+		for i in this.active.first..this.obligations.len {
+			@borrow_mut claim := this.obligations[i]
+			if claim.growth == 0 {
+				continue
+			}
+			id := usize.try_from(claim.value.root.id)?
+			at := checked(entry + (id - 1))?
+			@borrow local := paths.at(at)?
+			if local.progress.loop != this.active.serial || local.progress.growth > claim.growth {
+				return_err m.tree.issue(claim.site, Reason.overflow,
+					"cannot prove a safe maximum increase on every path to the next iteration")
+			}
+			claim.discarded = !this.active.counted || claim.typ != m.index_type || local.progress.growth > 1
+		}
+	}
+
 	// Try the incoming intervals only on an unresolved operation.
 	// A write removes the corresponding facts from the saved path.
 	// Publish just the endpoints used by this proof, never every
 	// entry interval as an unconditional loop invariant.
-	func arithmetic(m Model, @borrow_mut facts Relations, @borrow x, y Value, op Operator, site int64) Result<Interval?> {
+	func arithmetic(m Model, @borrow_mut facts Relations, locals Local[], @borrow x, y Value,
+			op Operator, site int64) Result<Interval?> {
+		if op == Operator.add && this.active.steps != 0 {
+			if change := this.increase(m, locals, x.immediate ? y : x, x.immediate ? x : y, site)? {
+				return change
+			}
+		}
 		if this.active.closed {
 			return null
 		}
@@ -313,7 +398,7 @@ struct Induction {
 		var pending_entry bool
 		for i in this.active.first..this.obligations.len {
 			@borrow_mut obligation := this.obligations[i]
-			if obligation.discarded {
+			if obligation.discarded || obligation.growth != 0 {
 				continue
 			}
 			if obligation.ordinal == 0 {
@@ -365,7 +450,10 @@ struct Induction {
 			if early || obligation.discarded {
 				continue
 			}
-			if obligation.ordinal != 0 {
+			if obligation.growth != 0 {
+				end := this.active.end.location(m, m.index_type)
+				facts.require(obligation.value.location(m, obligation.typ), end, Operator.less_equal)?
+			} else if obligation.ordinal != 0 {
 				end := this.active.end.location(m, m.index_type)
 				facts.require(obligation.value.location(m, m.index_type), end, Operator.equal)?
 				if !obligation.ceiling.same(this.active.end) {
