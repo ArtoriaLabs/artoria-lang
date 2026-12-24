@@ -12,7 +12,8 @@ from compiler.ir.values.comparisons import compare
 from compiler.ir.values.machine import store, word, compare_words
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.relations import Relations
-from compiler.frontend.analysis.relations.facts import Place, Strength
+from compiler.frontend.analysis.relations.facts import Strength
+from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.analysis.constants import fold_integer, integer_constant, float_operation
 from compiler.frontend.analysis.proofs import prove, success_range, ordered_difference
 from compiler.frontend.analysis.ranges import Interval, range_of, limits
@@ -85,7 +86,7 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 		}
 	}
 	var bounds Interval
-	var ceiling Place?
+	scoped ceilings := Worklist.new()?
 	if op.wrapping() {
 		// Wrapping permits overflow. A range remains useful if neither
 		// endpoint can actually wrap, including inside unchecked(...).
@@ -115,17 +116,22 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 			// Preserve a symbolic ceiling even when intervals alone prove
 			// the machine addition. A later index may need the ordering.
 			if !safe || (!x.immediate && !y.immediate) {
-				ceiling = c.flow.relations.sum_limit(x, y)?
-				if total := ceiling {
+				c.flow.relations.sum_limits(x, y, ceilings)?
+				if !ceilings.empty() {
 					if !safe {
 						bounds = Interval{known: true, hi: limits(t).hi}
 						safe = true
 					}
-					if total.strength == Strength.sufficient && bounds.hi == limits(t).hi && bounds.hi > 0 {
-						bounds.hi--
-					}
 				}
 			}
+		}
+		if !safe && op == Operator.add && (c.flow.relations.headroom(m, x, y)? ||
+				c.flow.relations.headroom(m, y, x)?) {
+			bounds = limits(t)
+			if nonnegative(x) && nonnegative(y) {
+				bounds.lo = 0
+			}
+			safe = true
 		}
 		if !safe && c.math.active && !c.math.wrapping {
 			if op == Operator.shl || op == Operator.shr {
@@ -164,8 +170,13 @@ func arithmetic(m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, to
 			c.flow.relations.require_sum(x, y, out, Operator.equal, derived: true)?
 		}
 		derive_order(m, c.flow.relations, x, y, out, op)?
-		if total := ceiling {
-			order := total.strength == Strength.sufficient ? Operator.less : Operator.less_equal
+		for !ceilings.empty() {
+			total := ceilings.next()?
+			strict := total.strength == Strength.sufficient
+			if strict && out.bounds.hi == limits(t).hi && out.bounds.hi > 0 {
+				out.bounds.hi--
+			}
+			order := strict ? Operator.less : Operator.less_equal
 			c.flow.relations.require(out, total.location(m, x.typ), order, derived: true)?
 		}
 	}
@@ -223,6 +234,7 @@ func derive_order(m Model, @borrow_mut relations Relations, @borrow x, y Value, 
 		// divisor. A negative dividend need not yield a valid index.
 		relations.require(out, y, Operator.less, derived: true)?
 	}
+	track := relations.head != 0 || relations.tracking() || x.order_field != 0
 	fixed := y.immediate && y.bits > 0 && y.bits <= 0xffff_ffff
 	switch op {
 		case .bit_and:
@@ -243,11 +255,14 @@ func derive_order(m Model, @borrow_mut relations Relations, @borrow x, y Value, 
 				relations.reduced(m, out, x, decreases(x, y, op))?
 			}
 		case .add, .wrap_add:
-			if fixed && (relations.head != 0 || x.order_field != 0) {
+			if x.immediate && !y.immediate {
+				return derive_order(m, relations, y, x, out, op)
+			}
+			if fixed && track {
 				relations.step(m, x, out, true, uint32.wrap(y.bits))?
 			}
 		case .sub, .wrap_sub:
-			if relations.head == 0 && x.order_field == 0 {
+			if !track {
 				return
 			}
 			if fixed {

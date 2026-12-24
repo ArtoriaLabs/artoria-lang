@@ -333,6 +333,15 @@ func extend_reserved(items T[]) { ... }
 For unsigned integers, `@requires` and `@ensures` can bound a two-term sum
 with `<`, `<=` or `==`. The condition above means `this.len + items.len <=
 this.capacity`. A guard on the remaining space proves that the addition fits.
+Known gaps add along a chain. For example, `a + 3 <= b && b + 5 <= c`
+proves `a + 8 <= c`. A nonwrapping sum keeps its bound when terms are
+reordered or replaced with smaller values.
+
+In a loop, `low < high` makes `low + (high - low) / 2` strictly less
+than `high` for unsigned integers. To use a bound such as `high <= data.len`
+across iterations, ATL checks it on entry and on every path back to the
+guard, including `continue`. A bound used after the loop must also hold
+when the body runs zero times.
 
 Use `return` in `@ensures` for a value or a projection of the result. For example,
 `@ensures(return < slots.len)` on a function returning `Result<usize>` lets

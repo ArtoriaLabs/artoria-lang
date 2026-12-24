@@ -8,7 +8,9 @@
 
 from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.analysis.ranges import limits
 from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.worklist import Worklist
 from compiler.frontend.analysis.relations.facts import Place, Strength, place
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
@@ -17,20 +19,68 @@ from compiler.frontend.types.model import Model
 struct LoopState {
 	var first, entry usize
 	var end Place
-	var counted, closed bool
+	var counted, closed, guarded bool
 }
 
 @private
 struct Obligation {
 	var value, ceiling Place
 	var ordinal, site, typ int64
-	var strict bool
+	var strict, optional, discarded bool
 }
 
 // A computed address could name a different element on the next trip.
 @private @pure
-func local_counter(@borrow p Place) bool =>
+func local_place(@borrow p Place) bool =>
 	p.slot > 0 && !p.indirect && p.root.id > 0 && p.root.field >= 0
+
+// Intersect x <= h in the current body with h <= y at loop entry.
+// Each search visits a vertex at most twice, even with cycles. Reuse
+// the incoming search for the zero-iteration case before restoring
+// the current path. Every proposed relation still needs a back-edge proof.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L1351-L1409
+@private
+func bound(m Model, @borrow_mut facts Relations, entry, typ int64, x, y Place, strict, guarded bool,
+		@borrow_mut prior Worklist) Result<Place?> {
+	scoped live := Worklist.new()?
+	live.add(x)?
+	for !live.empty() {
+		current := live.next()?
+		facts.neighbors(live, current, typ, reverse: false, strict: strict)?
+	}
+	head := facts.head
+	facts.restore(entry)?
+	prior.add(y)?
+	var candidate Place?
+	var sufficient bool
+	for !prior.empty() {
+		current := prior.next()?
+		if !sufficient && local_place(current) && !current.same(y) {
+			if path := live.seen(current)? {
+				if !strict || path == Strength.sufficient {
+					current.strength = Strength.weak
+					candidate = current
+					sufficient = true
+					if !guarded {
+						break
+					}
+				} else if current.strength == Strength.sufficient {
+					candidate = current
+				}
+			}
+		}
+		facts.neighbors(prior, current, typ, reverse: true, strict: strict && !sufficient)?
+	}
+	if guarded && candidate != null {
+		prior.add(Place{offset: int64.wrap(limits(m.typ(typ)).lo)})?
+		for !prior.empty() {
+			current := prior.next()?
+			facts.neighbors(prior, current, typ, reverse: true, strict: false)?
+		}
+	}
+	facts.restore(head)?
+	return candidate
+}
 
 struct Induction {
 	@private_set var active LoopState
@@ -54,10 +104,15 @@ struct Induction {
 	func tracking() bool => this.obligations.len != this.active.first
 
 	@no_heap
-	func enter(paths usize) LoopState {
+	func enter(paths usize, guarded bool) LoopState {
 		outer := this.active
-		this.active = LoopState{first: this.obligations.len, entry: paths}
+		this.active = LoopState{first: this.obligations.len, entry: paths, guarded: guarded}
 		return outer
+	}
+
+	@no_heap
+	func changed_guard() {
+		this.active.guarded = false
 	}
 
 	// A counted loop runs once per ordinal in 0..end. Require a stable
@@ -94,7 +149,8 @@ struct Induction {
 				(!y.immediate && !b.fixed_location(locals) && !b.stable_in_loop(locals, m.info(fn))) {
 			return false
 		}
-		if middle := facts.inductive_bound(entry, x.typ, a, b, strict)? {
+		scoped prior := Worklist.new()?
+		if middle := bound(m, facts, entry, x.typ, a, b, strict, this.active.guarded, prior)? {
 			strict_bound := middle.strength == Strength.sufficient
 			value := middle.location(m, x.typ)
 			facts.require(value, y, strict_bound ? Operator.less : Operator.less_equal)?
@@ -106,9 +162,29 @@ struct Induction {
 			this.obligations.append(Obligation{
 				value: middle, ceiling: b, site: site, typ: x.typ, strict: strict_bound,
 			})?
+			if this.active.guarded {
+				this.exit_bounds(facts, prior, middle, b, x.typ)?
+			}
 			return true
 		}
 		return false
+	}
+
+	// An additional candidate must be bounded both before the first
+	// iteration and on the current path. The back edges can disprove
+	// it without invalidating the bound required by the original use.
+	@private
+	func exit_bounds(facts Relations, prior Worklist, middle, ceiling Place, typ int64) Result {
+		scoped body := Worklist.new()?
+		middle.strength = Strength.weak
+		body.add(middle)?
+		for !body.empty() {
+			current := body.next()?
+			if local_place(current) && !current.same(middle) && !current.same(ceiling) && prior.seen(current)? != null {
+				this.obligations.append(Obligation{value: current, ceiling: ceiling, typ: typ, optional: true})?
+			}
+			facts.neighbors(body, current, typ, reverse: true, strict: false)?
+		}
 	}
 
 	@private
@@ -116,7 +192,7 @@ struct Induction {
 		end := this.active.end.location(m, m.index_type)
 		a := place(x)
 		b := place(y)
-		if !local_counter(a) || (!b.same(this.active.end) && !y.immediate && !local_counter(b)) {
+		if !local_place(a) || (!b.same(this.active.end) && !y.immediate && !local_place(b)) {
 			return false
 		}
 		head := facts.head
@@ -153,11 +229,18 @@ struct Induction {
 		end := this.active.end.location(m, m.index_type)
 		one := integer_constant(m, m.index_type, 1)
 		for i in this.active.first..this.obligations.len {
-			@borrow obligation := this.obligations[i]
+			@borrow_mut obligation := this.obligations[i]
+			if obligation.discarded {
+				continue
+			}
 			if obligation.ordinal == 0 {
 				left := obligation.value.location(m, obligation.typ)
 				right := obligation.ceiling.location(m, obligation.typ)
 				if !facts.ordered(m, left, right, obligation.strict)? {
+					if obligation.optional {
+						obligation.discarded = true
+						continue
+					}
 					return_err m.tree.issue(obligation.site, Reason.invariant,
 						"this bound holds on loop entry but is not proven on every path to the next iteration")
 				}
@@ -175,12 +258,19 @@ struct Induction {
 	func exit(m Model, @borrow_mut facts Relations, outer LoopState, early bool) Result {
 		for this.obligations.len > this.active.first {
 			obligation := this.obligations.pop()?
-			if !early && obligation.ordinal != 0 {
+			if early || obligation.discarded {
+				continue
+			}
+			if obligation.ordinal != 0 {
 				end := this.active.end.location(m, m.index_type)
 				facts.require(obligation.value.location(m, m.index_type), end, Operator.equal)?
 				if !obligation.ceiling.same(this.active.end) {
 					facts.require(end, obligation.ceiling.location(m, m.index_type), Operator.less_equal)?
 				}
+			} else if this.active.guarded {
+				left := obligation.value.location(m, obligation.typ)
+				right := obligation.ceiling.location(m, obligation.typ)
+				facts.require(left, right, obligation.strict ? Operator.less : Operator.less_equal)?
 			}
 		}
 		this.active = outer

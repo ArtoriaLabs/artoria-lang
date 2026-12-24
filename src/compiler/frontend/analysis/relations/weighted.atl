@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Nonnegative differences form a DAG once mutual inequalities are
+// collapsed. Visit components in reverse topological order and solve
+// each suffix once, including shared tails of diamonds.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/SCCIterator.h#L150-L214
+// https://github.com/igraph/igraph/blob/4936580c091b47ec4d6c5c91c1d6d212b709fe66/src/connectivity/components.c#L253-L359
+
+from compiler.frontend.analysis.relations.facts import Comparison, Place
+from compiler.frontend.analysis.relations.index import Cursor, Index
+from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model
+
+// A missing endpoint asks whether the start has this much headroom
+// in its own type. Exact queries admit only equalities and fixed steps.
+struct GapQuery {
+	var end Place?
+	var width uint64
+	var exact bool
+}
+
+@private
+struct Path {
+	var width uint64
+	var reached, closed bool
+
+	@no_heap
+	func include(tail Path, step uint32) Result {
+		if tail.reached {
+			total := checked(tail.width + uint64(step))?
+			if !this.reached || total > this.width {
+				this.width = total
+				this.reached = true
+			}
+		}
+	}
+}
+
+@private
+struct Edge {
+	var to Place
+	var weight uint32
+}
+
+@private
+struct Visit {
+	var point Place
+	var id, low usize
+	var incoming uint32
+	var best Path
+	var links Cursor
+	var field_link int64
+
+	@no_heap
+	func next(m Model, entries List<Comparison>, typ int64, exact bool) Result<Edge?> {
+		for this.field_link > 0 {
+			@borrow relation := m.invariants.at(this.field_link - 1)?
+			this.field_link = relation.next_out
+			if relation.upper != 0 {
+				peer := this.point
+				peer.offset = checked(peer.offset - m.info(peer.field).offset + m.info(relation.upper).offset)?
+				peer.field = relation.upper
+				return Edge{to: peer}
+			}
+		}
+		for this.links.at > 0 {
+			@borrow fact := entries.at(this.links.at - 1)?
+			this.links.advance(fact)
+			if fact.gate != 0 || !fact.applies(m, typ) {
+				continue
+			}
+			if fact.op == Operator.equal && fact.b.same(this.point) {
+				return Edge{to: fact.a}
+			}
+			if !fact.a.same(this.point) || (exact && !fact.exact && fact.op != Operator.equal) {
+				continue
+			}
+			if fact.op == Operator.less {
+				return Edge{to: fact.b, weight: fact.distance == 0 ? uint32(1) : fact.distance}
+			}
+			if fact.op == Operator.equal || fact.op == Operator.less_equal {
+				return Edge{to: fact.b}
+			}
+		}
+		return null
+	}
+}
+
+@private @pure
+func begin(m Model, index Index, head int64, edge Edge, id usize, query GapQuery) Result<Visit> {
+	p := edge.to
+	node := Visit{id: id, low: id, point: p, incoming: edge.weight, links: index.incident(head, p)}
+	if target := query.end {
+		node.best.reached = p.same(target)
+	} else {
+		node.best.reached = true
+	}
+	if !query.exact && p.field > 0 {
+		field := m.info(p.field).field_range
+		if field > 0 {
+			node.field_link = (m.field_ranges.at(field - 1)?).outgoing
+		}
+	}
+	return node
+}
+
+// Discovery IDs are dense. An open successor is on the component
+// stack. A closed successor already has its strongest bound. This
+// costs O(V + E) visits and O(V) space, independent of the gap size.
+func separated(m Model, entries List<Comparison>, index Index, head, typ int64,
+		start Place, query GapQuery) Result<bool> {
+	scoped ids := Worklist.new()?
+	scoped paths := List<Path>.new()?
+	scoped active := List<usize>.new()?
+	scoped parents := List<Visit>.new()?
+	current := begin(m, index, head, Edge{to: start}, ids.intern(start)?, query)?
+	paths.append(Path{})?
+	active.append(current.id)?
+	for {
+		if edge := current.next(m, entries, typ, query.exact)? {
+			id := ids.intern(edge.to)?
+			if id == paths.len {
+				parents.append(current)?
+				paths.append(Path{})?
+				active.append(id)?
+				current = begin(m, index, head, edge, id, query)?
+			} else {
+				path := paths.at(id)?
+				if path.closed {
+					if current.best.include(path, edge.weight) is Result.Err {
+						return false
+					}
+				} else if id < current.low {
+					current.low = id
+				}
+			}
+			continue
+		}
+
+		if current.low == current.id {
+			current.best.closed = true
+			for {
+				member := active.pop()?
+				paths.set(member, current.best)?
+				if member == current.id {
+					break
+				}
+			}
+		}
+		if parents.len == 0 {
+			return current.best.reached && (query.exact ? current.best.width == query.width : current.best.width >= query.width)
+		}
+		parent := parents.pop()?
+		if current.low < parent.low {
+			parent.low = current.low
+		}
+		// Mutually reachable integers are equal. A positive step
+		// inside a cycle cannot supply a usable distance.
+		step := current.best.closed ? current.incoming : uint32(0)
+		if parent.best.include(current.best, step) is Result.Err {
+			return false
+		}
+		current = parent
+	}
+}

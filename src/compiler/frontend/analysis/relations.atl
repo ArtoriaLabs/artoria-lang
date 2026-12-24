@@ -13,11 +13,12 @@ from compiler.frontend.analysis.relations.sums import snapshot_slot, ordinal_slo
 from compiler.frontend.analysis.proofs import prove
 from compiler.frontend.analysis.relations.distance import Distance, separation, retained_difference
 from compiler.frontend.analysis.relations.index import Index
-from compiler.frontend.analysis.relations.monotone import upper_sum
+from compiler.frontend.analysis.relations.monotone import upper_sums
 from compiler.frontend.analysis.relations.reassociation import regroup
 from compiler.frontend.analysis.relations.loops import CapturedLimit, LoopDepth, loop_header, stop_bounds
 from compiler.frontend.analysis.relations.refinement import Refinement, declared, reduce
 from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.analysis.relations.weighted import GapQuery, separated as gap_path
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.analysis.ranges import Interval, range_of, limits as numeric_limits, less
 from compiler.frontend.syntax.operators import Operator
@@ -271,15 +272,16 @@ struct Relations {
 		return fact.previous
 	}
 
-	// Preserve the initial zero on the saved entry path only. A write
-	// before the first use will invalidate it like any other fact.
-	func initial_zero(path usize, @borrow value Value) Result {
+	// A constant on the incoming path is valid for the zero-trip
+	// case. A write before the first use invalidates it as usual.
+	func initial_value(path usize, @borrow value Value) Result {
 		if this.enclosing.len == path {
 			this.enclosing.append(this.permanent)?
 		}
 		entry := this.enclosing.at(path)?
 		this.entries.append(Comparison{
-			a: place(value), typ: value.typ, op: Operator.equal, previous: entry,
+			a: place(value), b: Place{offset: int64.wrap(value.bounds.lo)},
+			typ: value.typ, op: Operator.equal, previous: entry,
 		})?
 		this.enclosing.set(path, this.entries.len)?
 	}
@@ -287,54 +289,18 @@ struct Relations {
 	@pure
 	func incoming(path usize) int64 => this.enclosing.get(path) ?? 0
 
-	@private @readonly
-	func neighbors(@borrow_mut queue Worklist, current Place, typ int64, reverse bool) Result {
+	// Only direct facts in the requested domain participate in the
+	// induction search. An equality can be followed in both directions.
+	@readonly
+	func neighbors(@borrow_mut queue Worklist, current Place, typ int64, reverse bool, strict bool = true) Result {
 		links := this.links.incident(this.head, current)
-		for links.at != 0 {
-			@borrow edge := this.entries.at(unchecked(links.at - 1))?
+		for links.at > 0 {
+			@borrow edge := this.entries.at(links.at - 1)?
 			links.advance(edge)
 			if edge.typ == typ && edge.gate == 0 && edge.op != Operator.unequal {
-				queue.follow(current, edge, reverse)?
+				queue.follow(current, edge, reverse, strict)?
 			}
 		}
-	}
-
-	// Join x <= h on the current path with h <= y on loop entry.
-	// Visit each reachable edge at most twice on either path instead
-	// of trying a separate entry proof for every possible intermediate.
-	// The caller must verify h <= y again at every back edge.
-	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L1351-L1409
-	func inductive_bound(entry, typ int64, x, y Place, strict bool) Result<Place?> {
-		scoped live := Worklist.new()?
-		live.add(x)?
-		for !live.empty() {
-			current := live.next()?
-			this.neighbors(live, current, typ, false)?
-		}
-		head := this.head
-		this.restore(entry)?
-		scoped prior := Worklist.new()?
-		prior.add(y)?
-		var candidate Place?
-		for !prior.empty() {
-			current := prior.next()?
-			if current.slot > 0 && !current.indirect && current.root.id > 0 && current.root.field >= 0 &&
-					!current.same(y) {
-				if path := live.seen(current)? {
-					if !strict || path == Strength.sufficient {
-						current.strength = Strength.weak
-						candidate = current
-						break
-					}
-					if current.strength == Strength.sufficient {
-						candidate = current
-					}
-				}
-			}
-			this.neighbors(prior, current, typ, true)?
-		}
-		this.restore(head)?
-		return candidate
 	}
 
 	func ordinal(m Model, @borrow target Value) Result<Value> {
@@ -780,6 +746,27 @@ struct Relations {
 				return this.restore(this.entries.len)
 			}
 		}
+		// The temporary in target = base + k is about to expire.
+		// Preserve a direct ceiling when its known gap covers k.
+		if this.has_offsets {
+			if step := this.neighbor(m, from_place, source.typ, false) {
+				peers := this.links.incident(this.head, step.origin)
+				for peers.at != 0 {
+					@borrow edge := this.entries.at(unchecked(peers.at - 1))?
+					peers.advance(edge)
+					if edge.gate != 0 || edge.op != Operator.less || !edge.a.same(step.origin) ||
+							!edge.applies(m, source.typ) || edge.b.same(from_place) || edge.b.overlaps(target) {
+						continue
+					}
+					gap := edge.distance == 0 ? uint32(1) : edge.distance
+					if gap >= step.amount {
+						op := gap > step.amount ? Operator.less : Operator.less_equal
+						limit := edge.b.location(m, source.typ)
+						return this.require(target, limit, op, derived: true)
+					}
+				}
+			}
+		}
 	}
 
 	// For 0 <= i < n the remaining distance is in [1, n].
@@ -967,12 +954,12 @@ struct Relations {
 	}
 
 	@readonly
-	func sum_limit(@borrow a, b Value) Result<Place?> {
+	func sum_limits(@borrow a, b Value, @borrow_mut bounds Worklist) Result {
 		if (!this.has_sums && !this.has_complements) || this.head == 0 || a.typ != b.typ ||
 				!identifiable(a) || !identifiable(b) {
-			return null
+			return
 		}
-		return upper_sum(this.entries, this.links, this.head, a.typ, place(a), place(b))
+		upper_sums(this.entries, this.links, this.head, a.typ, place(a), place(b), bounds)?
 	}
 
 	// Keep the length of a half-open slice tied to the operands as
@@ -1033,12 +1020,12 @@ struct Relations {
 				return true
 			}
 		}
-		if op == Operator.less || op == Operator.less_equal {
-			if total := this.sum_limit(a, b)? {
-				strict := op == Operator.less && total.strength != Strength.sufficient
-				if this.ordered(m, total.value(m, a.typ), bound, strict)? {
-					return true
-				}
+		if (op == Operator.less || op == Operator.less_equal) && bound.typ == a.typ && identifiable(bound) {
+			scoped queue := Worklist.new()?
+			this.sum_limits(a, b, queue)?
+			minimum := range_of(bound.bounds, m.typ(bound.typ)).lo
+			if !queue.empty() && this.reaches(m, queue, place(bound), a.typ, op == Operator.less, minimum)? {
+				return true
 			}
 		}
 		if this.has_sums && a.form == Form.unsigned_number && a.typ == b.typ && a.typ == bound.typ &&
@@ -1282,6 +1269,15 @@ struct Relations {
 					return true
 				}
 			}
+			// x <= base + k also follows when both sides are exactly
+			// k above the same base. A minimum distance cannot prove it.
+			if !strict {
+				if prev := this.neighbor(m, b, y.typ, false) {
+					if this.distance(m, prev.origin.value(m, y.typ), x, prev.amount, exact: true)? {
+						return true
+					}
+				}
+			}
 		}
 		if !indirect && a.field <= 0 {
 			return false
@@ -1327,28 +1323,48 @@ struct Relations {
 	func gap(m Model, @borrow start, end Value) Result<Distance> =>
 		separation(m, this.entries, this.links.incident(this.head, place(start)), start, end)
 
+	// An upper endpoint at least k units above start witnesses that
+	// adding k cannot exceed this integer type's maximum.
+	@readonly
+	func headroom(m Model, @borrow start, amount Value) Result<bool> {
+		if this.head == 0 || !amount.immediate || amount.bits <= 0 || start.slot == 0 || !identifiable(start) {
+			return false
+		}
+		query := GapQuery{width: uint64(amount.bits)}
+		return gap_path(m, this.entries, this.links, this.head, start.typ, place(start), query)
+	}
+
 	// An exact gap never follows a weaker order edge.
 	@readonly
 	func distance(m Model, @borrow start, end Value, width uint64, exact bool = false) Result<bool> {
 		bound := this.gap(m, start, end)?
-		if exact {
-			return bound.exact && bound.width == width
+		if bound.exact {
+			return exact ? bound.width == width : bound.width >= width
 		}
-		if bound.width >= width {
+		if !exact && bound.width >= width {
 			return true
 		}
 		if !bound.indirect || start.typ != end.typ {
 			return false
 		}
-		return this.follow(m, place(start), place(end), start.typ, true, range_of(end.bounds, m.typ(end.typ)).lo, width)
+		if !exact && width == 1 {
+			return this.follow(m, place(start), place(end), start.typ, true, range_of(end.bounds, m.typ(end.typ)).lo)
+		}
+		query := GapQuery{end: place(end), width: width, exact: exact}
+		return gap_path(m, this.entries, this.links, this.head, start.typ, place(start), query)
 	}
 
 	// Follow only edges that still hold on this path. Each place is
 	// visited at most once per strength, even on a <= b && b <= a.
 	@private @readonly
-	func follow(m Model, start, end Place, typ int64, strict bool, minimum uint64, width uint64 = 1) Result<bool> {
+	func follow(m Model, start, end Place, typ int64, strict bool, minimum uint64) Result<bool> {
 		scoped queue := Worklist.new()?
 		queue.add(start)?
+		return this.reaches(m, queue, end, typ, strict, minimum)
+	}
+
+	@private @readonly
+	func reaches(m Model, @borrow_mut queue Worklist, end Place, typ int64, strict bool, minimum uint64) Result<bool> {
 		for !queue.empty() {
 			current := queue.next()?
 			enough := !strict || current.strength == Strength.sufficient
@@ -1357,7 +1373,7 @@ struct Relations {
 			}
 			// A chain can terminate at a constant below the target's
 			// lower bound, e.g. saved == input == 0 <= capacity.
-			if current.slot == 0 && width == 1 {
+			if current.slot == 0 {
 				bound := uint64.wrap(current.offset)
 				if (bound == minimum && enough) ||
 					less(bound, minimum, m.typ(typ).form == Form.signed_number) {
@@ -1367,7 +1383,7 @@ struct Relations {
 			if current.field > 0 {
 				info := m.info(current.field)
 				@borrow field := m.field_ranges.at(unchecked(info.field_range - 1))?
-				if width == 1 && field.bounds.known && ((field.bounds.hi == minimum && enough) ||
+				if field.bounds.known && ((field.bounds.hi == minimum && enough) ||
 					less(field.bounds.hi, minimum, field.signed)) {
 					return true
 				}
@@ -1390,7 +1406,7 @@ struct Relations {
 				if fact.gate != 0 || !fact.applies(m, typ) || fact.op == Operator.unequal {
 					continue
 				}
-				queue.follow(current, fact, strict: strict, width: width)?
+				queue.follow(current, fact, strict: strict)?
 			}
 		}
 		return false
