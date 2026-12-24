@@ -13,6 +13,7 @@ from compiler.frontend.analysis.proofs import prove as prove_operation
 from compiler.frontend.analysis.ranges import Interval, limits, range_of
 from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.analysis.relations.versions import Versions, Version
 from compiler.frontend.analysis.relations.facts import Place, Strength, place
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
@@ -22,17 +23,19 @@ struct LoopState {
 	var first, entry usize
 	var end Place
 	var serial uint32
+	var versions Versions
+	var initial int64
 	var steps uint64
-	var counted, closed, guarded bool
+	var counted, closed, guarded, repeated, truncated bool
 }
 
 @private
 struct Obligation {
 	var value, ceiling Place
-	var ordinal, site, typ int64
+	var ordinal, successor, limit, site, typ int64
 	var growth uint64
 	var op, operation Operator
-	var optional, discarded, unresolved bool
+	var optional, discarded, unresolved, exact bool
 
 	@readonly
 	func proven(m Model, facts Relations) Result<bool> =>
@@ -138,10 +141,18 @@ struct Induction {
 		this.active.guarded = false
 	}
 
+	@no_heap
+	func first_repeat() bool {
+		first := !this.active.repeated
+		this.active.repeated = true
+		return first
+	}
+
 	// A counted loop runs once per ordinal in 0..end. Require a stable
 	// endpoint so the loop's captured limit keeps its meaning on exit.
 	@no_heap
-	func count(m Model, locals Local[], fn int64, @borrow limit Value) {
+	func count(m Model, locals Local[], fn int64, @borrow limit Value, truncated bool) {
+		this.active.truncated = truncated
 		this.active.steps = range_of(limit.bounds, m.typ(limit.typ)).hi
 		if limit.typ != m.index_type {
 			return
@@ -153,19 +164,29 @@ struct Induction {
 		}
 	}
 
+	func start(m Model, @borrow_mut facts Relations) Result {
+		if this.active.counted {
+			this.active.initial = facts.incoming(this.active.entry)
+			this.active.versions = facts.loop_versions(this.active.entry, m.index_type)?
+		}
+	}
+
 	// The saved incoming path loses a fact on any write, even in a
 	// sibling branch. Use it only before either location can change.
 	func prove(m Model, @borrow_mut facts Relations, locals Local[], fn int64, @borrow x, y Value,
 			site int64, strict bool) Result<bool> {
-		if this.active.closed || x.typ != y.typ || !x.form.numeric() {
+		if x.typ != y.typ || !x.form.numeric() {
 			return false
+		}
+		if this.active.counted && x.typ == m.index_type && this.position(m, facts, locals, x, y, site)? {
+			return true
 		}
 		entry := facts.incoming(this.active.entry)
-		if entry == 0 {
-			return false
-		}
 		if this.active.counted && x.typ == m.index_type && this.counter(m, facts, x, y, site, entry)? {
 			return true
+		}
+		if this.active.closed || entry == 0 {
+			return false
 		}
 		a := place(x)
 		b := place(y)
@@ -250,6 +271,29 @@ struct Induction {
 		return Progress{}
 	}
 
+	// Before the first increase, the number of accepted elements
+	// cannot exceed the number already visited. Validate the bound
+	// against the maximum step on all back edges, including an earlier
+	// continue. Never equate a filtered count to the ordinal.
+	@private
+	func position(m Model, @borrow_mut facts Relations, locals Local[], @borrow x, y Value, site int64) Result<bool> {
+		if x.local <= 0 || x.indirect || x.offset != 0 || x.origin().id != x.local {
+			return false
+		}
+		@borrow local := locals.at(x.local - 1)?
+		if local.progress.loop != this.active.serial || local.progress.growth != 0 ||
+				local.value.slot != x.slot || local.value.typ != x.typ || local.field != 0 {
+			return false
+		}
+		end := this.active.end.location(m, x.typ)
+		if !place(y).same(this.active.end) && !facts.ordered(m, end, y)? {
+			return false
+		}
+		facts.require(x, end, Operator.less)?
+		this.obligations.append(Obligation{value: place(x), typ: x.typ, site: site, growth: 1})?
+		return true
+	}
+
 	// If the body runs at most N times, a zero-based recurrence can
 	// advance by floor(MAX / N) each time. Use the bound only on demand.
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L7051-L7066
@@ -290,9 +334,14 @@ struct Induction {
 			at := checked(entry + (id - 1))?
 			@borrow local := paths.at(at)?
 			if local.progress.loop != this.active.serial || local.progress.growth > claim.growth {
+				if claim.operation == Operator.none {
+					return_err m.tree.issue(claim.site, Reason.invariant,
+						"this bound requires the counter to advance by at most one per iteration")
+				}
 				return_err m.tree.issue(claim.site, Reason.overflow,
 					"cannot prove a safe maximum increase on every path to the next iteration")
 			}
+			claim.exact = !this.active.truncated && local.progress.exact && local.progress.growth == 1
 			claim.discarded = !this.active.counted || claim.typ != m.index_type || local.progress.growth > 1
 		}
 	}
@@ -362,6 +411,28 @@ struct Induction {
 		if !local_place(a) || (!b.same(this.active.end) && !y.immediate && !local_place(b)) {
 			return false
 		}
+		// Only a value still equal to its header definition can use
+		// the original preheader. After an earlier continue, require
+		// that no write has invalidated the saved entry proof.
+		var initial, limit Version
+		if a.field != 0 && this.active.versions.head != 0 {
+			initial = facts.header_value(this.active.versions, a)?
+			if initial.successor != 0 {
+				if !facts.proves(m, x, Place{slot: initial.initial}.value(m, x.typ), Operator.equal)? {
+					return false
+				}
+				if b.field != 0 {
+					limit = facts.header_value(this.active.versions, b)?
+				}
+				if !this.active.closed && (b.same(this.active.end) || y.immediate ||
+						(limit.initial != 0 && facts.ordered(m, Place{slot: limit.initial}.value(m, y.typ), y)?)) {
+					entry = this.active.initial
+				}
+			}
+		}
+		if entry == 0 || (this.active.closed && initial.successor == 0) {
+			return false
+		}
 		head := facts.head
 		facts.restore(entry)?
 		starts := facts.proves(m, a.location(m, m.index_type), integer_constant(m, m.index_type, 0), Operator.equal)? &&
@@ -370,22 +441,28 @@ struct Induction {
 		if !starts {
 			return false
 		}
-
-		// Use a frozen ordinal even if the optimized loop advances a
-		// pointer. No address or counter is emitted for the proof.
-		ordinal := facts.ordinal(m, x)?
-		facts.require(ordinal, end, Operator.less)?
+		if initial.successor == 0 {
+			initial.initial = (facts.ordinal(m, x)?).slot
+		}
+		before := Place{slot: initial.initial}.value(m, m.index_type)
+		facts.require(before, end, Operator.less)?
 		facts.require(x, end, Operator.less)?
+		if initial.successor != 0 {
+			facts.successor(x.typ, initial)?
+		}
 		if !b.same(this.active.end) {
 			facts.require(end, y, Operator.less_equal)?
 		}
-		this.obligations.append(Obligation{value: a, ceiling: b, ordinal: ordinal.slot, site: site})?
+		this.obligations.append(Obligation{
+			value: a, ceiling: b, ordinal: initial.initial, successor: initial.successor, limit: limit.initial, site: site,
+			exact: !this.active.closed && !this.active.truncated,
+		})?
 		return true
 	}
 
-	// An earlier continue did not see obligations discovered later.
-	// Require every active counter to advance exactly once, without
-	// wrapping. Since ordinal < end, ordinal + 1 always fits.
+	// Compare each back edge with the value at the start of the
+	// iteration. A filtered count advances by at most one. Only
+	// advancing by exactly one on all paths establishes equality.
 	func back_edge(m Model, @borrow_mut facts Relations, jumping bool = false) Result<void, Error> {
 		if jumping {
 			this.active.closed = true
@@ -406,11 +483,22 @@ struct Induction {
 				pending_entry = pending_entry || obligation.unresolved
 				continue
 			}
-			index := Place{slot: obligation.ordinal}.value(m, m.index_type)
-			if !facts.proves_sum(m, index, one, obligation.value.location(m, m.index_type), Operator.equal)? ||
-					!facts.ordered(m, end, obligation.ceiling.location(m, m.index_type))? {
+			before := Place{slot: obligation.ordinal}.value(m, m.index_type)
+			after := obligation.value.location(m, m.index_type)
+			limit := obligation.ceiling.location(m, m.index_type)
+			advanced := facts.proves_sum(m, before, one, after, Operator.equal)?
+			if !advanced {
+				upper := Place{slot: obligation.successor}.value(m, m.index_type)
+				if obligation.successor == 0 || !facts.ordered(m, after, upper)? {
+					return_err m.tree.issue(obligation.site, Reason.invariant,
+						"this bound requires a proven counter step of zero or one on every iteration")
+				}
+				obligation.exact = false
+			}
+			if !facts.ordered(m, end, limit)? && (obligation.limit == 0 ||
+					!facts.ordered(m, Place{slot: obligation.limit}.value(m, m.index_type), limit)?) {
 				return_err m.tree.issue(obligation.site, Reason.invariant,
-					"this bound requires the counter to advance by one and the limit to cover the loop on every iteration")
+					"this bound requires the limit to cover every iteration")
 			}
 		}
 		// A fact first needed inside one arm need not have been
@@ -452,10 +540,12 @@ struct Induction {
 			}
 			if obligation.growth != 0 {
 				end := this.active.end.location(m, m.index_type)
-				facts.require(obligation.value.location(m, obligation.typ), end, Operator.less_equal)?
+				op := obligation.exact ? Operator.equal : Operator.less_equal
+				facts.require(obligation.value.location(m, obligation.typ), end, op)?
 			} else if obligation.ordinal != 0 {
 				end := this.active.end.location(m, m.index_type)
-				facts.require(obligation.value.location(m, m.index_type), end, Operator.equal)?
+				op := obligation.exact ? Operator.equal : Operator.less_equal
+				facts.require(obligation.value.location(m, m.index_type), end, op)?
 				if !obligation.ceiling.same(this.active.end) {
 					facts.require(end, obligation.ceiling.location(m, m.index_type), Operator.less_equal)?
 				}

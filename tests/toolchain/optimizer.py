@@ -631,9 +631,13 @@ def check_vector_shapes(compiler, listing):
                 raise AssertionError(f"{target} kept a scalar condition in {name}")
         if not any("u64x2" in row for row in live(branches, "count_at_most", "vector_sub")):
             raise AssertionError(f"{target} narrowed the counter to the width of the input")
+        for name in ("byte_matches", "word_at_least", "byte_below", "count_byte"):
+            if not live(branches, name, "vector_byte_sums") or not any(
+                    "u64x2" in row for row in live(branches, name, "vector_add")):
+                raise AssertionError(f"{target} failed to widen narrow comparisons in {name}")
         if remarks["bounce"]["alias-checks"] != 1:
             raise AssertionError(f"{target} missed the overlap check between two writable slices")
-        for name in ("update_prefix", "first_large"):
+        for name in ("update_prefix", "first_large", "checked_count"):
             if any(row[0].startswith("vector_") for _, row in branches[name]):
                 raise AssertionError(f"{target} speculated a guarded access or early exit in {name}")
 
