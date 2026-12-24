@@ -23,8 +23,10 @@ to the whole group.
   written later. Use `as` on imports. Disjoint blocks can reuse a name.
 - Reserve keywords, built-in types and built-in functions for the language.
   Members, variants and named payloads follow the same rule. A member
-  cannot reuse a visible file declaration or import alias. Unrelated types
-  can both define `view`, and a parameter can supply `this.id = id`.
+  cannot reuse a visible file declaration or import alias. Method parameters
+  cannot reuse a field name, including in constructors and static methods.
+  This includes visible inherited fields. Write `this.id = initial_id`.
+  Unrelated types can both define `view`.
 - A function or method can use `=>` for a single expression, including a
   multiline `switch`. `@pure func twice(n byte) uint16 => uint16(n) * 2`
   means `{ return uint16(n) * 2 }`. An enum constructor returns the enum
@@ -192,8 +194,9 @@ must preserve these restrictions. Destructors are always public.
 class Parent {
 	var id uint8
 
-	func new(id uint8) {
-		this.id = id
+	@no_heap
+	func new(initial_id uint8) {
+		this.id = initial_id
 	}
 
 	@protected @virtual
@@ -208,7 +211,8 @@ class PlainChild: Parent {
 class Child: Parent {
 	var data bytes
 
-	func new(id uint8): base.new(checked(id + 1)?)? {
+	@no_heap
+	func new(initial_id uint8): base.new(checked(initial_id + 1)?)? {
 		this.data = bytes.new()?
 	}
 

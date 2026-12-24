@@ -132,9 +132,9 @@ struct Type {
 	// A returned mutable place is one address. Slices are already
 	// descriptors and keep their normal aggregate calling convention.
 	@pure @inline
-	func returns_address(mode Mode) bool =>
-		(mode == Mode.write && this.form != Form.slice && !this.opaque && !this.borrowed_optional()) ||
-			(mode == Mode.read && (this.no_copy || this.form == Form.resource) && this.form != Form.object)
+	func returns_address(result_mode Mode) bool =>
+		(result_mode == Mode.write && this.form != Form.slice && !this.opaque && !this.borrowed_optional()) ||
+			(result_mode == Mode.read && (this.no_copy || this.form == Form.resource) && this.form != Form.object)
 
 	@pure
 	func aggregate() bool => switch this.form {
@@ -360,6 +360,7 @@ class Model {
 	var has_signatures bool
 	@private var compounds CompoundIndex
 	var details InfoTable
+	var static_strings StringTable<byte>
 	var metadata Metadata
 	var ranges List<EnumRange>
 	var functions, records, pending_ranges, constant_bodies List<int64>
@@ -401,16 +402,17 @@ class Model {
 	var index_type, signed_index int64
 	var f32, f64, text, error_type int64
 
-	@depends(tree)
-	func new(tree Syntax, target Target) {
-		this.tree = tree
-		this.target = target
+	@depends(syntax)
+	func new(syntax Syntax, build_target Target) {
+		this.tree = syntax
+		this.target = build_target
 		pending this.feedback = Feedback.new()?
 		pending this.types = List<Type>.new()?
 		pending this.compounds = CompoundIndex.new()?
 		pending this.ranges = List<EnumRange>.new()?
+		pending this.static_strings = StringTable<byte>.new()?
 		pending this.metadata = Metadata.new()?
-		pending this.details = InfoTable.new(tree.nodes.len, tree.declarations)?
+		pending this.details = InfoTable.new(syntax.nodes.len, syntax.declarations)?
 		pending this.instances = StringTable<Specialization>.new()?
 		pending this.phantom_layouts = StringTable<int64>.new()?
 		pending this.instance_key = bytes.new()?
@@ -449,7 +451,7 @@ class Model {
 		this.u16 = this.primitive(Form.unsigned_number, 2)?
 		this.u32 = this.primitive(Form.unsigned_number, 4)?
 		this.u64 = this.primitive(Form.unsigned_number, 8)?
-		switch target.address_bytes() {
+		switch build_target.address_bytes() {
 			case 2:
 				this.index_type = this.u16
 				this.signed_index = this.i16
@@ -504,11 +506,16 @@ class Model {
 		this.instances.destroy()
 		this.details.destroy()
 		this.metadata.destroy()
+		this.static_strings.destroy()
 		this.ranges.destroy()
 		this.compounds.destroy()
 		this.types.destroy()
 		this.feedback.destroy()
 	}
+
+	// Static strings shared by constant evaluation and attribute values.
+	// The object emitter has a separate pool for reachable text.
+	func intern_text(data string) Result<int64> => isize.wrap(this.static_strings.intern(data, 0)?)
 
 	// Metadata that encodes the standard list ABI must identify the
 	// declaration. Slice operators on other containers promise no layout.
@@ -661,11 +668,11 @@ class Model {
 	}
 
 	@no_heap @inline
-	func enter_scope(decl int64 = 0, shift int64 = 0, instance int64 = 0, enclosing int64 = 0) TypeContext {
+	func enter_scope(decl int64 = 0, instance_shift int64 = 0, instance int64 = 0, owner_decl int64 = 0) TypeContext {
 		outer := this.context()
 		this.active = decl
-		this.shift = shift
-		this.enclosing = enclosing
+		this.shift = instance_shift
+		this.enclosing = owner_decl
 		if instance != 0 {
 			this.specialization = instance
 		}
@@ -681,25 +688,25 @@ class Model {
 	// Keep method aliases, enclosing generics and the function's own
 	// type parameters identical during evaluation and normal lowering.
 	@no_heap
-	func begin_function(origin, shift, receiver int64) {
+	func begin_function(origin, instance_shift, receiver int64) {
 		var scope, enclosing int64
-		if shift != 0 && receiver != 0 && this.tree.node(this.tree.node(origin).left).op == Op.type_param {
+		if instance_shift != 0 && receiver != 0 && this.tree.node(this.tree.node(origin).left).op == Op.type_param {
 			scope = origin
 			enclosing = this.typ(receiver).decl
 		} else if receiver != 0 && this.typ(receiver).form == Form.enumeration {
-			scope = shift != 0 ? this.tree.flag_set : this.typ(receiver).decl
-		} else if shift != 0 || (receiver != 0 && this.typ(receiver).has_aliases) {
+			scope = instance_shift != 0 ? this.tree.flag_set : this.typ(receiver).decl
+		} else if instance_shift != 0 || (receiver != 0 && this.typ(receiver).has_aliases) {
 			scope = receiver != 0 ? this.original(this.typ(receiver).decl) : origin
 		}
-		this.begin_body(scope, shift, enclosing)
+		this.begin_body(scope, instance_shift, enclosing)
 	}
 
 	@no_heap @inline
-	func begin_body(decl int64 = 0, shift int64 = 0, enclosing int64 = 0) {
+	func begin_body(decl int64 = 0, instance_shift int64 = 0, owner_decl int64 = 0) {
 		this.active = decl
-		this.shift = shift
-		this.enclosing = enclosing
-		this.specialization = shift == 0 ? int64(0) : unchecked(decl + shift)
+		this.shift = instance_shift
+		this.enclosing = owner_decl
+		this.specialization = instance_shift == 0 ? int64(0) : unchecked(decl + instance_shift)
 	}
 
 	@pure @inline
@@ -775,6 +782,9 @@ class Model {
 	}
 
 	@pure
+	func constant_type(id int64) bool => id == this.text || this.typ(id).form.scalar_receiver()
+
+	@pure
 	func typ(id int64) Type => this.types.get(id) ?? Type{}
 
 	@pure
@@ -833,7 +843,7 @@ class Model {
 	// Member access depends only on the declaring type and the static
 	// receiver. The dynamic class never grants additional privileges.
 	@pure
-	func accessible(id, caller, file, target int64, direct bool = false) bool {
+	func accessible(id, caller, file, receiver int64, direct bool = false) bool {
 		n := this.node(id)
 		if !this.tree.restricted(n.attrs) {
 			return true
@@ -843,7 +853,7 @@ class Model {
 		}
 		owner := this.info(id).receiver
 		if owner == 0 {
-			owner = target
+			owner = receiver
 		}
 		if caller == 0 || owner == 0 {
 			return false
@@ -852,14 +862,14 @@ class Model {
 			return true
 		}
 		return this.tree.has(n.attrs, "protected") && this.derives(caller, owner) &&
-			(direct || target == 0 || this.derives(target, caller))
+			(direct || receiver == 0 || this.derives(receiver, caller))
 	}
 
 	@pure
-	func derives(t, target int64) bool {
+	func derives(t, ancestor int64) bool {
 		current := t
 		for current != 0 {
-			if current == target {
+			if current == ancestor {
 				return true
 			}
 			current = this.typ(current).parent

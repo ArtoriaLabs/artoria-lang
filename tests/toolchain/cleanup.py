@@ -32,11 +32,11 @@ struct Owner {
 	var value uint64
 
 	@no_heap
-	func new(value uint64, stop bool) {
+	func new(initial_value uint64, stop bool) {
 		if stop {
 			return_err CommonError.OutOfMemory
 		}
-		this.value = value
+		this.value = initial_value
 	}
 
 	@no_heap

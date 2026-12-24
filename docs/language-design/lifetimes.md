@@ -52,9 +52,9 @@ attached to handles and access tokens. No global registration is needed.
 class Strategy {
 	@readonly @borrow var catalog Catalog
 
-	@depends(catalog)
-	func new(catalog Catalog) {
-		this.catalog = catalog
+	@depends(source) @no_heap
+	func new(source Catalog) {
+		this.catalog = source
 	}
 }
 ```

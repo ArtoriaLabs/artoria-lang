@@ -36,7 +36,8 @@ the current allocation.
   `@operator(view_mut) func view_mut() @borrow_mut(this) T[]`.
   The first method must be readonly. Indexing, iteration and readonly slice
   arguments use the returned view. Writes require the mutable operator.
-- `List<T>` owns growable element storage. `items.append(x)?` grows it as needed.
+- `List<T>.new(n)?` starts empty with capacity `n`. Clearing and truncating
+  keep that capacity. `items.append(x)?` grows the list as needed.
   Use `items.push(x)` when the compiler can prove `items.len < items.capacity`.
   Otherwise `items.append_reserved(x)?` reports `CommonError.CapacityExceeded`
   when full. Both reserved operations work in `@no_heap` code.
@@ -46,6 +47,10 @@ the current allocation.
   `items.insert_slice(i, source)?` inserts before `i` and shifts the suffix once.
   All three require a disjoint source. Insertion accepts `i == items.len` and
   reports `Bounds` for a larger index.
+- `items.extend_from_within(start, count)` appends a copy of an initialized
+  range in the same list. The elements must be plain and copyable. Prove
+  `start + count <= items.len` and `count <= items.capacity - items.len`
+  before the call. It never reallocates.
 - `items.resize(length)?` and `items.take(i)?` require plain elements with
   a default or owned strings. Growing initializes every new slot, including
   previously truncated slots. Shrinking drops removed owners. Taking an
