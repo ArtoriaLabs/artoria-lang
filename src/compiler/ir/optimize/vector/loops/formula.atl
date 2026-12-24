@@ -6,23 +6,27 @@
 from compiler.ir.frame import Action
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
-from compiler.ir.steps import Operation
+from compiler.ir.steps import Operation, Args
 from compiler.ir.optimize.vector.operations import operation, shift_step
-from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.loops.counted import Body, Counted
 from compiler.ir.optimize.vector.loops.stream import Stream, stream
 from compiler.ir.optimize.vector.plan.expression import Expression, Part
 from compiler.ir.optimize.vector.shape import Shape
 from compiler.ir.optimize.vector.report import Decision
 from compiler.ir.lanes import Lane
 
+// The three unordered pairs of stream registers have distinct sums.
+@pure @inline
+func overlap_bit(left, right int64) byte => byte(1) << byte(unchecked(left + right) & 7)
+
 struct Formula {
 	var shape Shape
 	var reason Decision
-	var streams, budget int64
+	var streams, outputs, budget int64
 	var disjoint byte
 	var arrays Stream[3]
 
-	// The destination precedes read streams. Two read-only streams
+	// Register every destination before the read streams. Two read-only streams
 	// can alias, including partially overlapping slices.
 	@no_heap
 	func register(@borrow array Stream) Result<int64> {
@@ -31,15 +35,17 @@ struct Formula {
 				return i
 			}
 		}
-		if this.streams == this.arrays.len || (array.writes && this.streams != 0) {
+		if this.streams == this.arrays.len || (array.writes && this.streams != this.outputs) {
 			this.reason = Decision.pressure
 			return -1
 		}
-		if this.streams != 0 {
-			first := this.arrays[0]
-			if first.writes && !first.separate(array) {
-				this.disjoint = this.disjoint | (byte(1) << byte(this.streams & 7))
+		for i in int64(0)..this.outputs {
+			if !(this.arrays.at(i)?).separate(array) {
+				this.disjoint |= overlap_bit(i, this.streams)
 			}
+		}
+		if array.writes {
+			unchecked(this.outputs++)
 		}
 		this.arrays.set(this.streams, array)?
 		unchecked(this.streams++)
@@ -55,11 +61,39 @@ struct Formula {
 			return 0
 		}
 		for id != 0 && this.budget > 0 {
-			unchecked(this.budget--)
+			this.budget--
 			node := g.values.at(id)?
 			if !node.live || node.folded || node.replacement != 0 || node.observable ||
-				node.at < range.first || node.at >= range.end || int64(node.width) != this.shape.width || node.origin == 0 {
+				node.at < range.first || node.at >= range.end || int64(node.width) != this.shape.width {
 				return 0
+			}
+			if node.origin == 0 {
+				step := s.control.steps.at(node.at)?
+				if node.kind == Kind.literal && step.op == Operation.copy {
+					return expr.constant(node.bits)
+				}
+				if node.kind != Kind.instruction {
+					return 0
+				}
+				switch step.op {
+					case .zero_fp:
+						return expr.constant(0)
+					case .bit_cast:
+						id = g.input(id, Role.operand)?
+						continue
+					case .toggle_bit:
+						if step.args != Args.immediate || step.value < 0 || step.value >= unchecked(this.shape.width * 8) {
+							return 0
+						}
+						src := this.collect(g, s, range, expr, g.input(id, Role.left)?, unchecked(nesting + 1))?
+						if src == 0 {
+							return 0
+						}
+						bit := expr.constant(int64(1) << (step.value & 63))?
+						return expr.compute(Operation.vector_xor, src, bit)
+					default:
+						return 0
+				}
 			}
 			use := s.transfers.at(unchecked(node.origin - 1))?
 			switch node.kind {
@@ -79,9 +113,24 @@ struct Formula {
 					}
 					if use.indirect {
 						address := g.input(id, Role.address)?
+						// A conditional subscript might only be valid under its
+						// branch. Require the original element address to be
+						// formed on every iteration before speculating a load.
+						if range.shape == Body.predicated && !g.dom.dominates((g.values.at(address)?).block, range.loop.latch)? {
+							this.reason = Decision.memory
+							return 0
+						}
 						if array := stream(g, s, range, address, this.shape.width, false)? {
 							index := this.register(array)?
 							if index >= 0 {
+								if index < this.outputs && expr.memory.len != 0 {
+									// Consult the state at the original load, even if
+									// the value was saved and consumed after a write.
+									@borrow before := expr.memory.at(unchecked(node.at - range.first))?
+									if before.at(index)? != 0 {
+										return before.at(index)
+									}
+								}
 								return expr.input(Part{op: Operation.copy_vector, slot: index})
 							}
 						} else {

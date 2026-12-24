@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Predication is a planning step. The scalar loop continues to handle
+// short inputs, failed disjointness checks and any final partial group.
+from compiler.frontend.types.model import Form
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.shape import preferred
+from compiler.ir.optimize.vector.report import Decision
+from compiler.ir.optimize.vector.plan.expression import Expression, Mask
+from compiler.ir.optimize.vector.plan.predicates import masked
+from compiler.ir.optimize.vector.loops.formula import Formula
+from compiler.ir.optimize.vector.loops.reduce import Reduction, reduction
+from compiler.ir.optimize.vector.loops.stream import range_fits
+from compiler.ir.optimize.vector.predicate.effects import Effects, inspect, destinations
+from compiler.ir.optimize.vector.predicate.paths import paths
+from compiler.target.vector.capabilities import Simd
+
+// Give inactive lanes the identity of the reduction. An extra floating
+// addition of zero can change signed zero, so never introduce one.
+@private
+func contribution(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut formula Formula, @borrow_mut fold Reduction, active Mask) Result<int64> {
+	value := g.values.at(fold.input)?
+	width := formula.shape.width
+	if fold.op == Operation.vector_add && value.kind == Kind.literal && value.bits == 1 &&
+			active.value != 0 && (fold.width == width || (width == 4 && fold.width == 8)) {
+		fold.subtract_mask = true
+		if active.inverted {
+			ones := expr.constant(-1)?
+			return expr.compute(Operation.vector_xor, active.value, ones)
+		}
+		return active.value
+	}
+	if fold.width != width || fold.op == Operation.vector_fadd {
+		return 0
+	}
+	input := formula.collect(g, s, range, expr, fold.input)?
+	if input == 0 {
+		return 0
+	}
+	if fold.op == Operation.vector_and {
+		if active.value == 0 {
+			return 0
+		}
+		inactive := active.value
+		if !active.inverted {
+			ones := expr.constant(-1)?
+			inactive = expr.compute(Operation.vector_xor, inactive, ones)?
+		}
+		return expr.compute(Operation.vector_or, input, inactive)
+	}
+	return masked(expr, active, input)
+}
+
+func predicate_loop(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut formula Formula, @borrow_mut fold Reduction, simd Simd) Result<int64> {
+	var effects Effects
+	if analysis := inspect(g, s, range)? {
+		effects = analysis
+	} else {
+		formula.reason = Decision.effect
+		return 0
+	}
+	formula.shape = preferred(simd, Form.unsigned_number, effects.width)
+	if !range_fits(range.index, formula.shape) {
+		formula.reason = Decision.counter
+		return 0
+	}
+	if !destinations(g, s, range, formula)? {
+		formula.reason = Decision.memory
+		return 0
+	}
+	if effects.accumulator != 0 {
+		node := g.values.at(effects.accumulator)?
+		dst := s.transfers.at(unchecked(node.origin - 1))?
+		if formula.outputs != 0 || dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 {
+			return 0
+		}
+		if match := reduction(g, s, range, effects.accumulator, dst.slot, int64(node.width))? {
+			fold = match
+		} else {
+			formula.reason = Decision.operation
+			return 0
+		}
+	} else if formula.outputs == 0 {
+		return 0
+	}
+	expr.reset(formula.shape, unchecked(range.end - range.first))?
+	if !paths(g, s, range, expr, formula, simd)? {
+		return 0
+	}
+	if effects.accumulator == 0 {
+		return expr.results[0]
+	}
+	block := (g.values.at(effects.accumulator)?).block
+	active := (expr.paths.at(unchecked(block - range.loop.header))?).active
+	return contribution(g, s, range, expr, formula, fold, active)
+}

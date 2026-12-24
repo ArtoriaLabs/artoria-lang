@@ -1,0 +1,123 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// If-conversion is legal only for a complete iteration. Check effects
+// before building masks or emitting any part of a vector loop.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-if-conv.cc#L1631-L1736
+
+from compiler.ir.frame import Action
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.loops.formula import Formula
+from compiler.ir.optimize.vector.loops.stream import stream
+
+struct Effects {
+	var accumulator int64
+	var width int64
+}
+
+// Only one private reduction may feed a loop-carried local. Real memory
+// effects have to be assignments to element streams registered below.
+@pure
+func inspect(g Graph, s Schedule, @borrow range Counted) Result<Effects?> {
+	var out Effects
+	for at in range.first..range.end {
+		id := (g.sites.at(at)?).value
+		node := g.values.at(id)?
+		if !node.live {
+			continue
+		}
+		kind := node.kind
+		switch kind {
+			case .control:
+				switch (s.control.steps.at(at)?).op {
+					case .label, .jump, .branch:
+						continue
+					default:
+						return null
+				}
+			case .predicate:
+				if !node.form.numeric() {
+					return null
+				}
+				out.width = int64(node.width)
+			case .instruction:
+				switch (s.control.steps.at(at)?).op {
+					case .compare_float:
+						out.width = int64(node.width)
+					case .bit_cast, .zero_fp, .toggle_bit:
+						// The expression collector checks operands and widths.
+					default:
+						return null
+				}
+			case .assign:
+				if node.indirect {
+					if !node.observable || node.origin == 0 || node.folded || node.replacement != 0 {
+						return null
+					}
+					continue
+				}
+			case .element, .binary, .literal, .load, .address:
+				// Only the selected expression may use these values.
+			default:
+				return null
+		}
+		if node.observable {
+			return null
+		}
+		edge := node.uses
+		for edge != 0 {
+			use := g.edges.at(edge)?
+			user := g.values.at(use.user)?
+			if user.live {
+				if user.kind == Kind.phi {
+					if kind != Kind.assign || user.name != node.name || (out.accumulator != 0 && out.accumulator != id) {
+						return null
+					}
+					out.accumulator = id
+				} else if user.at < range.first || user.at >= range.end {
+					return null
+				}
+			}
+			edge = use.next_use
+		}
+	}
+	if out.width != 1 && out.width != 2 && out.width != 4 && out.width != 8 {
+		return null
+	}
+	return out
+}
+
+// A speculative write-back of the old value needs an exclusive, valid
+// location even on paths that skipped the original store. A subscript
+// computed under a guard alone cannot supply it.
+@no_heap
+func destination(g Graph, s Schedule, @borrow range Counted, @borrow_mut formula Formula, id int64) Result<int64> {
+	store := g.values.at(id)?
+	dst := s.transfers.at(unchecked(store.origin - 1))?
+	if dst.action != Action.write || dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 ||
+			int64(store.width) != formula.shape.width {
+		return -1
+	}
+	address := g.input(id, Role.address)?
+	if !g.dom.dominates((g.values.at(address)?).block, range.loop.latch)? {
+		return -1
+	}
+	if array := stream(g, s, range, address, formula.shape.width, true)? {
+		return formula.register(array)
+	}
+	return -1
+}
+
+@no_heap
+func destinations(g Graph, s Schedule, @borrow range Counted, @borrow_mut formula Formula) Result<bool> {
+	for at in range.first..range.end {
+		id := (g.sites.at(at)?).value
+		store := g.values.at(id)?
+		if store.live && store.kind == Kind.assign && store.indirect && destination(g, s, range, formula, id)? < 0 {
+			return false
+		}
+	}
+	return true
+}

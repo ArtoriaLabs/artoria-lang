@@ -1,0 +1,161 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Per-edge predicates and value merging in LLVM's VPlan predicator.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/VPlanPredicator.cpp#L121-L198
+
+from compiler.ir.steps import Cond, Operation
+from compiler.ir.optimize.vector.plan.expression import Expression, Mask, Part
+from compiler.target.vector.capabilities import Simd
+
+func conjunction(@borrow_mut expr Expression, a, b Mask) Result<Mask> {
+	if a.value == 0 {
+		return a.inverted ? a : b
+	}
+	if b.value == 0 {
+		return b.inverted ? b : a
+	}
+	if a.value == b.value {
+		return a.inverted == b.inverted ? a : Mask{inverted: true}
+	}
+	if a.inverted && b.inverted {
+		return Mask{value: expr.compute(Operation.vector_or, a.value, b.value)?, inverted: true}
+	}
+	if a.inverted {
+		return Mask{value: expr.compute(Operation.vector_and_not, a.value, b.value)?}
+	}
+	if b.inverted {
+		return Mask{value: expr.compute(Operation.vector_and_not, b.value, a.value)?}
+	}
+	return Mask{value: expr.compute(Operation.vector_and, a.value, b.value)?}
+}
+
+func disjunction(@borrow_mut expr Expression, a, b Mask) Result<Mask> {
+	both := conjunction(expr, a.inverse(), b.inverse())?
+	return both.inverse()
+}
+
+func masked(@borrow_mut expr Expression, condition Mask, value int64) Result<int64> {
+	if condition.value == 0 {
+		if condition.inverted {
+			return expr.constant(0)
+		}
+		return value
+	}
+	op := condition.inverted ? Operation.vector_and_not : Operation.vector_and
+	return expr.compute(op, condition.value, value)
+}
+
+@private
+func choose(@borrow_mut expr Expression, condition Mask, yes, no int64) Result<int64> {
+	if yes == no {
+		return yes
+	}
+	// select(c, x, x & m) = x & (c | m). Preserve mask polarity
+	// here instead of materializing a vector of ones.
+	lhs := expr.nodes.at(yes)?
+	rhs := expr.nodes.at(no)?
+	if rhs.right == yes && (rhs.op == Operation.vector_and || rhs.op == Operation.vector_and_not) {
+		combined := disjunction(expr, condition, Mask{value: rhs.left, inverted: rhs.op == Operation.vector_and_not})?
+		return masked(expr, combined, yes)
+	}
+	if lhs.right == no && (lhs.op == Operation.vector_and || lhs.op == Operation.vector_and_not) {
+		combined := disjunction(expr, condition.inverse(), Mask{value: lhs.left, inverted: lhs.op == Operation.vector_and_not})?
+		return masked(expr, combined, no)
+	}
+	a := masked(expr, condition, yes)?
+	b := masked(expr, condition.inverse(), no)?
+	return expr.compute(Operation.vector_or, a, b)
+}
+
+// Use bitwise selection even for real values. Multiplication by a zero
+// mask would lose signed zero and let a NaN from a skipped arm escape.
+// Factor common operands before scheduling the destructive instructions.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineSelect.cpp#L273-L324
+func blend(@borrow_mut expr Expression, condition Mask, yes, no int64) Result<int64> {
+	if yes == no || condition.value == 0 {
+		return condition.inverted ? no : yes
+	}
+	a := expr.nodes.at(yes)?
+	b := expr.nodes.at(no)?
+	if a.op == Operation.vector_xor && a.left == no {
+		bits := masked(expr, condition, a.right)?
+		return expr.compute(Operation.vector_xor, no, bits)
+	}
+	if b.op == Operation.vector_xor && b.left == yes {
+		bits := masked(expr, condition.inverse(), b.right)?
+		return expr.compute(Operation.vector_xor, yes, bits)
+	}
+	if a.op == Operation.vector_xor && b.op == a.op && a.left == b.left {
+		bits := choose(expr, condition, a.right, b.right)?
+		return expr.compute(Operation.vector_xor, a.left, bits)
+	}
+	return choose(expr, condition, yes, no)
+}
+
+// Flipping the sign bit maps unsigned order to signed order. Apply
+// this once to broadcasts, including a variable threshold.
+@private
+func bias(@borrow_mut expr Expression, input int64) Result<int64> {
+	sign := int64(1) << (unchecked(expr.shape.width * 8 - 1) & 63)
+	item := expr.nodes.at(input)?
+	if item.op == Operation.splat {
+		if item.slot == 0 {
+			return expr.constant(item.offset ^ sign)
+		}
+		return expr.input(Part{op: Operation.splat, slot: item.slot, origin: item.origin, offset: sign})
+	}
+	top := expr.constant(sign)?
+	return expr.compute(Operation.vector_xor, input, top)
+}
+
+@private
+func greater(@borrow_mut expr Expression, simd Simd, unsigned bool, x, y int64) Result<int64> {
+	if unsigned {
+		if simd == Simd.neon {
+			return expr.compute(Operation.vector_above, x, y)
+		}
+		x = bias(expr, x)?
+		y = bias(expr, y)?
+	}
+	return expr.compute(Operation.vector_greater, x, y)
+}
+
+// The condition tests the *taken* edge. For floats the complement of
+// an ordered comparison includes unordered inputs, just as in scalar code.
+func compare(@borrow_mut expr Expression, simd Simd, cc Cond, floating bool, x, y int64) Result<Mask?> {
+	if floating {
+		switch cc {
+			case .above, .below_equal:
+				return Mask{value: expr.compute(Operation.vector_flt, y, x)?, inverted: cc == Cond.below_equal}
+			case .above_equal, .below:
+				return Mask{value: expr.compute(Operation.vector_fle, y, x)?, inverted: cc == Cond.below}
+			default:
+				return null
+		}
+	}
+	if expr.shape.width > 4 {
+		return null
+	}
+	switch cc {
+		case .equal, .unequal:
+			op := switch expr.shape.width {
+				1 => Operation.equal_bytes,
+				2 => Operation.equal_halves,
+				_ => Operation.equal_words,
+			}
+			return Mask{value: expr.compute(op, x, y)?, inverted: cc == Cond.unequal}
+		case .above, .below_equal, .greater, .less_equal:
+			return Mask{
+				value: greater(expr, simd, cc == Cond.above || cc == Cond.below_equal, x, y)?,
+				inverted: cc == Cond.below_equal || cc == Cond.less_equal,
+			}
+		case .below, .above_equal, .less, .greater_equal:
+			return Mask{
+				value: greater(expr, simd, cc == Cond.below || cc == Cond.above_equal, y, x)?,
+				inverted: cc == Cond.above_equal || cc == Cond.greater_equal,
+			}
+		default:
+			return null
+	}
+}

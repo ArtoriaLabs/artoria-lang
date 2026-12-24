@@ -1,0 +1,214 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Numeric obligations have the same meaning during checking and
+// emission. A guarded operation may defer failure to its Result. A
+// wrapping operation can publish only bounds valid after wrapping.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2970-L2986
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L2127-L2138
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.flow import Flow
+from compiler.frontend.analysis.numeric_diagnostics import arithmetic_error, arithmetic_reason
+from compiler.frontend.analysis.proofs import prove, ordered_difference
+from compiler.frontend.analysis.ranges import Interval, range_of, limits
+from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.facts import Strength
+from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model, Form
+
+enum ArithmeticMode: byte {
+	@default strict, fallible, modular
+}
+
+// null means the caller must emit a guard. A successful proof can
+// still have no precise interval, for example a wrapping operation.
+func prove_operation(m Model, @borrow_mut flow Flow, @borrow x, y Value, op Operator,
+		token int64, mode ArithmeticMode, @borrow_mut ceilings Worklist) Result<Interval?, Error> {
+	t := m.typ(x.typ)
+	var bounds Interval
+	if op.wrapping() {
+		// Wrapping permits overflow. A range remains useful if neither
+		// endpoint can actually wrap, including inside unchecked(...).
+		if (x.bounds.known || x.order_field > 0) && y.bounds.known {
+			checked_op := op == Operator.wrap_add ? Operator.add : op == Operator.wrap_sub ? Operator.sub : Operator.mul
+			if proof := prove(t, x.bounds, y.bounds, checked_op) {
+				bounds = proof
+			}
+		}
+	} else if !t.flags {
+		var safe bool
+		if proof := prove(t, x.bounds, y.bounds, op) {
+			bounds = proof
+			safe = true
+		} else if op == Operator.sub && (flow.relations.ordered(m, y, x)? ||
+			(mode == ArithmeticMode.strict && flow.relations.captured(m, y, x, token, strict: false, publish: true)?)) {
+			bounds = ordered_difference(t, x.bounds, y.bounds)
+			safe = bounds.known
+		}
+		if op == Operator.add && nonnegative(x) && nonnegative(y) {
+			if !safe {
+				if sum := flow.relations.known_sum(m, x, y)? {
+					bounds = range_of(flow.relations.refined(m, sum), t)
+					safe = true
+				}
+			}
+			// Preserve a symbolic ceiling even when intervals alone prove
+			// the machine addition. A later index may need the ordering.
+			if !safe || (!x.immediate && !y.immediate) {
+				flow.relations.sum_limits(m, x, y, ceilings)?
+				if !ceilings.empty() {
+					if !safe {
+						bounds = Interval{known: true, hi: limits(t).hi}
+						safe = true
+					}
+				}
+			}
+		}
+		if !safe && op == Operator.add && (flow.relations.headroom(m, x, y)? ||
+				flow.relations.headroom(m, y, x)?) {
+			bounds = limits(t)
+			if nonnegative(x) && nonnegative(y) {
+				bounds.lo = 0
+			}
+			safe = true
+		}
+		if !safe && mode == ArithmeticMode.strict {
+			if proof := flow.prove_arithmetic(m, x, y, op, token)? {
+				bounds = proof
+				safe = true
+			}
+		}
+		if !safe {
+			if mode == ArithmeticMode.fallible {
+				return null
+			}
+			scoped message := arithmetic_error(t, range_of(x.bounds, t), range_of(y.bounds, t), op)?
+			return_err m.tree.issue(token, arithmetic_reason(op), message)
+		}
+	}
+	// Independent signed ranges can rule out overflow but still cross
+	// zero. A known ordering also excludes the negative half, e.g.
+	// i <= last implies last - i >= 0 for reverse traversal.
+	if (op == Operator.sub || op == Operator.wrap_sub) && t.form == Form.signed_number &&
+		bounds.known && int64.wrap(bounds.lo) < 0 && int64.wrap(bounds.hi) >= 0 &&
+		flow.relations.head != 0 && flow.relations.ordered(m, y, x)? {
+		bounds.lo = 0
+	}
+	return bounds
+}
+
+// Only publish facts for a successfully evaluated operation. The
+// emitter can fold it or choose any equivalent machine instruction.
+func record_operation(m Model, @borrow_mut relations Relations, @borrow x, y Value,
+		@borrow_mut out Value, op Operator) Result {
+	t := m.typ(x.typ)
+	if (op.bitwise() || op == Operator.mod || op == Operator.div || op == Operator.shr) && t.numeric() {
+		relations.define(x, y, out, op)?
+	}
+	if t.form == Form.unsigned_number {
+		if op == Operator.add {
+			relations.require_sum(x, y, out, Operator.equal, derived: true)?
+		} else if op == Operator.mul {
+			product_bounds(relations, x, y, out)?
+		}
+	}
+	if out.bounds.known {
+		derive_order(m, relations, x, y, out, op)?
+	}
+}
+
+func publish_limits(m Model, @borrow_mut relations Relations, @borrow_mut out Value,
+		@borrow_mut ceilings Worklist) Result {
+	for !ceilings.empty() {
+		total := ceilings.next()?
+		strict := total.strength == Strength.sufficient
+		if strict && out.bounds.hi == limits(m.typ(out.typ)).hi && out.bounds.hi > 0 {
+			out.bounds.hi--
+		}
+		order := strict ? Operator.less : Operator.less_equal
+		relations.require(out, total.location(m, out.typ), order, derived: true)?
+	}
+}
+
+// For a nonwrapping unsigned product, every factor whose peer is at
+// least one is a lower bound. A zero peer must never justify storage.
+@private
+func product_bounds(@borrow_mut relations Relations, @borrow x, y, result Value) Result {
+	if y.bounds.nonzero || (y.bounds.known && y.bounds.lo > 0) {
+		relations.require(x, result, Operator.less_equal, derived: true)?
+	}
+	if x.bounds.nonzero || (x.bounds.known && x.bounds.lo > 0) {
+		relations.require(y, result, Operator.less_equal, derived: true)?
+	}
+}
+
+@private @inline @pure
+func nonnegative(@borrow value Value) bool =>
+	value.form == Form.unsigned_number || (value.bounds.known && int64.wrap(value.bounds.lo) >= 0)
+
+// For x >= 0 both operations are monotone reductions. They decrease
+// strictly only when x cannot be zero and every divisor exceeds one.
+@private @pure
+func decreases(@borrow x, y Value, op Operator) bool {
+	if !x.bounds.nonzero && (!x.bounds.known || x.bounds.lo == 0) {
+		return false
+	}
+	return switch op {
+		.div => y.bounds.known && y.bounds.lo > 1,
+		.shr => y.bounds.nonzero || (y.bounds.known && y.bounds.lo > 0),
+		_ => false,
+	}
+}
+
+// Record symbolic bounds only after the arithmetic has been proven safe.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2970-L2986
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L2127-L2138
+@private
+func derive_order(m Model, @borrow_mut relations Relations, @borrow x, y Value, @borrow_mut out Value, op Operator) Result {
+	if op == Operator.sub {
+		relations.subtracted(x, y, out, nonnegative(y) && nonnegative(out))
+	}
+	if op == Operator.mod && y.slot != 0 && nonnegative(y) {
+		// Even with no earlier facts, a remainder is below a positive
+		// divisor. A negative dividend need not yield a valid index.
+		relations.require(out, y, Operator.less, derived: true)?
+	}
+	track := relations.head != 0 || relations.tracking() || x.order_field != 0
+	fixed := y.immediate && y.bits > 0 && y.bits <= 0xffff_ffff
+	switch op {
+		case .bit_and:
+			// Clearing bits cannot increase a nonnegative operand.
+			// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L1675-L1684
+			if nonnegative(x) {
+				relations.reduced(m, out, x)?
+			}
+			if nonnegative(y) {
+				relations.reduced(m, out, y)?
+			}
+		case .mod, .div, .shr:
+			if nonnegative(x) && nonnegative(y) {
+				relations.reduced(m, out, x, decreases(x, y, op))?
+			}
+		case .add, .wrap_add:
+			if x.immediate && !y.immediate {
+				return derive_order(m, relations, y, x, out, op)
+			}
+			if fixed && track {
+				relations.step(m, x, out, true, uint32.wrap(y.bits))?
+			}
+		case .sub, .wrap_sub:
+			if !track {
+				return
+			}
+			if fixed {
+				if y.bits == 1 && x.bounds.remaining {
+					out.bounds.endpoint = x.bounds.endpoint
+				}
+				relations.step(m, x, out, false, uint32.wrap(y.bits))?
+			} else if nonnegative(y) {
+				relations.difference(m, x, y, out)?
+			}
+	}
+}

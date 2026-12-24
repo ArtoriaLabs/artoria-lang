@@ -9,13 +9,18 @@ from compiler.ir.optimize.loops.induction import Induction
 from compiler.ir.optimize.loops.discover import Loop
 from compiler.ir.ssa.liveness import Lanes
 
-// A counted loop with a straight-line body and a single increment.
-// Versioned loops may additionally branch out on failed bounds checks.
+// Only the straight-line form is accepted by scalar transformations.
+// A vector plan may instead guard a chain of bounds checks or predicate
+// a forward-only body whose branches reconverge before the increment.
+enum Body: byte {
+	@default linear, checked_access, predicated
+}
+
 struct Counted {
 	var loop Loop
 	var index Induction
 	var first, end, advance, limit int64
-	var checked_body bool
+	var shape Body
 }
 
 @private @pure
@@ -32,14 +37,8 @@ func local_uses(g Graph, loop Loop, value int64) Result<bool> {
 	return true
 }
 
-@pure
-func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Induction, allow_checks bool = false) Result<Counted?> {
-	if loop.test == 0 || index.slot == 0 || loop.latch < unchecked(loop.header + 2) || loop.end >= g.sites.len ||
-		!lanes.free_at_entry(loop.header)? || !lanes.free_at_entry(unchecked(loop.latch + 1))? {
-		return null
-	}
-	body := g.cfg.graph.blocks.at(unchecked(loop.header + 1))?
-	tail := g.cfg.graph.blocks.at(loop.latch)?
+@private @pure
+func straight_line(g Graph, s Schedule, loop Loop, allow_checks bool) Result<Body?> {
 	// Inlining may leave one or more fall-through labels between
 	// the last expression and the increment. No outside edge may
 	// enter the body, even at an otherwise empty label.
@@ -50,7 +49,7 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 	for id in unchecked(loop.header + 1)..loop.latch {
 		block := g.cfg.graph.blocks.at(id)?
 		if (g.cfg.predecessors(id)?).len != 1 || block.limit == block.edges ||
-				g.cfg.graph.edges.at(unchecked(block.limit - 1))? != unchecked(id + 1) {
+				g.cfg.graph.edges.at(unchecked(block.limit - 1))? != id + 1 {
 			return null
 		}
 		if unchecked(block.limit - block.edges) != 1 {
@@ -77,6 +76,60 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 			return null
 		}
 	}
+	return checks ? Body.checked_access : Body.linear
+}
+
+// The order of blocks is a topological order of a single iteration.
+// This excludes loops within the body, early exits, and outside entries
+// even at labels that happen to contain no instructions.
+@private @pure
+func forward(g Graph, s Schedule, loop Loop) Result<bool> {
+	for id in unchecked(loop.header + 1)..unchecked(loop.latch + 1) {
+		block := g.cfg.graph.blocks.at(id)?
+		if !block.reachable {
+			return false
+		}
+		for pred in g.cfg.predecessors(id)? {
+			if pred.block < loop.header || pred.block >= id {
+				return false
+			}
+		}
+		if id == loop.latch {
+			break
+		}
+		count := unchecked(block.limit - block.edges)
+		if count < 1 || count > 2 {
+			return false
+		}
+		for at in block.edges..block.limit {
+			next := g.cfg.graph.edges.at(at)?
+			if next <= id || next > loop.latch {
+				return false
+			}
+		}
+		if count == 2 && (s.control.steps.at(unchecked(block.end - 1))?).op != Operation.branch {
+			return false
+		}
+	}
+	return true
+}
+
+@pure
+func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Induction, vector bool = false) Result<Counted?> {
+	if loop.test == 0 || index.slot == 0 || loop.latch < unchecked(loop.header + 2) || loop.end >= g.sites.len ||
+		!lanes.free_at_entry(loop.header)? || !lanes.free_at_entry(unchecked(loop.latch + 1))? {
+		return null
+	}
+	body := g.cfg.graph.blocks.at(unchecked(loop.header + 1))?
+	tail := g.cfg.graph.blocks.at(loop.latch)?
+	var shape Body
+	if kind := straight_line(g, s, loop, vector)? {
+		shape = kind
+	} else if vector && forward(g, s, loop)? {
+		shape = Body.predicated
+	} else {
+		return null
+	}
 	// Normalize the two source forms to a straight-line body followed
 	// by an update interval. Nothing may follow the increment except
 	// the unconditional back edge and its optional label.
@@ -87,7 +140,7 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 	advance := (g.values.at(index.update)?).at
 	increment := (g.values.at(index.increment)?).at
 	limit := unchecked(increment + 1)
-	end := checks ? tail.first : body.end
+	end := shape == Body.linear ? body.end : tail.first
 	if advance == unchecked(tail.first + 1) {
 		if limit != unchecked(tail.end - 1) {
 			return null
@@ -102,7 +155,7 @@ func counted(g Graph, s Schedule, lanes Lanes, plan Layout, loop Loop, index Ind
 			return null
 		}
 	}
-	return Counted{loop: loop, index: index, checked_body: checks, first: body.first, end: end, advance: advance, limit: limit}
+	return Counted{loop: loop, index: index, shape: shape, first: body.first, end: end, advance: advance, limit: limit}
 }
 
 // Allow a single output to leave the loop. In particular a hidden
@@ -115,7 +168,7 @@ func closed(g Graph, @borrow range Counted, output int64) Result<bool> {
 		if !node.live || id == output {
 			continue
 		}
-		if range.checked_body && (node.kind == Kind.bounds || node.kind == Kind.predicate || node.kind == Kind.control) {
+		if range.shape == Body.checked_access && (node.kind == Kind.bounds || node.kind == Kind.predicate || node.kind == Kind.control) {
 			continue
 		}
 		if node.observable || (node.kind != Kind.element && node.kind != Kind.load &&
@@ -143,14 +196,27 @@ func accumulator(g Graph, @borrow range Counted, output, slot int64) Result<int6
 	if home.exposed || home.indirect || home.writes != 2 {
 		return 0
 	}
-	next := (g.values.at(output)?).uses
-	for next != 0 {
-		use := g.edges.at(next)?
-		value := g.values.at(use.user)?
-		if value.kind == Kind.phi && value.block == range.loop.header && value.name == local(slot) && value.uses != 0 {
-			return use.user
+	// A conditional assignment first reaches a join with the old
+	// accumulator. Follow the SSA definitions for this home only.
+	for {
+		next := (g.values.at(output)?).uses
+		var join int64
+		for next != 0 {
+			use := g.edges.at(next)?
+			value := g.values.at(use.user)?
+			if value.kind == Kind.phi && value.name == local(slot) && value.uses != 0 {
+				if value.block == range.loop.header {
+					return use.user
+				}
+				if range.shape == Body.predicated && value.block > (g.values.at(output)?).block && value.block <= range.loop.latch {
+					join = use.user
+				}
+			}
+			next = use.next_use
 		}
-		next = use.next_use
+		if join == 0 {
+			return 0
+		}
+		output = join
 	}
-	return 0
 }

@@ -1,0 +1,143 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Visit each CFG edge once. Keep one active-lane mask and one value per
+// writable stream at each join, regardless of the number of source paths.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/VPlanPredicator.cpp#L318-L403
+
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.plan.expression import Expression, Mask, Part, Path
+from compiler.ir.optimize.vector.plan.predicates import blend, compare, conjunction, disjunction
+from compiler.ir.optimize.vector.loops.formula import Formula
+from compiler.ir.optimize.vector.predicate.effects import destination
+from compiler.target.vector.capabilities import Simd
+
+@private
+func column(@borrow_mut expr Expression, path Path, i int64) Result<int64> {
+	value := path.columns.at(i)?
+	if value != 0 {
+		return value
+	}
+	return expr.input(Part{op: Operation.copy_vector, slot: i})
+}
+
+@private
+func incoming(g Graph, @borrow range Counted, @borrow_mut expr Expression, outputs, id int64) Result<Path> {
+	var joined Path
+	unconditional := g.dom.dominates(id, range.loop.latch)?
+	parents := g.cfg.predecessors(id)?
+	for i, pred in parents {
+		previous := unchecked(pred.block - range.loop.header)
+		from_path := expr.paths.at(previous)?
+		active := from_path.active
+		split := from_path.split
+		positive := from_path.positive
+		if from_path.taken.value != 0 {
+			split = previous
+			positive = (g.cfg.graph.blocks.at(pred.block)?).edges == pred.edge
+			edge := positive ? from_path.taken : from_path.taken.inverse()
+			active = conjunction(expr, active, edge)?
+		}
+		if i == 0 {
+			joined.active = active
+			joined.columns = from_path.columns
+			joined.split = split
+			joined.positive = positive
+			continue
+		}
+		// Complementary arms recover their parent's active lanes. A
+		// nested diamond only needs its own predicate for the blend.
+		if parents.len == 2 && split != 0 && joined.split == split && joined.positive != positive {
+			parent := expr.paths.at(split)?
+			joined.active = parent.active
+			joined.split = parent.split
+			joined.positive = parent.positive
+			active = positive ? parent.taken : parent.taken.inverse()
+		} else {
+			joined.split = 0
+			if !unconditional {
+				joined.active = disjunction(expr, joined.active, active)?
+			}
+		}
+		for index in int64(0)..outputs {
+			if from_path.columns.at(index)? != joined.columns.at(index)? {
+				yes := column(expr, from_path, index)?
+				no := column(expr, joined, index)?
+				joined.columns.set(index, blend(expr, active, yes, no)?)?
+			}
+		}
+	}
+	if unconditional {
+		joined.active = Mask{}
+	}
+	return joined
+}
+
+@private
+func predicate(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut formula Formula, simd Simd, at int64) Result<Mask?> {
+	branch := (g.sites.at(at)?).value
+	id := g.input(branch, Role.condition)?
+	test := g.values.at(id)?
+	if !test.live || test.folded || test.replacement != 0 || test.at < range.first || test.at >= at ||
+			int64(test.width) != formula.shape.width {
+		return null
+	}
+	floating := test.kind == Kind.instruction && (s.control.steps.at(test.at)?).op == Operation.compare_float
+	if !floating && test.kind != Kind.predicate {
+		return null
+	}
+	left := formula.collect(g, s, range, expr, g.input(id, Role.left)?)?
+	right := formula.collect(g, s, range, expr, g.input(id, Role.right)?)?
+	if left == 0 || right == 0 {
+		return null
+	}
+	return compare(expr, simd, (s.control.steps.at(at)?).cc, floating, left, right)
+}
+
+func paths(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut formula Formula, simd Simd) Result<bool> {
+	if formula.outputs != 0 {
+		expr.memory.resize(expr.memo.len)?
+	}
+	// Slot zero represents the header. Its exit has already been handled
+	// by the vector length guard, so all lanes enter the first body block.
+	expr.paths.append(Path{})?
+	for id in unchecked(range.loop.header + 1)..range.loop.latch {
+		path := incoming(g, range, expr, formula.outputs, id)?
+		block := g.cfg.graph.blocks.at(id)?
+		for at in block.first..block.end {
+			if formula.outputs != 0 {
+				expr.memory.set(unchecked(at - range.first), path.columns)?
+			}
+			step := s.control.steps.at(at)?
+			if step.op == Operation.branch {
+				if condition := predicate(g, s, range, expr, formula, simd, at)? {
+					path.taken = condition
+				} else {
+					return false
+				}
+			} else if formula.outputs != 0 {
+				store := (g.sites.at(at)?).value
+				node := g.values.at(store)?
+				if node.live && node.kind == Kind.assign && node.indirect {
+					index := destination(g, s, range, formula, store)?
+					value := formula.collect(g, s, range, expr, g.input(store, Role.operand)?)?
+					if index < 0 || value == 0 {
+						return false
+					}
+					path.columns.set(index, value)?
+				}
+			}
+		}
+		expr.paths.append(path)?
+	}
+	if formula.outputs != 0 {
+		last := incoming(g, range, expr, formula.outputs, range.loop.latch)?
+		expr.results = last.columns
+	}
+	return true
+}

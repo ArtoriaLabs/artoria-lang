@@ -1,9 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Replace an element-wise assignment only when the entire straight-line
-// block computes one output. Other live values must stay inside the body.
-from compiler.ir.lanes import Lane
+// Scalar and predicated loops share the same cost model, guards, register
+// scheduler and tail handling. No edits are published before acceptance.
+from compiler.ir.lanes import float_arg
 from compiler.target.vector.capabilities import Simd
 from compiler.ir.optimize.vector.shape import preferred
 from compiler.ir.optimize.vector.report import Decision, Remarks
@@ -19,61 +19,84 @@ from compiler.ir.optimize.vector.plan.lanes import pointer
 from compiler.ir.optimize.vector.loops.formula import Formula
 from compiler.ir.optimize.vector.loops.version import lengths, check_lengths, check_overlap
 from compiler.ir.optimize.vector.loops.stream import stream, range_fits, prefix, enter, offset, back_edge
-from compiler.ir.optimize.loops.counted import Counted, closed
+from compiler.ir.optimize.loops.counted import Counted, Body, closed
 from compiler.ir.optimize.vector.loops.reduce import Reduction, reduction
+from compiler.ir.optimize.vector.predicate.build import predicate_loop
 
-func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted,
-				@borrow_mut expr Expression, simd Simd, @borrow_mut remarks Remarks) Result<Decision> {
-	if range.first >= range.end {
-		return Decision.skip
-	}
-	output := (g.sites.at(unchecked(range.end - 1))?).value
+from std.contracts import requires
+
+@private @requires(range.first < range.end)
+func linear(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut formula Formula, @borrow_mut fold Reduction, simd Simd) Result<int64> {
+	output := (g.sites.at(range.end - 1)?).value
 	store := g.values.at(output)?
 	width := int64(store.width)
 	shape := preferred(simd, store.form, width)
 	if store.kind != Kind.assign || !store.live || store.origin == 0 || store.indirect != store.observable ||
 		(width != 1 && width != 2 && width != 4 && width != 8) {
-		return Decision.shape
+		formula.reason = Decision.shape
+		return 0
 	}
 	if !range_fits(range.index, shape) {
 		if range.index.constant && range.index.trips < uint64.wrap(shape.lanes) {
-			return Decision.short
+			formula.reason = Decision.short
+			return 0
 		}
-		return Decision.counter
+		formula.reason = Decision.counter
+		return 0
 	}
 	dst := s.transfers.at(unchecked(store.origin - 1))?
 	if dst.offset != 0 || dst.slot == 0 || dst.global_id != 0 {
-		return Decision.memory
+		formula.reason = Decision.memory
+		return 0
 	}
 	if !closed(g, range, output)? {
-		return Decision.effect
+		formula.reason = Decision.effect
+		return 0
 	}
-	var formula Formula
-	formula.reason = Decision.use
 	formula.shape = shape
-	formula.budget = unchecked((range.end - range.first) * 3)
-	var fold Reduction
 	input := g.input(output, Role.operand)?
 	if store.indirect {
 		address := g.input(output, Role.address)?
 		if array := stream(g, s, range, address, width, true)? {
 			_ = formula.register(array)?
 		} else {
-			return Decision.memory
+			formula.reason = Decision.memory
+			return 0
 		}
 	} else if match := reduction(g, s, range, output, dst.slot, width)? {
 		fold = match
 		input = fold.input
 	} else {
-		return Decision.operation
+		formula.reason = Decision.operation
+		return 0
 	}
 	expr.reset(shape, unchecked(range.end - range.first))?
-	root := formula.collect(g, s, range, expr, input)?
+	return formula.collect(g, s, range, expr, input)
+}
+
+func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow range Counted,
+				@borrow_mut expr Expression, simd Simd, @borrow_mut remarks Remarks) Result<Decision> {
+	if range.first >= range.end {
+		return Decision.skip
+	}
+	var formula Formula
+	formula.reason = Decision.use
+	formula.budget = unchecked((range.end - range.first) * 3)
+	var fold Reduction
+	var root int64
+	if range.shape == Body.predicated {
+		root = predicate_loop(g, s, range, expr, formula, fold, simd)?
+	} else {
+		root = linear(g, s, range, expr, formula, fold, simd)?
+	}
+	shape := formula.shape
+	width := shape.width
 	if root == 0 || formula.streams == 0 {
 		return formula.reason
 	}
 	var checks byte
-	if range.checked_body {
+	if range.shape == Body.checked_access {
 		if mask := lengths(g, s, range, formula)? {
 			checks = mask
 		} else {
@@ -81,13 +104,20 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 		}
 	}
 	var price Price
-	if !schedule(expr, root, true, fold.slot != 0, simd, price)? {
+	var spare int64
+	if fold.subtract_mask && fold.width != width {
+		spare = 1
+		price.packed = 4
+	}
+	if !schedule(expr, root, true, fold.slot != 0, simd, price, spare)? {
 		return Decision.pressure
 	}
 	if fold.slot != 0 {
-		price.fold(simd, fold.op, shape)
+		price.fold(simd, fold.op, preferred(simd, shape.form, fold.width))
 	} else {
-		price.add(simd, Operation.write, width)
+		for _ in int64(0)..formula.outputs {
+			price.add(simd, Operation.write, width)
+		}
 	}
 	price.guards(checks, formula.disjoint)
 	minimum := price.minimum(range.index, shape.lanes, formula.streams)?
@@ -122,7 +152,13 @@ func vectorize(g Graph, @borrow_mut s Schedule, @borrow_mut plan Layout, @borrow
 	if fold.slot != 0 {
 		fold.update(plan, first, shape, result)?
 	} else {
-		plan.before(first, Step{op: Operation.copy_vector, args: Args.store, dst: result, src: Lane.arg0, width: byte.wrap(shape.span())})?
+		for i in int64(0)..formula.outputs {
+			source := expr.nodes.at(expr.results.at(i)?)?
+			plan.before(first, Step{
+				op: Operation.copy_vector, args: Args.store, dst: float_arg(int64(source.dst)),
+				src: pointer(i), width: byte.wrap(shape.span()),
+			})?
+		}
 	}
 	for i in int64(1)..formula.streams {
 		plan.before(first, immediate(Operation.add, pointer(i), shape.span(), 8))?
