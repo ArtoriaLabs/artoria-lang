@@ -1,0 +1,126 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A shifted operand is useful when the intermediate instruction dies.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Target/AArch64/AArch64ISelDAGToDAG.cpp#L1300-L1331
+// For copy forwarding, invalidate a name when its source is redefined.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineCopyPropagation.cpp
+
+from compiler.backend.arm64.encoding import zr
+from compiler.backend.arm64.select.word import Word, bit
+from std.codegen.steps import Operation
+from std.contracts import always, requires, ensures
+
+// Register numbers are physical. A write to Wn also defines the upper
+// half of Xn as zero. It is redundant only when those bits are known.
+@no_heap
+func shifts(@borrow_mut items Word[]) Result {
+	var zero, pending_shifts uint32
+	var origins usize[32]
+	for i in 0..items.len {
+		item := items[i]
+		target := bit(item.dst)
+		if item.move() && item.left == item.dst && (item.width == 8 || (zero & target) != 0) {
+			items[i].op = Operation.omit
+			continue
+		}
+		// A pending shift is in-place and has no intervening reader.
+		// The second operand of a commutative ALU instruction can
+		// consume the original register directly.
+		if (pending_shifts & target) != 0 && !item.immediate && item.commutes() && item.left != item.right {
+			at := origins[item.dst]
+			shift := items.at(at)?
+			if shift.width == item.width {
+				item.left = item.right
+				item.right = item.dst
+				item.shift = shift.shift
+				items[at] = Word{}
+				items[i] = item
+			}
+		}
+		pending_shifts &= ~(bit(item.left) | bit(item.right) | target)
+		if item.op == Operation.copy && item.shift != 0 {
+			pending_shifts |= target
+			origins[item.dst] = i
+		}
+		if item.width == 4 || (item.move() && (zero & bit(item.left)) != 0) {
+			zero |= target
+		} else {
+			zero &= ~target
+		}
+	}
+}
+
+@private @always(source < 32)
+struct Definition {
+	var source uint32
+	var stamp usize
+	var width byte
+}
+
+@private @pure @requires(reg < 32) @ensures(return < 32)
+func resolve(@borrow definitions Definition[32], reg uint32, width byte) uint32 {
+	saved := definitions[reg]
+	if saved.width >= width && definitions[saved.source].stamp < saved.stamp {
+		return saved.source
+	}
+	return reg
+}
+
+// The original and copied values agree at the copy's width. Forward
+// the oldest still available source once, never chase a chain.
+@no_heap
+func forward(@borrow_mut items Word[]) {
+	var definitions Definition[32]
+	for i, (@borrow_mut item) in items {
+		if item.op == Operation.omit {
+			continue
+		}
+		item.left = resolve(definitions, item.left, item.width)
+		item.right = resolve(definitions, item.right, item.width)
+		if item.dst != zr {
+			definitions[item.dst] = Definition{
+				source: item.left, stamp: i + 1, width: item.move() ? item.width : byte(0),
+			}
+		}
+	}
+}
+
+// All expression lanes are live at an unknown boundary. Only a stack
+// home's last write can expire sooner, as proved by the allocator.
+@no_heap
+func prune(@borrow_mut items Word[], end int64) Result {
+	var live uint32 = 0xffffffff
+	var seen uint32
+	var next usize = items.len
+	i := items.len
+	for i > 0 {
+		i--
+		item := items[i]
+		if item.op == Operation.omit {
+			continue
+		}
+		target := bit(item.dst)
+		if (seen & target) == 0 && item.past != 0 && item.past <= end {
+			live &= ~target
+		}
+		seen |= target
+		if !item.sets_flags() && (live & target) == 0 {
+			items[i].op = Operation.omit
+			continue
+		}
+		// Coalesce an adjacent, full-width final move if the value
+		// in the old destination has no other remaining consumers.
+		before := (live & ~target) | bit(item.left) | bit(item.right)
+		if next < items.len && items[next].left == item.dst {
+			items[i].dst = items[next].dst
+			items[next].op = Operation.omit
+		}
+		if item.move() && item.width == 8 && (live & bit(item.left)) == 0 {
+			next = i
+		} else {
+			next = items.len
+		}
+		live = before
+	}
+}

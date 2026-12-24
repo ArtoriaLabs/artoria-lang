@@ -620,6 +620,23 @@ def check_vector_shapes(compiler, listing):
             if len(unsigned_checks(slices, name)) != lengths:
                 raise AssertionError(f"{target} lost the scalar failure path in {name}")
 
+        # A reduction may count a narrower input, but it must widen the
+        # masks before accumulation. Check both the packed and scalar cases.
+        branches = inspect(compiler, listing, "predication_test.atl", target=target, remarks=remarks)
+        unsigned = "vector_above" if target == "linux-arm64" else "vector_greater"
+        for name, op in (("count_above", unsigned), ("count_at_most", unsigned),
+                         ("positive_total", "vector_greater"), ("bounce", "vector_flt"),
+                         ("clip", "vector_fle")):
+            if not live(branches, name, op):
+                raise AssertionError(f"{target} kept a scalar condition in {name}")
+        if not any("u64x2" in row for row in live(branches, "count_at_most", "vector_sub")):
+            raise AssertionError(f"{target} narrowed the counter to the width of the input")
+        if remarks["bounce"]["alias-checks"] != 1:
+            raise AssertionError(f"{target} missed the overlap check between two writable slices")
+        for name in ("update_prefix", "first_large"):
+            if any(row[0].startswith("vector_") for _, row in branches[name]):
+                raise AssertionError(f"{target} speculated a guarded access or early exit in {name}")
+
         # Projection through a row and two named column loans carry the
         # same disjointness proof. Unrelated descriptors need a guard.
         source = Path(__file__).resolve().parents[1] / "collections" / "soa_test.atl"

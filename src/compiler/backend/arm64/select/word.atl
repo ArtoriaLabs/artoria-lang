@@ -1,0 +1,104 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Select after register allocation. Only pure general-register operations
+// can enter this region. A memory operand, control transfer, call, debug
+// location or unmodelled instruction ends it.
+from compiler.backend.arm64.encoding import register, zr
+from compiler.backend.risc.frame import Frame
+from compiler.ir.lanes import Lane, vector
+from std.codegen.steps import Step, Args, Operation
+from std.contracts import always, requires
+
+@pure @inline @requires(reg < 32)
+func bit(reg uint32) uint32 => uint32(1) << reg
+
+@always(dst < 32 && left < 32 && right < 32)
+struct Word {
+	var op Operation
+	var width byte
+	var dst, left, right uint32
+	var shift uint32
+	var immediate bool
+	var value int64
+	var past int64
+
+	@pure @inline
+	func sets_flags() bool => switch this.op {
+		(.add, .sub, .inc, .dec, .compare, .compare_values) => true,
+		_ => false,
+	}
+
+	@pure @inline
+	func commutes() bool => switch this.op {
+		(.add, .bit_xor, .bit_or, .bit_and) => true,
+		_ => false,
+	}
+
+	@pure @inline
+	func move() bool => this.op == Operation.copy && !this.immediate && this.shift == 0
+}
+
+// ARM64 encodes 12 bits with either no shift or a 12-bit shift.
+@pure @inline
+func small_immediate(value int64) bool =>
+	value >= 0 && (value < 4096 || (value <= 0xfff000 && (value & 4095) == 0))
+
+@pure
+func select(frame Frame, @borrow step Step) Result<Word?> {
+	if (step.width != 4 && step.width != 8) || step.dst == Lane.none || vector(step.dst) {
+		return null
+	}
+	dst := register(step.dst)
+	if step.args == Args.local {
+		if (step.op != Operation.read && step.op != Operation.write) || step.value != 0 {
+			return null
+		}
+		home := frame.home(step.target)?
+		if home.reg == 0 || home.reg >= 31 {
+			return null
+		}
+		if step.op == Operation.write {
+			span := frame.live.slots.at(unchecked(step.target - 1))?
+			return Word{op: Operation.copy, width: 8, dst: home.reg, left: dst, right: zr, past: span.past}
+		}
+		return Word{op: Operation.copy, width: step.width, dst: dst, left: home.reg, right: zr}
+	}
+	if step.args == Args.immediate {
+		switch step.op {
+			case .copy:
+				return Word{op: step.op, dst: dst, left: zr, right: zr, width: step.width, immediate: true, value: step.value}
+			case .add, .sub, .compare, .compare_values:
+				if !small_immediate(step.value) {
+					return null
+				}
+				out := step.op == Operation.add || step.op == Operation.sub ? dst : zr
+				return Word{op: step.op, dst: out, left: dst, right: zr, width: step.width, immediate: true, value: step.value}
+			case .shl, .shr, .sar:
+				kind := step.op == Operation.shl ? uint32(0) : step.op == Operation.shr ? uint32(1) : uint32(2)
+				mask := step.width == 4 ? uint32(31) : uint32(63)
+				shift := (kind << 22) | ((uint32.wrap(step.value) & mask) << 10)
+				return Word{op: Operation.copy, dst: dst, left: dst, right: zr, width: step.width, shift: shift}
+			default:
+				return null
+		}
+	}
+	if step.args == Args.single && (step.op == Operation.inc || step.op == Operation.dec) {
+		return Word{op: step.op, dst: dst, left: dst, right: zr, width: step.width, immediate: true, value: 1}
+	}
+	if (step.args != Args.pair && step.args != Args.commutative && step.args != Args.consume_source) ||
+			step.src == Lane.none || vector(step.src) {
+		return null
+	}
+	src := register(step.src)
+	switch step.op {
+		case .copy, .zero_extend:
+			return Word{op: Operation.copy, dst: dst, left: src, right: zr, width: step.width}
+		case .compare, .compare_values:
+			return Word{op: step.op, dst: zr, left: dst, right: src, width: step.width}
+		case .add, .sub, .bit_and, .bit_or, .bit_xor:
+			return Word{op: step.op, dst: dst, left: dst, right: src, width: step.width}
+		default:
+			return null
+	}
+}
