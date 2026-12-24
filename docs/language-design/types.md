@@ -281,6 +281,21 @@ fields. Both `items := List<int32>.new(n)?` and `items.reserve(n)?` establish
 either operand invalidates that fact, even before inspecting the `Result`.
 A call that may change a global invalidates proofs about aliases of it.
 
+Inside `@ensures`, `old(x)` means the integer value of a parameter, stored
+field or length at entry, after argument evaluation. It costs no storage.
+A constructor has no entry value for `this`. The result has no entry value.
+
+```atl
+@requires(items.len <= this.capacity - this.len)
+@ensures(this.len == old(this.len) + items.len && this.capacity == old(this.capacity))
+@no_heap
+func extend_reserved(items T[]) { ... }
+```
+
+For unsigned integers, `@requires` and `@ensures` can bound a two-term sum
+with `<`, `<=` or `==`. The condition above means `this.len + items.len <=
+this.capacity`. A guard on the remaining space proves that the addition fits.
+
 Use `return` in `@ensures` for an integer returned by value. For example,
 `@ensures(return < slots.len)` on a function returning `Result<usize>` lets
 the caller write `i := locate(slots, key)?` followed by `slots[i]`. Each
@@ -293,9 +308,7 @@ passing it as an unrestricted callback.
 ```atl
 struct Operations<T Any> {
 	@always(T is Comparable) @pure
-	func same(a, b T) bool {
-		return a == b
-	}
+	func same(a, b T) bool => a == b
 }
 ```
 

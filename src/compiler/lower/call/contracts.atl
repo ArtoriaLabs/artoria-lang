@@ -38,21 +38,21 @@ func project(m Model, @borrow operand Input, value Value) Result<Value, Error> {
 	return value
 }
 
-// A value parameter denotes the value supplied by the caller in an
-// exit contract. A negative slot is a proof-only snapshot. No machine
-// storage is allocated and assigning to the local cannot change it.
+// Even negative slots denote immutable inputs to this function. Project
+// first so a snapshot never retains the receiver's alias or live bounds.
 @private @pure
-func original(input Value) Value {
-	input.slot = unchecked(-input.slot)
-	input.local = 0
-	input.private_slot = true
-	input.bounds = Interval{}
-	return input
+func original(m Model, @borrow input Value) Value {
+	if input.slot == 0 {
+		return input
+	}
+	return shape(m, Value{
+		slot: unchecked(-2 * input.slot), offset: input.offset, order_field: input.order_field,
+	}, input.typ)
 }
 
-@private @no_heap
+@private
 func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @borrow receiver, returned Value,
-			first int64, context Context) Result<Value, Error> {
+			first int64, context Context, delayed bool = false) Result<Value, Error> {
 	if operand.source == Source.literal {
 		return integer_constant(m, typ, operand.bits)
 	}
@@ -74,9 +74,6 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 		switch context {
 			case Context.entry, Context.success:
 				argument = (c.flow.locals.at(i)?).value
-				if context == Context.success && argument.mode == Mode.plain && !argument.readonly {
-					argument = original(argument)
-				}
 			case Context.direct, Context.constructing, Context.promise:
 				argument = c.args.at(unchecked(first + i))?
 			case Context.deferred:
@@ -86,10 +83,35 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	// A later argument may have called code that replaces the global
 	// behind a borrow. Only a snapshot keeps the earlier refinement.
 	if (argument.may_alias_global() && context != Context.entry) ||
-		(context == Context.promise && operand.source == Source.length) {
+		(context == Context.promise && !operand.at_entry && !operand.fixed_length && operand.source == Source.length) {
 		argument.bounds = Interval{}
 	}
 	result := project(m, operand, argument)?
+	if context == Context.success && c.flow.constructor && operand.position == 0 &&
+		operand.source == Source.field && operand.base_type == 0 {
+		// Initializers and constructor writes keep these bounds on the
+		// field's local binding, including an untouched default value.
+		if index := c.flow.member(operand.member)? {
+			@borrow member := c.flow.locals.at(index)?
+			if !member.dead {
+				result.bounds = member.value.bounds
+			}
+		}
+	}
+	if context == Context.success && (operand.at_entry ||
+		(operand.position != 0 && argument.mode == Mode.plain && !argument.readonly)) {
+		result = original(m, result)
+	}
+	if context == Context.promise && operand.source == Source.length && operand.fixed_length &&
+		result.bounds.known && result.bounds.lo == result.bounds.hi {
+		return integer_constant(m, result.typ, result.bounds.lo)
+	}
+	if context == Context.promise && (operand.at_entry || (operand.by_value && c.flow.relations.has_sums)) {
+		if delayed && result.may_alias_global() {
+			result.slot = 0
+		}
+		return c.flow.relations.snapshot(m, result, operand.by_value)?
+	}
 	if result.may_alias_global() && (context == Context.deferred || context == Context.constructing) {
 		result.slot = 0
 	}
@@ -99,6 +121,15 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	return result
 }
 
+@private
+func capture(m Model, @borrow_mut c Code, @borrow input Input, position int64, @borrow source, saved Value) Result<void, Error> {
+	if input.position == position {
+		x := project(m, input, source)?
+		y := project(m, input, saved)?
+		c.flow.relations.capture_argument(m, x, y)?
+	}
+}
+
 // Expressions are evaluated in source order, then arranged by parameter.
 // Keep a snapshot equal to its source only until that source is written.
 func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow source, saved Value) Result<void, Error> {
@@ -106,29 +137,27 @@ func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow so
 	for id != 0 {
 		@borrow rule := m.clauses.at(unchecked(id - 1))?
 		id = rule.previous
-		if rule.left.position == unchecked(slot + 1) {
-			x := project(m, rule.left, source)?
-			y := project(m, rule.left, saved)?
-			c.flow.relations.require(x, y, Operator.equal)?
-		}
-		if rule.right.position == unchecked(slot + 1) {
-			x := project(m, rule.right, source)?
-			y := project(m, rule.right, saved)?
-			c.flow.relations.require(x, y, Operator.equal)?
+		position := unchecked(slot + 1)
+		capture(m, c, rule.left, position, source, saved)?
+		capture(m, c, rule.right, position, source, saved)?
+		if rule.additive {
+			capture(m, c, rule.addend, position, source, saved)?
 		}
 	}
 }
 
 @private
 func save_input(m Model, @borrow_mut c Code, @borrow operand Input) Result<void, Error> {
-	if operand.position == 0 {
+	if operand.position == 0 && !operand.at_entry {
 		return
 	}
-	input := (c.flow.locals.at(unchecked(operand.position - 1))?).value
-	if input.mode == Mode.plain && !input.readonly {
+	input := c.receiver
+	if operand.position != 0 {
+		input = (c.flow.locals.at(unchecked(operand.position - 1))?).value
+	}
+	if operand.at_entry || (input.mode == Mode.plain && !input.readonly) {
 		value := project(m, operand, input)?
-		saved := project(m, operand, original(input))?
-		c.flow.relations.require(value, saved, Operator.equal)?
+		c.flow.relations.save(value, original(m, value))?
 	}
 }
 
@@ -140,6 +169,9 @@ func save_inputs(m Model, @borrow_mut c Code, guarantees uint32) Result<void, Er
 		id = rule.previous
 		save_input(m, c, rule.left)?
 		save_input(m, c, rule.right)?
+		if rule.additive {
+			save_input(m, c, rule.addend)?
+		}
 	}
 }
 
@@ -180,22 +212,27 @@ func input_bounds(m Model, @borrow_mut c Code, head uint32, @borrow target, inpu
 // arguments. A postcondition cannot use the old contents of a mutable
 // field as evidence of what the call will leave in that field.
 func promises(m Model, @borrow_mut c Code, id uint32, @borrow receiver, returned Value,
-		first int64) Result<uint32, Error> {
+		first int64, delayed bool) Result<uint32, Error> {
 	var head uint32
 	for id != 0 {
 		@borrow rule := m.clauses.at(unchecked(id - 1))?
 		id = rule.previous
-		if rule.left.source == Source.literal && rule.right.source == Source.literal {
+		if !rule.additive && rule.left.source == Source.literal && rule.right.source == Source.literal {
 			continue
 		}
-		op := m.tree.token(m.tree.node(rule.clause).token).operator
-		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, Context.promise)?
-		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, Context.promise)?
+		op := rule.op
+		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, Context.promise, delayed)?
+		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, Context.promise, delayed)?
+		if rule.additive {
+			addend := value_of(m, c, rule.addend, rule.typ, receiver, returned, first, Context.promise, delayed)?
+			head = c.flow.relations.stage_sum(head, left, addend, right, op)?
+			continue
+		}
 		head = c.flow.relations.stage(head, left, right, op)?
-		if rule.right.by_value || rule.right.source == Source.length {
+		if rule.right.at_entry || rule.right.by_value || rule.right.source == Source.length {
 			head = input_bounds(m, c, head, left, right, op)?
 		}
-		if rule.left.by_value || rule.left.source == Source.length {
+		if rule.left.at_entry || rule.left.by_value || rule.left.source == Source.length {
 			head = input_bounds(m, c, head, right, left, op.swapped())?
 		}
 	}
@@ -213,16 +250,28 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 		id = rule.previous
 		// A template's witness layout is arbitrary. Recheck layout-only
 		// comparisons at each concrete call, before generating code.
-		if m.proving && rule.type_dependent && rule.left.source == Source.literal && rule.right.source == Source.literal {
+		if m.proving && !rule.additive && rule.type_dependent && rule.left.source == Source.literal && rule.right.source == Source.literal {
 			continue
 		}
 		test := m.tree.node(rule.clause)
-		op := m.tree.token(test.token).operator
+		op := rule.op
 		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, context)?
 		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, context)?
-		if context == Context.entry {
+		if rule.additive {
+			addend := value_of(m, c, rule.addend, rule.typ, receiver, returned, first, context)?
+			if context == Context.entry {
+				c.flow.relations.require_sum(left, addend, right, op)?
+				continue
+			}
+			if c.flow.relations.proves_sum(m, left, addend, right, op)? {
+				continue
+			}
+		} else if context == Context.entry {
 			c.flow.relations.require(left, right, op, rule.maintained ? test.token : 0)?
-		} else if !c.flow.relations.proves(m, left, right, op)? {
+			continue
+		} else if c.flow.relations.proves(m, left, right, op)? {
+			continue
+		} else {
 			if context == Context.direct || context == Context.success {
 				if (op == Operator.less || op == Operator.less_equal) &&
 					c.flow.relations.captured(m, left, right, site, op == Operator.less)? {
@@ -233,16 +282,17 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 					continue
 				}
 			}
-			name := m.tree.text(m.node(fn).token)
-			scoped a := bound_text(m, test.left, rule.typ, rule.left.bits)?
-			scoped b := bound_text(m, test.right, rule.typ, rule.right.bits)?
-			if context == Context.success {
-				return_err m.tree.issue(site, Reason.invariant,
-					f"cannot prove {a} {op.symbol()} {b} on successful return from {name}"?, test.token)
-			}
-			return_err m.tree.issue(site, Reason.invariant,
-				f"cannot prove {a} {op.symbol()} {b} for {name}"?, test.token)
 		}
+		op = m.tree.token(test.token).operator
+		name := m.tree.text(m.node(fn).token)
+		scoped a := bound_text(m, test.left, rule.typ, rule.left.bits)?
+		scoped b := bound_text(m, test.right, rule.typ, rule.right.bits)?
+		if context == Context.success {
+			return_err m.tree.issue(site, Reason.invariant,
+				f"cannot prove {a} {op.symbol()} {b} on successful return from {name}"?, test.token)
+		}
+		return_err m.tree.issue(site, Reason.invariant,
+			f"cannot prove {a} {op.symbol()} {b} for {name}"?, test.token)
 	}
 	if context == Context.entry {
 		for i in 0..c.flow.locals.len {
@@ -251,13 +301,13 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 				c.flow.locals[i].value.bounds = c.flow.relations.refined(m, value)
 			}
 		}
-		return
 	}
-	if context != Context.direct && context != Context.constructing {
-		return
-	}
-	// The borrow starts during argument evaluation, but the callee has
-	// not yet written anything at the point where its rules must hold.
+}
+
+// Entry proofs and old(...) both observe the state after all arguments
+// have been evaluated and immediately before the callee can write.
+func invalidate_inputs(m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, first int64) Result {
+	info := m.info(fn)
 	if receiver.typ != 0 && !info.readonly && m.tree.text(m.node(fn).token) != "new" {
 		invalidate(c.flow, receiver)?
 	}

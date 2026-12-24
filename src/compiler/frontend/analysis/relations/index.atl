@@ -3,35 +3,60 @@
 //
 // Index the active path and undo its changes on a branch restore.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/poset.go#L38-L78
-// Dense, function-local identifiers allow a bit per candidate storage location.
-// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/SmallBitVector.h#L461-L478
+// Restore only entries added after a checkpoint.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/poset.go#L1052-L1076
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/ScopedHashTable.h#L258-L280
 
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.relations.facts import Place, Comparison
+from compiler.frontend.syntax.operators import Operator
 
+// Facts are popped newest first. When the first mention leaves the
+// path, no other mention of this location can still be active.
 @private @pure @inline
-func bit(id int64) uint64 => uint64(1) << (uint64.wrap(id) & 63)
+func earlier(a, b int64) int64 => a == 0 || (b != 0 && b < a) ? b : a
 
-@private
-func mark(@borrow_mut words List<uint64>, id int64) Result {
-	if id <= 0 {
-		return
+@private @inline
+func mention(@borrow_mut first List<int64>, key usize, id int64) Result {
+	if key >= first.len {
+		first.resize(checked(key + 1)?)?
 	}
-	word := usize.wrap(id) >> 6
-	if word >= words.len {
-		words.resize(word + 1)?
-	}
-	words[word] |= bit(id)
+	first[key] = earlier(first[key], id)
 }
 
+@private @inline @no_heap
+func remove(@borrow_mut first List<int64>, key usize, id int64) Result {
+	if first.at(key)? == id {
+		first.set(key, 0)?
+	}
+}
+
+// All nonlocal owners share one conservative bucket. Local and slot
+// identifiers are dense within a function. Root zero means no owner.
 @private @pure @inline
-func marked(words uint64[], id int64) bool {
-	word := usize.wrap(id) >> 6
-	return id > 0 && word < words.len && (words[word] & bit(id)) != 0
+func owner_key(id int64) usize => id < 0 ? usize(0) : usize.wrap(id)
+
+// Equality queries skip arbitrary numbers of unrelated order edges.
+// The two stacks share each comparison's existing predecessor links.
+@private
+struct Bucket {
+	var equal, other int64
+
+	@inline @no_heap
+	func replace(equality bool, id int64) int64 {
+		if equality {
+			save := this.equal
+			this.equal = id
+			return save
+		}
+		save := this.other
+		this.other = id
+		return save
+	}
 }
 
 struct Cursor {
-	var at int64
+	var at, alternate int64
 	var bucket, mask usize
 
 	// Key a memoized reduction by the path as well as the place. A
@@ -46,23 +71,31 @@ struct Cursor {
 		if this.mask == 0 {
 			this.at = fact.previous
 		} else {
-			this.at = fact.a.bucket(this.mask) == this.bucket ? fact.from_a : fact.from_b
+			next := fact.a.bucket(this.mask) == this.bucket ? fact.from_a : fact.from_b
+			// Merge the two descending chains in original path order.
+			if this.alternate > next {
+				this.at = this.alternate
+				this.alternate = next
+			} else {
+				this.at = next
+			}
 		}
 	}
 }
 
 struct Index {
-	@private var heads, replay List<int64>
-	@private var slots, roots List<uint64>
-	@private var shared bool
+	@private var heads List<Bucket>
+	@private var replay List<int64>
+	@private var slots, roots List<int64>
+	@private var shared int64
 	@private var count usize
 
 	@no_heap
 	func new() {
-		pending this.heads = List<int64>.new()?
+		pending this.heads = List<Bucket>.new()?
 		pending this.replay = List<int64>.new()?
-		pending this.slots = List<uint64>.new()?
-		this.roots = List<uint64>.new()?
+		pending this.slots = List<int64>.new()?
+		this.roots = List<int64>.new()?
 	}
 
 	@no_heap
@@ -79,46 +112,82 @@ struct Index {
 		this.replay.clear()
 		this.slots.clear()
 		this.roots.clear()
-		this.shared = false
+		this.shared = 0
 		this.count = 0
 	}
 
-	// Only rule out writes that cannot reach any indexed fact. A slot
-	// can be accessed directly or through its owner via a different
-	// pointer. Popped paths leave bits set until reset, at worst costing
-	// another exact overlap check. Unindexed paths always use that check.
+	// Everything before the oldest possible alias is unaffected. The
+	// suffix still needs exact checks for fields and overlapping ranges.
 	@pure
-	func may_affect(@borrow target Value, shared bool) bool {
+	func unaffected(head, permanent int64, @borrow target Value, shared bool) int64 {
 		root := target.origin()
-		return this.heads.len == 0 || root.field < 0 || root.id < 0 || target.slot < 0 ||
-			(shared && this.shared) || marked(this.slots, target.slot) || marked(this.roots, root.id)
+		if this.heads.len == 0 || root.field < 0 || target.slot < 0 {
+			return permanent
+		}
+		first := shared ? this.shared : int64(0)
+		if target.slot > 0 {
+			first = earlier(first, this.slots.get(usize.wrap(target.slot)) ?? 0)
+		}
+		if root.id != 0 {
+			first = earlier(first, this.roots.get(owner_key(root.id)) ?? 0)
+		}
+		if first == 0 {
+			return head
+		}
+		return first <= permanent ? permanent : first - 1
 	}
 
 	// A temporary can acquire a local owner after it was indexed.
-	func bind(binding uint32) Result {
-		if this.heads.len != 0 {
-			mark(this.roots, int64(binding))?
+	func bind(binding uint32, id int64) Result {
+		if this.heads.len != 0 && id != 0 {
+			mention(this.roots, usize(binding), id)?
 		}
 	}
 
 	@private
-	func mention(@borrow p Place) Result {
-		mark(this.slots, p.slot)?
-		mark(this.roots, p.root.id)?
-		this.shared = this.shared || p.shared
+	func added(@borrow p Place, id int64) Result {
+		if p.slot > 0 {
+			mention(this.slots, usize.wrap(p.slot), id)?
+		}
+		if p.root.id != 0 {
+			mention(this.roots, owner_key(p.root.id), id)?
+		}
+		if p.shared && this.shared == 0 {
+			this.shared = id
+		}
+	}
+
+	@private @no_heap
+	func removed(@borrow p Place, id int64) Result {
+		if p.slot > 0 {
+			remove(this.slots, usize.wrap(p.slot), id)?
+		}
+		if p.root.id != 0 {
+			remove(this.roots, owner_key(p.root.id), id)?
+		}
+		if this.shared == id {
+			this.shared = 0
+		}
 	}
 
 	@pure @inline
 	func buckets() usize => this.heads.len
 
 	@pure
-	func incident(head int64, p Place) Cursor {
+	func incident(head int64, p Place, equal_only bool = false) Cursor {
 		if this.heads.len == 0 {
 			return Cursor{at: head}
 		}
 		mask := unchecked(this.heads.len - 1)
 		bucket := p.bucket(mask)
-		return Cursor{at: this.heads.get(bucket) ?? 0, bucket: bucket, mask: mask}
+		entry := this.heads.get(bucket) ?? Bucket{}
+		if equal_only {
+			return Cursor{at: entry.equal, bucket: bucket, mask: mask}
+		}
+		if entry.equal > entry.other {
+			return Cursor{at: entry.equal, alternate: entry.other, bucket: bucket, mask: mask}
+		}
+		return Cursor{at: entry.other, alternate: entry.equal, bucket: bucket, mask: mask}
 	}
 
 	@private @no_heap
@@ -127,10 +196,9 @@ struct Index {
 		mask := unchecked(this.heads.len - 1)
 		a := fact.a.bucket(mask)
 		b := fact.b.bucket(mask)
-		fact.from_a = this.heads.at(a)?
-		fact.from_b = this.heads.at(b)?
-		this.heads.set(a, id)?
-		this.heads.set(b, id)?
+		equality := fact.op == Operator.equal
+		fact.from_a = (this.heads.at_mut(a)?).replace(equality, id)
+		fact.from_b = a == b ? fact.from_a : (this.heads.at_mut(b)?).replace(equality, id)
 	}
 
 	@private
@@ -152,8 +220,8 @@ struct Index {
 		}
 		this.link(entries, id)?
 		@borrow fact := entries.at(unchecked(id - 1))?
-		this.mention(fact.a)?
-		this.mention(fact.b)?
+		this.added(fact.a, id)?
+		this.added(fact.b, id)?
 		unchecked(this.count++)
 	}
 
@@ -235,8 +303,11 @@ struct Index {
 		for old != target {
 			if old > target {
 				@borrow fact := entries.at(unchecked(old - 1))?
-				this.heads.set(fact.a.bucket(mask), fact.from_a)?
-				this.heads.set(fact.b.bucket(mask), fact.from_b)?
+				this.removed(fact.a, old)?
+				this.removed(fact.b, old)?
+				equality := fact.op == Operator.equal
+				_ = (this.heads.at_mut(fact.a.bucket(mask))?).replace(equality, fact.from_a)
+				_ = (this.heads.at_mut(fact.b.bucket(mask))?).replace(equality, fact.from_b)
 				unchecked(this.count--)
 				old = fact.previous
 			} else {

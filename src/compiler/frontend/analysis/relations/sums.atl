@@ -1,0 +1,145 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Look up an addition by one operand, then check its other input in
+// the current scope. Losing either edge loses the identity of the sum.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/prove.go#L169-L173
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L829-L842
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.relations.facts import Comparison, Place, Summand
+from compiler.frontend.analysis.relations.index import Index
+from compiler.frontend.syntax.operators import Operator
+
+// Even negative slots are reserved for the current function's inputs.
+// Interleave fresh caller snapshots and sums in the remaining slots.
+@pure
+func snapshot_slot(index usize) int64 => unchecked(-4 * int64(index) - 1)
+
+@private @pure
+func sum_slot(index usize) int64 => unchecked(-4 * int64(index) - 3)
+
+@private @pure
+func frozen(slot int64) bool => slot <= 0 && (slot & 3) != 3
+
+@pure @inline
+func identifiable(@borrow value Value) bool =>
+	value.immediate || (value.slot != 0 && value.origin().field >= 0)
+
+// Prefer a constant or a frozen input over mutable storage. A saved
+// argument can also be a copy of an earlier, still live descriptor.
+@private @no_heap
+func sum_key(entries List<Comparison>, index Index, head, typ int64, p Place) Result<Place> {
+	if frozen(p.slot) {
+		return p
+	}
+	best := p
+	links := index.incident(head, p, equal_only: true)
+	for links.at != 0 {
+		@borrow fact := entries.at(unchecked(links.at - 1))?
+		links.advance(fact)
+		if fact.gate != 0 || fact.typ != typ || fact.op != Operator.equal || fact.projected_count {
+			continue
+		}
+		match := fact.a.same(p)
+		if !match && !fact.b.same(p) {
+			continue
+		}
+		peer := match ? fact.b : fact.a
+		if peer.slot == 0 {
+			return peer
+		}
+		if peer.slot < 0 {
+			return peer
+		}
+		if best.slot < 0 || peer.slot < best.slot {
+			best = peer
+		}
+	}
+	return best
+}
+
+// Start at a variable when possible. A popular constant such as one
+// can have a large number of unrelated neighbors in a single function.
+@no_heap
+func find_sum(entries List<Comparison>, index Index, head, typ int64, x, y Place) Result<Place?> {
+	a := sum_key(entries, index, head, typ, x)?
+	b := sum_key(entries, index, head, typ, y)?
+	return existing_sum(entries, index, head, typ, a, b)
+}
+
+@private @no_heap
+func existing_sum(entries List<Comparison>, index Index, head, typ int64, a, b Place) Result<Place?> {
+	if a.slot == 0 && a.offset == 0 {
+		return b
+	}
+	if b.slot == 0 && b.offset == 0 {
+		return a
+	}
+	first := a.slot != 0 ? a : b
+	second := a.slot != 0 ? b : a
+	links := index.incident(head, first)
+	for links.at != 0 {
+		@borrow edge := entries.at(unchecked(links.at - 1))?
+		links.advance(edge)
+		if edge.gate != 0 || edge.typ != typ || !edge.a.same(first) {
+			continue
+		}
+		if edge.term == Summand.none {
+			// A saved nonnegative difference d = end - start is also
+			// start + d = end while both defining edges are live.
+			if edge.complement != 0 && !first.same(second) {
+				partners := index.incident(head, second)
+				for partners.at != 0 {
+					@borrow pair := entries.at(unchecked(partners.at - 1))?
+					if pair.complement == edge.complement && pair.a.same(second) {
+						return edge.b
+					}
+					partners.advance(pair)
+				}
+			}
+			continue
+		}
+		others := index.incident(head, edge.b)
+		for others.at != 0 {
+			@borrow peer := entries.at(unchecked(others.at - 1))?
+			others.advance(peer)
+			if peer.term != Summand.none && peer.term != edge.term && peer.gate == 0 &&
+				peer.typ == typ && peer.b.same(edge.b) && peer.a.same(second) {
+				return edge.b
+			}
+		}
+	}
+	return null
+}
+
+// Record the two weaker consequences too. They are individually useful
+// even when a later write has killed the other half of the equation.
+func record_sum(@borrow_mut entries List<Comparison>, index Index, head, typ int64,
+		x, y, upper Place, op Operator, gate uint32, derived bool) Result {
+	a := sum_key(entries, index, head, typ, x)?
+	b := sum_key(entries, index, head, typ, y)?
+	var sum Place
+	if a.slot == 0 && b.slot == 0 && uint64.wrap(a.offset) <= ~uint64.wrap(b.offset) {
+		sum.offset = unchecked(a.offset + b.offset)
+	} else if existing := existing_sum(entries, index, head, typ, a, b)? {
+		sum = existing
+	} else {
+		sum.slot = sum_slot(entries.len)
+		// Zero was folded above, so a constant peer is strictly positive.
+		entries.append(Comparison{
+			a: a, b: sum, typ: typ, op: b.slot == 0 ? Operator.less : Operator.less_equal,
+			term: Summand.first, previous: head, gate: gate,
+		})?
+		entries.append(Comparison{
+			a: b, b: sum, typ: typ, op: a.slot == 0 ? Operator.less : Operator.less_equal,
+			term: Summand.second, previous: entries.len, gate: gate,
+		})?
+		head = entries.len
+	}
+	if op == Operator.equal {
+		entries.append(Comparison{a: upper, b: sum, typ: typ, op: op, previous: head, gate: gate, derived: derived})?
+	} else {
+		entries.append(Comparison{a: sum, b: upper, typ: typ, op: op, previous: head, gate: gate, derived: derived})?
+	}
+}

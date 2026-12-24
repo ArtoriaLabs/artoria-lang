@@ -5,6 +5,7 @@ from compiler.frontend.syntax.contracts import type_test
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import applied
 from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.bounds import Bound
 from compiler.frontend.types.model import Model, Form, Mode
 
@@ -16,17 +17,19 @@ enum Source: byte {
 // one. Zero denotes the receiver. ABI-only arguments never appear here.
 struct Input {
 	var source Source
-	var by_value bool
+	var by_value, at_entry, fixed_length bool
+	var expression uint32
 	var position, member int64
 	var base_type, base_offset int64
 	var bits uint64
 }
 
 struct ValueClause {
-	var left, right Input
+	var left, right, addend Input
+	var op Operator
 	var typ, clause int64
 	var previous uint32
-	var maintained, type_dependent bool
+	var maintained, type_dependent, additive bool
 }
 
 @private
@@ -49,9 +52,23 @@ func stored_field(m Model, receiver, typ, token int64) Result<int64, Error> {
 @private
 func operand(@borrow_mut m Model, fn, receiver, id, expected int64, post bool, @borrow_mut typ int64) Result<Input, Error> {
 	n := m.tree.node(id)
+	var input Input
+	if n.op == Op.call {
+		callee := m.tree.node(n.left)
+		if callee.op == Op.name && m.tree.text(callee.token) == "old" {
+			if !post {
+				return_err m.tree.issue(callee.token, Reason.invariant, "old(...) is available only in @ensures")
+			}
+			n = m.tree.node(n.right)
+			if n.next != 0 || (n.op != Op.name && n.op != Op.member) {
+				return_err m.tree.issue(callee.token, Reason.invariant, "old(...) requires one argument or stored field")
+			}
+			input.at_entry = true
+		}
+	}
 	if n.op != Op.name && n.op != Op.member {
 		typ = expected
-		return Input{source: Source.constant, member: unchecked(fn + m.shift)}
+		return Input{source: Source.constant, member: unchecked(fn + m.shift), expression: uint32.try_from(id)?}
 	}
 	owner := n
 	scoped path := List<int64>.new()?
@@ -66,8 +83,10 @@ func operand(@borrow_mut m Model, fn, receiver, id, expected int64, post bool, @
 	}
 	root := owner.token
 	name := m.tree.text(root)
-	var input Input
 	if name == "return" {
+		if input.at_entry {
+			return_err m.tree.issue(root, Reason.invariant, "return has no value at function entry")
+		}
 		if !post {
 			return_err m.tree.issue(root, Reason.invariant, "return is available only in @ensures")
 		}
@@ -85,7 +104,8 @@ func operand(@borrow_mut m Model, fn, receiver, id, expected int64, post bool, @
 	} else if name == "this" {
 		attrs := m.tree.node(fn).attrs
 		// A constructor establishes its receiver only on success.
-		if receiver == 0 || m.tree.has(attrs, "static") || (!post && m.tree.text(m.tree.node(fn).token) == "new") {
+		if receiver == 0 || m.tree.has(attrs, "static") ||
+			((!post || input.at_entry) && m.tree.text(m.tree.node(fn).token) == "new") {
 			return_err m.tree.issue(root, Reason.invariant, "a contract needs an initialized instance to read this")
 		}
 		if post && m.tree.has(attrs, "owned") {
@@ -105,14 +125,15 @@ func operand(@borrow_mut m Model, fn, receiver, id, expected int64, post bool, @
 		if param == 0 {
 			// Either side can be a constant. When both are constant,
 			// the first operand provides the type for the second.
-			if n.op == Op.name {
+			if n.op == Op.name && !input.at_entry {
 				typ = expected
-				return Input{source: Source.constant, member: unchecked(fn + m.shift)}
+				return Input{source: Source.constant, member: unchecked(fn + m.shift), expression: uint32.try_from(id)?}
 			}
 			return_err m.tree.issue(root, Reason.invariant, "expected an integer argument or a field of an argument")
 		}
 		parameter := m.local_info(param)
 		input.by_value = parameter.mode == Mode.plain && n.op == Op.name
+		input.fixed_length = parameter.mode != Mode.write && parameter.mode != Mode.owner && path.len == 0
 		if post && parameter.mode == Mode.owner {
 			return_err m.tree.issue(root, Reason.invariant, "@ensures cannot refer to a consumed argument")
 		}
@@ -148,23 +169,34 @@ func operand(@borrow_mut m Model, fn, receiver, id, expected int64, post bool, @
 
 @private @pure
 func needs_resolution(@borrow rule ValueClause) bool =>
-	rule.left.source == Source.constant || rule.right.source == Source.constant
+	rule.left.source == Source.constant || rule.right.source == Source.constant || rule.addend.source == Source.constant
+
+@private @pure
+func declaring_function(@borrow rule ValueClause) int64 {
+	if rule.left.source == Source.constant {
+		return rule.left.member
+	}
+	return rule.right.source == Source.constant ? rule.right.member : rule.addend.member
+}
 
 @private
 func resolve_constants(@borrow_mut m Model, @borrow_mut rule ValueClause, receiver int64) Result<void, Error> {
-	fn := rule.left.source == Source.constant ? rule.left.member : rule.right.member
-	test := m.tree.node(rule.clause)
+	fn := declaring_function(rule)
 	bound := Bound{typ: rule.typ, params: m.first_param(fn)}
 	instance := receiver != 0 ? m.typ(receiver).decl : fn
 	if rule.left.source == Source.constant {
-		value := bound.scalar(m, test.left, instance)?
+		value := bound.scalar(m, int64(rule.left.expression), instance)?
 		rule.left = Input{source: Source.literal, bits: value.bits}
 		rule.typ = value.typ
 		bound.typ = value.typ
 	}
 	if rule.right.source == Source.constant {
-		value := bound.evaluate(m, test.right, instance)?
+		value := bound.evaluate(m, int64(rule.right.expression), instance)?
 		rule.right = Input{source: Source.literal, bits: value}
+	}
+	if rule.addend.source == Source.constant {
+		value := bound.evaluate(m, int64(rule.addend.expression), instance)?
+		rule.addend = Input{source: Source.literal, bits: value}
 	}
 	rule.type_dependent = bound.type_dependent
 }
@@ -178,7 +210,7 @@ func resolved_rule(@borrow_mut m Model, index usize) Result<ValueClause, Error> 
 	}
 	if needs_resolution(rule) {
 		(m.clauses.at_mut(index)?).right.source = Source.resolving
-		fn := rule.left.source == Source.constant ? rule.left.member : rule.right.member
+		fn := declaring_function(rule)
 		receiver := m.info(fn).receiver
 		resolve_constants(m, rule, receiver)?
 		m.clauses.set(index, rule)?
@@ -192,6 +224,57 @@ func resolve_contracts(@borrow_mut m Model) Result<void, Error> {
 			_ = resolved_rule(m, i)?
 		}
 	}
+}
+
+@private
+func term(@borrow_mut m Model, fn, receiver, id int64, post bool, @borrow_mut typ int64) Result<Input, Error> {
+	var actual int64
+	value := operand(m, fn, receiver, id, typ, post, actual)?
+	if typ != 0 && typ != actual {
+		return_err m.tree.issue(m.tree.node(id).token, Reason.invariant, "the operands must have the same integer type")
+	}
+	typ = actual
+	return value
+}
+
+// Normalize a + b <= c and a <= c - b to the same mathematical sum.
+// All three values must be unsigned. The bound itself then establishes
+// that both operations fit, even at the endpoints of the integer type.
+@private
+func additive_rule(@borrow_mut m Model, fn, receiver int64, post, left bool, @borrow_mut rule ValueClause) Result<bool, Error> {
+	clause := m.tree.node(rule.clause)
+	part := m.tree.node(left ? clause.left : clause.right)
+	if part.op != Op.binary {
+		return false
+	}
+	operation := m.tree.token(part.token).operator
+	if operation != Operator.add && operation != Operator.sub {
+		return false
+	}
+	var typ int64
+	first := term(m, fn, receiver, part.left, post, typ)?
+	second := term(m, fn, receiver, part.right, post, typ)?
+	if typ == 0 {
+		// Keep constant-only arithmetic in the ordinary evaluator.
+		return false
+	}
+	other := term(m, fn, receiver, left ? clause.right : clause.left, post, typ)?
+	if rule.maintained || m.typ(typ).form != Form.unsigned_number {
+		return_err m.tree.issue(part.token, Reason.invariant, "a sum requires unsigned inputs in @requires or @ensures")
+	}
+	add := operation == Operator.add
+	if add != left {
+		rule.op = rule.op.swapped()
+	}
+	if rule.op != Operator.equal && rule.op != Operator.less && rule.op != Operator.less_equal {
+		return_err m.tree.issue(clause.token, Reason.invariant, "the sum requires an upper bound or equality")
+	}
+	rule.additive = true
+	rule.left = add ? first : other
+	rule.addend = second
+	rule.right = add ? other : first
+	rule.typ = typ
+	return true
 }
 
 func contracts(@borrow_mut m Model, fn, receiver, marker int64, first uint32 = 0) Result<uint32, Error> {
@@ -210,13 +293,10 @@ func contracts(@borrow_mut m Model, fn, receiver, marker int64, first uint32 = 0
 					return_err m.tree.issue(item.token, Reason.attribute_site, "a value condition requires a direct ATL call")
 				}
 				rule := ValueClause{clause: id, previous: first, maintained: marker == m.tree.always_marker}
-				var other int64
-				rule.left = operand(m, fn, receiver, clause.left, 0, post, rule.typ)?
-				rule.right = operand(m, fn, receiver, clause.right, rule.typ, post, other)?
-				if rule.left.source == Source.constant {
-					rule.typ = other
-				} else if rule.typ != other {
-					return_err m.tree.issue(clause.token, Reason.invariant, "the operands must have the same integer type")
+				rule.op = m.tree.token(clause.token).operator
+				if !additive_rule(m, fn, receiver, post, true, rule)? && !additive_rule(m, fn, receiver, post, false, rule)? {
+					rule.left = term(m, fn, receiver, clause.left, post, rule.typ)?
+					rule.right = term(m, fn, receiver, clause.right, post, rule.typ)?
 				}
 				if m.constants_ready && needs_resolution(rule) {
 					resolve_constants(m, rule, receiver)?
