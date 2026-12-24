@@ -110,6 +110,33 @@ Two distinct types with identical layouts have different IDs. `TypeId` is
 opaque and supports equality only. IDs are local to one build and need no
 names or reflection table.
 
+Use `TypeKey<Family>` from `std.generics` to keep operations available
+after erasing a type. A family is an ordinary type chosen by the caller.
+
+```atl
+from std.generics import Integer, TypeKey
+from std.memory.layout import size_of
+
+struct Packets {}
+type Width = func() usize
+
+@pure
+func numeric_width<T Integer>() usize => size_of<T>()
+
+@pure
+func width(key TypeKey<Packets>) usize? {
+	if read := key.resolve<Width>(numeric_width) {
+		return read()
+	}
+	return null
+}
+```
+
+`width(TypeKey<Packets>.of<int32>())` yields 4. A string key yields null.
+The function must have one type parameter and match the requested signature
+for every type in its bound. Only reachable requests and matching types in
+the same family supply callbacks. `key.id()` returns the underlying `TypeId`.
+
 ```atl
 from std.generics import Any
 from std.memory.layout import size_of

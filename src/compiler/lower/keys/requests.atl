@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// One symbol per (family, type). Its final representation is not known
+// until all reachable calls to resolve have been collected.
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.scope import resolve_name
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.callables import matches
+from compiler.frontend.types.requirements.templates import signature_witness
+from compiler.frontend.types.implication import pair
+from compiler.frontend.types.keys.registry import Member, Request
+from compiler.frontend.types.model import Model, Mode, Form
+from compiler.frontend.types.resolve import resolve_type
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane
+from compiler.ir.values.machine import address, store
+from compiler.ir.values.type_keys import query
+from compiler.lower.call.arguments import arity
+
+@private
+func type_argument(@borrow_mut m Model, target, token int64) Result<int64, Error> {
+	call := m.tree.node(target)
+	if call.op != Op.generic || call.right == 0 || m.tree.node(call.right).next != 0 {
+		return_err m.tree.issue(token, Reason.wrong_type, "expected exactly one type argument")
+	}
+	return resolve_type(m, call.right)
+}
+
+@private
+func register(@borrow_mut m Model, owner, typ, token int64) Result<int64, Error> {
+	index := m.keys.family(owner)?
+	var symbol int64
+	{
+		@borrow_mut group := m.keys.families.at_mut(index)?
+		if row := group.by_type.find(typ)? {
+			return (group.members.at(row)?).symbol
+		}
+		symbol = m.details.allocate()?
+		group.by_type.set(typ, group.members.len)?
+		group.members.append(Member{typ: typ, token: token, symbol: symbol})?
+	}
+	m.keys.schedule(index)?
+	return symbol
+}
+
+func key_of(@borrow_mut m Model, @borrow_mut c Code, owner, token, target, args int64) Result<Value, Error> {
+	if m.tree.text(token) != "of" {
+		return_err m.tree.issue(token, Reason.wrong_type, "expected TypeKey<Family>.of<T>()")
+	}
+	arity(m, token, args, 0)?
+	typ := type_argument(m, target, token)?
+	out := c.temp(m, owner)
+	if !m.proving && (!c.checking || c.checking_all) {
+		symbol := register(m, owner, typ, token)?
+		if !c.checking {
+			address(c, Value{global_id: symbol, size: out.size}, Lane.result)
+			store(c, out)
+		}
+	}
+	return out
+}
+
+@private
+func request(@borrow_mut m Model, owner int64, item Request) Result<usize, Error> {
+	index := m.keys.family(owner)?
+	key := pair(item.template, item.signature)?
+	var column usize
+	{
+		@borrow_mut group := m.keys.families.at_mut(index)?
+		if found := group.by_request.find(key)? {
+			return found
+		}
+		column = group.requests.len
+		group.by_request.set(key, column)?
+		group.requests.append(item)?
+	}
+	m.keys.schedule(index)?
+	return column
+}
+
+func result_type(@borrow_mut m Model, owner, token, target int64) Result<int64, Error> {
+	switch m.tree.text(token) {
+		case "of":
+			return owner
+		case "id":
+			if m.tree.node(target).op == Op.generic {
+				return_err m.tree.issue(token, Reason.wrong_type, "id takes no type arguments")
+			}
+			return m.identity_type
+		case "resolve":
+			signature := type_argument(m, target, token)?
+			if m.typ(signature).form != Form.callable {
+				return_err m.tree.issue(token, Reason.attribute_signature, "resolve expects a named function signature")
+			}
+			return m.compound(Form.optional, signature, 0, Mode.plain)
+	}
+	return_err m.tree.issue(token, Reason.unknown_function, "expected a TypeKey operation")
+}
+
+func operation(@borrow_mut m Model, @borrow_mut c Code, @borrow key Value, token, target, args int64) Result<Value, Error> {
+	typ := result_type(m, key.typ, token, target)?
+	if typ == key.typ {
+		return_err m.tree.issue(token, Reason.wrong_type, "call of<T>() on the type")
+	}
+	out := c.temp(m, typ)
+	if typ == m.identity_type {
+		arity(m, token, args, 0)?
+		query(c, key, out, 0)
+		return out
+	}
+	arity(m, token, args, 1)?
+	arg := m.tree.node(args)
+	fn := resolve_name(m.tree, c.file, m.tree.text(arg.token))
+	decl := m.tree.node(fn)
+	param := m.tree.node(decl.left)
+	if arg.op != Op.name || decl.op != Op.function || param.op != Op.type_param ||
+			param.left != 0 || m.tree.node(param.next).op == Op.type_param {
+		return_err m.tree.issue(arg.token, Reason.attribute_signature, "expected a named function with one type parameter")
+	}
+	// Validate the general signature even if the family is empty or no
+	// member matches the bound. A callback cannot expose the erased T.
+	signature := m.typ(m.typ(typ).elem).decl
+	witness := signature_witness(m, fn)?
+	if !matches(m, witness, signature) {
+		return_err m.tree.issue(arg.token, Reason.attribute_signature,
+			"the operation must match the same signature for every allowed type", m.node(signature).token)
+	}
+	if !m.proving && (!c.checking || c.checking_all) {
+		slot := request(m, key.typ, Request{template: fn, token: arg.token, signature: signature})?
+		width := m.typ(m.index_type).size
+		column := isize.try_from(slot)?
+		query(c, key, out, checked((column + 1) * width)?)
+	}
+	return out
+}
