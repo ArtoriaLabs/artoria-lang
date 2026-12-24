@@ -5,6 +5,8 @@ from std.text.format import ReprWriter
 from std.generics import Any, type_name
 import std.testing
 from std.errors import CommonError
+from std.memory.ownership import transferable
+from std.sync.atomic import Atomic
 
 struct BadKey {
 	var id int32
@@ -97,8 +99,9 @@ struct HttpFailure {
 		out.write("HTTP ", this.status, ", retry after ", this.delay, "s")?
 }
 
-@private var drops int32
+@private @thread_safe var drops Atomic<uint32>
 
+@sealed @transferable
 class Detail {
 	var resource int64
 
@@ -112,17 +115,17 @@ class Detail {
 
 	@no_heap
 	func destroy() {
-		drops = drops.wrap_add(1)
+		_ = drops.fetch_add(1)
 	}
 }
 
 @test
 func typed_diagnostic(@borrow_mut t testing.T) Result {
-	before := drops
-	inner := Error.box(Detail.new(42)?, Error.Native(-5))?
+	before := drops.load()
+	inner := Error.with_cause(Detail.new(42)?, Error.Native(-5))?
 	view := inner.get<Detail>()
 	t.check(view != null && view.resource == 42)
-	scoped err := Error.box(HttpFailure{status: 429, delay: 60}, move(inner))?
+	scoped err := Error.with_cause(HttpFailure{status: 429, delay: 60}, move(inner))?
 	err.wrap("login")?
 	scoped native_cause := Error.Native(-5)
 	assert(err.has_cause(native_cause))?
@@ -131,14 +134,14 @@ func typed_diagnostic(@borrow_mut t testing.T) Result {
 	details := err.get<HttpFailure>()
 	assert(details != null && details.status == 429 && details.delay == 60)?
 	assert(f"{err}"? == "login: HTTP 429, retry after 60s: resource 42: native error -5")?
-	assert(drops == before)?
+	assert(drops.load() == before)?
 }
 
 @test
 func allocation_failure_preserves_identity(@borrow_mut t testing.T) Result {
-	before := drops
-	scoped err := Error.box(Detail.new(7)?, CommonError.OutOfMemory)?
-	assert(drops == before.wrap_add(1))?
+	before := drops.load()
+	scoped err := Error.with_cause(Detail.new(7)?, CommonError.OutOfMemory)?
+	assert(drops.load() == unchecked(before + 1))?
 	attempt := err.wrap("enrich")
 	t.check(attempt is Result.Err(CommonError.OutOfMemory))
 	attempt.ignore_error()
@@ -148,15 +151,15 @@ func allocation_failure_preserves_identity(@borrow_mut t testing.T) Result {
 
 @test
 func deep_error_chain() Result {
-	before := drops
+	before := drops.load()
 	{
-		scoped err := Error.box(Detail.new(1)?, CommonError.TimedOut)?
+		scoped err := Error.with_cause(Detail.new(1)?, CommonError.TimedOut)?
 		for i in 0..2000 {
 			err.wrap("source")?
 		}
 		assert(err.has_cause(CommonError.TimedOut))?
 	}
-	assert(drops == before.wrap_add(1))?
+	assert(drops.load() == unchecked(before + 1))?
 }
 
 @no_heap
@@ -170,6 +173,7 @@ func exhausted(err Error) bool {
 	return false
 }
 
+@transferable
 oneof Remote {
 	Missing
 	Throttled(seconds int64)
@@ -186,27 +190,28 @@ struct Failure<T Any> {
 	var code T
 }
 
+@sealed @transferable
 class OpaqueOwner {
 	@no_heap
 	func destroy() {
-		drops = unchecked(drops + 1)
+		_ = drops.fetch_add(1)
 	}
 }
 
 @test
 func opaque_diagnostics() Result {
-	before := drops
+	before := drops.load()
 	{
 		owner := Error.box(OpaqueOwner.new()?)?
-		scoped failure := Error.box(Failure<int32>{code: 17}, move(owner))?
+		scoped failure := Error.with_cause(Failure<int32>{code: 17}, move(owner))?
 		failure.wrap("decode")?
 		assert(failure.get<Failure<uint32>>() == null)?
 		view := failure.get<Failure<int32>>()
 		assert(view != null && view.code == 17)?
 		assert(f"{failure}"? == "decode: unprintable error: unprintable error")?
-		assert(drops == before)?
+		assert(drops.load() == before)?
 	}
-	assert(drops == unchecked(before + 1))?
+	assert(drops.load() == unchecked(before + 1))?
 }
 
 @test
@@ -233,7 +238,7 @@ func inspect_without_allocating() Result {
 		assert(false)?
 	}
 
-	scoped retry := Error.box(CommonError.TimedOut, Error.Native(12345))?
+	scoped retry := Error.with_cause(CommonError.TimedOut, Error.Native(12345))?
 	scoped native_cause := Error.Native(12345)
 	assert(retry.has_cause(native_cause))?
 	if code := retry.get<CommonError>() {
@@ -241,17 +246,17 @@ func inspect_without_allocating() Result {
 	} else {
 		assert(false)?
 	}
-	before := drops
+	before := drops.load()
 	cause := Error.box(Detail.new(99)?)?
-	scoped err := Error.box(CommonError.OutOfMemory, move(cause))?
-	assert(exhausted(err) && drops == before.wrap_add(1))?
+	scoped err := Error.with_cause(CommonError.OutOfMemory, move(cause))?
+	assert(exhausted(err) && drops.load() == unchecked(before + 1))?
 }
 
 @test
 func inspect_owned_variants() Result {
-	before := drops
+	before := drops.load()
 	{
-		scoped diag := Error.box(Remote.Offline(Detail.new(12)?), CommonError.IO)?
+		scoped diag := Error.with_cause(Remote.Offline(Detail.new(12)?), CommonError.IO)?
 		assert(diag.get<CommonError>() == null && diag.has_cause(CommonError.IO))?
 		if failure := diag.get<Remote>() {
 			if failure is Remote.Offline(detail) {
@@ -263,9 +268,9 @@ func inspect_owned_variants() Result {
 			assert(false)?
 		}
 		assert((f"{diag}"?).starts_with("Remote.Offline"))?
-		assert(drops == before)?
+		assert(drops.load() == before)?
 	}
-	assert(drops == before.wrap_add(1))?
+	assert(drops.load() == unchecked(before + 1))?
 	scoped large := Error.box(LargeFailure{retry: 23})?
 	if info := large.get<LargeFailure>() {
 		assert(info.retry == 23)?

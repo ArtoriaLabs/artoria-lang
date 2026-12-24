@@ -238,7 +238,7 @@ if result is Result.Success {
 - When `E` is a bounded integer excluding zero or a single-field wrapper
   around one, `Result<void, E>` uses zero for success. This keeps both
   `Error` and `Result<void, Error>` to one word in release builds.
-- `Error.box(value, move(cause))?` attaches a cause explicitly. Inspect the
+- `Error.with_cause(value, move(cause))?` attaches a cause explicitly. Inspect the
   public payload with `err.get<T>()`. Large `@no_copy` and owning payloads
   are borrowed from the diagnostic. Boxing a bare common code needs no heap.
 - A boxed value uses its ordinary formatter when available. Other payloads

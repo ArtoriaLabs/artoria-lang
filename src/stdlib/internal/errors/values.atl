@@ -5,105 +5,18 @@ from std.contracts import range
 from std.errors import CommonError
 from std.memory.layout import size_of
 import std.raw
-from std.abi.status import Fault as Code
 from std.abi.storage import offset
-from std.generics import Owned
+from std.generics import Owned, Transferable, TypeId, TypeKey, type_id
 from std.platform.heap import alloc, free
 
-// All supported ABIs align both heap allocations and static text descriptors
-// to at least four bytes. Zero is reserved for successful results.
-// 00 node, 01 common code, 10 static text descriptor, 11 native int32.
+// A nonzero handle leaves zero for successful results. Static string
+// descriptors are four-byte aligned. Heap nodes are eight-byte aligned.
+// 01 common, 10 static text, 11 native, 000 typed node, 100 context.
 @range(min: 1, max: ~usize(0))
 type Handle usize
 
 @pure @inline
-func common(code CommonError) Handle => Handle((code.variant_tag() << 2) | 1)
-
-// The inline payload follows this header.
-struct Diagnostic {
-	var next, tag usize
-}
-
-@inline @pure
-func data(ptr usize) usize => offset(ptr, size_of<Diagnostic>())
-
-@pure
-func is_node(handle usize) bool => handle != 0 && (handle & 3) == 0
-
-@private @pure
-func exhausted(handle usize) bool => handle == usize(common(CommonError.OutOfMemory))
-
-// A node holds a static label (10), a plain type ID (odd) or a pointer
-// to an aligned record of payload operations. The first word of the
-// record holds the type ID and the presence bits for the two callbacks.
-// Only reachable operations occupy slots, in cleanup then display order.
-@private type PayloadDrop = func(source usize)
-
-@private
-func discard_payload<T Owned>(source usize) {
-	unsafe {
-		scoped value := raw.take<T>(source)
-	}
-}
-
-@private @inline @no_heap
-func payload_type(tag usize) usize {
-	if tag & 1 != 0 {
-		return tag >> 1
-	}
-	unsafe {
-		return raw.load<usize>(tag) >> 2
-	}
-}
-
-@private @inline
-func release_payload(tag, source usize) {
-	unsafe {
-		if tag & 1 == 0 && raw.load<usize>(tag) & 1 != 0 {
-			drop := raw.load<PayloadDrop>(offset(tag, size_of<usize>()))
-			drop(source)
-		}
-	}
-}
-
-func box_value(out, source, size, tag, cause usize) uint8 {
-	var ptr usize
-	unsafe {
-		if !exhausted(cause) {
-			ptr = alloc(unchecked(size_of<Diagnostic>() + size))
-		}
-		if unlikely(ptr == 0) {
-			// Ownership was transferred into the operation. A secondary
-			// failure must neither leak the payload nor replace its cause.
-			release_payload(tag, source)
-			if cause != 0 {
-				raw.store(out, cause)
-				return 0
-			}
-			return uint8(Code.memory)
-		}
-		raw.store(ptr, Diagnostic{next: cause, tag: tag})
-		raw.move_bytes(data(ptr), source, size)
-		raw.store(out, ptr)
-	}
-	return 0
-}
-
-// A CommonError only needs a node when it has an explicit cause.
-// Reporting OOM must work even if allocating a diagnostic is impossible.
-func box_common(out usize, code uint8, tag, cause usize) uint8 {
-	unsafe {
-		if unlikely(code == uint8(Code.memory)) {
-			drop_error(cause)
-			raw.store(out, common(CommonError.OutOfMemory))
-			return 0
-		}
-		return box_value(out, raw.address(code), 1, tag, cause)
-	}
-}
-
-@inline @pure
-func is_label(tag usize) bool => tag & 3 == 2
+func common(code CommonError) Handle => Handle((code.variant_tag() << 8) | 1)
 
 @inline @pure
 func label(@static message string) Handle {
@@ -112,64 +25,135 @@ func label(@static message string) Handle {
 	}
 }
 
+@private struct Payloads {}
+type PayloadKey = TypeKey<Payloads>
+
+// The owned value follows the header. Context is a distinct node so that
+// it needs no type key and never participates in payload dispatch.
+struct Diagnostic {
+	var next usize
+	@required var key PayloadKey
+}
+
+struct Context {
+	var next, message usize
+}
+
+@private const context_bit = usize(4)
+
+@inline @pure
+func data(ptr usize) usize => offset(ptr, size_of<Diagnostic>())
+
+@inline @pure
+func is_node(handle usize) bool => handle != 0 && (handle & 3) == 0
+
+@inline @pure
+func is_context(handle usize) bool => (handle & 7) == context_bit
+
+@inline @pure
+func address(handle usize) usize => handle & ~context_bit
+
+@private @pure
+func exhausted(handle usize) bool => handle == usize(common(CommonError.OutOfMemory))
+
+@private type PayloadDrop = func(source usize)
+
+@private @thread_safe
+func discard_payload<T Owned & Transferable>(source usize) {
+	unsafe {
+		scoped value := raw.take<T>(source)
+	}
+}
+
+@private @thread_safe
+func allocate_payload(size usize, key PayloadKey, cause usize) usize {
+	if unlikely(exhausted(cause)) {
+		return 0
+	}
+	unsafe {
+		ptr := alloc(unchecked(size_of<Diagnostic>() + size))
+		if likely(ptr != 0) {
+			raw.store(ptr, Diagnostic{next: cause, key: key})
+		}
+		return ptr
+	}
+}
+
+// A failed allocation releases the incoming payload. The caller keeps
+// the cause until we return a node that owns it.
+@inline @thread_safe
+func box_payload<T Transferable>(value @owned T, cause usize) Result<Handle> {
+	ptr := allocate_payload(size_of<T>(), PayloadKey.of<T>(), cause)
+	if unlikely(ptr == 0) {
+		if T is Owned {
+			value.destroy()
+		}
+		return_err CommonError.OutOfMemory
+	}
+	unsafe {
+		raw.put<T>(data(ptr), move(value))
+	}
+	return Handle(ptr)
+}
+
+@thread_safe
 func with_context(root Handle, @static message string) Result<Handle> {
 	if unlikely(exhausted(usize(root))) {
 		return_err CommonError.OutOfMemory
 	}
 	unsafe {
-		ptr := alloc(size_of<Diagnostic>())
+		ptr := alloc(size_of<Context>())
 		if unlikely(ptr == 0) {
 			return_err CommonError.OutOfMemory
 		}
-		raw.store(ptr, Diagnostic{next: usize(root), tag: usize(label(message))})
-		return Handle(ptr)
+		raw.store(ptr, Context{next: usize(root), message: usize(label(message))})
+		return Handle(ptr | context_bit)
 	}
 }
 
 // Context adds to the display only. It never changes the public identity.
-@no_heap
+@thread_safe @no_heap
 func identity(root usize) usize {
 	current := root
 	unsafe {
-		for is_node(current) {
-			item := raw.load<Diagnostic>(current)
-			if !is_label(item.tag) {
-				break
-			}
-			current = item.next
+		for is_context(current) {
+			current = raw.load<Context>(address(current)).next
 		}
 	}
 	return current
 }
 
-@no_heap
-func error_value(root, expected usize) usize {
-	current := identity(root)
+// Keep a common code in its own byte of the handle. All supported
+// targets are little-endian. The byte is addressable in the owner
+// itself or in the first word of its innermost context node.
+@thread_safe @no_heap
+func payload_address(@borrow root Handle, expected TypeId) usize {
+	current := usize(root)
 	unsafe {
-		if is_node(current) && payload_type(raw.load<Diagnostic>(current).tag) == expected {
+		place := raw.address(root)
+		for is_context(current) {
+			place = address(current)
+			current = raw.load<Context>(place).next
+		}
+		if current & 3 == 1 && expected == type_id<CommonError>() {
+			return offset(place, 1)
+		}
+		if is_node(current) && raw.load<Diagnostic>(current).key.id() == expected {
 			return data(current)
 		}
 	}
 	return 0
 }
 
-// Zero is the absent tag in CommonError?. Both representations expose
-// the same public code, even when wrapped in display-only context.
-@no_heap
-func error_common(root, expected usize) uint8 {
-	current := identity(root)
-	if current & 3 == 1 {
-		return uint8.wrap(current >> 2)
-	}
+// The caller supplies a valid tag from the common error ABI.
+@no_heap @inline
+func common_code(code uint8) CommonError {
 	unsafe {
-		if is_node(current) && payload_type(raw.load<Diagnostic>(current).tag) == expected {
-			return raw.load<uint8>(data(current))
-		}
+		return raw.load<CommonError>(raw.address(code))
 	}
-	return 0
 }
 
-@no_heap
+@thread_safe @no_heap
 func has_cause(root, target Handle) bool {
 	current := identity(usize(root))
 	wanted := identity(usize(target))
@@ -188,16 +172,22 @@ func has_cause(root, target Handle) bool {
 	return false
 }
 
+@thread_safe
 func drop_error(root usize) {
 	current := root
 	unsafe {
 		for is_node(current) {
-			item := raw.load<Diagnostic>(current)
-			if !is_label(item.tag) {
-				release_payload(item.tag, data(current))
+			ptr := address(current)
+			if is_context(current) {
+				current = raw.load<Context>(ptr).next
+			} else {
+				item := raw.load<Diagnostic>(ptr)
+				if discard := item.key.resolve<PayloadDrop>(discard_payload) {
+					discard(data(ptr))
+				}
+				current = item.next
 			}
-			free(current)
-			current = item.next
+			free(ptr)
 		}
 	}
 }
