@@ -1,0 +1,125 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Keep one expansion plan per declaration and enclosing type. A hook
+// belongs to that declaration, never to the caller's lexical scope.
+
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.scope import resolve_name
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.model import Form, Info, Model
+from compiler.frontend.types.resolve import resolve_type, uses_parameter
+
+struct Repetition {
+	var fn, between, after int64
+}
+
+// A unary interface or callback invokes the body directly. Only an
+// after hook changes the meaning of that single invocation.
+@pure
+func needs_completion(m Model, slot uint32) bool {
+	if slot == 0 {
+		return false
+	}
+	index := usize(unchecked(slot - 1))
+	return index < m.repetitions.len && m.repetitions[index].after != 0
+}
+
+func register_repetition(@borrow_mut m Model, id, receiver, attr int64) Result<uint32, Error> {
+	fn := m.tree.node(id)
+	if m.active == id && m.tree.node(fn.left).op == Op.type_param {
+		template := receiver == 0 ? id : m.field(receiver, m.tree.text(fn.token))
+		return m.info(template).repetition
+	}
+	item := m.tree.node(attr).left
+	var plan Repetition
+	plan.fn = unchecked(id + m.shift)
+	for item != 0 {
+		arg := m.tree.node(item)
+		key := m.tree.text(arg.token)
+		if key == "between" && plan.between == 0 {
+			plan.between = m.tree.node(arg.left).token
+		} else if key == "after" && plan.after == 0 {
+			plan.after = m.tree.node(arg.left).token
+		} else {
+			return_err m.tree.issue(arg.token, Reason.attribute_argument, "use between: and after: at most once each")
+		}
+		item = arg.next
+	}
+	m.repetitions.append(plan)?
+	return uint32.try_from(m.repetitions.len)?
+}
+
+// An empty call has no element from which to infer type arguments. It
+// still has a result if the return type is independent of the element.
+func empty_result(@borrow_mut m Model, id int64) Result<int64, Error> {
+	fn := m.tree.node(id)
+	if fn.right == 0 {
+		return 0
+	}
+	outer := m.enter_scope(id)
+	dependent := uses_parameter(m, fn.right)
+	m.restore_context(outer)
+	if dependent {
+		return 0
+	}
+	typ := resolve_type(m, fn.right)?
+	ret := m.typ(typ)
+	if ret.form != Form.result || ret.elem != 0 {
+		return_err m.tree.issue(fn.token, Reason.vararg, "@each must return void or a Result without a success payload")
+	}
+	return typ
+}
+
+@private
+func resolve_hook(m Model, @borrow fn Node, @borrow info Info, token int64) Result<int64, Error> {
+	file := m.tree.file_of(fn.token)
+	name := m.tree.text(token)
+	id := m.field(info.receiver, name)
+	if id == 0 {
+		id = resolve_name(m.tree, file, name)
+	}
+	hook := m.node(id)
+	target := m.info(id)
+	if hook.op != Op.function || hook.left != 0 || hook.third == 0 || target.consuming ||
+		target.requires_unsafe || target.compile_time || target.unavailable || target.slot != 0 ||
+		m.tree.has(hook.attrs, "startup") || m.tree.has(hook.attrs, "shutdown") ||
+		m.tree.has(hook.attrs, "virtual") || m.tree.has(hook.attrs, "override") ||
+		(target.receiver != 0 && (name == "new" || name == "destroy")) {
+		return_err m.tree.issue(token, Reason.vararg, "expected a safe zero-argument function or method for @each")
+	}
+	if target.receiver != 0 && !m.tree.has(hook.attrs, "static") &&
+		(m.tree.has(fn.attrs, "static") || (info.readonly && !target.readonly)) {
+		return_err m.tree.issue(token, Reason.vararg, "the @each hook needs a compatible receiver", hook.token)
+	}
+	if target.receiver != 0 && !m.accessible(id, info.receiver, file, info.receiver, true) {
+		return_err m.tree.issue(token, Reason.unexported, "inaccessible @each hook", hook.token)
+	}
+	if target.typ != 0 && target.typ != info.typ {
+		return_err m.tree.issue(token, Reason.vararg, "an @each hook must return void or the same Result", hook.token)
+	}
+	if !target.pure && (info.pure ||
+		(m.tree.has(fn.attrs, "no_heap") && !m.tree.has(hook.attrs, "no_heap")) ||
+		(m.tree.has(fn.attrs, "thread_safe") && !m.tree.has(hook.attrs, "thread_safe"))) {
+		return_err m.tree.issue(token, Reason.vararg, "an @each hook must preserve the declared effects", hook.token)
+	}
+	return id
+}
+
+// Bind after all sibling signatures are known, including forward references.
+// The checked prefix stays valid when another generic receiver is requested.
+func check_hooks(@borrow_mut m Model) Result<void, Error> {
+	for i in m.checked_repetitions..m.repetitions.len {
+		plan := m.repetitions[i]
+		fn := m.node(plan.fn)
+		info := m.info(plan.fn)
+		if plan.between != 0 {
+			plan.between = resolve_hook(m, fn, info, plan.between)?
+		}
+		if plan.after != 0 {
+			plan.after = resolve_hook(m, fn, info, plan.after)?
+		}
+		m.repetitions[i] = plan
+	}
+	m.checked_repetitions = m.repetitions.len
+}

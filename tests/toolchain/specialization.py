@@ -89,7 +89,73 @@ def equivalent_constraints():
         yield "\treturn true\n}\n"
 
 
+def dependency_proofs(compiler, work):
+    # Every concrete invocation uses int32. IntegerLike also admits enums,
+    # so addition needs a stronger guarantee in the independent proof.
+    app = work / "use"
+    library = work / "sample"
+    app.mkdir(exist_ok=True)
+    library.mkdir(exist_ok=True)
+    (app / "atl.mod").write_text("module use\nrequire ../sample\n", encoding="utf-8")
+    (library / "atl.mod").write_text("module sample\n", encoding="utf-8")
+    (library / "pair.atl").write_text("""from std.generics import Integer, IntegerLike
+from std.contracts import always
+
+struct Pair<T IntegerLike> {
+	var first, second T
+
+	@pure
+	func left() T => this.first
+
+	@always(T is Integer)
+	@pure
+	func sum() T => unchecked(this.first + this.second)
+
+	@pure
+	func total() T {
+		if T is Integer {
+			return this.sum()
+		}
+		return this.invalid()
+	}
+
+	@pure
+	func add<U IntegerLike>(a, b U) U => unchecked(a + b)
+
+	@pure
+	func invalid() T => unchecked(this.first + this.second)
+}
+
+@pure
+func invalid_free<T IntegerLike>(x T) T => unchecked(x + x)
+""", encoding="utf-8")
+    main = app / "main.atl"
+
+    def select(expression):
+        main.write_text(f"""import sample.pair
+
+@pure
+func main() int32 {{
+	p := pair.Pair<int32>{{first: 0, second: 0}}
+	return {expression}
+}}
+""", encoding="utf-8")
+
+    cache = work / "proof-cache"
+    select("unchecked(p.left() + p.sum())")
+    run([compiler, "run", "-release", "-cache", cache, app])
+    expect_status([compiler, "check", app], 1)
+
+    # total() only calls invalid() on the abstract path. A traversal of
+    # executable calls alone would silently accept its invalid body.
+    for expression in ("p.total()", "p.invalid()", "p.add(p.first, p.second)", "pair.invalid_free(p.first)"):
+        select(expression)
+        expect_status([compiler, "build", "-release", "-cache", cache, "-o", work / "pair", app], 1)
+
+
 def verify(compiler, work):
+    dependency_proofs(compiler, work)
+
     source = work / "cartesian.atl"
     source.write_text("".join(program(100)), encoding="utf-8")
     run([compiler, "check", source])

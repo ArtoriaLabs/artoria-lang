@@ -1,0 +1,218 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Capture operands in source order at registration, including the
+// receiver. Only invocation belongs to the exit path.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/typecheck/stmt.go#L225-L365
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.lifecycle import pass_reference
+from compiler.frontend.analysis.loans import lock, require_complete
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op, Node
+from compiler.frontend.types.arguments import Arguments
+from compiler.frontend.types.generics import TypeArguments
+from compiler.frontend.types.model import Model, Form, Mode
+from compiler.ir.cleanup import Cleanup
+from compiler.ir.code import Code
+from compiler.ir.values.values import snapshot
+from compiler.lower.call.arguments import evaluate_argument, put_argument, check_safety
+from compiler.lower.call.contracts import Context, conditions, captured
+from compiler.lower.call.inference import function_id, method_instance
+from compiler.lower.call.repeated import expansion, takes_receiver
+from compiler.lower.call.virtuals import check_dispatch
+from compiler.lower.flow.cleanup import register_drop
+from compiler.lower.flow.inheritance import base_owner
+from compiler.lower.ownership import require_handled
+from compiler.lower.value.expressions import eval
+from compiler.lower.value.members import member
+from compiler.lower.value.places import receiver_place
+
+// Registration is lexical. A loop reuses the same capture slots on each
+// iteration. Only the compiler needs to track the chain of active actions.
+func defer_call(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<void, Error> {
+	call := m.tree.node(n.left)
+	callee := m.tree.node(call.left)
+	fn := callee.op == Op.generic ? m.tree.node(callee.left) : callee
+	if call.op != Op.call {
+		return_err m.tree.error_at(n.token, "expected deferred call")
+	}
+	action := Cleanup{on_error: m.tree.has(n.attrs, "on_error")}
+	if action.on_error && c.ret.form != Form.result {
+		return_err m.tree.error_at(n.token, "@on_error requires a Result return type")
+	}
+	dropping := callee.op == Op.member && m.tree.text(fn.token) == "destroy"
+	var item Value
+	if fn.op == Op.member {
+		target := m.tree.node(fn.left)
+		action.parent = dropping && c.flow.base_local != 0 && target.op == Op.name && m.tree.text(target.token) == "base"
+		if action.parent {
+			if c.flow.constructor {
+				return_err m.tree.issue(fn.token, Reason.lifecycle, "the constructor already rolls back a completed base on failure")
+			}
+			if c.flow.depth != 1 || c.cleanup.active.len != 0 {
+				return_err m.tree.issue(fn.token, Reason.lifecycle, "defer base.destroy() first in the outer destructor block")
+			}
+		}
+		if target.op == Op.member && m.tree.text(fn.token) == "reverse" {
+			item = receiver_place(m, c, target.left, target.token)?
+			if m.info(m.field(item.typ, m.tree.text(target.token))).slot != 0 {
+				fn = target
+				action.reverse = true
+			} else {
+				item = member(m, c, item, target.token)?
+			}
+		} else {
+			item = action.parent ? base_owner(m, c)? : eval(m, c, fn.left, 0)?
+		}
+	}
+	if fn.op == Op.member && dropping {
+		if call.right != 0 || item.mode != Mode.owner {
+			return_err m.tree.error_at(n.token, "deferred destroy needs an owner")
+		}
+		if item.local == 0 || (c.flow.locals.at(unchecked(item.local - 1))?).value.typ != item.typ {
+			return_err m.tree.error_at(n.token, "deferred destruction requires a named owner")
+		}
+		if item.form == Form.result {
+			require_handled(m, c, item, fn.token)?
+		}
+		return register_drop(m, c, item, n.token, action.on_error, action.parent)
+	}
+	var receiver Value
+	if fn.op == Op.member {
+		action.fn = bind_method(m, c, fn, call, item)?
+		receiver = capture_receiver(m, c, item)
+		if m.info(action.fn).slot != 0 {
+			action.direct = check_dispatch(m, c, action.fn, item, fn, call.right, action.reverse)?
+		}
+	} else {
+		action.fn = function_id(m, c, call.left, call.right)?
+	}
+	check_safety(m, action.fn, fn.token, call.in_unsafe)?
+	if m.node(action.fn).op != Op.function || m.info(action.fn).typ != 0 {
+		return_err m.tree.error_at(n.token, "defer requires a named function returning nothing")
+	}
+	save_facts(m, c, action.fn, item, receiver)?
+	if m.info(action.fn).repetition != 0 {
+		return defer_each(m, c, action, call, item, receiver, n.token, fn.token)
+	}
+	inputs := Arguments{param: m.first_param(action.fn), arg: call.right}
+	saved := capture(m, c, action, receiver, inputs, n.token, fn.token)?
+	c.cleanup.schedule(saved)?
+}
+
+// Capture a stable receiver now, just like any other deferred argument.
+// A readonly borrow keeps its backing storage alive until cleanup.
+@private
+func bind_method(@borrow_mut m Model, @borrow_mut c Code, method, call Node, v Value) Result<int64, Error> {
+	id := m.field(v.typ, m.tree.text(method.token))
+	fn := m.node(id)
+	if m.info(id).unavailable {
+		check_safety(m, id, method.token, false)?
+	}
+	if fn.op != Op.function || m.tree.has(fn.attrs, "static") ||
+		!m.accessible(id, m.info(c.flow.fn).receiver, c.file, v.typ, v.receiver) {
+		return_err m.tree.error_at(method.token, "expected an accessible instance method")
+	}
+	if v.temporary || v.transient || (v.mode == Mode.owner && v.local == 0) ||
+		(v.form != Form.enumeration && !m.info(id).readonly) {
+		return_err m.tree.error_at(method.token, "defer requires a stable readonly receiver")
+	}
+	require_complete(m, c.flow, v)?
+	return method_instance(m, c, id, call.left, call.right)
+}
+
+@private
+func capture_receiver(m Model, @borrow_mut c Code, v Value) Value {
+	borrow := v.no_copy || !m.typ(v.typ).plain()
+	saved := borrow || v.immediate ? v : snapshot(m, c, v)
+	if borrow {
+		saved.source = v.origin()
+	}
+	saved.reference = m.typ(v.typ).aggregate()
+	return saved
+}
+
+// Only the initial snapshot may inherit facts from the original place.
+// A later argument can change it before the next invocation is bound.
+@private
+func save_facts(m Model, @borrow_mut c Code, fn int64, @borrow item, receiver Value) Result<void, Error> {
+	if fn != 0 && item.slot != receiver.slot && m.info(fn).conditions != 0 && takes_receiver(m, fn) {
+		captured(m, c, m.info(fn).conditions, -1, item, receiver)?
+	}
+}
+
+// No action becomes active until all argument expressions have succeeded.
+// Schedule in reverse so the ordinary cleanup stack runs this group in
+// source order, ahead of earlier defers.
+@private
+func defer_each(@borrow_mut m Model, @borrow_mut c Code, action Cleanup, call Node,
+				@borrow item, receiver Value, token, site int64) Result<void, Error> {
+	plan := expansion(m, action.fn, call.left, call.right)?
+	save_facts(m, c, plan.hooks.between, item, receiver)?
+	save_facts(m, c, plan.hooks.after, item, receiver)?
+	scoped types := TypeArguments.new()?
+	scoped group := List<Cleanup>.new()?
+	for plan.has_next() {
+		step := plan.next(m, c, types)?
+		action.fn = step.fn
+		inputs := Arguments{param: m.first_param(step.fn), arg: step.arg, single: true}
+		if takes_receiver(m, step.fn) {
+			group.append(capture(m, c, action, receiver, inputs, token, site)?)?
+		} else {
+			group.append(capture(m, c, action, Value{}, inputs, token, site)?)?
+		}
+	}
+	for i in usize(0)..group.len {
+		c.cleanup.schedule(group[group.len - 1 - i])?
+	}
+}
+
+@private
+func capture(@borrow_mut m Model, @borrow_mut c Code, action Cleanup, @borrow receiver Value,
+			inputs Arguments, token, site int64) Result<Cleanup, Error> {
+	action.first = c.cleanup.saved.len
+	if receiver.typ != 0 {
+		if receiver.form == Form.object || receiver.form == Form.contract {
+			pass_reference(m, c, receiver, action.fn, -1, site, action.direct)?
+		}
+		lock(c.flow, receiver.source)?
+		c.cleanup.saved.append(receiver)?
+	}
+	checks := m.info(action.fn).conditions
+	@readonly first := c.cleanup.saved.len
+	for inputs.arg != 0 || inputs.param != 0 {
+		arg := inputs.next(m, c.flow.step)?
+		if arg.param == 0 {
+			break
+		}
+		info := m.param_info(action.fn, arg.param)
+		v := evaluate_argument(m, c, action.fn, arg, info.typ, info.mode)?
+		if v.temporary || v.transient || (v.mode == Mode.owner && v.local == 0) || info.mode == Mode.owner || info.mode == Mode.write {
+			return_err m.tree.error_at(token, "defer needs a stable argument of the parameter type")
+		}
+		if info.mode == Mode.plain && (v.mode == Mode.owner || (v.mode != Mode.plain && !m.typ(v.typ).plain())) {
+			return_err m.tree.error_at(token, "cannot pass owned or borrowed storage by value")
+		}
+		saved := v.immediate || v.no_copy || info.mode == Mode.read ? v : snapshot(m, c, v)
+		if checks != 0 && saved.slot != v.slot {
+			captured(m, c, checks, arg.slot, v, saved)?
+		}
+		if info.mode == Mode.read {
+			require_complete(m, c.flow, v)?
+			if v.form == Form.object || v.form == Form.contract {
+				pass_reference(m, c, v, action.fn, unchecked(arg.slot + 1), site, action.direct)?
+			}
+			saved.source = v.origin()
+			lock(c.flow, saved.source)?
+		}
+		saved.reference = m.typ(v.typ).aggregate() || (info.mode == Mode.read && v.form != Form.object)
+		saved.by_value = saved.reference && info.mode == Mode.plain
+		put_argument(c.cleanup.saved, unchecked(first + arg.slot), saved)?
+	}
+	if checks != 0 {
+		conditions(m, c, action.fn, receiver, Value{}, first, site, Context.deferred)?
+	}
+	action.count = unchecked(c.cleanup.saved.len - action.first)
+	return action
+}

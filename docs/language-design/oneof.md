@@ -11,17 +11,15 @@ oneof DownloadState {
 	Finished(path string)
 	Failed(message string)
 
-	func has_failed() bool {
-		return this is DownloadState.Failed
-	}
+	@pure
+	func has_failed() bool => this is DownloadState.Failed
 
-	func label() string {
-		return switch this {
-			DownloadState.Pending => "pending",
-			DownloadState.Downloading => "downloading",
-			DownloadState.Finished => "finished",
-			DownloadState.Failed => "failed",
-		}
+	@pure
+	func label() string => switch this {
+		.Pending => "pending",
+		.Downloading => "downloading",
+		.Finished => "finished",
+		.Failed => "failed",
 	}
 }
 
@@ -30,6 +28,11 @@ started := DownloadState.Downloading(0, 500)
 current := DownloadState.Downloading(received: 100, total: 500)
 done := DownloadState.Finished("game.pak")
 ```
+
+`done.variant_name()` returns the static string `"DownloadState.Finished"`
+without reading or moving the payload. Import `OneOf` from `std.generics`
+to write `func label<T OneOf>(@borrow value T) string => value.variant_name()`.
+Formatting uses a declared `repr` first. Otherwise it displays the case name.
 
 - Outside switch arms, qualify variants with the type name. Empty variants
   take no parentheses. Payloads use parentheses with a single unnamed type

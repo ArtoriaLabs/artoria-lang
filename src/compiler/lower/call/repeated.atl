@@ -12,11 +12,12 @@ from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.arguments import Arguments
 from compiler.frontend.types.generics import TypeArguments, instantiate
 from compiler.frontend.types.model import Model
+from compiler.frontend.types.repetition import Repetition
 from compiler.ir.code import Code
-from compiler.ir.values.blocks import copy
+from compiler.ir.values.blocks import copy, zero
 from compiler.ir.values.machine import branch_nonzero
 from compiler.ir.values.values import flag
-from compiler.lower.call.arguments import bound_call
+from compiler.lower.call.arguments import bound_call, check_access, check_safety
 from compiler.lower.call.inference import infer
 from compiler.lower.ownership import release
 
@@ -33,56 +34,146 @@ func repeated_template(m Model, fn, callee int64) int64 {
 	return receiver == 0 ? m.original(fn) : m.field(receiver, m.tree.text(decl.token))
 }
 
-func repeat_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver Value,
-				inputs Arguments) Result<Value, Error> {
-	template := repeated_template(m, fn, inputs.callee)
-	scoped types := TypeArguments.new()?
-	inputs.single = true
-	inputs.forward = false
-	first := inputs.arg
-	var out Value
-	var done int64
-	for inputs.arg != 0 {
-		arg := m.tree.node(inputs.arg)
+// Direct calls and defer traverse exactly the same sequence. Resolve one
+// argument at a time, after the preceding expression has been evaluated.
+struct Invocation {
+	var fn, arg int64
+}
+
+struct Expansion {
+	var hooks Repetition
+	var fn, template, first, arg int64
+	@private var separator bool
+
+	@pure
+	func has_next() bool => this.arg != 0 || this.hooks.after != 0
+
+	func next(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut types TypeArguments) Result<Invocation, Error> {
+		if this.arg == 0 {
+			target := this.hooks.after
+			this.hooks.after = 0
+			return Invocation{fn: target}
+		}
+		if this.separator {
+			this.separator = false
+			return Invocation{fn: this.hooks.between}
+		}
+		id := this.arg
+		arg := m.tree.node(id)
 		if arg.op == Op.named_argument {
 			return_err m.tree.issue(arg.token, Reason.vararg, "repeated arguments are positional")
 		}
-		var skipped Checkpoint
-		conditional := inputs.arg != first && out.typ != 0
-		if conditional {
-			branch_nonzero(c, flag(m, out), done)
-			skipped = save(c.flow)?
-		}
-		target := fn
-		if template != 0 && inputs.arg != first {
+		target := this.fn
+		if this.template != 0 && id != this.first {
 			types.clear()
-			infer(m, c, template, inputs.arg, types)?
-			target = instantiate(m, template, arg.token, types.view())?
-			if m.info(target).typ != out.typ {
+			infer(m, c, this.template, id, types)?
+			target = instantiate(m, this.template, arg.token, types.view())?
+			if m.info(target).typ != m.info(this.fn).typ {
 				return_err m.tree.issue(arg.token, Reason.vararg, "all @each calls must return the same type")
 			}
 		}
-		start := c.temps.len
-		item := bound_call(m, c, target, receiver, inputs)?
-		if inputs.arg == first {
-			out = item
-			if out.typ != 0 {
-				done = c.label()
-				// No individual call's postcondition holds on every path.
-				out.promise = 0
+		this.arg = arg.next
+		this.separator = this.arg != 0 && this.hooks.between != 0
+		return Invocation{fn: target, arg: id}
+	}
+}
+
+@pure
+func expansion(m Model, fn, callee, first int64) Result<Expansion, Error> {
+	index := unchecked(usize(m.info(fn).repetition) - 1)
+	return Expansion{
+		fn: fn, first: first, arg: first, hooks: m.repetitions.at(index)?,
+		template: repeated_template(m, fn, callee),
+	}
+}
+
+@pure
+func takes_receiver(m Model, fn int64) bool => m.info(fn).receiver != 0 && !m.tree.has(m.node(fn).attrs, "static")
+
+// Each failing step branches to one exit. Only one flow checkpoint is
+// live at a time, regardless of the number of arguments or hooks.
+@private
+struct Sequence {
+	var result Value
+	var done int64
+
+	func step(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver Value, inputs Arguments) Result<void, Error> {
+		var skipped Checkpoint
+		conditional := this.result.typ != 0
+		if conditional {
+			if this.done == 0 {
+				this.done = c.label()
 			}
-		} else if out.typ != 0 {
-			copy(c, out, item)
+			branch_nonzero(c, flag(m, this.result), this.done)
+			skipped = save(c.flow)?
+		}
+		start := c.temps.len
+		item := bound_call(m, c, fn, receiver, inputs)?
+		if item.typ != 0 {
+			if conditional {
+				// The previous result was successful, so no error payload
+				// is being overwritten.
+				copy(c, this.result, item)
+			} else {
+				this.result = item
+				// A step's postcondition need not survive a later step.
+				this.result.promise = 0
+			}
 		}
 		release(c, start)?
 		if conditional {
 			skipped.join(m, c.flow)?
 			skipped.discard(c.flow)?
 		}
-		inputs.arg = arg.next
 	}
-	if done != 0 {
-		c.mark(done)
+
+	func hook(@borrow_mut m Model, @borrow_mut c Code, id int64, @borrow receiver Value, site int64) Result<void, Error> {
+		inputs := Arguments{site: site, declared_access: true}
+		if !takes_receiver(m, id) {
+			return this.step(m, c, id, Value{}, inputs)
+		}
+		return this.step(m, c, id, receiver, inputs)
 	}
-	return out
+}
+
+func repeat_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver Value,
+				inputs Arguments) Result<Value, Error> {
+	info := m.info(fn)
+	plan := expansion(m, fn, inputs.callee, inputs.arg)?
+	first := inputs.arg
+	inputs.single = true
+	if first == 0 {
+		// Even an empty argument list must respect the declared method's
+		// visibility and safety. Only its after hook can run.
+		check_safety(m, fn, inputs.site, inputs.in_unsafe)?
+		if info.receiver != 0 && !inputs.declared_access {
+			check_access(m, c, fn, receiver, inputs.site)?
+		}
+	} else if plan.hooks.after == 0 && m.tree.node(first).next == 0 && m.tree.node(first).op != Op.named_argument {
+		return bound_call(m, c, fn, receiver, inputs)
+	}
+
+	scoped types := TypeArguments.new()?
+	inputs.forward = false
+	var calls Sequence
+	for plan.has_next() {
+		step := plan.next(m, c, types)?
+		if step.arg == 0 {
+			calls.hook(m, c, step.fn, receiver, inputs.site)?
+		} else {
+			inputs.arg = step.arg
+			calls.step(m, c, step.fn, receiver, inputs)?
+		}
+	}
+	if calls.done != 0 {
+		c.mark(calls.done)
+	}
+	if info.typ != 0 && calls.result.typ == 0 {
+		// Empty fallible expansion without a fallible after hook.
+		out := c.temp(m, info.typ)
+		out.mode = info.mode
+		zero(c, out)
+		return out
+	}
+	return calls.result
 }
