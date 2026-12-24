@@ -102,8 +102,13 @@ limits apply after specialization.
 
 Import `type_name` from `std.generics` for a compile-time diagnostic string.
 `type_name<byte>()` yields `"uint8"`. Aliases resolve to the same type.
-Names can coincide or be abbreviated, so use type checks for identity.
 Only names used as runtime strings need storage in the executable.
+
+Names can coincide or be abbreviated. For identity, import `type_id` and
+`TypeId` from `std.generics`. `type_id<byte>() == type_id<uint8>()` is true.
+Two distinct types with identical layouts have different IDs. `TypeId` is
+opaque and supports equality only. IDs are local to one build and need no
+names or reflection table.
 
 ```atl
 from std.generics import Any
