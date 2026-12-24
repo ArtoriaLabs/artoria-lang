@@ -115,16 +115,30 @@ immediately before its call, with separate type inference. Explicit type
 arguments apply to every call.
 
 ```atl
-@each @no_heap
-func emit<T Integer>(value T) {
-	println(value)
-}
+@each(between: comma, after: newline) @no_heap
+func emit<T Integer>(value T) => print(value)
 
-emit(byte(5), int64(-2))
+@no_heap
+func comma() => print(", ")
+
+@no_heap
+func newline() => println()
+
+emit(byte(5), int64(-2)) // 5, -2 followed by a newline
+emit()                   // just a newline
 ```
 
-Return void or a `Result` without a success value. The first error skips
-all later expressions. Ownership must agree whether they run or are skipped.
+Both hooks are optional zero-argument functions or methods on the same
+receiver, resolved where `@each` is declared. `between` runs before the
+next argument is evaluated. `after` runs once on success, even with no
+arguments. An empty call needs explicit type arguments if the result
+depends on them.
+
+Return void or a `Result` without a success value. Hooks return void or
+that same `Result`. The first error skips all later expressions and hooks.
+Ownership must agree on both paths. A unary callback or interface cannot
+discard an `after` hook. For a deferred void call, ATL captures all arguments
+first and schedules the sequence only if capture succeeds.
 
 ## Class inheritance
 

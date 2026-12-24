@@ -1,23 +1,21 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.lexer import Kind
 from compiler.frontend.syntax.tree import Op
-from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.bindings import Local, Value
 from compiler.frontend.analysis.loans import require_complete
 from compiler.frontend.analysis.flow import local_id
-from compiler.frontend.analysis.paths import Checkpoint, save
-from compiler.frontend.types.generics import Evidence, instantiate
+from compiler.frontend.types.generics import Evidence, TypeArguments, instantiate
 from compiler.frontend.types.model import Model, Form, Mode
 from compiler.ir.code import Code
-from compiler.ir.values.blocks import zero, copy
+from compiler.ir.values.blocks import copy
 from compiler.ir.values.literals import text_constant
-from compiler.ir.values.machine import branch_zero, branch_nonzero
+from compiler.ir.values.machine import branch_zero, word
 from compiler.ir.values.values import flag, payload, snapshot
 from compiler.lower.call.arguments import destination, direct_call, invoke_prepared
+from compiler.lower.call.inference import infer
 from compiler.lower.call.targets import invoke_symbol
-from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 
 // Interpolation and diagnostics supply two already evaluated arguments. Use
@@ -27,15 +25,6 @@ func write_value(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status, 
 		return_err m.tree.error_at(c.flow.step, "bind the owner before formatting it")
 	}
 	require_complete(m, c.flow, v)?
-	if m.typ(v.typ).decl != 0 {
-		repr := m.field(v.typ, "repr")
-		if m.node(repr).op == Op.function {
-			method := m.info(repr)
-			if !method.unavailable && (method.requires_unsafe || method.conditions != 0 || !method.readonly) {
-				return_err m.tree.issue(m.node(repr).token, Reason.representation, "implicit formatting requires a safe public @readonly repr without extra conditions")
-			}
-		}
-	}
 	var fn int64
 	if v.typ == m.text {
 		// A literal-only program needs just the selected sink.
@@ -59,10 +48,11 @@ func write_value(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status, 
 	invoke_prepared(m, c, fn, start, destination(m, status))?
 }
 
-// A local integer read cannot call user code. Restrict the shortcut to
-// this shape so a failed prefix still suppresses any later side effects.
+// Fuse literal fragments around one local read. A call or projection
+// might have observable effects that a failed prefix must suppress.
+// The library chooses how to render the substitution for its type.
 @private
-func integer_text(@borrow_mut m Model, @borrow_mut c Code, first int64, @borrow out Value) Result<bool, Error> {
+func single_part(@borrow_mut m Model, @borrow_mut c Code, first int64, @borrow out Value) Result<bool, Error> {
 	input := first
 	head := m.tree.node(first)
 	if head.op == Op.literal && m.tree.token(head.token).kind == Kind.fragment {
@@ -79,29 +69,34 @@ func integer_text(@borrow_mut m Model, @borrow_mut c Code, first int64, @borrow 
 		}
 	}
 	id := local_id(m, c.flow, m.tree.text(part.token))
-	if id == 0 || !(c.flow.locals.at(unchecked(id - 1))?).value.form.numeric() {
+	if id == 0 {
 		return false
 	}
 	prefix := input == first ? text_constant(m, c, "") : eval(m, c, first, 0)?
 	value := eval(m, c, input, 0)?
 	suffix := part.next != 0 ? eval(m, c, part.next, 0)? : text_constant(m, c, "")
-	target := m.tree.find(m.tree.numbers, value.form == Form.signed_number ? "format_signed" : "format_unsigned")
+	require_complete(m, c.flow, value)?
+	types := Evidence[1]{Evidence{typ: value.typ, immutable: value.immutable}}
+	target := instantiate(m, m.tree.find(m.tree.interpolation, "single"), part.token, types.view())?
 	start := c.args.len
 	c.push(out.buffer())?
 	c.push(prefix.ref())?
-	c.push(value)?
+	if value.immediate {
+		value = snapshot(m, c, value)
+	}
+	c.push(value.form == Form.object ? value : value.ref())?
 	c.push(suffix.ref())?
-	invoke_symbol(m, c, target, start, Value{})?
+	invoke_prepared(m, c, target, start, Value{})?
 	return true
 }
 
 func format(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<Value, Error> {
 	typ := m.result(m.text, Mode.owner)?
 	out := c.temp(m, typ)
-	if integer_text(m, c, first, out)? {
+	if single_part(m, c, first, out)? {
 		return out
 	}
-	initial := direct_call(m, c, m.tree.find(m.tree.writing, "begin"), Value{}, 0, false)?
+	initial := begin(m, c, first)?
 	done := c.label()
 	started := c.label()
 	branch_zero(c, flag(m, initial), started)
@@ -112,45 +107,52 @@ func format(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<Value, 
 	buffer := payload(m, initial)
 	mark := c.temps.len
 	c.protect_temp(m, buffer)?
-	status_type := m.result(0, Mode.plain)?
-	status := c.temp(m, status_type)
-	zero(c, status)
-	write_parts(m, c, buffer, status, first)?
+	// Keep the owner in the expression's cleanup stack. Its anonymous
+	// local supplies the same borrow identity as a scoped binding.
+	before := c.flow.locals.len
+	buffer.local = unchecked(before + 1)
+	c.flow.add(Local{value: buffer, deferred: true})?
+	writer := m.field(buffer.typ, "write")
+	if first != 0 {
+		scoped types := TypeArguments.new()?
+		infer(m, c, writer, first, types)?
+		writer = instantiate(m, writer, c.flow.step, types.view())?
+	}
+	status := direct_call(m, c, writer, buffer, first, false, c.flow.step)?
+	c.flow.leave(before)?
 	c.temps.truncate(mark)?
 	start := c.args.len
 	c.push(out.buffer())?
 	c.push(buffer.buffer())?
 	c.push(status.buffer())?
-	invoke_symbol(m, c, m.tree.find(m.tree.writing, "finish"), start, Value{})?
+	invoke_symbol(m, c, m.tree.find(m.tree.interpolation, "finish"), start, Value{})?
 	c.mark(done)
 	return out
 }
 
+// The lexer keeps escaped fragments as source spans. Their byte width is
+// an estimate only. The library chooses the reservation and growth policy.
 @private
-func write_parts(@borrow_mut m Model, @borrow_mut c Code, @borrow sink, status Value, first int64) Result<void, Error> {
-	done := c.label()
-	arg := first
-	for arg != 0 {
-		var skipped Checkpoint
-		conditional := arg != first
-		changes := conditional && !m.tree.node(arg).stable
-		if conditional {
-			branch_nonzero(c, flag(m, status), done)
-			// A failed write skips later expressions. Ownership must be
-			// valid whether a later call executes or not.
-			if changes {
-				skipped = save(c.flow)?
-			}
+func begin(m Model, @borrow_mut c Code, first int64) Result<Value, Error> {
+	var literals, substitutions usize
+	part := first
+	for part != 0 {
+		item := m.tree.node(part)
+		if item.op == Op.literal && m.tree.token(item.token).kind == Kind.fragment {
+			literals = unchecked(literals + m.tree.text(item.token).len)
+		} else if part == first {
+			break
+		} else {
+			unchecked(substitutions++)
 		}
-		start := c.temps.len
-		value := eval(m, c, arg, 0)?
-		write_value(m, c, sink, status, value)?
-		release(c, start)?
-		if changes {
-			skipped.join(m, c.flow)?
-			skipped.discard(c.flow)?
-		}
-		arg = m.tree.node(arg).next
+		part = item.next
 	}
-	c.mark(done)
+	fn := m.tree.find(m.tree.interpolation, "begin")
+	initial := c.temp(m, m.info(fn).typ)
+	start := c.args.len
+	c.push(initial.buffer())?
+	c.push(word(int64.wrap(literals)))?
+	c.push(word(int64.wrap(substitutions)))?
+	invoke_symbol(m, c, fn, start, Value{})?
+	return initial
 }

@@ -25,7 +25,7 @@ def verify(compiler, work, mode, flags=(), target=None, runner=()):
     void = SOURCE.with_name("void_main.atl")
     for defines, expected in (
         (["-D", "NO_CONSOLE"], []),
-        ([], [b'["hello", "world"]', b"world", b"null"]),
+        ([], [b'["hello", "world"]', b"world", b"null", b"done 42 world", b""]),
     ):
         run([compiler, "build", *options, *defines, "-o", binary, void])
         binary.chmod(0o755)
