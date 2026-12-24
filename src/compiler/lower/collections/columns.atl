@@ -1,0 +1,117 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.loans import access_place, require_complete, writable
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.types.model import Form, Info, Model, Mode
+from compiler.ir.code import Code
+from compiler.ir.values.blocks import copy
+from compiler.ir.values.collections import length
+from compiler.ir.values.columns import column_data
+from compiler.ir.values.values import present
+from compiler.lower.call.inference import known_type
+from compiler.lower.collections.views import project, view_length
+from compiler.lower.value.names import field_id, lookup
+from compiler.lower.value.places import borrow_place
+
+// Only a field selected through .columns can produce a column. It is
+// never a tuple of fabricated slices and cannot itself escape as a value.
+@pure @inline
+func column_path(m Model, @borrow selector Node) bool =>
+	m.tree.column_slice_decl != 0 && selector.op == Op.member &&
+	m.tree.text(selector.token) == "columns" && m.tree.text(selector.third) == "."
+
+func column_row(@borrow_mut m Model, @borrow_mut c Code, @borrow selector Node) Result<int64, Error> {
+	container := (known_type(m, c, selector.left)?).typ
+	t := m.typ(container)
+	if t.form.columnar() {
+		return t.elem
+	}
+	if t.view == 0 || m.field(container, "columns") != 0 {
+		return 0
+	}
+	view := m.typ(m.info(int64(t.view)).typ)
+	return view.form == Form.column_slice ? view.elem : int64(0)
+}
+
+// Plain records can contain static string descriptors. A string[] is a
+// view of borrowed strings. Writable string[] instead lends *owner* slots,
+// which these descriptors are not.
+func column_type(@borrow_mut m Model, @borrow field Info) Result<int64, Error> {
+	mode := field.typ == m.text ? Mode.read : Mode.plain
+	return m.qualified(Form.slice, field.typ, 0, mode, field.immutable)
+}
+
+// A user-defined view can run arbitrary code. Split the loan before
+// calling it only when both methods project the same backing storage.
+@private @pure
+func independent(m Model, typ int64) bool {
+	t := m.typ(typ)
+	if t.form.columnar() {
+		return true
+	}
+	read := m.info(int64(t.view))
+	write := m.info(int64(t.view_mut))
+	return read.view_pair != 0 && read.view_pair == write.view_pair && read.typ == write.typ
+}
+
+func select_column(@borrow_mut m Model, @borrow_mut c Code, @borrow selector Node, token int64,
+					mutable bool) Result<Value, Error> {
+	row := column_row(m, c, selector)?
+	if row == 0 {
+		return Value{}
+	}
+	id := field_id(m, c, row, token, false)?
+	field := m.info(id)
+	expr := m.tree.node(selector.left)
+	var value Value
+	if expr.op == Op.name {
+		value = lookup(m, c, expr.token, 0, true)?
+	} else {
+		value = borrow_place(m, c, selector.left, 0, mutable)?
+	}
+	source := present(m, c, value)
+	require_complete(m, c.flow, source)?
+	if independent(m, source.typ) {
+		source.source = source.origin().column(id)
+	}
+	if mutable {
+		if field.typ == m.text {
+			return_err m.tree.issue(token, Reason.readonly, "a static string column can only be borrowed for reading")
+		}
+		if field.immutable || m.tree.has(m.node(id).attrs, Modifier.readonly) || m.private_set(id, m.info(c.flow.fn).receiver) {
+			return_err m.tree.issue(token, Reason.readonly, "cannot mutably borrow a readonly column")
+		}
+		writable(m, c.flow, source, before_call: true)?
+	} else {
+		access_place(m, c.flow, source, false)?
+	}
+	view := source
+	if !source.form.columnar() {
+		view = project(m, c, source, selector.token, mutable)?
+		if view.form != Form.column_slice || m.typ(view.typ).elem != row {
+			return_err m.tree.issue(token, Reason.wrong_type, "read and write views must expose the same row type")
+		}
+	}
+	if mutable && m.typ(view.typ).immutable {
+		return_err m.tree.issue(token, Reason.readonly, "cannot mutably borrow an immutable row")
+	}
+	count := view_length(m, c, source, view, mutable)?
+	ptr := column_data(m, c, view, id)?
+	typ := column_type(m, field)?
+	out := c.temp(m, typ)
+	out.mode = mutable ? Mode.write : Mode.read
+	out.bounds = count.bounds
+	copy(c, out.part(0, 8), ptr)
+	copy(c, out.part(8, 8), count)
+	if count.slot != 0 {
+		saved := length(m, c, out)?
+		c.flow.relations.project_count(saved, count)?
+	}
+	out.derive(view)
+	out.inherit(view)
+	return out
+}

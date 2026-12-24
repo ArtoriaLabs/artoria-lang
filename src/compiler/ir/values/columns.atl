@@ -1,0 +1,190 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A column slice is (address, length, capacity, first). Cutting a slice
+// changes only its length and first row. It never repacks any columns.
+
+from compiler.frontend.analysis.bindings import RowPlace, Value, shape
+from compiler.frontend.analysis.constants import integer_constant
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form, Model
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.values.blocks import copy, zero
+from compiler.ir.values.collections import data, element
+from compiler.ir.values.values import snapshot
+
+@private @pure
+func capacity(m Model, @borrow source Value) Value {
+	if source.form == Form.column_array {
+		return integer_constant(m, m.index_type, uint64.wrap(m.typ(source.typ).count))
+	}
+	return shape(m, source.part(16, 8), m.index_type)
+}
+
+@private
+func offset(m Model, @borrow_mut c Code, @borrow address, index Value, width int64) Value {
+	if width == 0 || (index.immediate && index.bits == 0) {
+		return address
+	}
+	out := c.temp(m, m.index_type)
+	c.compute(Action.element, address, index, out, Operator.none, width)
+	return out
+}
+
+@private @pure
+func first_row(m Model, @borrow source Value) Value {
+	if source.form == Form.column_array {
+		return integer_constant(m, m.index_type, 0)
+	}
+	return shape(m, source.part(24, 8), m.index_type)
+}
+
+func slice_storage(m Model, @borrow_mut c Code, @borrow out, source, first Value) {
+	copy(c, out.part(0, 8), data(source))
+	copy(c, out.part(16, 8), capacity(m, source))
+	begin := first_row(m, source)
+	if first.typ == 0 {
+		copy(c, out.part(24, 8), begin)
+	} else {
+		position := offset(m, c, begin, first, 1)
+		copy(c, out.part(24, 8), position)
+	}
+}
+
+@private
+func column(m Model, @borrow_mut c Code, @borrow source Value, prefix int64) Value {
+	if source.form == Form.column_array {
+		if source.size == 0 {
+			// Keep the type so the IR can supply the empty-storage sentinel.
+			return data(source)
+		}
+		displacement := unchecked(prefix * m.typ(source.typ).count)
+		return source.part(displacement, 0).ref()
+	}
+	return offset(m, c, data(source), capacity(m, source), prefix)
+}
+
+func column_data(m Model, @borrow_mut c Code, @borrow source Value, field int64) Result<Value> {
+	prefix := m.columns.offsets.get(field)?
+	address := column(m, c, source, prefix)
+	return offset(m, c, address, first_row(m, source), m.typ(m.info(field).typ).size)
+}
+
+// A named loan must retain the position even when the original index
+// changes. The loop induction variable already has the right lifetime.
+func row_place(m Model, @borrow_mut c Code, @borrow source Value, index Value, iteration bool = false) Result<Value, Error> {
+	if !iteration {
+		if source.form == Form.column_slice {
+			// A random row needs its absolute index just once, regardless
+			// of how many fields the gather or scatter uses.
+			index = offset(m, c, first_row(m, source), index, 1)
+		} else if !index.immediate {
+			index = snapshot(m, c, index)
+		}
+	}
+	c.rows.append(RowPlace{storage: source, index: index, iteration: iteration})?
+	out := shape(m, Value{row_projection: uint32.try_from(c.rows.len)?, interior: true}, m.typ(source.typ).elem)
+	return out
+}
+
+// Carry a disjointness proof on the address computation itself. A
+// collision in the narrow field ID can only forfeit the optimization.
+@private @no_heap
+func mark_column(@borrow_mut c Code, @borrow slot Value, group, field int64) Result {
+	if c.failed() || !slot.indirect || group <= 0 || group > 0xffffffff {
+		return
+	}
+	@borrow_mut use := c.frame.moves.at_mut(unchecked(c.frame.moves.len - 1))?
+	if use.action == Action.element && use.slot == slot.slot {
+		use.group = uint32(group)
+		use.partition = uint16.wrap(field)
+	}
+}
+
+// Named column loans can reach the same loop via independent slice
+// bindings. Use the original container slot, never the spelling of a
+// field, an arbitrary argument or the address of a slice variable.
+@no_heap
+func mark_projection(m Model, @borrow_mut c Code, @borrow source, slot Value) Result {
+	if !c.optimizing || c.checking || source.source.field <= 0xffffffff {
+		return
+	}
+	root := source.source
+	if (root.field & 0xffffffff) != 0 || root.id == 0 || root.id < -1 {
+		return
+	}
+	owner := c.receiver
+	if root.id > 0 {
+		owner = (c.flow.locals.at(unchecked(root.id - 1))?).value
+	}
+	t := m.typ(owner.typ)
+	if t.view != 0 {
+		view := m.info(int64(t.view))
+		if view.view_pair == 0 {
+			return
+		}
+		t = m.typ(view.typ)
+	}
+	field := root.field >> 32
+	if t.form.columnar() && t.elem == m.info(field).receiver && owner.offset == 0 {
+		mark_column(c, slot, owner.slot, field)?
+	}
+}
+
+@private
+func field_place(m Model, @borrow_mut c Code, @borrow row RowPlace, field, prefix int64) Result<Value> {
+	typ := m.info(field).typ
+	if row.storage.form == Form.column_array && row.index.immediate {
+		delta := unchecked(prefix * m.typ(row.storage.typ).count + row.index.bits * m.typ(typ).size)
+		return shape(m, row.storage.part(delta, 0), typ)
+	}
+	// Keep the induction variable separate from the invariant base.
+	// This also exposes unit stride on a slice starting after row zero.
+	address := column(m, c, row.storage, prefix)
+	if !row.iteration {
+		return element(m, c, address, row.index, typ)
+	}
+	begin := offset(m, c, address, first_row(m, row.storage), m.typ(typ).size)
+	slot := element(m, c, begin, row.index, typ)
+	if c.optimizing && !c.checking && row.storage.offset == 0 && !row.storage.indirect {
+		mark_column(c, slot, row.storage.slot, field)?
+	}
+	return slot
+}
+
+func row_field(m Model, @borrow_mut c Code, @borrow place Value, field int64) Result<Value, Error> {
+	row := c.rows.at(unchecked(place.row_projection - 1))?
+	return field_place(m, c, row, field, m.columns.offsets.get(field)?)?
+}
+
+// Projected fields never pass through this path. Only an explicit row
+// value pays for gathering or scattering all of its top-level fields.
+func transfer_row(m Model, @borrow_mut c Code, @borrow place, record Value, write bool) Result<void, Error> {
+	t := m.typ(place.typ)
+	if t.parameter || c.checking {
+		return
+	}
+	row := c.rows.at(unchecked(place.row_projection - 1))?
+	plan := m.columns.rows.get(place.typ)?
+	if !write && t.padded {
+		zero(c, record)
+	}
+	for i in plan.first..plan.end {
+		entry := m.columns.entries.at(i)?
+		info := m.info(entry.field)
+		slot := field_place(m, c, row, entry.field, entry.prefix)?
+		part := shape(m, record.part(info.offset, 0), info.typ)
+		if write {
+			copy(c, slot, part)
+		} else {
+			copy(c, part, slot)
+		}
+	}
+}
+
+func gather(m Model, @borrow_mut c Code, @borrow place Value, forward bool = false) Result<Value, Error> {
+	out := c.destination(m, place.typ, forward)
+	transfer_row(m, c, place, out, false)?
+	return out
+}

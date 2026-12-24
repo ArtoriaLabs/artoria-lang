@@ -620,6 +620,14 @@ def check_vector_shapes(compiler, listing):
             if len(unsigned_checks(slices, name)) != lengths:
                 raise AssertionError(f"{target} lost the scalar failure path in {name}")
 
+        # Projection through a row and two named column loans carry the
+        # same disjointness proof. Unrelated descriptors need a guard.
+        source = Path(__file__).resolve().parents[1] / "collections" / "soa_test.atl"
+        columns = inspect(compiler, listing, source, target=target, remarks=remarks)
+        for name, guards in (("advance", 0), ("advance_columns", 0), ("advance_pair", 1)):
+            if not live(columns, name, "vector_fadd") or remarks[name]["alias-checks"] != guards:
+                raise AssertionError(f"{target} incorrect column vectorization for {name} in {remarks[name]}")
+
         shifts = inspect(compiler, listing, "shifts_test.atl", target=target, remarks=remarks)
         for name, shape in (("top_bits", "u8x16"), ("mix_bits", "u32x4"), ("wide_bits", "u64x2")):
             if not any(shape in row for row in live(shifts, name, "shift_vector")):

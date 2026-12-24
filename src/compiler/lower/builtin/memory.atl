@@ -6,7 +6,9 @@ from compiler.target.abi.imports import check_callback
 from compiler.ir.code import Code
 from compiler.ir.steps import Operation, Step, Machine
 from compiler.ir.lanes import Lane, input_bit
-from compiler.ir.values.blocks import copy
+from compiler.ir.values.blocks import copy, zero
+from compiler.ir.values.collections import length as view_length
+from compiler.frontend.types.columns import column_slice_type
 from compiler.ir.values.machine import load, address, store, invoke_machine
 from compiler.frontend.analysis.loans import reserve, invalidate, writable, require_exclusive
 from compiler.frontend.analysis.flow import local_id
@@ -73,7 +75,8 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 	var target int64
 	ownership := operation == Intrinsic.put || operation == Intrinsic.take
 	view := operation == Intrinsic.borrow || operation == Intrinsic.borrow_mut
-	slice := operation == Intrinsic.slice || operation == Intrinsic.slice_mut
+	columns := operation == Intrinsic.borrow_columns || operation == Intrinsic.borrow_columns_mut
+	slice := columns || operation == Intrinsic.slice || operation == Intrinsic.slice_mut
 	if ownership || view || slice || operation.word_access() || operation == Intrinsic.load {
 		if types == 0 || m.tree.node(types).next != 0 {
 			return_err m.tree.error_at(token, "expected one type argument")
@@ -109,12 +112,12 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 		}
 	}
 	if slice {
-		mutable := operation == Intrinsic.slice_mut
+		mutable := operation == Intrinsic.slice_mut || operation == Intrinsic.borrow_columns_mut
 		immutable := m.local_info(types).immutable
 		if mutable && immutable {
 			return_err m.tree.error_at(token, "cannot lend immutable elements for mutation")
 		}
-		return backing_slice(m, c, target, token, args, mutable, immutable)
+		return backing_slice(m, c, target, token, args, mutable, immutable, columns)
 	}
 	if operation == Intrinsic.release_borrows {
 		arity(m, token, args, 1)?
@@ -297,8 +300,8 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 // A returned descriptor has the same lifetime as the named owner.
 @private
 func backing_slice(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int64,
-					mutable, immutable bool) Result<Value, Error> {
-	arity(m, token, args, 3)?
+					mutable, immutable, columns bool) Result<Value, Error> {
+	arity(m, token, args, columns ? int64(4) : int64(3))?
 	owner := eval(m, c, args, 0)?
 	mark := c.flow.loans.len
 	// Keep the owner stable while evaluating its address and count.
@@ -306,19 +309,34 @@ func backing_slice(@borrow_mut m Model, @borrow_mut c Code, typ, token, args int
 	// exclusive access only once they have both been captured.
 	reserve(m, c.flow, owner, false, mark)?
 	mode := m.typ(typ).resource() ? Mode.read : Mode.plain
-	view := m.qualified(Form.slice, typ, 0, mode, immutable)?
+	view := columns ? column_slice_type(m, typ, immutable, token)? : m.qualified(Form.slice, typ, 0, mode, immutable)?
 	out := c.temp(m, view)
 	out.mode = mutable ? Mode.write : Mode.read
-	out.derive(owner)
 	next := m.tree.node(args).next
 	ptr := exact(m, c, next, m.index_type)?
 	copy(c, out.part(0, 8), ptr)
-	count := exact(m, c, m.tree.node(next).next, m.index_type)?
+	next = m.tree.node(next).next
+	count := exact(m, c, next, m.index_type)?
 	copy(c, out.part(8, 8), count)
+	// The descriptor captures this operand before any later argument
+	// runs. Relations to mutable places expire at the corresponding write.
+	out.bounds = count.bounds
+	if count.slot != 0 {
+		saved := view_length(m, c, out)?
+		c.flow.relations.project_count(saved, count)?
+	}
+	if columns {
+		span := exact(m, c, m.tree.node(next).next, m.index_type)?
+		copy(c, out.part(16, 8), span)
+		zero(c, out.part(24, 8))
+	}
 	c.flow.loans.truncate(mark)?
 	if mutable {
 		writable(m, c.flow, owner)?
 	}
+	// Only the elements alias the owner. The saved length above is
+	// in the new descriptor's own slot.
+	out.derive(owner)
 	// Returning the descriptor directly reads no elements and exposes
 	// the loan in the signature. Using raw backing storage in the body
 	// still prevents a purity claim.

@@ -1,0 +1,140 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Like Zig's MultiArrayList, lay out columns in decreasing alignment.
+// https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/lib/std/multi_array_list.zig#L190-L220
+// Each preceding field size is a multiple of the next alignment. This
+// makes prefix * capacity valid for every capacity, including odd ones.
+
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.types.capabilities import Ability
+from compiler.frontend.types.generics import Evidence, instantiate
+from compiler.frontend.types.model import Model, Type, Form, Mode
+from compiler.frontend.types.records import layout
+from compiler.target.abi.layout import aligned, column_view_size
+from std.collections.map import Map
+
+struct Column {
+	var field, prefix int64
+}
+
+struct RowLayout {
+	var first, end usize
+	var width int64
+}
+
+// Only types actually used in column storage acquire a plan. A field ID
+// includes its generic specialization, just like an ordinary field offset.
+struct ColumnStore {
+	var rows Map<int64, RowLayout>
+	var offsets Map<int64, int64>
+	var entries List<Column>
+
+	func new() {
+		pending this.rows = Map<int64, RowLayout>.new()?
+		pending this.offsets = Map<int64, int64>.new()?
+		pending this.entries = List<Column>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.entries.destroy()
+		this.offsets.destroy()
+		this.rows.destroy()
+	}
+}
+
+func column_layout(@borrow_mut m Model, typ, token int64) Result<RowLayout, Error> {
+	if slot := m.columns.rows.find(typ)? {
+		return m.columns.rows.values().at(slot)?
+	}
+	t := m.typ(typ)
+	if t.parameter {
+		if !(m.proof.abilities(m, typ, false)?).has(Ability.soa_row) {
+			return_err m.tree.issue(token, Reason.row_layout, "column storage requires a SoARow constraint")
+		}
+		// A template witness has no fields. The concrete instantiation
+		// checks the row again before emitting any storage or addresses.
+		return RowLayout{}
+	}
+	if t.form == Form.record && t.align == 0 {
+		layout(m, t.decl)?
+		t = m.typ(typ)
+	}
+	if !t.supports_columns() {
+		return_err m.tree.issue(token, Reason.row_layout, "column storage requires a default-initialized, copyable struct with independent fields")
+	}
+	// A counting pass over the target ABI's alignment classes avoids
+	// sorting the fields, or searching the whole row for each projection.
+	var sizes int64[9]
+	start := m.columns.entries.len
+	shift := unchecked(t.decl - m.original(t.decl))
+	member := m.node(t.decl).left
+	for member != 0 {
+		n := m.tree.node(member)
+		if n.op == Op.field && !m.tree.has(n.attrs, Modifier.static_decl) {
+			id := unchecked(member + shift)
+			field := m.info(id)
+			part := m.typ(field.typ)
+			if field.mode != Mode.plain || !part.self_contained() || part.no_copy || (n.right == 0 && m.tree.has(n.attrs, Modifier.required)) {
+				return_err m.tree.issue(n.token, Reason.row_layout, "column fields must be independently copyable and default-initialized")
+			}
+			before := sizes.at(part.align)?
+			sizes.set(part.align, checked(before + part.size)?)?
+			m.columns.entries.append(Column{field: id})?
+		}
+		member = n.next
+	}
+	var width int64
+	for i in 0..sizes.len {
+		bucket := sizes.len - 1 - i
+		total := sizes[bucket]
+		sizes[bucket] = width
+		width = checked(width + total)?
+	}
+	end := m.columns.entries.len
+	for i in start..end {
+		entry := m.columns.entries.at(i)?
+		part := m.typ(m.info(entry.field).typ)
+		entry.prefix = sizes.at(part.align)?
+		m.columns.entries.set(i, entry)?
+		m.columns.offsets.set(entry.field, entry.prefix)?
+		sizes.set(part.align, unchecked(entry.prefix + part.size))?
+	}
+	row := RowLayout{first: start, end: end, width: width}
+	m.columns.rows.set(typ, row)?
+	return row
+}
+
+func column_type(@borrow_mut m Model, template, instance, token int64, types Evidence[]) Result<int64, Error> {
+	elem := types.at(0)?
+	row := column_layout(m, elem.typ, token)?
+	t := Type{decl: instance, elem: elem.typ, immutable: elem.immutable}
+	if template == m.tree.column_slice_decl {
+		t.form = Form.column_slice
+		t.align = m.typ(m.index_type).align
+		t.size = column_view_size
+	} else {
+		item := m.typ(elem.typ)
+		t.form = Form.column_array
+		t.count = (types.at(1)?).extent
+		if t.count < 0 || t.count > 1048576 {
+			return_err m.tree.issue(token, Reason.row_layout, "invalid column array capacity")
+		}
+		t.align = item.align
+		t.size = aligned(checked(row.width * t.count)?, t.align)
+		if t.size > 1048576 {
+			return_err m.tree.issue(token, Reason.row_layout, "column array is larger than 1 MiB")
+		}
+		t.custom_default = item.custom_default
+	}
+	return m.define(t)?
+}
+
+func column_slice_type(@borrow_mut m Model, elem int64, immutable bool, token int64) Result<int64, Error> {
+	args := Evidence[1]{Evidence{typ: elem, immutable: immutable}}
+	instance := instantiate(m, m.tree.column_slice_decl, token, args.view())?
+	return m.info(instance).typ
+}

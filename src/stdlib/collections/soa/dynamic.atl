@@ -1,0 +1,286 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Repack the live prefix of each column on growth, as in Zig MultiArrayList.
+// https://github.com/ziglang/zig/blob/18ce961fca33704095d3d09ddbc34703164812d0/lib/std/multi_array_list.zig
+
+from std.collections.soa.storage import (
+	SoASlice, column_bytes, borrow_columns, borrow_columns_mut
+)
+from std.contracts import always, requires, ensures
+from std.errors import CommonError
+from std.generics import Integer, SoARow
+from std.internal.memory.dynamic import preferred_capacity
+from std.memory.layout import max_length
+from std.memory.ownership import transferable
+from std.platform.heap import alloc, free
+
+@private @comptime @pure
+func max_rows<T SoARow>() usize {
+	const stride = column_bytes<T>()
+	if stride == 0 {
+		return max_length
+	}
+	return max_length / stride
+}
+
+@transferable @thread_safe @no_copy
+@always(len <= capacity && capacity <= max_rows<T>())
+struct SoAList<T SoARow> {
+	@private var data usize
+	@private_set var len, capacity usize
+
+	@ensures(this.capacity == initial_capacity && this.len == 0)
+	@inline
+	func new(initial_capacity usize = 0) {
+		if initial_capacity == 0 {
+			return
+		}
+		if unlikely(initial_capacity > max_rows<T>()) {
+			return_err CommonError.Bounds
+		}
+		if column_bytes<T>() != 0 {
+			this.data = alloc(initial_capacity * column_bytes<T>())
+			if unlikely(this.data == 0) {
+				return_err CommonError.OutOfMemory
+			}
+		}
+		this.capacity = initial_capacity
+	}
+
+	@inline
+	func destroy() {
+		if column_bytes<T>() != 0 && this.data != 0 {
+			free(this.data)
+		}
+	}
+
+	@ensures(return.len == items.len)
+	static func copy_of(items SoASlice<T>) Result<@owned SoAList<T>> {
+		out := SoAList<T>.new(items.len)?
+		out.extend_reserved(items)
+		return move(out)
+	}
+
+	@ensures(return.len == items.len)
+	static func from_rows(items T[]) Result<@owned SoAList<T>> {
+		out := SoAList<T>.new(items.len)?
+		out.extend_rows_reserved(items)
+		return move(out)
+	}
+
+	@ensures(return.len == old(this.len))
+	@readonly @inline
+	func clone() Result<@owned SoAList<T>> => SoAList<T>.copy_of(this.view())
+
+	@operator(view) @pure @inline
+	func view() @borrow(this) SoASlice<T> {
+		unsafe {
+			return borrow_columns<T>(this, this.data, this.len, this.capacity)
+		}
+	}
+
+	@operator(view_mut) @requires_mutable(T) @no_heap @inline
+	func view_mut() @borrow_mut(this) SoASlice<T> {
+		unsafe {
+			return borrow_columns_mut<T>(this, this.data, this.len, this.capacity)
+		}
+	}
+
+	@pure @inline
+	func at<I Integer>(index I) Result<T> => this.view().at(index)
+
+	@pure @inline
+	func get<I Integer>(index I) T? => this.view().get(index)
+
+	@requires_mutable(T) @no_heap @inline
+	func set<I Integer>(index I, value T) Result => this.view_mut().set(index, value)
+
+	@pure @inline
+	func slice<A Integer, B Integer>(start A, end B) Result<@borrow(this) SoASlice<T>> =>
+		this.view().slice(start, end)
+
+	@requires_mutable(T) @no_heap @inline
+	func slice_mut<A Integer, B Integer>(start A, end B) Result<@borrow_mut(this) SoASlice<T>> =>
+		this.view_mut().slice_mut(start, end)
+
+	@ensures(return.len == this.len)
+	@readonly @inline
+	func to_list() Result<@owned List<T>> => this.view().to_list()
+
+	// The old block stays live until every column has been copied.
+	// Its offsets depend on the old capacity, even after truncate.
+	@ensures(this.capacity >= required && this.len == old(this.len))
+	func reserve(required usize) Result {
+		if required <= this.capacity {
+			return
+		}
+		if unlikely(required > max_rows<T>()) {
+			return_err CommonError.Bounds
+		}
+		if column_bytes<T>() != 0 {
+			next := alloc(required * column_bytes<T>())
+			if unlikely(next == 0) {
+				return_err CommonError.OutOfMemory
+			}
+			if this.len != 0 {
+				unsafe {
+					@borrow_mut rows := borrow_columns_mut<T>(next, next, this.len, required)
+					rows.copy_from(this.view())
+				}
+			}
+			if this.data != 0 {
+				free(this.data)
+			}
+			this.data = next
+		}
+		this.capacity = required
+	}
+
+	@private @cold
+	@ensures(this.capacity >= required && this.len == old(this.len))
+	func grow(required usize) Result {
+		next := preferred_capacity(this.capacity, column_bytes<T>(), max_rows<T>())
+		if next > required {
+			return this.reserve(next)
+		}
+		return this.reserve(required)
+	}
+
+	@ensures(this.len == 0 && this.capacity == old(this.capacity))
+	@inline @no_heap
+	func clear() {
+		this.len = 0
+	}
+
+	@ensures(this.len == keep && this.capacity == old(this.capacity))
+	@inline @no_heap
+	func truncate(keep usize) Result {
+		if unlikely(keep > this.len) {
+			return_err CommonError.Bounds
+		}
+		this.len = keep
+	}
+
+	@ensures(this.len == length)
+	func resize(length usize) Result {
+		if length <= this.len {
+			this.len = length
+			return
+		}
+		if unlikely(length > this.capacity) {
+			this.grow(length)?
+		}
+		if column_bytes<T>() != 0 {
+			first := this.len
+			unsafe {
+				@borrow_mut slots := borrow_columns_mut<T>(this.data, this.data, length, this.capacity)
+				@borrow_mut tail := slots[first..]
+				tail.reset()
+			}
+		}
+		this.len = length
+	}
+
+	@requires(this.len < this.capacity)
+	@ensures(this.len == old(this.len) + 1 && this.capacity == old(this.capacity))
+	@inline @no_heap
+	func push(value T) {
+		if column_bytes<T>() != 0 {
+			unsafe {
+				@borrow_mut slots := borrow_columns_mut<T>(this.data, this.data, this.capacity, this.capacity)
+				slots[this.len] = value
+			}
+		}
+		this.len += 1
+	}
+
+	@ensures(this.len == old(this.len) + 1 && this.capacity == old(this.capacity))
+	@inline @no_heap
+	func append_reserved(value T) Result {
+		if unlikely(this.len == this.capacity) {
+			return_err CommonError.CapacityExceeded
+		}
+		this.push(value)
+	}
+
+	@ensures(this.len == old(this.len) + 1)
+	@inline
+	func append(value T) Result {
+		if unlikely(this.len == this.capacity) {
+			this.grow(this.len + 1)?
+		}
+		this.push(value)
+	}
+
+	// Slots beyond len are uninitialized. Fill exactly the requested
+	// prefix of the spare capacity before publishing the new length.
+	@requires(items.len <= this.capacity - this.len)
+	@ensures(this.len == old(this.len) + items.len && this.capacity == old(this.capacity))
+	@no_heap @inline
+	func extend_reserved(items SoASlice<T>) {
+		if column_bytes<T>() != 0 {
+			unsafe {
+				@borrow_mut slots := borrow_columns_mut<T>(this.data, this.data, this.capacity, this.capacity)
+				slots[this.len..this.len + items.len].copy_from(items)
+			}
+		}
+		this.len += items.len
+	}
+
+	@ensures(this.len == old(this.len) + items.len)
+	func extend(items SoASlice<T>) Result {
+		required := this.len + items.len
+		if unlikely(required > this.capacity) {
+			this.grow(required)?
+		}
+		this.extend_reserved(items)
+	}
+
+	@requires(items.len <= this.capacity - this.len)
+	@ensures(this.len == old(this.len) + items.len && this.capacity == old(this.capacity))
+	@no_heap @inline
+	func extend_rows_reserved(items T[]) {
+		if column_bytes<T>() != 0 {
+			unsafe {
+				@borrow_mut slots := borrow_columns_mut<T>(this.data, this.data, this.capacity, this.capacity)
+				slots[this.len..this.len + items.len].copy_from_rows(items)
+			}
+		}
+		this.len += items.len
+	}
+
+	@ensures(this.len == old(this.len) + items.len)
+	func extend_rows(items T[]) Result {
+		required := this.len + items.len
+		if unlikely(required > this.capacity) {
+			this.grow(required)?
+		}
+		this.extend_rows_reserved(items)
+	}
+
+	@requires_mutable(T) @inline @no_heap
+	func swap_remove(index usize) Result<T> {
+		if unlikely(index >= this.len) {
+			return_err CommonError.Bounds
+		}
+		item := this[index]
+		last := this.len - 1
+		if index != last {
+			this[index] = this[last]
+		}
+		this.len = last
+		return item
+	}
+
+	@inline @no_heap
+	func pop() Result<T> {
+		if unlikely(this.len == 0) {
+			return_err CommonError.Bounds
+		}
+		last := this.len - 1
+		item := this[last]
+		this.len = last
+		return item
+	}
+}

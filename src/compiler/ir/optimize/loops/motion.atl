@@ -1,17 +1,56 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Separate a stable base from an induction step before matching memory
+// streams. Moving address arithmetic never moves the memory access.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/LoopAccessAnalysis.cpp#L332-L365
+// Check speculative reads independently of loop invariance.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/LICM.cpp#L1456-L1477
+
 from compiler.ir.optimize.motion import movable, source as source_id
-from compiler.frontend.types.model import Form
-from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.frontend.types.model import Form, Mode
+from compiler.ir.frame import Frame
+from compiler.ir.ssa.model import Graph, Kind, Role, Value, all_memory
 from compiler.ir.schedule import Schedule
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.optimize.loops.discover import Loop, Loops
 from compiler.ir.ssa.liveness import Lanes
 
+// A live argument covers its declared byte range even if the loop never
+// executes. All address and memory versions must reach the preheader.
+// This rejects computed pointers, writes in the loop and unknown calls.
 @private @pure
-func available(g Graph, s Schedule, plan Layout, loop Loop, id int64) Result<bool> {
+func stable_input(g Graph, s Schedule, frame Frame, loop Loop, @borrow value Value) Result<bool> {
+	if value.kind != Kind.load || value.origin == 0 || value.replacement != 0 {
+		return false
+	}
+	@borrow use := s.transfers.at(unchecked(value.origin - 1))?
+	if use.slot == 0 || use.reference || !use.indirect || use.width <= 0 || use.offset < 0 ||
+		(g.storage.homes.at(use.slot)?).loan == Mode.plain {
+		return false
+	}
+	@borrow slot := frame.slots.at(unchecked(use.slot - 1))?
+	if !slot.parameter || use.offset > unchecked(int64(slot.readable) - use.width) {
+		return false
+	}
+	next := value.inputs
+	for next != 0 {
+		@borrow edge := g.edges.at(next)?
+		@borrow input := g.values.at(edge.value)?
+		if input.kind != Kind.entry && !g.dom.dominates(input.block, loop.entry)? {
+			return false
+		}
+		next = edge.next_input
+	}
+	return true
+}
+
+@private @pure
+func available(g Graph, s Schedule, frame Frame, plan Layout, loop Loop, id int64) Result<bool> {
 	value := g.values.at(id)?
+	if value.indirect {
+		return stable_input(g, s, frame, loop, value)
+	}
 	if value.kind == Kind.literal || value.folded {
 		return true
 	}
@@ -26,7 +65,7 @@ func available(g Graph, s Schedule, plan Layout, loop Loop, id int64) Result<boo
 		(source.at >= loop.first && source.at < loop.end && plan.removed(source.at)?)
 }
 
-func hoist(g Graph, s Schedule, loops Loops, lanes Lanes, @borrow_mut plan Layout) Result<int64> {
+func hoist(g Graph, s Schedule, frame Frame, loops Loops, lanes Lanes, @borrow_mut plan Layout) Result<int64> {
 	var count int64
 	for loop in loops.items {
 		if !lanes.free_at_entry(loop.header)? {
@@ -38,17 +77,18 @@ func hoist(g Graph, s Schedule, loops Loops, lanes Lanes, @borrow_mut plan Layou
 				continue
 			}
 			node := g.values.at(id)?
-			if !node.live || node.kind != Kind.binary || node.name <= all_memory || node.observable ||
-				node.form == Form.real || !movable(node.op) || plan.removed(at)? {
+			address := node.kind == Kind.element
+			if !node.live || node.name <= all_memory || node.observable ||
+				(!address && (node.kind != Kind.binary || node.form == Form.real || !movable(node.op))) || plan.removed(at)? {
 				continue
 			}
 			home := g.storage.homes.at(unchecked(node.name - all_memory))?
 			if home.exposed || home.writes != 1 || home.indirect ||
-				!g.dom.dominates(loop.header, node.block)? || !g.dom.dominates(node.block, loop.latch)? {
+				!g.dom.dominates(loop.header, node.block)? || (!address && !g.dom.dominates(node.block, loop.latch)?) {
 				continue
 			}
-			if !available(g, s, plan, loop, g.input(id, Role.left)?)? ||
-				!available(g, s, plan, loop, g.input(id, Role.right)?)? {
+			if !available(g, s, frame, plan, loop, g.input(id, address ? Role.address : Role.left)?)? ||
+				!available(g, s, frame, plan, loop, g.input(id, address ? Role.index : Role.right)?)? {
 				continue
 			}
 			plan.before(loop.first, s.control.steps.at(at)?, node.origin)?

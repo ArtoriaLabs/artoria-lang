@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.ir.code import Code
+from compiler.lower.collections.columns import column_path, select_column
 from compiler.ir.values.values import present
 from compiler.frontend.analysis.bindings import Value
 from compiler.lower.collections.indexing import element_place
@@ -10,13 +11,20 @@ from compiler.lower.call.inference import known_type
 from compiler.frontend.types.methods import prepare_methods
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.members import member
-from compiler.lower.value.names import selected_type
+from compiler.lower.value.names import selected_type, lookup
 from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.types.model import Model
 
 func borrow_place(@borrow_mut m Model, @borrow_mut c Code, id, expected int64,
-				writable bool = false) Result<Value, Error> =>
-	place(m, c, id, expected, writable)
+				writable bool = false, allow_row bool = false) Result<Value, Error> {
+	v := place(m, c, id, expected, writable)?
+	if v.row_projection != 0 && !allow_row {
+		return_err m.tree.issue(m.tree.node(id).token, Reason.row_address,
+			"a projected row has no contiguous address, borrow a field or copy the row first")
+	}
+	return v
+}
 
 func receiver_place(@borrow_mut m Model, @borrow_mut c Code, id int64, method int64 = 0) Result<Value, Error> {
 	// Choose the loan for items[i].field.method() before evaluating
@@ -27,7 +35,8 @@ func receiver_place(@borrow_mut m Model, @borrow_mut c Code, id int64, method in
 		for path.op == Op.member {
 			path = m.tree.node(path.left)
 		}
-		if path.op == Op.index || (path.op == Op.propagate && m.tree.node(path.left).op == Op.index) {
+		if path.op.slicing() || path.op == Op.index || (path.op == Op.propagate && m.tree.node(path.left).op == Op.index) ||
+			(m.tree.column_slice_decl != 0 && column_path(m, m.tree.node(m.tree.node(id).left))) {
 			owner := known_type(m, c, id)?
 			prepare_methods(m, owner.typ, method)?
 			name := m.tree.text(method)
@@ -35,7 +44,11 @@ func receiver_place(@borrow_mut m Model, @borrow_mut c Code, id int64, method in
 			writable = fn != 0 && !m.info(fn).readonly
 		}
 	}
-	return place(m, c, id, 0, writable, field: method == 0)
+	v := place(m, c, id, 0, writable, field: method == 0)?
+	if v.row_projection != 0 && method != 0 {
+		return_err m.tree.issue(method, Reason.row_address, "calling a row method requires a contiguous receiver, copy the row first")
+	}
+	return v
 }
 
 // Resolve a chain of fields and indices as storage. Evaluating an indexed
@@ -43,6 +56,9 @@ func receiver_place(@borrow_mut m Model, @borrow_mut c Code, id int64, method in
 @private
 func place(@borrow_mut m Model, @borrow_mut c Code, id, expected int64, writable bool, field bool = false) Result<Value, Error> {
 	n := m.tree.node(id)
+	if n.op == Op.name && c.rows.len != 0 {
+		return lookup(m, c, n.token, expected)
+	}
 	fallible := n.op == Op.propagate
 	if fallible {
 		n = m.tree.node(n.left)
@@ -59,6 +75,12 @@ func place(@borrow_mut m Model, @borrow_mut c Code, id, expected int64, writable
 		// A selected type (including Foo<T> and Outer.Inner) is not a
 		// storage location. Evaluate its static field or variant first.
 		left := m.tree.node(n.left)
+		if column_path(m, left) {
+			view := select_column(m, c, left, n.token, writable)?
+			if view.typ != 0 {
+				return view
+			}
+		}
 		if left.op == Op.name || left.op == Op.generic || (left.op == Op.member && selected_type(m, c, n.left)? != 0) {
 			return eval(m, c, id, expected)
 		}

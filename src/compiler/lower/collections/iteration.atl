@@ -3,6 +3,9 @@
 
 from std.abi.status import Fault
 from compiler.ir.code import Code
+from compiler.lower.collections.columns import column_path
+from compiler.lower.value.places import borrow_place
+from compiler.ir.values.columns import row_place, mark_projection
 from compiler.ir.optimize.loops.copy import copy_loop, clear_loop
 from compiler.ir.optimize.vector.prefix import count_matches, scan_enabled, skip_prefix, skip_unmatched
 from compiler.ir.optimize.vector.masks import byte_loop, match_counter
@@ -80,6 +83,9 @@ func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair, first bool,
 	var value Value
 	if expr.op == Op.call {
 		value = call(m, c, expr, context)?
+	} else if (first ? selection.write_first : selection.write_last) &&
+		(expr.op.slicing() || (expr.op == Op.member && column_path(m, m.tree.node(expr.left)))) {
+		value = borrow_place(m, c, id, 0, true)?
 	} else {
 		value = eval(m, c, id, 0)?
 	}
@@ -87,7 +93,7 @@ func source(@borrow_mut m Model, @borrow_mut c Code, id int64, pair, first bool,
 	if x.temporary || x.transient || (x.mode == Mode.owner && x.local == 0) {
 		return_err m.tree.error_at(m.tree.node(id).token, "bind the collection before iterating")
 	}
-	if x.form.contiguous() || x.form == Form.catalog || context.scan == Scan.metadata {
+	if x.form.sequence() || x.form == Form.catalog || context.scan == Scan.metadata {
 		return x
 	}
 	decl := m.typ(x.typ).decl
@@ -220,6 +226,18 @@ func limit(@borrow_mut m Model, @borrow_mut c Code, @borrow count, left Value, e
 
 @private
 func pointer(m Model, @borrow_mut c Code, @borrow x Value) Value {
+	if x.form.columnar() {
+		// Snapshot the descriptor once. All column bases depend only on
+		// these three words. No column payload is read before the loop.
+		if x.form == Form.column_slice && c.optimizing && (x.indirect || x.global_id > 0) {
+			ptr := c.temp(m, x.typ)
+			copy(c, ptr.part(0, 8), x.part(0, 8))
+			copy(c, ptr.part(16, 8), x.part(16, 8))
+			copy(c, ptr.part(24, 8), x.part(24, 8))
+			return ptr
+		}
+		return x
+	}
 	ptr := data(x)
 	if x.form == Form.text && (x.indirect || x.global_id > 0) {
 		// A call can replace a global string descriptor during traversal.
@@ -246,6 +264,18 @@ func bind_element(m Model, @borrow_mut c Code, token int64, @borrow x Value, v V
 	binding.iteration = true
 	c.flow.extend_loan(i)
 	c.flow.locals.set(i, binding)?
+}
+
+@private
+func iteration_value(m Model, @borrow_mut c Code, @borrow storage, ptr, index Value) Result<Value, Error> {
+	if storage.form.columnar() {
+		return row_place(m, c, ptr, index, iteration: true)
+	}
+	item := element(m, c, ptr, index, element_type(m, storage))
+	if storage.form == Form.slice && storage.source.field > 0xffffffff {
+		mark_projection(m, c, storage, item)?
+	}
+	return item
 }
 
 func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end int64, @borrow_mut step Step) Result<Value, Error> {
@@ -297,6 +327,7 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	if selection.first.method != 0 || selection.last.method != 0 {
 		return filtered(m, c, item, selection, x, left, count, ptr, start, end, mutable, step)
 	}
+	contiguous := !x.form.columnar() && !left.form.columnar()
 	if left.typ == 0 && mutable && clear_loop(m, c, n, item, ptr, count, typ)? {
 		release(c, 0)?
 		step.check_body(c)
@@ -308,7 +339,7 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 			step.check_body(c)
 		}
 	}
-	if needle.typ == 0 && item.third == 0 && c.optimizing && stride != 0 && !x.indirect && x.global_id <= 0 {
+	if contiguous && needle.typ == 0 && item.third == 0 && c.optimizing && stride != 0 && !x.indirect && x.global_id <= 0 {
 		step.stride = stride
 		var stop Value
 		current := cursor(m, c, ptr, count, stride, stop)
@@ -333,7 +364,7 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	}
 	index := c.temp(m, m.index_type)
 	constant(c, index, 0)
-	if selection.zipped && !selection.write_first && !mutable && element_type(m, left) == typ {
+	if contiguous && selection.zipped && !selection.write_first && !mutable && element_type(m, left) == typ {
 		skip_prefix(m, c, n, item, other, ptr, size, index, typ, end)
 	} else if needle.typ != 0 {
 		dst := match_counter(m, c, n, item)
@@ -355,10 +386,10 @@ func begin_iteration(@borrow_mut m Model, @borrow_mut c Code, n Node, start, end
 	c.begin_cycle(start)
 	branch_at_end(c, index, size, end)
 	if left.typ != 0 {
-		key := element(m, c, other, index, element_type(m, left))
+		key := iteration_value(m, c, left, other, index)?
 		bind_element(m, c, item.third, left, key, selection.write_first)?
 	}
-	value := element(m, c, ptr, index, typ)
+	value := iteration_value(m, c, x, ptr, index)?
 	bind_element(m, c, item.token, x, value, mutable)?
 	if item.third != 0 && left.typ == 0 {
 		index.bounds = induction(singleton(0), count.bounds, m.typ(m.index_type))
@@ -405,10 +436,10 @@ func filtered(@borrow_mut m Model, @borrow_mut c Code, item Node, @borrow select
 		if !selection.zipped {
 			key_index = index
 		}
-		key := element(m, c, other, key_index, element_type(m, left))
+		key := iteration_value(m, c, left, other, key_index)?
 		bind_element(m, c, item.third, left, key, selection.write_first)?
 	}
-	value := element(m, c, ptr, index, element_type(m, x))
+	value := iteration_value(m, c, x, ptr, index)?
 	bind_element(m, c, item.token, x, value, mutable)?
 	if selection.zipped {
 		return Value{}

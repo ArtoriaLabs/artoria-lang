@@ -104,6 +104,8 @@ def verify(compiler, work):
     # Count live blocks across nested, forwarded and failing switch arms.
     build("subjects.atl", "TRACK_HEAP")
     invoke([binary])
+    build("columns.atl", "TRACK_HEAP")
+    invoke([binary])
     # A read-only replacement can re-export a differently named operation.
     # Reaching a missing operation must not silently pick the host version.
     build("image.atl", "VIRTUAL_FILES")

@@ -8,6 +8,7 @@ from compiler.frontend.types.requirements.environment import ProofContext, Refin
 from compiler.frontend.types.requirements.conditions import SignatureJob
 from compiler.frontend.types.lifetimes import LifetimeEdge, LifetimeGraph, LifetimeUse
 from compiler.frontend.types.records import layout
+from compiler.frontend.types.columns import ColumnStore, column_slice_type
 from compiler.frontend.types.repetition import Repetition
 from compiler.frontend.types.compounds import CompoundIndex, CompoundKey
 from compiler.frontend.types.capabilities import Ability, Domain
@@ -31,7 +32,7 @@ from std.collections.string_table import StringTable
 enum Form: uint8 {
 	@default empty, unit, boolean, signed_number, unsigned_number, real, text,
 	record, resource, object, contract, enumeration, union, result, optional, array, slice,
-	attribute, callable, catalog, entry
+	attribute, callable, catalog, entry, column_array, column_slice
 
 	@pure
 	func numeric() bool => this == signed_number || this == unsigned_number
@@ -41,10 +42,19 @@ enum Form: uint8 {
 		this == enumeration || this == real || this == boolean || this.numeric()
 
 	@pure @inline
-	func shared_receiver() bool => this == array || this == slice || this == enumeration || this == union
+	func shared_receiver() bool => this == array || this == slice || this.columnar() || this == enumeration || this == union
 
 	@pure
 	func contiguous() bool => this == array || this == slice || this == text
+
+	@pure @inline
+	func columnar() bool => this == column_array || this == column_slice
+
+	@pure @inline
+	func sequence() bool => this.contiguous() || this.columnar()
+
+	@pure @inline
+	func slice_view() bool => this == slice || this == column_slice
 
 	@pure
 	func record_like() bool => this == record || this == resource || this == object
@@ -114,7 +124,7 @@ struct Type {
 
 	// The descriptor travels by value. Its content keeps the loan.
 	@pure @inline
-	func copied_view() bool => this.form == Form.text || this.form == Form.slice || this.inline_view()
+	func copied_view() bool => this.form == Form.text || this.form.slice_view() || this.inline_view()
 
 	// A read of T may forget its source only if every allowed
 	// specialization copies a self-contained value.
@@ -128,7 +138,7 @@ struct Type {
 		.union => !this.needs_drop && !this.borrows,
 		.record => !this.borrows,
 		(.unit, .callable, .catalog, .entry, .boolean, .signed_number, .unsigned_number, .real,
-			.enumeration, .array) => true,
+			.enumeration, .array, .column_array) => true,
 		_ => false,
 	}
 
@@ -136,7 +146,7 @@ struct Type {
 	// descriptors and keep their normal aggregate calling convention.
 	@pure @inline
 	func returns_address(result_mode Mode) bool =>
-		(result_mode == Mode.write && this.form != Form.slice && !this.opaque && !this.borrowed_optional()) ||
+		(result_mode == Mode.write && !this.form.slice_view() && !this.opaque && !this.borrowed_optional()) ||
 			(result_mode == Mode.read && (this.no_copy || this.form == Form.resource) && this.form != Form.object)
 
 	@pure
@@ -177,6 +187,11 @@ struct Type {
 	func self_contained() bool =>
 		!this.may_retain() && !this.borrows && !this.opaque && (this.plain() || this.resource())
 
+	@pure @inline
+	func supports_columns() bool =>
+		this.form == Form.record && this.self_contained() && !this.no_copy && !this.needs_value &&
+		!this.needs_init && !this.type_key && this.invariants == 0
+
 	// Moving an owner to a different thread is independent of allowing
 	// concurrent reads. Neither borrows nor dependencies travel with it.
 	@pure
@@ -191,7 +206,7 @@ struct Type {
 		if this.exclusive_view {
 			return Mode.write
 		}
-		if this.borrows || this.form == Form.slice || this.form == Form.contract || this.borrowed_optional() {
+		if this.borrows || this.form.slice_view() || this.form == Form.contract || this.borrowed_optional() {
 			return Mode.read
 		}
 		return Mode.plain
@@ -232,7 +247,7 @@ struct Info {
 	var projection, stores, specialization_root, analysis uint32
 	var releases int32
 	var slot, lifecycle, shared_body, default_type uint32
-	var constrained, open_parameters, structural, proof, deferred_proof, method_requested, static_storage bool
+	var constrained, open_parameters, structural, proof, deferred_proof, method_requested, static_storage, full_projection bool
 	var comparison, field_range, conditions, guarantees, excluded_by uint32
 	var view_pair, count_field, signature_job, member_index, arithmetic_rule uint32
 	var field_rule, descriptor_slot, payload_bound, repetition uint32
@@ -255,7 +270,7 @@ struct Info {
 		this.static_storage == other.static_storage
 
 	@pure @inline
-	func projects_storage() bool => this.view_pair != 0 || this.count_field != 0
+	func projects_storage() bool => this.view_pair != 0 || this.count_field != 0 || this.full_projection
 
 	@pure @inline
 	func qualified() QualifiedType => QualifiedType{typ: this.typ, immutable: this.immutable}
@@ -334,6 +349,7 @@ class Model {
 	@readonly @borrow var tree Syntax
 	var feedback Feedback
 	var types List<Type>
+	var columns ColumnStore
 	var has_signatures bool
 	@private var compounds CompoundIndex
 	var details InfoTable
@@ -387,6 +403,7 @@ class Model {
 		this.target = build_target
 		pending this.feedback = Feedback.new()?
 		pending this.types = List<Type>.new()?
+		pending this.columns = ColumnStore.new()?
 		pending this.compounds = CompoundIndex.new()?
 		pending this.ranges = List<EnumRange>.new()?
 		pending this.static_strings = StringTable<byte>.new()?
@@ -489,6 +506,7 @@ class Model {
 		this.static_strings.destroy()
 		this.ranges.destroy()
 		this.compounds.destroy()
+		this.columns.destroy()
 		this.types.destroy()
 		this.feedback.destroy()
 	}
@@ -980,6 +998,12 @@ class Model {
 	// element type, including the read-only view of an owning list.
 	func slice_of(source int64) Result<int64, Error> {
 		collection := this.typ(source)
+		if collection.form == Form.column_slice {
+			return source
+		}
+		if collection.form == Form.column_array {
+			return column_slice_type(this, collection.elem, collection.immutable, this.node(collection.decl).token)
+		}
 		mode := collection.mode == Mode.plain ? Mode.plain : Mode.read
 		return this.qualified(Form.slice, collection.elem, 0, mode, collection.immutable)
 	}
