@@ -1,6 +1,12 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Bound identifier scans by the source span, keeping the byte offset of
+// the first non-identifier character for the following token.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/scanner/scanner.go#L337-L368
+
+from std.contracts import always
+from std.errors import CommonError
 from std.text.format import ReprWriter
 from compiler.frontend.syntax.operators import Operator, single, paired
 from compiler.frontend.syntax.preprocess.limits import ParameterIndex
@@ -11,6 +17,7 @@ enum Kind: uint8 {
 	format_start, format_end, newline, fragment, character, raw
 }
 
+@always(start >= 0 && start <= end)
 struct Token {
 	var kind Kind
 	var operator Operator
@@ -26,13 +33,13 @@ struct Token {
 	func text(input string) Result<@borrow(input) string> => input.slice(this.start, this.end)
 }
 
-@inline @no_heap
+@inline @pure
 func byte_at(input string, index int64) uint8 => input.get(index) ?? 0
 
-@inline @no_heap
+@inline @pure
 func identifier(c uint8) bool => c == '_' || is_letter(c) || is_digit(c)
 
-@no_heap
+@pure
 func pair(c, next uint8) bool => switch c {
 	(':', '!', '/', '%', '^') => next == '=',
 	'=' => next == '=' || next == '>',
@@ -42,32 +49,40 @@ func pair(c, next uint8) bool => switch c {
 	_ => false,
 }
 
+@always(pos >= 0 && line_start >= 0)
 struct Scanner {
-	var pos, line_start int64
+	var pos, line_start isize
 	var line int32
-	var depth int32
+	var depth byte
 	var previous Kind
 
 	@static @pure
-	func file(source string, offset int64) Scanner {
+	func file(source string, offset isize) Result<Scanner> {
+		if unlikely(offset < 0 || offset > source.len) {
+			return_err CommonError.Bounds
+		}
 		start := offset
-		if source.drop(offset).starts_with("\xEF\xBB\xBF") {
-			start = unchecked(start + 3)
+		if source.len - offset >= 3 && source[offset..].text().starts_with("\xEF\xBB\xBF") {
+			start += 3
 		}
 		return Scanner{line: 1, pos: start, line_start: start}
 	}
 
 	@pure @inline
-	func begin(kind Kind) Token =>
+	func begin(kind Kind) Result<Token> =>
 		Token{
 			kind: kind,
 			start: this.pos,
+			end: this.pos,
 			line: this.line,
-			column: unchecked(int32(this.pos - this.line_start) + 1),
+			column: checked(int32(this.pos - this.line_start) + 1)?,
 		}
 
 	@inline
 	func emit(@borrow_mut tokens List<Token>, token Token) Result {
+		if unlikely(this.pos < token.start) {
+			return_err CommonError.Bounds
+		}
 		token.end = this.pos
 		if token.kind == Kind.newline && (this.previous == Kind.newline || this.previous == Kind.eof) {
 			return
@@ -77,76 +92,89 @@ struct Scanner {
 	}
 
 	@inline @no_heap
-	func advance() => unchecked(this.pos++)
+	func advance() Result {
+		checked(this.pos++)?
+	}
 
 	@no_heap
-	func line_break() {
-		this.advance()
-		unchecked(this.line++)
+	func line_break() Result {
+		this.advance()?
+		checked(this.line++)?
 		this.line_start = this.pos
 	}
 
 	@no_heap
 	func digits(input string) {
 		for this.pos < input.len {
-			c := byte_at(input, this.pos)
+			c := input[this.pos]
 			if !is_digit(c) && c != '_' {
 				break
 			}
-			this.advance()
+			this.pos++
 		}
 	}
 
 	@no_heap
-	func number(input string, first uint8) Kind {
+	func number(input string, first uint8) Result<Kind> {
 		c := byte_at(input, this.pos)
 		if first == '0' {
 			switch c {
 				case 'x', 'X', 'b', 'B', 'o', 'O':
-					for identifier(byte_at(input, this.pos)) {
-						this.advance()
-					}
+					this.word(input)
 					return Kind.integer
 			}
 		}
 		this.digits(input)
 		kind := Kind.integer
 		c = byte_at(input, this.pos)
-		if c == '.' && is_digit(byte_at(input, unchecked(this.pos + 1))) {
-			kind = Kind.floating
-			this.advance()
-			this.digits(input)
+		if c == '.' && this.pos < input.len {
+			next := this.pos + 1
+			if next < input.len && is_digit(input[next]) {
+				kind = Kind.floating
+				this.pos = next
+				this.digits(input)
+				c = byte_at(input, this.pos)
+			}
 		}
-		c = byte_at(input, this.pos)
 		if c == 'e' || c == 'E' {
 			kind = Kind.floating
-			this.advance()
+			this.advance()?
 			sign := byte_at(input, this.pos)
 			if sign == '+' || sign == '-' {
-				this.advance()
+				this.advance()?
 			}
 			this.digits(input)
 		}
 		return kind
 	}
 
+	@private @inline @no_heap
+	func word(input string) {
+		for this.pos < input.len && identifier(input[this.pos]) {
+			this.pos++
+		}
+	}
+
 	func quoted(input string, quote uint8, @borrow_mut token Token) Result<void, Error> {
 		for this.pos < input.len {
-			c := byte_at(input, this.pos)
+			c := input[this.pos]
 			if c == '\n' {
 				if quote != 96 {
 					break
 				}
-				this.line_break()
+				this.line_break()?
 				continue
 			}
-			this.advance()
+			this.pos++
 			if c == quote {
 				return
 			}
 			if c == '\\' && quote != 96 {
+				if this.pos >= input.len {
+					break
+				}
 				token.escaped = true
-				this.advance()
+				this.pos++
 			}
 		}
 		return_err Error.box(f"{token}: unterminated literal"?)?
@@ -156,6 +184,7 @@ struct Scanner {
 		if this.depth >= 64 {
 			return_err Error.literal("interpolation nesting limit exceeded")
 		}
+		@readonly outer := this.depth
 		this.depth++
 		levels := 1
 		for this.pos < input.len {
@@ -167,13 +196,13 @@ struct Scanner {
 			}
 			c := byte_at(input, this.pos)
 			if c == '{' {
-				unchecked(levels++)
+				checked(levels++)?
 			} else if c == '}' {
-				unchecked(levels--)
+				checked(levels--)?
 			}
 			this.scan(input, tokens)?
 			if levels == 0 {
-				unchecked(this.depth--)
+				this.depth = outer
 				return
 			}
 		}
@@ -181,20 +210,18 @@ struct Scanner {
 	}
 
 	func formatted(input string, @borrow_mut tokens List<Token>) Result<void, Error> {
-		fragment := this.begin(Kind.fragment)
+		fragment := this.begin(Kind.fragment)?
 		for this.pos < input.len {
-			c := byte_at(input, this.pos)
+			c := input[this.pos]
 			if c == '\n' {
 				break
 			}
-			if c == '\\' {
+			if c == '\\' || ((c == '{' || c == '}') && byte_at(input, this.pos + 1) == c) {
+				if input.len - this.pos < 2 {
+					break
+				}
 				fragment.escaped = true
-				this.pos = unchecked(this.pos + 2)
-				continue
-			}
-			if (c == '{' || c == '}') && byte_at(input, unchecked(this.pos + 1)) == c {
-				fragment.escaped = true
-				this.pos = unchecked(this.pos + 2)
+				this.pos += 2
 				continue
 			}
 			if c == '}' {
@@ -205,34 +232,37 @@ struct Scanner {
 					this.emit(tokens, fragment)?
 				}
 				if c == '"' {
-					close := this.begin(Kind.format_end)
-					this.advance()
+					close := this.begin(Kind.format_end)?
+					this.advance()?
 					return this.emit(tokens, close)?
 				}
-				opening := this.begin(Kind.punctuation)
-				this.advance()
+				opening := this.begin(Kind.punctuation)?
+				this.advance()?
 				this.emit(tokens, opening)?
 				this.interpolation(input, tokens)?
-				fragment = this.begin(Kind.fragment)
+				fragment = this.begin(Kind.fragment)?
 				continue
 			}
-			this.advance()
+			this.pos++
 		}
 		return_err Error.literal("unterminated formatted string")
 	}
 
 	@no_heap
-	func skip_line(input string) {
-		remaining := input.drop(this.pos)
+	func skip_line(input string) Result {
+		if this.pos > input.len {
+			return_err CommonError.Bounds
+		}
+		@borrow remaining := input[this.pos..].text()
 		length := remaining.index_byte('\n') ?? remaining.len
-		this.pos = unchecked(this.pos + isize.wrap(length))
+		this.pos = checked(this.pos + isize(length))?
 	}
 
 	@inline
 	func scan(input string, @borrow_mut tokens List<Token>) Result<void, Error> {
 		c := byte_at(input, this.pos)
 		if c == ' ' || c == '\t' || c == '\r' {
-			this.advance()
+			this.advance()?
 			return
 		}
 		return this.scan_token(input, tokens, c)
@@ -240,31 +270,31 @@ struct Scanner {
 
 	@private
 	func scan_token(input string, @borrow_mut tokens List<Token>, c uint8) Result<void, Error> {
-		token := this.begin(Kind.punctuation)
+		token := this.begin(Kind.punctuation)?
 		if c == '\n' {
-			this.line_break()
+			this.line_break()?
 			token.kind = Kind.newline
 			return this.emit(tokens, token)?
 		}
-		this.advance()
+		this.advance()?
 		next := byte_at(input, this.pos)
 		switch c {
 			case '/':
 				if next == '/' {
-					this.skip_line(input)
+					this.skip_line(input)?
 					return
 				}
 				if next == '*' {
-					this.advance()
+					this.advance()?
 					for this.pos < input.len {
-						ch := byte_at(input, this.pos)
+						ch := input[this.pos]
 						if ch == '\n' {
-							this.line_break()
+							this.line_break()?
 							continue
 						}
-						this.advance()
+						this.pos++
 						if ch == '*' && byte_at(input, this.pos) == '/' {
-							this.advance()
+							this.advance()?
 							if token.line != this.line {
 								token.kind = Kind.newline
 								return this.emit(tokens, token)?
@@ -286,21 +316,17 @@ struct Scanner {
 			case 'f':
 				if next == '"' {
 					token.kind = Kind.format_start
-					this.advance()
+					this.advance()?
 					this.emit(tokens, token)?
 					return this.formatted(input, tokens)
 				}
 		}
 		if is_digit(c) {
-			token.kind = this.number(input, c)
+			token.kind = this.number(input, c)?
 		} else if is_letter(c) || c == '_' {
 			token.kind = Kind.word
-			end := this.pos
-			for identifier(byte_at(input, end)) {
-				unchecked(end++)
-			}
-			this.pos = end
-			if next == 's' && end == unchecked(token.start + 2) {
+			this.word(input)
+			if next == 's' && this.pos - token.start == 2 {
 				if c == 'a' {
 					token.operator = Operator.cast
 				} else if c == 'i' {
@@ -308,9 +334,9 @@ struct Scanner {
 				}
 			}
 		} else if pair(c, next) {
-			this.advance()
+			this.advance()?
 			if c == '?' && next == '?' && byte_at(input, this.pos) == '=' {
-				this.advance()
+				this.advance()?
 			} else {
 				token.operator = paired(c, next)
 			}
@@ -338,8 +364,8 @@ struct Scanner {
 
 	@inline @no_heap
 	func skip_tabs(input string) {
-		for byte_at(input, this.pos) == '\t' {
-			this.advance()
+		for this.pos < input.len && input[this.pos] == '\t' {
+			this.pos++
 		}
 	}
 
@@ -349,9 +375,9 @@ struct Scanner {
 		if c != ' ' && c != '\r' {
 			return
 		}
-		first := this.begin(Kind.punctuation)
-		for c == ' ' || c == '\t' || c == '\r' {
-			this.advance()
+		first := this.begin(Kind.punctuation)?
+		for this.pos < input.len && (c == ' ' || c == '\t' || c == '\r') {
+			this.pos++
 			c = byte_at(input, this.pos)
 		}
 		// Blank lines have no indentation. Disabled text is opaque except

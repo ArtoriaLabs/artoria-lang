@@ -1,0 +1,373 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Widening thresholds for integer recurrences. Keep speculative
+// endpoints out of ordinary value ranges until a use needs them.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/gimple-range-phi.cc#L201-L241
+
+from compiler.frontend.analysis.bindings import Local, Progress, Value, Trend
+from compiler.frontend.analysis.ranges import Interval, less, limits, range_of
+from compiler.frontend.analysis.ranges.conversions import converted_range
+from compiler.frontend.analysis.numeric_diagnostics import arithmetic_reason
+from compiler.frontend.analysis.proofs import prove as prove_operation
+from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.loops import LoopState
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.analysis.relations.facts import place, Place, Strength
+from compiler.frontend.analysis.relations.worklist import Worklist
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form, Model
+
+@private
+struct Bound {
+	var local, site int64
+	var lo, hi uint64
+	var operation Operator
+	var trend Trend
+
+	@pure
+	func maintained(lower, upper uint64, signed bool) bool =>
+		!less(lower, this.lo, signed) && !less(this.hi, upper, signed)
+
+	// Move this use's threshold back to the header. Bias signed
+	// endpoints into unsigned order so crossing zero is ordinary
+	// subtraction and the distance can exceed the signed maximum.
+	@no_heap
+	func at_entry(domain Interval, signed bool, direction Trend, delta uint32) {
+		if delta == 0 {
+			return
+		}
+		bias := signed ? uint64(1) << 63 : uint64(0)
+		width := uint64(delta)
+		if direction == Trend.at_most {
+			top := domain.hi ^ bias
+			h := this.hi ^ bias
+			this.hi = h <= top && width <= top - h ? (h + width) ^ bias : domain.hi
+		} else if direction == Trend.at_least {
+			bottom := domain.lo ^ bias
+			l := this.lo ^ bias
+			this.lo = l >= bottom && width <= l - bottom ? (l - width) ^ bias : domain.lo
+		}
+	}
+}
+
+// Match a definition on this path or a copy frozen within the loop.
+// Never apply a later change's strictness to an earlier version.
+@private @pure
+func origin(locals Local[], serial uint32, first_snapshot int64, @borrow point Place, typ int64) int64 {
+	id := int64(point.binding)
+	if id > 0 && id <= locals.len && !point.indirect && point.offset == 0 {
+		@borrow local := locals[id - 1]
+		if local.progress.loop == serial && local.field == 0 && local.value.typ == typ &&
+				(point.slot == local.value.slot || point.slot <= first_snapshot) {
+			return id
+		}
+	}
+	return 0
+}
+
+// x is the *current* definition of a private scalar. A stale read,
+// field, or alias cannot borrow a later definition's progress.
+@private @pure
+func progress_of(locals Local[], serial uint32, @borrow x Value) Progress {
+	if serial == 0 || x.local <= 0 || x.local > locals.len || x.indirect ||
+			x.offset != 0 || x.origin().id != x.local {
+		return Progress{}
+	}
+	@borrow local := locals[x.local - 1]
+	if local.progress.loop != serial || local.value.slot != x.slot || local.field != 0 || local.value.typ != x.typ {
+		return Progress{}
+	}
+	return local.progress
+}
+
+@private
+struct Refinement {
+	var interval Interval
+	var required Bound
+}
+
+// Follow order edges from a computed value to a supporting recurrence.
+// Progress covers every value stored so far, including snapshots made
+// after entry to this loop. Older snapshots belong to a different path.
+@private
+func witness(facts Relations, locals Local[], serial uint32, first_snapshot int64,
+		@borrow x Value, required Bound, lower bool) Result<Bound?> {
+	if x.slot == 0 || facts.head == 0 {
+		return null
+	}
+	scoped queue := Worklist.new()?
+	queue.add(place(x))?
+	for !queue.empty() {
+		point := queue.next()?
+		id := origin(locals, serial, first_snapshot, point, x.typ)
+		if id > 0 {
+			@borrow state := (locals.at(id - 1)?).progress
+			if required.maintained(state.lo, state.hi, x.form == Form.signed_number) {
+				required.local = id
+				return required
+			}
+		}
+		facts.neighbors(queue, point, x.typ, reverse: lower, strict: false)?
+	}
+	return null
+}
+
+// Meet the live order graph with the one at loop entry. For x < limit,
+// seek x <= current <= initial <= limit, with at least one strict edge.
+// Reversing both walks proves a lower bound. No path enumeration.
+@private
+func ordered_witness(@borrow_mut facts Relations, locals Local[], serial uint32, first_snapshot, initial int64,
+		@borrow x, limit Value, strict, lower bool) Result<Bound?> {
+	if initial == 0 || x.slot == 0 {
+		return null
+	}
+	scoped live := Worklist.new()?
+	scoped headers := Worklist.new()?
+	trend := lower ? Trend.at_least : Trend.at_most
+	live.add(place(x))?
+	for !live.empty() {
+		point := live.next()?
+		id := origin(locals, serial, first_snapshot, point, x.typ)
+		if id > 0 {
+			@borrow local := locals.at(id - 1)?
+			if local.progress.trend.has(trend) {
+				header := place(local.value)
+				header.binding = point.binding
+				header.strength = point.strength
+				if point.slot > 0 && local.progress.distance > 0 {
+					header.strength = Strength.sufficient
+				}
+				headers.add(header)?
+			}
+		}
+		facts.neighbors(live, point, x.typ, reverse: lower, strict: strict)?
+	}
+	if headers.empty() {
+		return null
+	}
+
+	scoped prior := Worklist.new()?
+	head := facts.head
+	facts.restore(initial)?
+	prior.add(place(limit))?
+	var result Bound?
+	for !prior.empty() {
+		current := prior.next()?
+		if header := headers.visited(current)? {
+			if !strict || header.strength == Strength.sufficient || current.strength == Strength.sufficient {
+				result = Bound{local: int64(header.binding), trend: trend}
+				break
+			}
+		}
+		facts.neighbors(prior, current, x.typ, reverse: !lower, strict: strict)?
+	}
+	facts.restore(head)?
+	return result
+}
+
+// A body guard discharges its side of the interval independently.
+// Ask the header only for facts that actually sharpen this use.
+@private @pure
+func refine(m Model, @borrow x Value, possible Interval, sign_only bool = false) Refinement {
+	domain := limits(m.typ(x.typ))
+	now := range_of(x.bounds, m.typ(x.typ))
+	out := Refinement{interval: now}
+	if !possible.known {
+		return out
+	}
+	signed := x.form == Form.signed_number
+	if sign_only {
+		if !signed {
+			return out
+		}
+		possible.lo = int64.wrap(possible.lo) >= 0 ? uint64(0) : domain.lo
+		possible.hi = int64.wrap(possible.hi) <= 0 ? uint64(0) : domain.hi
+	}
+	next := now.intersect(possible, signed)
+	if !next.known || (next.lo == now.lo && next.hi == now.hi) {
+		return out
+	}
+	out.required = Bound{
+		local: x.local, lo: next.lo == now.lo ? domain.lo : next.lo,
+		hi: next.hi == now.hi ? domain.hi : next.hi,
+	}
+	// A previously internal hole can become the endpoint. Its
+	// exclusion comes from the guard, not the loop invariant.
+	out.interval = now.nonzero ? next.narrow(0, signed, Operator.unequal) : next
+	return out
+}
+
+// A nondecreasing update preserves the incoming floor. A
+// nonincreasing one preserves the ceiling. Otherwise include the
+// whole range of the assigned value in the candidate invariant.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L6694-L6718
+@pure
+func update(m Model, facts Relations, @borrow local Local, @borrow target, source Value) Progress {
+	progress := local.progress
+	if target.slot != local.value.slot || target.origin().id != target.local ||
+			target.typ != source.typ || target.indirect || target.offset != 0 {
+		return Progress{}
+	}
+	if place(source).same(place(target)) {
+		return progress
+	}
+	change := facts.change(m, place(target), place(source), target.typ)
+	progress.advance(change.trend, change.distance, change.exact)
+	next := range_of(source.bounds, m.typ(source.typ))
+	preserved := change.trend | progress.trend
+	progress.widen(preserved.has(Trend.at_least) ? progress.lo : next.lo,
+		preserved.has(Trend.at_most) ? progress.hi : next.hi, target.form == Form.signed_number)
+	if !progress.counting || change.trend.has(Trend.at_least | Trend.at_most) {
+		return progress
+	}
+	if next.lo == 0 && next.hi == 0 {
+		progress.growth = 0
+		progress.exact = false
+	} else if change.trend == Trend.at_least && change.exact && change.distance <= 0xffff_ffff - progress.growth {
+		progress.growth += change.distance
+	} else {
+		progress.counting = false
+	}
+	return progress
+}
+
+struct Recurrences {
+	@private var claims List<Bound>
+
+	@no_heap
+	func new() {
+		this.claims = List<Bound>.new()?
+	}
+
+	@no_heap
+	func destroy() => this.claims.destroy()
+
+	@no_heap
+	func clear() => this.claims.clear()
+
+	@pure @inline
+	func mark() usize => this.claims.len
+
+	@no_heap
+	func truncate(first usize) Result => this.claims.truncate(first)
+
+	func verify(m Model, @borrow active LoopState, paths List<Local>, entry usize) Result<void, Error> {
+		// Every continue joins the same summary. Check all demanded
+		// intervals once, independent of the number of back edges.
+		for i in active.bounds..this.claims.len {
+			@borrow claim := this.claims[i]
+			at := checked(entry + usize(claim.local - 1))?
+			@borrow local := paths.at(at)?
+			if claim.trend != Trend.unknown {
+				if local.progress.loop != active.serial || !local.progress.trend.has(claim.trend) {
+					return_err m.tree.issue(claim.site, Reason.invariant,
+						"cannot prove the required order on every path to the next iteration", local.token)
+				}
+				continue
+			}
+			if local.progress.loop != active.serial ||
+					!claim.maintained(local.progress.lo, local.progress.hi, local.value.form == Form.signed_number) {
+				reason := claim.operation == Operator.none ? Reason.narrowing : arithmetic_reason(claim.operation)
+				return_err m.tree.issue(claim.site, reason,
+					"cannot prove the required range on every path to the next iteration", local.token)
+			}
+		}
+	}
+
+	func order(m Model, @borrow_mut facts Relations, locals Local[], @borrow active LoopState,
+			fn int64, @borrow x, y Value, site int64, strict bool) Result<bool> {
+		if active.initial != 0 {
+			right := y.immediate || place(y).stable_in_loop(locals, m.info(fn))
+			if right || x.immediate || place(x).stable_in_loop(locals, m.info(fn)) {
+				if claim := ordered_witness(facts, locals, active.serial, active.first_snapshot,
+						active.initial, right ? x : y, right ? y : x, strict, !right)? {
+					this.demand(claim, site, Operator.none)?
+					facts.require(x, y, strict ? Operator.less : Operator.less_equal, derived: true)?
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	@private
+	func demand(claim Bound, site int64, operation Operator) Result {
+		if claim.local != 0 {
+			claim.site = site
+			claim.operation = operation
+			this.claims.append(claim)?
+		}
+	}
+
+	// Request the destination's full representable range. The value
+	// need not stay as small as its initializer for the cast to work.
+	func conversion(m Model, facts Relations, locals Local[], @borrow active LoopState,
+			@borrow x Value, typ, site int64) Result<Interval?> {
+		target := m.typ(typ)
+		allowed := converted_range(limits(target), target, m.typ(x.typ))
+		if !allowed.known {
+			return null
+		}
+		narrower := refine(m, x, allowed)
+		signed := x.form == Form.signed_number
+		if !narrower.interval.fits(signed, target) {
+			return null
+		}
+		domain := limits(m.typ(x.typ))
+		possible := progress_of(locals, active.serial, x)
+		if possible.loop != 0 {
+			header := narrower.required
+			header.at_entry(domain, signed, possible.trend, possible.distance)
+			if header.maintained(possible.lo, possible.hi, signed) {
+				this.demand(header, site, Operator.none)?
+				return narrower.interval
+			}
+		}
+		required := narrower.required
+		var lower, upper Bound
+		if required.lo != domain.lo {
+			minimum := Bound{lo: required.lo, hi: domain.hi}
+			found := witness(facts, locals, active.serial, active.first_snapshot, x, minimum, true)?
+			if found == null {
+				return null
+			}
+			lower = found
+		}
+		if required.hi != domain.hi {
+			maximum := Bound{lo: domain.lo, hi: required.hi}
+			found := witness(facts, locals, active.serial, active.first_snapshot, x, maximum, false)?
+			if found == null {
+				return null
+			}
+			upper = found
+		}
+		this.demand(lower, site, Operator.none)?
+		this.demand(upper, site, Operator.none)?
+		return narrower.interval
+	}
+
+	func arithmetic(m Model, locals Local[], @borrow active LoopState, @borrow x, y Value,
+			op Operator, site int64) Result<Interval?> {
+		left := progress_of(locals, active.serial, x).interval()
+		right := progress_of(locals, active.serial, y).interval()
+		if !left.known && !right.known {
+			return null
+		}
+		// Prefer the sign boundary to an exact starting value. For
+		// instance a positive countdown may finish at zero.
+		for attempt in 0..2 {
+			a := refine(m, x, left, attempt == 0)
+			b := refine(m, y, right, attempt == 0)
+			if a.required.local == 0 && b.required.local == 0 {
+				continue
+			}
+			if result := prove_operation(m.typ(x.typ), a.interval, b.interval, op) {
+				this.demand(a.required, site, op)?
+				this.demand(b.required, site, op)?
+				return result
+			}
+		}
+		return null
+	}
+}
