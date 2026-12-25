@@ -1,0 +1,126 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// TLS 1.3 record framing, RFC 8446 sections 5.1 to 5.4.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/conn.go#L358-L450
+
+from std.errors import CommonError
+from std.net.tls.traffic import Traffic
+
+const max_data usize = 16384
+const header_size usize = 5
+@private const tag_size usize = 16
+
+enum Content: byte {
+	@default invalid = 0, compatibility = 20, alert = 21, handshake = 22, application = 23
+}
+
+struct Record {
+	@required var kind Content
+	@required var length usize
+
+	@pure @inline
+	func payload(packet string) @borrow(packet) string => packet.drop(header_size).prefix(this.length)
+}
+
+// The available bytes may include the start of the next record.
+@pure
+func packet_size(prefix byte[]) Result<usize> {
+	if prefix.len < header_size || prefix[1] != 3 || prefix[2] != 3 {
+		return_err CommonError.InvalidValue
+	}
+	size := (usize(prefix[3]) << 8) | usize(prefix[4])
+	if size == 0 || size > max_data + 1 + tag_size {
+		return_err CommonError.InvalidValue
+	}
+	return size + header_size
+}
+
+@private @pure
+func header(kind Content, size usize) byte[5] =>
+	byte[5]{byte(kind), 3, 3, byte.wrap(size >> 8), byte.wrap(size)}
+
+func client_hello(@borrow_mut output bytes, message string) Result {
+	if message.len == 0 || message.len > max_data {
+		return_err CommonError.InvalidArgument
+	}
+	output.extend(header(Content.handshake, message.len))?
+	output.extend(message)?
+}
+
+func seal(@borrow_mut sender Traffic, @borrow_mut output bytes, kind Content, data string) Result {
+	if data.len > max_data || (kind != Content.application && kind != Content.handshake && kind != Content.alert) {
+		return_err CommonError.InvalidArgument
+	}
+	size := data.len + 1 + tag_size
+	head := header(Content.application, size)
+	output.reserve(checked(output.len + header_size + size)?)?
+	output.extend(head)?
+	start := output.len
+	output.extend(data)?
+	output.append(byte(kind))?
+	tag := sender.seal(head, output[start..])?
+	output.extend(tag)?
+}
+
+// Only authenticated bytes can select the inner content type. The
+// returned length excludes the type, any zero padding and the tag.
+@private @no_heap
+func decrypt(@borrow_mut receiver Traffic, @borrow_mut packet byte[]) Result<Record> {
+	if packet.len <= header_size + tag_size {
+		return_err CommonError.InvalidValue
+	}
+	end := packet.len - tag_size
+	var head byte[5] = packet[0..+5]
+	var tag byte[16] = packet[end..+16]
+	receiver.open(head, packet[header_size..end], tag)?
+	pos := end
+	for pos > header_size {
+		pos--
+		value := packet.at(pos)?
+		if value == 0 {
+			continue
+		}
+		size := pos - header_size
+		switch value {
+			case 21:
+				if size != 2 {
+					return_err CommonError.InvalidValue
+				}
+				return Record{kind: Content.alert, length: size}
+			case 22:
+				if size == 0 {
+					return_err CommonError.InvalidValue
+				}
+				return Record{kind: Content.handshake, length: size}
+			case 23:
+				return Record{kind: Content.application, length: size}
+			default:
+				return_err CommonError.InvalidValue
+		}
+	}
+	return_err CommonError.InvalidValue
+}
+
+@no_heap
+func open(@borrow_mut receiver Traffic, @borrow_mut packet byte[], encrypted, negotiating bool) Result<Record> {
+	if packet.len != packet_size(packet)? || packet.len <= header_size {
+		return_err CommonError.InvalidValue
+	}
+	if negotiating && packet[0] == byte(Content.compatibility) {
+		if packet.len != 6 || packet[5] != 1 {
+			return_err CommonError.InvalidValue
+		}
+		return Record{kind: Content.compatibility, length: 1}
+	}
+	if encrypted {
+		if packet[0] != byte(Content.application) {
+			return_err CommonError.InvalidValue
+		}
+		return decrypt(receiver, packet)
+	}
+	if !negotiating || packet[0] != byte(Content.handshake) || packet.len > header_size + max_data {
+		return_err CommonError.InvalidValue
+	}
+	return Record{kind: Content.handshake, length: packet.len - header_size}
+}

@@ -1,0 +1,103 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Ordered application records. The caller owns transport buffering.
+// Failed authentication or malformed framing permanently retires the
+// channel. Only an authenticated close_notify signals clean peer EOF.
+
+import std.net.tls.control
+import std.net.tls.record
+from std.net.tls.negotiation import Negotiation
+from std.net.tls.record import Record, Content
+from std.net.tls.traffic import Traffic
+from std.errors import CommonError
+
+@private
+enum State: byte {
+	@default initial, open, peer_closed, failed
+}
+
+struct Channel {
+	@private var tx, rx Traffic
+	@private var state State
+	@private var partial bytes
+	@private var empty_records usize
+	@private var local_closed bool
+
+	@no_heap
+	func new() {
+		this.partial = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() => this.partial.destroy()
+
+	@no_heap
+	func activate(@borrow_mut handshake Negotiation) Result {
+		if this.state != State.initial {
+			return_err CommonError.InvalidValue
+		}
+		handshake.activate(this.tx, this.rx)?
+		this.state = State.open
+	}
+
+	@pure
+	func eof() bool => this.state == State.peer_closed
+
+	func send(data string, @borrow_mut output bytes) Result {
+		output.clear()
+		if this.state != State.open || this.local_closed {
+			return_err CommonError.InvalidValue
+		}
+		this.state = State.failed
+		if this.tx.needs_update() {
+			control.rotate(this.tx, output, true)?
+		}
+		record.seal(this.tx, output, Content.application, data)?
+		this.state = State.open
+	}
+
+	func close(@borrow_mut output bytes) Result {
+		output.clear()
+		if this.local_closed || (this.state != State.open && this.state != State.peer_closed) {
+			return_err CommonError.InvalidValue
+		}
+		this.local_closed = true
+		record.seal(this.tx, output, Content.alert, "\x01\x00")?
+	}
+
+	func receive(@borrow_mut packet byte[], @borrow_mut output bytes) Result<Record> {
+		output.clear()
+		if this.state != State.open {
+			return_err CommonError.InvalidValue
+		}
+		this.state = State.failed
+		item := record.open(this.rx, packet, true, false)?
+		if item.kind != Content.handshake && this.partial.len != 0 {
+			return_err CommonError.InvalidValue
+		}
+		if item.kind == Content.application && item.length != 0 {
+			this.empty_records = 0
+		} else {
+			if this.empty_records >= 32 {
+				return_err CommonError.CapacityExceeded
+			}
+			this.empty_records++
+		}
+		switch item.kind {
+			case .application:
+				this.state = State.open
+			case .handshake:
+				control.consume(this.partial, item.payload(packet.text()), this.tx, this.rx, output)?
+				this.state = State.open
+			case .alert:
+				if (item.payload(packet.text()).get(1) ?? 255) != 0 {
+					return_err CommonError.IO
+				}
+				this.state = State.peer_closed
+			default:
+				return_err CommonError.InvalidValue
+		}
+		return item
+	}
+}

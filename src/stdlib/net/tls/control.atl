@@ -1,0 +1,99 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// TLS 1.3 post-handshake processing, RFC 8446 section 4.6.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/conn.go#L1300-L1386
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.tls.wire import word, message_size
+from std.net.tls.traffic import Traffic
+from std.net.tls.record import Content, seal
+
+// Resumption is disabled. Consume the full ticket without retaining
+// its identity, nonce or lifetime.
+@private @pure
+func ticket(body string) Result {
+	src := input(body)
+	src.advance(8)?
+	nonce := usize(src.read_byte()?)
+	src.advance(nonce)?
+	if (src.take_prefixed_be(2)?).len == 0 {
+		return_err CommonError.InvalidValue
+	}
+	fields := input(src.take_prefixed_be(2)?)
+	src.finish()?
+	var early bool
+	for fields.remaining() != 0 {
+		kind := word(fields)?
+		data := fields.take_prefixed_be(2)?
+		if kind == 42 {
+			if early || data.len != 4 {
+				return_err CommonError.InvalidValue
+			}
+			early = true
+		}
+	}
+}
+
+func rotate(@borrow_mut sender Traffic, @borrow_mut output bytes, request bool) Result {
+	message := request ? "\x18\x00\x00\x01\x01" : "\x18\x00\x00\x01\x00"
+	seal(sender, output, Content.handshake, message)?
+	sender.update()?
+}
+
+@private
+func apply(message string, last bool, @borrow_mut sender, receiver Traffic, @borrow_mut output bytes) Result {
+	switch message.at(0)? {
+		case 4:
+			return ticket(message.drop(4))
+		case 24:
+			// A key change must be the last message under the old key.
+			if !last || message.len != 5 || message[4] > 1 {
+				return_err CommonError.InvalidValue
+			}
+			reply := message[4] == 1
+			receiver.update()?
+			if reply {
+				rotate(sender, output, false)?
+			}
+		default:
+			return_err CommonError.Unsupported
+	}
+}
+
+// Parse complete messages in place. A split header or body needs at
+// most one ticket (two uint16 vectors, one uint8 vector and 17 bytes).
+func consume(@borrow_mut partial bytes, data string, @borrow_mut sender, receiver Traffic, @borrow_mut output bytes) Result {
+	var pos usize
+	for pos < data.len {
+		remaining := data.drop(pos)
+		if partial.len == 0 && remaining.len >= 4 {
+			n := message_size(remaining)?
+			if n <= remaining.len {
+				apply(remaining.prefix(n), n == remaining.len, sender, receiver, output)?
+				pos = checked(pos + n)?
+				continue
+			}
+		}
+		if partial.len < 4 {
+			start := remaining.prefix(4 - partial.len)
+			partial.extend(start)?
+			pos = checked(pos + start.len)?
+			if partial.len < 4 {
+				return
+			}
+		}
+		size := message_size(partial.text())?
+		if size > 131342 || size < partial.len {
+			return_err CommonError.CapacityExceeded
+		}
+		span := data.drop(pos).prefix(size - partial.len)
+		partial.extend(span)?
+		pos = checked(pos + span.len)?
+		if partial.len == size {
+			apply(partial.text(), pos == data.len, sender, receiver, output)?
+			partial.clear()
+		}
+	}
+}

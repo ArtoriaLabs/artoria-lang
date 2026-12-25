@@ -39,12 +39,13 @@ def stage_sources(root):
     # Compile the same text in local previews without changing the worktree.
     def copy_source(source, destination):
         path = Path(source)
-        if path.suffix in {".atl", ".mod"} or path.name == "LICENSE":
+        if path.suffix in {".atl", ".mod", ".txt", ".md"} or path.name == "LICENSE":
             Path(destination).write_bytes(path.read_bytes().replace(b"\r\n", b"\n"))
         else:
             shutil.copyfile(source, destination)
 
-    shutil.copytree(ROOT / "src", root / "src", copy_function=copy_source)
+    for folder in ("src", "licenses"):
+        shutil.copytree(ROOT / folder, root / folder, copy_function=copy_source)
     copy_source(ROOT / "LICENSE", root / "LICENSE")
 
 

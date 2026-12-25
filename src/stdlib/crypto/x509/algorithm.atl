@@ -1,0 +1,151 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 5280 AlgorithmIdentifier, RFC 4055 RSASSA-PSS parameters and
+// RFC 5480 named curves. Unknown combinations fail closed.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/x509/parser.go#L311-L382
+
+import std.crypto.rsa
+import std.crypto.ecdsa
+from std.crypto.signature import Hash
+from std.crypto.x509.distrust import blocked
+from std.hash.sha256.portable import sha256_bytes
+from std.encoding.der import Reader, unwrap
+from std.errors import CommonError
+
+enum Kind: uint8 {
+	@default rsa_encryption, p256, p384
+}
+
+enum Operation: uint8 {
+	@default rsa_pkcs1, rsa_pss, elliptic
+}
+
+struct Signature {
+	var operation Operation
+	var hash Hash
+}
+
+@private @pure
+func hash_algorithm(input string) Result<Hash> {
+	src := Reader{data: unwrap(input, 0x30)?}
+	oid := src.oid()?
+	src.optional_null()?
+	switch oid {
+		case "\x60\x86\x48\x01\x65\x03\x04\x02\x01":
+			return Hash.sha256
+		case "\x60\x86\x48\x01\x65\x03\x04\x02\x02":
+			return Hash.sha384
+		case "\x60\x86\x48\x01\x65\x03\x04\x02\x03":
+			return Hash.sha512
+	}
+	return_err CommonError.Unsupported
+}
+
+// The omitted defaults use SHA-1. Require explicit SHA-2, MGF1 with
+// the same hash, and an explicit salt length of exactly one digest.
+@private @pure
+func pss(input string) Result<Signature> {
+	params := Reader{data: input}
+	hash := hash_algorithm(params.read(0xa0)?)?
+	mgf := Reader{data: unwrap(params.read(0xa1)?, 0x30)?}
+	if mgf.oid()? != "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08" {
+		return_err CommonError.Unsupported
+	}
+	mask := mgf.next()?
+	mgf.finish()?
+	salt := Reader{data: params.read(0xa2)?}
+	if hash_algorithm(mask.encoded)? != hash || usize(salt.read_u32()?) != hash.size() {
+		return_err CommonError.Unsupported
+	}
+	salt.finish()?
+	params.finish()?
+	return Signature{operation: Operation.rsa_pss, hash: hash}
+}
+
+@pure
+func signature_algorithm(input string) Result<Signature> {
+	src := Reader{data: input}
+	oid := src.oid()?
+	var result Signature
+	switch oid {
+		case "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a":
+			result = pss(src.read(0x30)?)?
+		case "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b":
+			result = Signature{operation: Operation.rsa_pkcs1, hash: Hash.sha256}
+		case "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c":
+			result = Signature{operation: Operation.rsa_pkcs1, hash: Hash.sha384}
+		case "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d":
+			result = Signature{operation: Operation.rsa_pkcs1, hash: Hash.sha512}
+		case "\x2a\x86\x48\xce\x3d\x04\x03\x02":
+			result = Signature{operation: Operation.elliptic, hash: Hash.sha256}
+		case "\x2a\x86\x48\xce\x3d\x04\x03\x03":
+			result = Signature{operation: Operation.elliptic, hash: Hash.sha384}
+		case "\x2a\x86\x48\xce\x3d\x04\x03\x04":
+			result = Signature{operation: Operation.elliptic, hash: Hash.sha512}
+		default:
+			return_err CommonError.Unsupported
+	}
+	if result.operation == Operation.rsa_pkcs1 {
+		src.optional_null()?
+	}
+	src.finish()?
+	return result
+}
+
+struct PublicKey {
+	@readonly @required var kind Kind
+	@readonly @required @borrow var data string
+	@readonly var exponent uint32
+
+	@pure
+	static func parse(spki string) Result<@borrow(spki) PublicKey> {
+		// Every authenticating key (leaf, intermediate and root) passes
+		// through here, regardless of which trust store supplied the root.
+		if blocked(sha256_bytes(spki)?) {
+			return_err CommonError.PermissionDenied
+		}
+		src := Reader{data: unwrap(spki, 0x30)?}
+		algorithm := src.sequence()?
+		key := src.octet_bits()?
+		src.finish()?
+		switch algorithm.oid()? {
+			case "\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01":
+				algorithm.optional_null()?
+				body := Reader{data: unwrap(key, 0x30)?}
+				n := body.unsigned()?
+				e := body.read_u32()?
+				body.finish()?
+				if n.len < 256 || n.len > 1024 || e < 3 || (e & 1) == 0 {
+					return_err CommonError.InvalidValue
+				}
+				return PublicKey{kind: Kind.rsa_encryption, data: n, exponent: e}
+			case "\x2a\x86\x48\xce\x3d\x02\x01":
+				curve := algorithm.oid()?
+				algorithm.finish()?
+				if curve == "\x2a\x86\x48\xce\x3d\x03\x01\x07" && key.len == 65 {
+					return PublicKey{kind: Kind.p256, data: key}
+				}
+				if curve == "\x2b\x81\x04\x00\x22" && key.len == 97 {
+					return PublicKey{kind: Kind.p384, data: key}
+				}
+		}
+		return_err CommonError.Unsupported
+	}
+
+	@pure
+	func verify(algorithm Signature, message, signature string) Result {
+		if this.kind == Kind.rsa_encryption {
+			if algorithm.operation == Operation.elliptic {
+				return_err CommonError.InvalidValue
+			}
+			padding := algorithm.operation == Operation.rsa_pss ? rsa.Padding.pss : rsa.Padding.pkcs1
+			return rsa.verify(this.data, this.exponent, algorithm.hash, padding, message, signature)
+		}
+		if algorithm.operation != Operation.elliptic {
+			return_err CommonError.InvalidValue
+		}
+		curve := this.kind == Kind.p256 ? ecdsa.Curve.secp256r1 : ecdsa.Curve.secp384r1
+		return ecdsa.verify(curve, this.data, algorithm.hash, message, signature)
+	}
+}

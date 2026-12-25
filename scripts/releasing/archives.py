@@ -116,6 +116,12 @@ def build(compiler, root, output, version):
         subprocess.run([compiler, "bootstrap", "-all", "-o", work, root], cwd=root, check=True)
         for target in TARGETS:
             shutil.copyfile(root / "LICENSE", work / target / "LICENSE")
+            for notice in (root / "licenses").iterdir():
+                if notice.suffix != ".txt" and notice.name != "README.md":
+                    continue
+                installed = work / target / "stdlib" / "licenses" / notice.name
+                if not installed.is_file() or installed.read_bytes() != notice.read_bytes():
+                    raise RuntimeError(f"{target} is missing the matching {notice.name} notice")
             library = work / target / Path(SOURCE).relative_to("src")
             if library.read_bytes() != stamp:
                 raise RuntimeError(f"{target} contains a mismatched standard library version")

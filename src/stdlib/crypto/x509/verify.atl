@@ -1,0 +1,181 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 5280 section 6 and RFC 8446 section 4.4.2. The first entry is the
+// peer. Remaining entries are candidate issuers, in any order. Bound the
+// number of public-key operations independently of the path length.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/x509/verify.go#L728-L818
+
+from std.crypto.x509.algorithm import PublicKey, Signature, signature_algorithm
+from std.crypto.x509.anchors import Anchor
+from std.crypto.x509.certificate import Certificate
+from std.crypto.x509.extensions import Role, check_extensions
+from std.errors import CommonError
+from std.hash import table
+
+@private
+const limit = 16
+
+@private
+struct Entry {
+	var start, end usize
+	var subject_hash uint32
+}
+
+@private
+struct Visit {
+	var reached, done bool
+	var below usize
+}
+
+// A path with fewer non-self-issued CAs below a node can use every
+// parent of a longer path. Visit the least constrained node first so
+// cycles and cross-signed certificates never require enumerating paths.
+// O(n² + n * roots) for at most 16 presented entries, O(n) local space.
+@private @pure
+func nearest(visits Visit[]) usize? {
+	var best usize?
+	var distance usize
+	for i, item in visits {
+		if item.reached && !item.done && (best == null || item.below < distance) {
+			best = i
+			distance = item.below
+		}
+	}
+	return best
+}
+
+@private @pure
+func disallowed(roots Anchor[], input string) bool {
+	for anchor in roots {
+		if anchor.blocked && anchor.der() == input {
+			return true
+		}
+	}
+	return false
+}
+
+@private @pure
+func signed_by(child, parent Certificate, algorithm Signature) Result {
+	key := PublicKey.parse(parent.spki)?
+	return key.verify(algorithm, child.signed, child.signature)
+}
+
+@private
+struct Search {
+	var attempts usize
+
+	@no_heap
+	func accepts(child, parent Certificate, algorithm Signature, role Role, depth usize, now int64) Result<bool> {
+		if child.issuer != parent.subject || !parent.valid_at(now) {
+			return false
+		}
+		if this.attempts >= 64 {
+			return_err CommonError.CapacityExceeded
+		}
+		this.attempts++
+		extensions := check_extensions(parent, role, depth, "")
+		if extensions is Result.Err {
+			extensions.ignore_error()
+			return false
+		}
+		status := signed_by(child, parent, algorithm)
+		if status is Result.Err {
+			status.ignore_error()
+			return false
+		}
+		return true
+	}
+}
+
+struct Chain {
+	@readonly @required @borrow var data string
+	@private var entries Entry[limit]
+	@private_set var len usize
+
+	@no_heap
+	func add(start, end usize) Result {
+		if this.len >= limit {
+			return_err CommonError.CapacityExceeded
+		}
+		cert := Certificate.parse(this.data.slice(start, end)?)?
+		this.entries.set(this.len, Entry{start: start, end: end, subject_hash: table(cert.subject)})?
+		this.len++
+	}
+
+	@private @pure
+	func encoded(index usize) Result<@borrow(this.data) string> {
+		item := this.entries.prefix(this.len).at(index)?
+		return this.data.slice(item.start, item.end)
+	}
+
+	@private @pure
+	func trusted(roots Anchor[], now int64) Result<bool> {
+		var state Visit[limit]
+		var search Search
+		state[0].reached = true
+		for {
+			current := nearest(state.prefix(this.len))
+			if current == null {
+				return false
+			}
+			@borrow_mut visit := state.at_mut(current)?
+			depth := visit.below
+			visit.done = true
+			child := Certificate.parse(this.encoded(current)?)?
+			algo := signature_algorithm(child.algorithm)
+			if algo is Result.Err {
+				algo.ignore_error()
+				continue
+			}
+			signature := algo?
+			wanted := table(child.issuer)
+			for anchor in roots {
+				if !anchor.candidate(wanted) {
+					continue
+				}
+				parent := Certificate.parse(anchor.der())?
+				if search.accepts(child, parent, signature, Role.root, depth, now)? &&
+						!disallowed(roots, anchor.der()) {
+					return true
+				}
+			}
+			for i, slot in this.entries.prefix(this.len) {
+				if slot.subject_hash != wanted {
+					continue
+				}
+				@borrow_mut step := state.at_mut(i)?
+				if step.done || (step.reached && step.below <= depth) {
+					continue
+				}
+				text := this.encoded(i)?
+				if disallowed(roots, text) {
+					continue
+				}
+				issuer := Certificate.parse(text)?
+				cost := issuer.issuer == issuer.subject ? depth : checked(depth + 1)?
+				if step.reached && step.below <= cost {
+					continue
+				}
+				if search.accepts(child, issuer, signature, Role.intermediate, depth, now)? {
+					step.below = cost
+					step.reached = true
+				}
+			}
+		}
+	}
+
+	@pure
+	func verify(roots Anchor[], host string, now int64) Result<@borrow(this.data) PublicKey> {
+		leaf := this.encoded(0)?
+		cert := Certificate.parse(leaf)?
+		if !cert.valid_at(now) || disallowed(roots, leaf) {
+			return_err CommonError.PermissionDenied
+		}
+		check_extensions(cert, Role.server, 0, host)?
+		if !this.trusted(roots, now)? {
+			return_err CommonError.PermissionDenied
+		}
+		return PublicKey.parse(cert.spki)
+	}
+}

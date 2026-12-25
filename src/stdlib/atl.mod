@@ -6,6 +6,7 @@ module std
 #ifdef OS_WINDOWS
 provide std.platform.heap from std.os.windows.heap
 provide std.platform.random from std.os.windows.random
+provide std.platform.trust from std.os.windows.trust
 provide std.platform.files from std.os.windows.files
 provide std.platform.paths from std.os.windows.paths
 provide std.platform.directory from std.os.windows.directory
@@ -19,6 +20,7 @@ provide std.platform.sync from std.os.locks
 #ifdef FAMILY_UNIX
 provide std.platform.heap from std.os.posix.heap
 provide std.platform.random from std.os.posix.random
+provide std.platform.trust from std.os.posix.trust
 provide std.platform.files from std.os.posix.io
 provide std.platform.paths from std.os.posix.paths
 provide std.platform.directory from std.os.posix.directory

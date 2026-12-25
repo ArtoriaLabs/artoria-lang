@@ -48,6 +48,7 @@ def ssh_command(host):
 def package(stream, build, compiler, targets):
     with tarfile.open(fileobj=stream, mode="w:gz", compresslevel=1) as tar:
         tar.add(ROOT / "LICENSE", "LICENSE")
+        tar.add(ROOT / "licenses", "licenses")
         for folder in ("src", "tests", "examples"):
             for source in (ROOT / folder).rglob("*"):
                 path = source.relative_to(ROOT)

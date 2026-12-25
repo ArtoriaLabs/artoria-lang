@@ -1,0 +1,162 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 5280 sections 4.2 and 6. Only the server-authentication profile.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/x509/parser.go#L808-L923
+
+from std.crypto.x509.certificate import Certificate
+from std.crypto.x509.names import check_identity
+from std.encoding.der import Reader, unwrap
+from std.errors import CommonError
+from std.hash import table
+
+enum Role: uint8 {
+	@default server, intermediate, root
+}
+
+// Store offsets into the original sequence, so a collision only costs a
+// second OID read. Bound the set even for unrecognized, noncritical OIDs.
+@private
+struct Identifiers {
+	var slots usize[128]
+	var count usize
+
+	@no_heap
+	func add(input string, offset usize, oid string) Result {
+		if this.count == 64 {
+			return_err CommonError.CapacityExceeded
+		}
+		index := usize(table(oid)) & 127
+		for {
+			slot := this.slots.at(index)?
+			if slot == 0 {
+				this.slots.set(index, checked(offset + 1)?)?
+				this.count = checked(this.count + 1)?
+				return
+			}
+			src := Reader{data: input.drop(slot - 1)}
+			item := src.sequence()?
+			if item.oid()? == oid {
+				return_err CommonError.InvalidValue
+			}
+			index = unchecked(index + 1) & 127
+		}
+	}
+}
+
+// Both cA and critical are DEFAULT FALSE, which is omitted in DER.
+@private @no_heap
+func flag(@borrow_mut src Reader) Result<bool> {
+	if src.peek() != 1 {
+		return false
+	}
+	if src.read(1)? != "\xff" {
+		return_err CommonError.InvalidValue
+	}
+	return true
+}
+
+@private @pure
+func basic(input string, role Role, below usize) Result {
+	src := Reader{data: unwrap(input, 0x30)?}
+	ca := flag(src)?
+	if ca != (role != Role.server) {
+		return_err CommonError.PermissionDenied
+	}
+	if !src.empty() {
+		if !ca || below > usize(src.read_u32()?) {
+			return_err CommonError.PermissionDenied
+		}
+	}
+	return src.finish()
+}
+
+@private @pure
+func key_usage(input string, role Role) Result {
+	bits := unwrap(input, 3)?
+	if bits.len < 2 || bits.len > 3 {
+		return_err CommonError.InvalidValue
+	}
+	unused := bits[0]
+	if unused > 7 {
+		return_err CommonError.InvalidValue
+	}
+	last := bits.at(bits.len - 1)?
+	mask := byte(1) << unused
+	if (last & unchecked(mask - 1)) != 0 || (last & mask) == 0 || (bits.len == 3 && unused != 7) {
+		return_err CommonError.InvalidValue
+	}
+	usage := bits[1]
+	if role == Role.server {
+		if (usage & 0x80) == 0 || (usage & 4) != 0 {
+			return_err CommonError.PermissionDenied
+		}
+	} else if (usage & 4) == 0 {
+		return_err CommonError.PermissionDenied
+	}
+}
+
+@private @pure
+func extended_usage(input string) Result {
+	src := Reader{data: unwrap(input, 0x30)?}
+	var allowed bool
+	for !src.empty() {
+		oid := src.oid()?
+		if oid == "\x2b\x06\x01\x05\x05\x07\x03\x01" || oid == "\x55\x1d\x25\x00" {
+			allowed = true
+		}
+	}
+	if !allowed {
+		return_err CommonError.PermissionDenied
+	}
+}
+
+@pure
+func check_extensions(cert Certificate, role Role, below usize, host string) Result {
+	var seen Identifiers
+	var constraints, identity bool
+	src := Reader{data: cert.extensions}
+	for !src.empty() {
+		start := src.position()
+		item := src.sequence()?
+		oid := item.oid()?
+		seen.add(cert.extensions, start, oid)?
+		critical := flag(item)?
+		value := item.read(4)?
+		item.finish()?
+		switch oid {
+			case "\x55\x1d\x13":
+				basic(value, role, below)?
+				constraints = true
+			case "\x55\x1d\x0f":
+				key_usage(value, role)?
+			case "\x55\x1d\x25":
+				extended_usage(value)?
+			case "\x55\x1d\x11":
+				if role == Role.server {
+					if cert.subject.len == 0 && !critical {
+						return_err CommonError.InvalidValue
+					}
+					check_identity(value, host)?
+					identity = true
+				} else if critical {
+					return_err CommonError.Unsupported
+				}
+			// Name constraints, policy mapping/constraints, inhibitAnyPolicy
+			// and TLS Feature (e.g. Must-Staple) require additional checks.
+			case "\x55\x1d\x1e", "\x55\x1d\x21", "\x55\x1d\x24", "\x55\x1d\x36", "\x2b\x06\x01\x05\x05\x07\x01\x18":
+				return_err CommonError.Unsupported
+			default:
+				if critical {
+					return_err CommonError.Unsupported
+				}
+		}
+	}
+	if role == Role.server {
+		if !identity {
+			return_err CommonError.PermissionDenied
+		}
+	} else if cert.subject.len == 0 || (!constraints && role != Role.root) {
+		return_err CommonError.PermissionDenied
+	}
+}

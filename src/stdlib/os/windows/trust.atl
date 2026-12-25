@@ -1,0 +1,142 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Read local certificates and usage restrictions. No native TLS or
+// signature verification. CertEnumCertificatesInStore releases the
+// previous context on every step, including the end of the collection.
+// https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certenumcertificatesinstore
+// https://learn.microsoft.com/windows/win32/api/wincrypt/nf-wincrypt-certgetvalidusages
+
+#platform OS_WINDOWS
+
+import std.raw
+from std.crypto.x509.anchors import Anchor, add_certificate
+from std.errors import CommonError
+from std.memory.layout import size_of
+from std.os.windows.handles import GetLastError
+from std.os.windows.unicode import wide
+
+@private
+struct Context {
+	var encoding uint32
+	var data usize
+	var size uint32
+	var info, store usize
+}
+
+@private @extern(crypt32)
+func CertOpenStore(provider usize, encoding uint32, crypt usize, flags uint32, name usize) usize
+
+@private @extern(crypt32)
+func CertEnumCertificatesInStore(store, previous usize) usize
+
+@private @extern(crypt32)
+func CertGetValidUsages(count uint32, contexts usize, @borrow_mut total int32,
+	output usize, @borrow_mut size uint32) int32
+
+@private @extern(crypt32)
+func CertFreeCertificateContext(context usize) int32
+
+@private @extern(crypt32)
+func CertCloseStore(store usize, flags uint32) int32
+
+@private @no_heap
+func oid_equal(ptr usize, value string) bool {
+	unsafe {
+		for i, c in value {
+			if raw.load<byte>(unchecked(ptr + i)) != c {
+				return false
+			}
+		}
+		return raw.load<byte>(unchecked(ptr + value.len)) == 0
+	}
+}
+
+@private
+func server_auth(context usize) bool {
+	var buffer usize[512]
+	var count int32
+	var size uint32 = uint32(size_of<usize[512]>())
+	unsafe {
+		if CertGetValidUsages(1, raw.address(context), count, raw.address(buffer), size) == 0 {
+			return false
+		}
+	}
+	// -1 means unrestricted. An empty intersection permits no usage.
+	if count == -1 {
+		return true
+	}
+	if count <= 0 || usize(count) > buffer.len {
+		return false
+	}
+	for ptr in buffer.prefix(count) {
+		if oid_equal(ptr, "1.3.6.1.5.5.7.3.1") || oid_equal(ptr, "2.5.29.37.0") {
+			return true
+		}
+	}
+	return false
+}
+
+@private
+func collect(@borrow_mut entries List<@owned Anchor>, context usize, denied bool) Result {
+	if !denied && !server_auth(context) {
+		return
+	}
+	unsafe {
+		info := raw.load<Context>(context)
+		data := raw.slice<byte>(info, info.data, usize(info.size)).text()
+		if denied {
+			entries.append(Anchor.new(data.clone()?, true)?)?
+		} else {
+			add_certificate(entries, data.clone()?, true)?
+		}
+	}
+}
+
+@private
+func enumerate(@borrow_mut entries List<@owned Anchor>, store usize, denied bool) Result {
+	var context usize
+	unsafe {
+		for {
+			context = CertEnumCertificatesInStore(store, context)
+			if context == 0 {
+				if GetLastError() == 0x80092004 {
+					return
+				}
+				return_err CommonError.IO
+			}
+			status := collect(entries, context, denied)
+			if status is Result.Err(problem) {
+				_ = CertFreeCertificateContext(context)
+				return_err problem
+			}
+		}
+	}
+}
+
+@private
+func read_store(@borrow_mut entries List<@owned Anchor>, name string, location uint32, denied bool) Result {
+	scoped label := wide(name)?
+	unsafe {
+		// CERT_STORE_PROV_SYSTEM_W, OPEN_EXISTING | READONLY.
+		store := CertOpenStore(10, 0, 0, location | 0xc000, label.ptr())
+		if store == 0 {
+			code := GetLastError()
+			if denied && (code == 2 || code == 0x80092004) {
+				return
+			}
+			return_err CommonError.IO
+		}
+		status := enumerate(entries, store, denied)
+		_ = CertCloseStore(store, 0)
+		return status
+	}
+}
+
+func load(@borrow_mut entries List<@owned Anchor>) Result {
+	const current_user = uint32(0x10000)
+	const local_machine = uint32(0x20000)
+	read_store(entries, "Disallowed", current_user, true)?
+	read_store(entries, "Disallowed", local_machine, true)?
+	read_store(entries, "ROOT", current_user, false)?
+}

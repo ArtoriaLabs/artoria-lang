@@ -1,7 +1,7 @@
 # Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 # SPDX-License-Identifier: MIT AND BSD-3-Clause
 #
-# Time rounding cases adapted from Go. See tests/licenses/go.txt.
+# Time rounding cases adapted from Go. See licenses/go.txt.
 # Copyright 2009 The Go Authors. All rights reserved.
 # https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/time/time_test.go#L281-L389
 

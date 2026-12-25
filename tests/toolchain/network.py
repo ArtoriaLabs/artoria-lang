@@ -8,10 +8,12 @@ import http.server
 import socket
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
+from certificates import Certificates
 from native import run
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "network"
@@ -150,6 +152,11 @@ def verify(compiler, work):
         with serve(address, HTTP) as port:
             run([client, f"http://{host}:{port}", port], timeout=20)
     print("Verified HTTP framing and persistent connections")
+    with tempfile.TemporaryDirectory(dir=work) as directory:
+        fixtures = Certificates(Path(directory))
+        fixtures.prepare()
+        run([build(compiler, work, "certificates"), fixtures.directory])
+        print("Verified private certificate paths and service identities")
 
 
 if __name__ == "__main__":
