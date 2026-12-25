@@ -1,0 +1,134 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.concurrent import gather, gather_with
+from std.errors import CommonError
+from std.memory.ownership import transferable
+from std.sync.atomic import Atomic
+
+oneof Rejected {
+	BadItem(value usize)
+}
+
+@pure
+func check_item(value usize) Result<usize, Rejected> {
+	if value % 7 == 0 {
+		return_err Rejected.BadItem(value)
+	}
+	return value ^ 3
+}
+
+@test
+func ordered_outcomes() Result {
+	var inputs usize[1000]
+	for i in usize(0)..inputs.len {
+		inputs[i] = i
+	}
+	scoped batch := gather(inputs, check_item, workers: 8)?
+	assert(batch.remaining == inputs.len)?
+	var index usize
+	for batch.remaining > 0 {
+		item := batch.next()
+		if item is Result.Err {
+			var valid bool
+			if item.error is Rejected.BadItem(value) {
+				valid = value == index
+			}
+			item.ignore_error()
+			assert(valid && index % 7 == 0)?
+		} else {
+			assert(index % 7 != 0 && item.value == (index ^ 3))?
+		}
+		index = checked(index + 1)?
+	}
+	assert(index == inputs.len)?
+}
+
+@private @thread_safe var successes Atomic<uint32>
+@private @thread_safe var failures Atomic<uint32>
+
+@transferable
+struct Ticket {
+	var failed bool
+
+	@pure
+	static func create(rejected bool) @owned Ticket => Ticket{failed: rejected}
+
+	@no_heap
+	func destroy() {
+		if this.failed {
+			_ = failures.fetch_add(1)
+		} else {
+			_ = successes.fetch_add(1)
+		}
+	}
+}
+
+@pure
+func make_ticket(id int32) Result<Ticket, Ticket> {
+	if id % 2 == 0 {
+		return_err Ticket.create(true)
+	}
+	return Ticket.create(false)
+}
+
+func consume_first(items int32[]) Result {
+	scoped batch := gather(items, make_ticket, workers: 3)?
+	if batch.remaining > 0 {
+		first := batch.next()
+		if first is Result.Err {
+			first.ignore_error()
+			return_err CommonError.InvalidValue
+		}
+		scoped ticket := move(first.value)
+		assert(!ticket.failed)?
+	}
+	return_err CommonError.Cancelled
+}
+
+@test
+func discard_remaining_owners() Result {
+	successes.store(0)
+	failures.store(0)
+	items := int32[5]{1, 2, 3, 4, 5}
+	stopped := consume_first(items)
+	valid := stopped is Result.Err(CommonError.Cancelled)
+	stopped.ignore_error()
+	assert(valid && successes.load() == 3 && failures.load() == 2)?
+}
+
+struct Totals {
+	var count Atomic<usize>
+	var sum Atomic<usize>
+}
+
+@no_heap
+func record(@borrow totals Totals, value usize) Result {
+	_ = totals.count.fetch_add(1)
+	_ = totals.sum.fetch_add(value)
+}
+
+@test
+func concurrency_limits_and_void() Result {
+	var totals Totals
+	values := usize[4]{5, 10, 20, 1}
+	rejected := gather_with(totals, values, record, workers: 0)
+	if rejected is Result.Success {
+		rejected.destroy()
+		return_err CommonError.AssertionFailed
+	}
+	invalid := rejected is Result.Err(CommonError.InvalidArgument)
+	rejected.ignore_error()
+	assert(invalid)?
+	scoped empty := gather_with(totals, values[..0], record, workers: 4)?
+	assert(empty.remaining == 0 && totals.count.load() == 0)?
+	scoped serial := gather_with(totals, values, record, workers: 1)?
+	scoped parallel := gather_with(totals, values, record, workers: 100)?
+	for serial.remaining > 0 {
+		serial.next()?
+	}
+	for parallel.remaining > 0 {
+		parallel.next()?
+	}
+	assert(totals.count.load() == 8 && totals.sum.load() == 72)?
+}

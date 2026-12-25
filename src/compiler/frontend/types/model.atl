@@ -16,7 +16,6 @@ from compiler.frontend.analysis.feedback import Feedback
 from compiler.target.abi.faults import codes
 from compiler.frontend.types.attributes.data import Metadata
 from compiler.frontend.types.keys.registry import Registry as TypeKeys
-from std.collections.map import Map
 from compiler.target.abi.layout import trace_size, aligned, view_size
 from compiler.frontend.syntax.scope import lookup
 from compiler.frontend.syntax.tree import Syntax, Op, Node
@@ -90,7 +89,7 @@ struct Type {
 	var choices Domain
 	var default_member int64
 	var mask uint64
-	var register_result, no_copy, thread_safe, transferable, padded, bounded, factory_only, nonzero, type_key bool
+	var register_result, no_copy, thread_safe, transferable, private_view, padded, bounded, factory_only, nonzero, type_key bool
 	var niche, flags, custom_default, needs_value, borrows, stored_loans, exclusive_view bool
 	var immutable, subclassed, descendant_loans, needs_init, needs_drop, observable, synchronized, shared_reads bool
 
@@ -118,9 +117,14 @@ struct Type {
 		_ => false,
 	}
 
+	// An address-only view can be borrowed by generic code too. Its
+	// backing record, unlike a copyable descriptor, must remain in place.
+	@pure @inline
+	func borrowed_record() bool => this.form == Form.record && this.borrows && !this.opaque && !this.exclusive_view
+
 	@pure
 	func inline_view() bool =>
-		this.form == Form.record && this.borrows && !this.opaque && !this.no_copy
+		this.borrowed_record() && !this.no_copy
 
 	// The descriptor travels by value. Its content keeps the loan.
 	@pure @inline
@@ -192,6 +196,17 @@ struct Type {
 		this.form == Form.record && this.self_contained() && !this.no_copy && !this.needs_value &&
 		!this.needs_init && !this.type_key && this.invariants == 0
 
+	// Readonly descriptors can only be shared if their elements can.
+	// A lock protecting a resource may itself allow concurrent reads.
+	@pure
+	func can_share() bool {
+		if this.parameter {
+			return this.promises.has(Ability.shareable)
+		}
+		return this.thread_safe || this.synchronized || (this.plain() && !this.opaque && !this.may_retain()) ||
+			(this.copied_view() && !this.private_view && !this.exclusive_view)
+	}
+
 	// Moving an owner to a different thread is independent of allowing
 	// concurrent reads. Neither borrows nor dependencies travel with it.
 	@pure
@@ -262,7 +277,7 @@ struct Info {
 	var retained, immutable, immediate, pooled, consuming, compile_time, evaluated bool
 	var inline_site InlineSite
 	var inline_candidate, nested_rejected, pure, provided, foreign, requires_unsafe, unavailable, readonly, locked bool
-	var heap, uses_external, uses_backing, writes_receiver, worker, worker_start, stale, shared_stale, reversed_test, live, expanded, pending_body bool
+	var heap, uses_external, uses_backing, writes_receiver, thread_target, stale, shared_stale, reversed_test, live, expanded, pending_body bool
 
 	@pure @inline
 	func same_type(@borrow other Info) bool =>
@@ -365,7 +380,6 @@ class Model {
 	@private var resolving_elements bool
 	var contracts, tables, families, services List<int64>
 	var keys TypeKeys
-	@private var workers Map<int64, int64>
 	var invariants List<FieldOrder>
 	var clauses List<ValueClause>
 	var field_ranges List<FieldRange>
@@ -427,7 +441,6 @@ class Model {
 		pending this.services = List<int64>.new()?
 		pending this.contracts = List<int64>.new()?
 		pending this.keys = TypeKeys.new()?
-		pending this.workers = Map<int64, int64>.new()?
 		pending this.invariants = List<FieldOrder>.new()?
 		pending this.clauses = List<ValueClause>.new()?
 		pending this.field_ranges = List<FieldRange>.new()?
@@ -482,7 +495,6 @@ class Model {
 		this.field_ranges.destroy()
 		this.clauses.destroy()
 		this.invariants.destroy()
-		this.workers.destroy()
 		this.keys.destroy()
 		this.contracts.destroy()
 		this.services.destroy()
@@ -619,19 +631,6 @@ class Model {
 		.f64 => this.f64,
 		.text => this.text,
 		_ => 0,
-	}
-
-	// A worker returning registers needs one entry point for the scheduler.
-	func worker_adapter(worker, token int64) Result<int64> {
-		if found := this.workers.find(worker)? {
-			return this.workers.values().at(found)?
-		}
-		typ := this.info(worker).typ
-		id := this.details.allocate()?
-		this.details.set(id, Info{typ: typ, offset: token, receiver: worker})?
-		this.workers.set(worker, id)?
-		this.functions.append(id)?
-		return id
 	}
 
 	@pure @inline
@@ -976,6 +975,7 @@ class Model {
 				}
 			case Form.slice:
 				t.size = view_size
+				this.inherit_lifetime(t, this.types.len, elem, LifetimeUse.view)?
 			case Form.array:
 				t.no_copy = inner.no_copy
 				t.custom_default = inner.custom_default

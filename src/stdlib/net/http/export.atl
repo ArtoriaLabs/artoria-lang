@@ -8,13 +8,23 @@ from std.net.http.response export Response
 from std.net.http.request import request_head, write_head
 from std.net.http.response import receive
 from std.net.http.url import Url, validate_target
-from std.net.http.reader import Reader, budget
-from std.net.tcp import Tcp
+from std.net.http.reader import Reader
+from std.net.http.stream import Stream
+from std.crypto.x509.anchors import Anchor
+from std.crypto.x509.trust export TrustStore
 from std.time import Duration, Deadline, second
+
+@private
+struct Limits {
+	var timeout Duration
+	var max_body, max_headers usize
+}
 
 // A client contains policy only. Requests may run concurrently and each
 // response owns its body, headers and optional chunk trailers.
 struct Client {
+	// A nonempty private bundle replaces system trust for HTTPS.
+	@readonly @borrow var trust Anchor[]
 	var timeout Duration
 	var max_body, max_headers usize
 
@@ -27,11 +37,11 @@ struct Client {
 		this.request(Method.post, url, body, headers)
 
 	@internal @pure
-	func settings() Result<Client> {
+	func settings() Result<Limits> {
 		if this.timeout.ns < 0 {
 			return_err CommonError.InvalidArgument
 		}
-		var limits Client = this
+		limits := Limits{timeout: this.timeout, max_body: this.max_body, max_headers: this.max_headers}
 		if limits.timeout.ns == 0 {
 			limits.timeout.ns = 30 * second
 		}
@@ -48,9 +58,9 @@ struct Client {
 	func request(method Method, url string, body string = "", headers Headers? = null) Result<Response> {
 		limits := this.settings()?
 		deadline := Deadline.after(limits.timeout)
-		parsed := endpoint(url)?
+		parsed := Url.parse(url)?
 		scoped head := request_head(method, url, parsed, body.len, headers)?
-		scoped stream := Tcp.new(parsed.host(url), parsed.port, budget(deadline)?)?
+		scoped stream := Stream.new(parsed.host(url), parsed.port, parsed.secure, this.trust, deadline)?
 		scoped input := Reader.new(deadline)?
 		return exchange(stream, input, limits, deadline, method, head.text(), body)
 	}
@@ -59,24 +69,13 @@ struct Client {
 	func open(origin string) Result<Session> => Session.new(origin, this)
 }
 
-@private @no_heap
-func endpoint(url string) Result<Url> {
-	parsed := Url.parse(url)?
-	if parsed.secure {
-		return_err CommonError.Unsupported
-	}
-	return parsed
-}
-
 @private
-func exchange(@borrow_mut stream Tcp, @borrow_mut input Reader, limits Client, deadline Deadline,
+func exchange(@borrow_mut stream Stream, @borrow_mut input Reader, limits Limits, deadline Deadline,
 				method Method, header, body string) Result<Response> {
 	input.begin(deadline)
-	stream.timeout = budget(deadline)?
-	stream.write(header)?
+	stream.write(header, deadline)?
 	if body.len != 0 {
-		stream.timeout = budget(deadline)?
-		stream.write(body)?
+		stream.write(body, deadline)?
 	}
 	return receive(input, stream, method, limits.max_body, limits.max_headers)
 }
@@ -84,16 +83,16 @@ func exchange(@borrow_mut stream Tcp, @borrow_mut input Reader, limits Client, d
 // One origin and one in-flight request per connection. Independent workers
 // can each own a session while sharing the same immutable client policy.
 struct Session {
-	@private var limits Client
+	@private var limits Limits
 	@private @owned var authority string
-	@private var stream Tcp
+	@private var stream Stream
 	@private var input Reader
 	@private var head bytes
 
 	func new(origin string, client Client) {
 		this.limits = client.settings()?
 		deadline := Deadline.after(this.limits.timeout)
-		parsed := endpoint(origin)?
+		parsed := Url.parse(origin)?
 		target := parsed.target(origin)
 		if (target.len != 0 && target != "/") || parsed.target_end != origin.len {
 			return_err CommonError.InvalidArgument
@@ -101,12 +100,9 @@ struct Session {
 		pending this.authority = parsed.authority(origin).clone()?
 		pending this.head = bytes.new(256)?
 		pending this.input = Reader.new(deadline)?
-		pending this.stream = Tcp.new(parsed.host(origin), parsed.port, budget(deadline)?)?
+		pending this.stream = Stream.new(parsed.host(origin), parsed.port, parsed.secure, client.trust, deadline)?
 	}
 
-#ifdef KERNEL_LINUX
-	@no_heap
-#endif
 	func destroy() {
 		this.stream.destroy()
 		this.input.destroy()
@@ -116,6 +112,14 @@ struct Session {
 
 	@pure
 	func ready() bool => this.input.ready()
+
+	// Finish an authenticated conversation explicitly when the caller
+	// needs to observe write errors during shutdown.
+	@owned(this)
+	func close() Result {
+		defer this.destroy()
+		return this.stream.shutdown(Deadline.after(this.limits.timeout))
+	}
 
 	func get(path string, headers Headers? = null) Result<Response> =>
 		this.request(Method.get, path, "", headers)

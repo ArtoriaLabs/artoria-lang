@@ -1,93 +1,171 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from std.generics import ResultType
-import std.memory
+//
+// Scoped jobs join before releasing their inputs.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/std/src/thread/scoped.rs#L141-L173
+
+from std.generics import Any, BorrowDescriptor, Copyable, Plain, Shareable, Transferable, TransferableResult
+from std.memory import Block
 from std.memory.layout import size_of
 import std.raw
-import std.thread.context
+from std.thread.context import Context, prepare
 import std.thread.platform
 from std.errors import CommonError
 
-// Call as thread.start(worker, input). The adapter receives the checked
-// entry, its argument and the byte count of any by-value input to copy.
-@worker_start
-func start<R ResultType>(entry, input, copy_size usize) Result<Job<R>> =>
-	Job<R>.new(entry, input, copy_size)
+@private type Value = Plain & Copyable & Transferable
 
-// Consume the job and transfer the worker's own Result to the caller.
-func join<R ResultType>(@owned job Job<R>) R {
+@thread_safe
+type Worker<I Value, R TransferableResult> = func(input I) R
+
+@thread_safe
+type Reader<I Shareable, R TransferableResult> = func(@borrow input I) R
+
+@thread_safe
+type Writer<I Transferable, R TransferableResult> = func(@borrow_mut input I) R
+
+// The worker receives a private copy. The caller can immediately reuse input.
+@thread_safe
+func start<I Value, R TransferableResult>(work Worker<I, R>, input I) Result<Job<R>> {
+	packet := Copied<I, R>{operation: work, value: input}
+	slot := allocate_slot<R>(size_of<Copied<I, R>>())?
+	unsafe {
+		raw.store(slot.ptr(), packet)
+		return Job<R>.new(raw.callback(run_copy<I, R>), move(slot))
+	}
+}
+
+// Both borrows end at join or destruction, including early returns.
+@thread_safe @depends(input)
+func start_read<I Shareable, R TransferableResult>(work Reader<I, R>, @borrow input I) Result<Job<R>> {
+	slot := capture<R>(work, input)?
+	unsafe {
+		return Job<R>.new(raw.callback(run_read<I, R>), move(slot))
+	}
+}
+
+@thread_safe @depends(input)
+func start_mut<I Transferable, R TransferableResult>(work Writer<I, R>, @borrow_mut input I) Result<Job<R>> {
+	slot := capture<R>(work, input)?
+	unsafe {
+		return Job<R>.new(raw.callback(run_mut<I, R>), move(slot))
+	}
+}
+
+func join<R TransferableResult>(@owned job Job<R>) R {
 	defer job.destroy()
 	return job.finish()
 }
 
 @private
-struct Work {
-	var entry, argument uint64
-}
-
-@private @thread_safe
-func run(address uint64) uint32 {
-	unsafe {
-		task := raw.load<Work>(address)
-		context.run(task.entry, unchecked(address + size_of<Work>()), task.argument)
-	}
-	return 0
-}
-
-// Keep the allocation and native launch independent of input and result
-// types. The worker can run before spawn returns. Only the caller uses
-// the OS handle.
-@private @unsafe @thread_safe
-func launch(@borrow_mut job NativeJob, entry, input, copy_size, result_size usize) Result {
-	unsafe {
-		argument := unchecked(size_of<Work>() + result_size + 7) & ~usize(7)
-		job.storage = memory.allocate(unchecked(argument + copy_size))?
-		task := Work{entry: entry, argument: input}
-		if copy_size != 0 {
-			task.argument = unchecked(job.storage + argument)
-			raw.move_bytes(task.argument, input, copy_size)
-		}
-		raw.store(job.storage, task)
-		context.prepare()
-		job.handle = platform.spawn(raw.callback(run), job.storage)
-		if job.handle == 0 {
-			memory.free(job.storage)
-			return_err CommonError.IO
-		}
-	}
+struct Copied<I Value, R TransferableResult> {
+	@required var operation Worker<I, R>
+	@required var value I
 }
 
 @private
-struct NativeJob {
-	var handle, storage uint64
+struct Borrowed<F Plain> {
+	@required var operation F
+	var source usize
 }
 
-// A job pins borrowed input until join or destruction. A pending job waits
-// and discards the result if an error prevents an explicit join.
+// Input and output never coexist. The worker loads its packet before
+// overwriting the same allocation with the complete, typed result.
+@private @thread_safe
+func allocate_slot<R TransferableResult>(size usize) Result<Block> =>
+	Block.new(size < size_of<R>() ? size_of<R>() : size)
+
+@private @thread_safe
+func capture<R TransferableResult, F Plain, I Any>(work F, @borrow input I) Result<Block> {
+	size := size_of<Borrowed<F>>()
+	if I is BorrowDescriptor {
+		size = checked(size + size_of<I>())?
+	}
+	slot := allocate_slot<R>(size)?
+	unsafe {
+		packet := Borrowed<F>{operation: work, source: raw.address(input)}
+		if I is BorrowDescriptor {
+			// A temporary slice or class reference may leave its stack
+			// slot. The underlying data stays pinned by @depends.
+			dst := unchecked(slot.ptr() + size_of<Borrowed<F>>())
+			raw.move_bytes(dst, packet.source, size_of<I>())
+			packet.source = dst
+		}
+		raw.store(slot.ptr(), packet)
+	}
+	return move(slot)
+}
+
+@private @thread_safe
+func run_copy<I Value, R TransferableResult>(slot uint64) uint32 {
+	var local Context
+	local.enter()
+	unsafe {
+		packet := raw.load<Copied<I, R>>(slot)
+		raw.put<R>(slot, packet.operation(packet.value))
+	}
+	local.leave()
+	return 0
+}
+
+@private @thread_safe
+func run_read<I Shareable, R TransferableResult>(slot uint64) uint32 {
+	var local Context
+	local.enter()
+	unsafe {
+		packet := raw.load<Borrowed<Reader<I, R>>>(slot)
+		@borrow input := raw.borrow<I>(packet, packet.source)
+		raw.put<R>(slot, packet.operation(input))
+	}
+	local.leave()
+	return 0
+}
+
+@private @thread_safe
+func run_mut<I Transferable, R TransferableResult>(slot uint64) uint32 {
+	var local Context
+	local.enter()
+	unsafe {
+		packet := raw.load<Borrowed<Writer<I, R>>>(slot)
+		work := packet.operation
+		source := packet.source
+		@borrow_mut input := raw.borrow_mut<I>(packet, source)
+		raw.put<R>(slot, work(input))
+	}
+	local.leave()
+	return 0
+}
+
+// The worker may finish before spawn returns. Only the caller owns
+// the OS handle. Abandoning a job waits and discards either outcome.
 @no_copy
-struct Job<R ResultType> {
-	@private var native NativeJob
+struct Job<R TransferableResult> {
+	@private var handle usize
+	@private @owned var storage Block
 
 	@internal @thread_safe
-	func new(entry, input, copy_size usize) {
+	func new(entry usize, slot @owned Block) {
+		pending this.storage = move(slot)
+		prepare()
 		unsafe {
-			launch(this.native, entry, input, copy_size, size_of<R>())?
+			this.handle = platform.spawn(entry, this.storage.ptr())
+		}
+		if unlikely(this.handle == 0) {
+			return_err CommonError.IO
 		}
 	}
 
 	@internal @thread_safe
 	func finish() R {
 		unsafe {
-			platform.wait(this.native.handle)
-			this.native.handle = 0
-			defer memory.free(this.native.storage)
-			return raw.take<R>(unchecked(this.native.storage + size_of<Work>()))
+			platform.wait(this.handle)
+			this.handle = 0
+			return raw.take<R>(this.storage.ptr())
 		}
 	}
 
 	func destroy() {
-		if this.native.handle != 0 {
+		if this.handle != 0 {
 			result := this.finish()
 			if result is Result.Err {
 				result.ignore_error()
@@ -95,5 +173,6 @@ struct Job<R ResultType> {
 				result.destroy()
 			}
 		}
+		this.storage.destroy()
 	}
 }

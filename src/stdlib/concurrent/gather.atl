@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Ordered results and independent per-item failures follow asyncio.gather.
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Lib/asyncio/tasks.py#L810-L913
+// Dynamic index assignment with a bounded number of participants.
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Threading.Tasks.Parallel/src/System/Threading/Tasks/Parallel.ForEachAsync.cs#L90-L174
+// Forward consumption and destruction of a partially drained buffer.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/alloc/src/vec/into_iter.rs#L269-L290
+
+from std.contracts import requires
+import std.memory
+from std.errors import CommonError
+from std.generics import Plain, Shareable, TransferableResult
+from std.memory.layout import size_of, max_elements
+from std.sync.atomic import Atomic
+from std.thread import Job, start_read, join
+import std.raw
+
+@thread_safe
+type Work<I Shareable, R TransferableResult> = func(item I) R
+
+@thread_safe
+type ContextWork<C Shareable, I Shareable, R TransferableResult> = func(@borrow context C, item I) R
+
+// The caller participates, so workers is the total concurrency limit.
+// The outer Result describes scheduling. Item errors stay in their slots.
+func gather<I Shareable, R TransferableResult>(items I[], work Work<I, R>, workers usize) Result<Results<R>> =>
+	gather_with(work, items, invoke<I, R>, workers)
+
+@private
+func invoke<I Shareable, R TransferableResult>(@borrow work Work<I, R>, item I) R => work(item)
+
+func gather_with<C Shareable, I Shareable, R TransferableResult>(@borrow context C, items I[],
+		work ContextWork<C, I, R>, workers usize) Result<Results<R>> {
+	if unlikely(workers == 0) {
+		return_err CommonError.InvalidArgument
+	}
+	pending results := Results<R>.new(items.len)?
+	if items.len == 0 {
+		return move(results)
+	}
+	limit := workers < items.len ? workers : items.len
+	unsafe {
+		if limit == 1 {
+			output := results.storage()
+			for index in usize(0)..items.len {
+				slot := unchecked(output + index * size_of<R>())
+				raw.put<R>(slot, work(context, items[index]))
+			}
+			results.publish(items.len)
+			return move(results)
+		}
+		// Both addresses stay within this scope. distribute joins all
+		// writers before returning, including on a partial launch.
+		@borrow queue := Queue<I, ContextWork<C, I, R>>{
+			items: items, operation: work, context: raw.address(context), output: results.storage(),
+		}
+		status := distribute<C, I, R>(queue, limit)
+		claimed := queue.cursor.load()
+		results.publish(claimed < items.len ? claimed : items.len)
+		status?
+	}
+	return move(results)
+}
+
+@private @no_copy @thread_safe
+struct Queue<I Shareable, F Plain> {
+	@required @readonly var items I[]
+	@required @readonly var operation F
+	@readonly var context, output usize
+	var cursor Atomic<usize>
+}
+
+@private
+func distribute<C Shareable, I Shareable, R TransferableResult>(
+		@borrow queue Queue<I, ContextWork<C, I, R>>, limit usize) Result {
+	scoped jobs := List<@owned Job<Result>>.new(checked(limit - 1)?)?
+	// One worker can drain a small batch before its siblings start.
+	for jobs.len < jobs.capacity && queue.cursor.load() < queue.items.len {
+		job := start_read(drain<C, I, R>, queue)?
+		jobs.push(move(job))
+	}
+	drain<C, I, R>(queue)?
+	for jobs.len > 0 {
+		job := jobs.pop()?
+		join(move(job))?
+	}
+}
+
+// Each successful claim is followed by exactly one initialization. No
+// allocation, cancellation or propagation may skip the store after a claim.
+@private @thread_safe
+func drain<C Shareable, I Shareable, R TransferableResult>(@borrow queue Queue<I, ContextWork<C, I, R>>) Result {
+	unsafe {
+		@borrow context := raw.borrow<C>(queue, queue.context)
+		for {
+			index := queue.cursor.fetch_add(1)
+			if index >= queue.items.len {
+				return
+			}
+			slot := unchecked(queue.output + index * size_of<R>())
+			raw.put<R>(slot, queue.operation(context, queue.items[index]))
+		}
+	}
+}
+
+// Consuming a slot transfers the exact success or failure to the caller.
+// An early return disposes of the unconsumed suffix, in input order.
+@no_copy
+struct Results<R TransferableResult> {
+	@private var data, cursor usize
+	@private_set var remaining usize
+
+	@internal
+	func new(count usize) {
+		if count > max_elements<R>() {
+			return_err CommonError.Overflow
+		}
+		if count != 0 {
+			unsafe {
+				this.data = memory.allocate(checked(count * size_of<R>())?)?
+			}
+			this.cursor = this.data
+		}
+	}
+
+	@internal @readonly @unsafe @no_heap
+	func storage() usize => this.data
+
+	// The producer must have joined every writer. Exactly the prefix
+	// [0, count) contains initialized values, each owned by this buffer.
+	@internal @unsafe @no_heap
+	func publish(count usize) {
+		this.remaining = count
+	}
+
+	@requires(this.remaining > 0)
+	@no_heap
+	func next() R {
+		slot := this.cursor
+		this.remaining -= 1
+		this.cursor = unchecked(this.cursor + size_of<R>())
+		unsafe {
+			return raw.take<R>(slot)
+		}
+	}
+
+	func destroy() {
+		for this.remaining > 0 {
+			result := this.next()
+			if result is Result.Err {
+				result.ignore_error()
+			} else {
+				result.destroy()
+			}
+		}
+		if this.data != 0 {
+			unsafe {
+				memory.free(this.data)
+			}
+		}
+	}
+}

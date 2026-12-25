@@ -7,6 +7,7 @@ import contextlib
 import http.server
 import socket
 import socketserver
+import ssl
 import sys
 import tempfile
 import threading
@@ -61,7 +62,16 @@ class HTTP(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
 
     def do_GET(self):
-        if self.path in ("/identity", "/retire"):
+        if self.path.startswith("/batch/"):
+            # Three independent requests must reach the server together.
+            # A serial client cannot satisfy this barrier.
+            self.server.batch.wait(timeout=8)
+            body = self.path.removeprefix("/batch/").encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        elif self.path in ("/identity", "/retire"):
             # The source port stays fixed for the lifetime of a TCP connection.
             body = str(self.client_address[1]).encode()
             self.send_response(200)
@@ -82,8 +92,10 @@ class HTTP(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"HTTP/1.1 204 No Content\r\n\r\n")
         elif self.path == "/forbidden":
             self.wfile.write(b"HTTP/1.1 204 No Content\r\nContent-Length: 3\r\n\r\nabc")
-        elif self.path == "/missing":
+        elif self.path in ("/missing", "/truncated"):
             self.close_connection = True
+            if self.path == "/truncated":
+                self.request.truncated = True
             self.wfile.write(b"HTTP/1.0 404 Not Found\r\n\r\nabsent")
         elif self.path == "/delayed":
             self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
@@ -104,13 +116,30 @@ class Datagram(socketserver.BaseRequestHandler):
 
 
 @contextlib.contextmanager
-def serve(address, handler):
+def serve(address, handler, tls=None, clean_shutdown=None):
     base = socketserver.UDPServer if handler is Datagram else socketserver.ThreadingTCPServer
 
     class Server(base):
         address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
 
+        def finish_request(self, request, client_address):
+            if tls is None:
+                return super().finish_request(request, client_address)
+            request.settimeout(5)
+            # Handshakes run on the request thread, so rejected chains
+            # and slow peers never hold the listening socket.
+            with contextlib.suppress(OSError):
+                with tls.wrap_socket(request, server_side=True) as secured:
+                    if secured.selected_alpn_protocol() != "http/1.1":
+                        raise ValueError("HTTP/1.1 was not negotiated")
+                    super().finish_request(secured, client_address)
+                    if not getattr(secured, "truncated", False):
+                        secured.unwrap().close()
+                        clean_shutdown.set()
+
     with Server((address, 0), handler) as server:
+        if tls is not None:
+            server.batch = threading.Barrier(3)
         thread = threading.Thread(target=server.serve_forever, args=(0.03,))
         thread.start()
         try:
@@ -137,6 +166,30 @@ def build(compiler, work, name):
     return program
 
 
+def verify_tls(client, fixtures):
+    directory = fixtures.directory
+    for leaf, suite in (("leaf", "TLS_CHACHA20_POLY1305_SHA256"), ("rsa", "TLS_AES_128_GCM_SHA256")):
+        names = []
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
+        if hasattr(context, "set_ciphersuites"):
+            context.set_ciphersuites(suite)
+        context.load_cert_chain(directory / f"{leaf}.chain", directory / f"{leaf}.key")
+        context.set_alpn_protocols(["http/1.1"])
+        context.sni_callback = lambda sock, name, ctx: names.append(name)
+        if leaf == "rsa":
+            context.verify_mode = ssl.CERT_OPTIONAL
+            context.load_verify_locations(directory / "root.pem")
+        closed = threading.Event()
+        with serve("127.0.0.1", HTTP, context, closed) as port:
+            run([client, directory / "root.pem", port, directory / "other.pem"], timeout=30)
+        if not closed.is_set():
+            raise ValueError("no authenticated TLS shutdown")
+        if not {"localhost", "other.localhost", None}.issubset(names):
+            raise ValueError(f"wrong DNS/IP server names: {names}")
+        print("Verified TLS 1.3 HTTP sessions with", leaf, suite if hasattr(context, "set_ciphersuites") else "")
+
+
 def verify(compiler, work):
     client = build(compiler, work, "transport")
     addresses = ["127.0.0.1"]
@@ -157,6 +210,7 @@ def verify(compiler, work):
         fixtures.prepare()
         run([build(compiler, work, "certificates"), fixtures.directory])
         print("Verified private certificate paths and service identities")
+        verify_tls(build(compiler, work, "https"), fixtures)
 
 
 if __name__ == "__main__":
