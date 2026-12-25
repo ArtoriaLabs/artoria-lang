@@ -4,10 +4,30 @@
 // Widening sign-bit reduction inspired by sse2neon (MIT).
 // https://github.com/DLTcollab/sse2neon/blob/1a577cfd0f32a2e7969397e397eb17e25952c4c9/sse2neon.h#L4544-L4622
 
-from compiler.backend.arm64.encoding import binary, unary, vector_temp
+from compiler.backend.arm64.encoding import binary, unary, vector_key, vector_temp
 from compiler.backend.risc.text import Text
 from compiler.ir.lanes import vector
+from compiler.target.vector.neon import shuffle as plan_shuffle, Pattern
 from std.codegen.steps import Step, Operation
+
+// AESE and AESD add the key before the substitution. ATL adds it after
+// the round, including any MixColumns, on every target.
+// https://github.com/google/highway/blob/ace37789586c74f28840d3fabe3078cf04762423/hwy/ops/arm_neon-inl.h#L8988-L9030
+@private
+func aes(@borrow_mut t Text, op Operation, dst, src uint32) {
+	inverse := op == Operation.aes_inverse_round || op == Operation.aes_inverse_last_round
+	key := src
+	if src == dst {
+		key = vector_key
+		t.emit(binary(0x4ea01c00, key, src, src))
+	}
+	t.emit(binary(0x6e201c00, vector_temp, vector_temp, vector_temp))
+	t.emit(unary(inverse ? uint32(0x4e285800) : uint32(0x4e284800), dst, vector_temp))
+	if op == Operation.aes_round || op == Operation.aes_inverse_round {
+		t.emit(unary(inverse ? uint32(0x4e287800) : uint32(0x4e286800), dst, dst))
+	}
+	t.emit(binary(0x6e201c00, dst, dst, key))
+}
 
 // USHR puts each sign in bit zero. At each USRA, double the lane
 // width and shift the upper group's bits next to the lower group's.
@@ -23,40 +43,53 @@ func high_bits(@borrow_mut t Text, dst, src uint32) {
 	t.emit(unary(0x0e023c00, dst, vector_temp)) // UMOV Wd, .H[0]
 }
 
-// An interleave or a cyclic permutation needs one instruction. The
-// general case builds a scratch vector before overwriting either input.
 @private
 func shuffle(@borrow_mut t Text, dst, src, mask uint32) {
-	if mask == 0x44 {
-		// ZIP1 Vd.2D, Vn.2D, Vm.2D combines the low halves.
-		// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/internal/obj/arm64/asm7.go#L7164
-		t.emit(binary(0x4ec03800, dst, dst, src))
-	} else if mask == 0x88 || mask == 0xdd {
-		op := mask == 0x88 ? uint32(0x4e801800) : uint32(0x4e805800)
-		t.emit(binary(op, dst, dst, src))
-	} else if dst == src && (mask == 0x50 || mask == 0xfa) {
-		// Duplicate the low or high pair of 32-bit lanes.
-		t.emit(binary(mask == 0x50 ? uint32(0x4e803800) : uint32(0x4e807800), dst, src, src))
-	} else if dst == src && mask == 0xb1 {
-		// REV64 Vd.4S, Vn.4S swaps adjacent words in both halves.
-		t.emit(unary(0x4ea00800, dst, src))
-	} else if mask == 0 {
-		if dst == src {
-			t.emit(unary(0x4e040400, dst, src))
-		} else {
-			// ZIP the low words, then duplicate each of the first two.
-			t.emit(binary(0x4e803800, dst, dst, src))
-			t.emit(binary(0x4e803800, dst, dst, dst))
-		}
-	} else if dst == src && (mask == 0x39 || mask == 0x4e || mask == 0x93) {
-		t.emit(binary(0x6e000000 | ((mask & 3) << 13), dst, src, src))
-	} else {
-		for lane in uint32(0)..4 {
-			from_lane := (mask >> (lane * 2)) & 3
-			op := uint32(0x6e040400) | (lane << 19) | (from_lane << 13)
-			t.emit(unary(op, vector_temp, lane < 2 ? dst : src))
-		}
-		t.emit(binary(0x4ea01c00, dst, vector_temp, vector_temp))
+	plan := plan_shuffle(mask, dst == src)
+	switch plan.pattern {
+		case .identity:
+			return
+		case .zip_low, .zip_high:
+			op := plan.pattern == Pattern.zip_low ? uint32(0x4ec03800) : uint32(0x4ec07800)
+			t.emit(binary(op, dst, dst, src)) // ZIP1 or ZIP2 .2D
+		case .even, .odd:
+			op := plan.pattern == Pattern.even ? uint32(0x4e801800) : uint32(0x4e805800)
+			t.emit(binary(op, dst, dst, src)) // UZP1 or UZP2 .4S
+		case .high_half:
+			t.emit(unary(0x6e184400, dst, src))
+		case .rotate:
+			t.emit(binary(0x6e000000 | ((mask & 3) << 13), dst, dst, src))
+		case .reverse_pairs:
+			t.emit(unary(0x4ea00800, dst, src))
+		case .repeat_low, .repeat_high:
+			op := plan.pattern == Pattern.repeat_low ? uint32(0x4e803800) : uint32(0x4e807800)
+			t.emit(binary(op, dst, src, src))
+		case .broadcast:
+			t.emit(unary(0x4e040400 | ((mask & 3) << 19), dst, src))
+		case .broadcast_pair:
+			// Select a pair from each vector, then duplicate both words.
+			first := (mask & 2) == 0 ? uint32(0x4e803800) : uint32(0x4e807800)
+			second := (mask & 1) == 0 ? uint32(0x4e803800) : uint32(0x4e807800)
+			t.emit(binary(first, dst, dst, src))
+			t.emit(binary(second, dst, dst, dst))
+		case .insert:
+			from_left := dst
+			if plan.save {
+				from_left = vector_temp
+				t.emit(binary(0x4ea01c00, vector_temp, dst, dst))
+			}
+			order := plan.batches
+			for order != 0 {
+				for lane in uint32(0)..4 {
+					if (order & (uint32(1) << lane)) == 0 {
+						continue
+					}
+					from_lane := (mask >> (lane * 2)) & 3
+					op := uint32(0x6e040400) | (lane << 19) | (from_lane << 13)
+					t.emit(unary(op, dst, lane < 2 || dst == src ? from_left : src))
+				}
+				order = order >> 4
+			}
 	}
 }
 
@@ -114,6 +147,13 @@ func floating(@borrow_mut t Text, step Step, dst, src uint32) Result<void, Error
 			t.emit(binary(0x6e201c00, dst, dst, dst))
 		case .vector_xor:
 			t.emit(binary(0x6e201c00, dst, dst, src))
+		case .aes_round, .aes_last_round, .aes_inverse_round, .aes_inverse_last_round:
+			aes(t, step.op, dst, src)
+		case .aes_inverse_mix:
+			t.emit(unary(0x4e287800, dst, src))
+		case .clmul_low, .clmul_high:
+			op := step.op == Operation.clmul_low ? uint32(0x0ee0e000) : uint32(0x4ee0e000)
+			t.emit(binary(op, dst, dst, src)) // PMULL or PMULL2
 		case .equal_words:
 			t.emit(binary(0x6ea08c00, dst, dst, src))
 		case .equal_halves:

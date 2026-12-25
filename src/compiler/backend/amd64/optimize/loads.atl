@@ -1,62 +1,143 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Machine-level common expression elimination with fixed registers.
+// Track available copies and unaligned loads in a single pass per block.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/MachineCSE.cpp#L392-L461
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/regcprop.cc#L41-L65
 
 from compiler.backend.amd64.ir.instructions import Asm, Args, Inst
-from compiler.backend.amd64.ir.effects import effects, local_operands, xmm_access
-from compiler.backend.amd64.ir.registers import xmm_bit
-
-// Bound both the scan and the cost of inserting a copy, including slots
-// already removed by other passes. Legality is independent of this budget.
-@private const reuse_window int64 = 16
+from compiler.backend.amd64.ir.effects import Effect, effects, local_operands, reads_destination
+from compiler.backend.amd64.ir.registers import Reg, number, vector, xmm_bit
 
 @private @pure @inline
 func same_address(@borrow a, b Inst) bool =>
 	a.src == b.src && a.index == b.index && a.scale == b.scale &&
 		a.value == b.value && a.target == b.target
 
-// Keep the original load at its original address and point in the
-// program. Cross only vector operations which cannot store, change the
-// address registers or transfer control.
+// A new definition of either end invalidates a copy. The source stamp
+// avoids an inverse list of all registers holding a copy of that value.
+@private
+struct Available {
+	var copies, loads uint32
+	var source Reg[16]
+	var stamp, written, touched, site usize[16]
+
+	@pure @inline
+	func original(reg Reg) Reg {
+		if (this.copies & xmm_bit(reg)) == 0 {
+			return reg
+		}
+		i := number(reg) & 15
+		owner := this.source[i]
+		return this.stamp[i] == this.written[number(owner) & 15] ? owner : reg
+	}
+
+	// At most one active load per physical register. A non-local
+	// instruction ends the region before it can change memory or an
+	// address component.
+	@pure
+	func matching(code Inst[], load Inst) Result<usize?> {
+		mask := this.loads
+		for mask != 0 {
+			i := mask.trailing_zeros() & 15
+			at := this.site[i]
+			if same_address(load, code.at(at)?) {
+				return at
+			}
+			mask &= mask - 1
+		}
+		return null
+	}
+}
+
+// The previous load was consumed by a destructive operation. Preserve
+// it in the new destination only if that register was unused throughout
+// the interval. Retire all load sites after moving instructions. Thus
+// no instruction shifts twice, even in a very long basic block.
+@private @no_heap
+func preserve(@borrow_mut code Inst[], first, last usize, old_reg, new_reg Reg) Result {
+	(code.at_mut(first)?).dst = new_reg
+	start := checked(first + 1)?
+	for last > start {
+		code.set(last, code.at(last - 1)?)?
+		last--
+	}
+	code.set(start, Inst{op: Asm.movaps, dst: old_reg, src: new_reg, width: 16})?
+}
+
 @no_heap
-func reuse_load(@borrow_mut code List<Inst>, at, end int64, load Inst) Result {
-	var touched uint32
-	var changed bool
-	limit := unchecked(at + reuse_window + 1)
-	for i in unchecked(at + 1)..(end < limit ? end : limit) {
-		ins := code.at(i)?
+func forward(@borrow_mut code Inst[]) Result {
+	var state Available
+	for i in usize(0)..code.len {
+		ins := code[i]
 		if ins.op == Asm.omit {
 			continue
 		}
 		effect := effects(ins.op)
 		if !local_operands(ins, effect) {
-			return
+			state.loads = 0
+			if effect.has_any(Effect.call | Effect.control_edge | Effect.exit) {
+				state.copies = 0
+			}
 		}
-		if ins.op == Asm.movdqu && ins.args == Args.load && same_address(load, ins) {
-			if !changed {
-				if ins.dst == load.dst {
-					return code.set(i, Inst{})
+		if !effect.has(Effect.sse) {
+			continue
+		}
+		now := i + 1
+		dst := number(ins.dst) & 15
+		bit := xmm_bit(ins.dst)
+		if ins.op == Asm.movdqu && ins.args == Args.load {
+			if previous := state.matching(code, ins)? {
+				holder := (code.at(previous)?).dst
+				if state.written[number(holder) & 15] == checked(previous + 1)? {
+					ins = Inst{op: Asm.movaps, dst: ins.dst, src: holder, width: 16}
+					code[i] = ins
+				} else if state.touched[dst] <= previous {
+					preserve(code, previous, i, holder, ins.dst)?
+					state.loads = 0
+					state.copies &= ~bit
+					state.written[dst] = now
+					state.touched[dst] = now
+					continue
 				}
-				return code.set(i, Inst{op: Asm.movaps, dst: ins.dst, src: load.dst, width: 16})
 			}
-			if (touched & xmm_bit(ins.dst)) != 0 {
-				return
+			if ins.args == Args.load {
+				state.site[dst] = i
+				state.loads |= bit
 			}
-			// A destructive operation consumed the first value. Its next
-			// destination is free throughout the interval. Load there and
-			// copy into the destructive operand, using the vacated slot.
-			(code.at_mut(at)?).dst = ins.dst
-			j := i
-			for j > unchecked(at + 1) {
-				code.set(j, code.at(j - 1)?)?
-				j--
-			}
-			return code.set(j, Inst{op: Asm.movaps, dst: load.dst, src: ins.dst, width: 16})
 		}
-		use := xmm_access(ins, effect)
-		changed = changed || (use.writes & xmm_bit(load.dst)) != 0
-		touched |= use.reads | use.writes
+		if ins.args == Args.store {
+			if ins.op == Asm.movdqu {
+				code[i].dst = state.original(ins.dst)
+			}
+			continue
+		}
+		if effect.has(Effect.read_src) && ins.args != Args.load && vector(ins.src) {
+			// Never turn a zero idiom or a tied input into a new dependency.
+			if ins.src != ins.dst || !reads_destination(ins, effect) {
+				ins.src = state.original(ins.src)
+				code[i].src = ins.src
+			}
+			state.touched[number(ins.src) & 15] = now
+		}
+		if bit == 0 {
+			continue
+		}
+		state.touched[dst] = now
+		if !effect.has(Effect.write_dst) {
+			continue
+		}
+		if ins.op == Asm.movaps && ins.args == Args.pair {
+			if ins.dst == ins.src || state.original(ins.dst) == ins.src {
+				code[i] = Inst{}
+				continue
+			}
+			state.copies |= bit
+			state.source[dst] = ins.src
+			state.stamp[dst] = state.written[number(ins.src) & 15]
+		} else {
+			state.copies &= ~bit
+		}
+		state.written[dst] = now
 	}
 }

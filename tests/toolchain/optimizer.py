@@ -541,6 +541,8 @@ def check_vector_shapes(compiler, listing):
         "invert_pixels": ("vector_sub", "u8x16"),
         "mix_samples": ("vector_sub", "u16x8"),
         "advance_times": ("vector_add", "u64x2"),
+        "cross_pairs": ("vector_xor", "u128"),
+        "rotate_words": ("vector_xor", "u128"),
         "scale_wave": ("vector_fmul", "f32x4"),
         "divide_wave": ("vector_fdiv", "f64x2"),
         "translate_wave": ("vector_fadd", "f64x2"),

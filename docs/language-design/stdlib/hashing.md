@@ -19,3 +19,9 @@ Addition and subtraction wrap independently. Shifts and rotations take a
 constant from 0 through 31. For `shuffle_u32x4(a, b, mask)` the low two
 pairs of bits select two lanes of `a` and the high pairs select two lanes
 of `b`. The same code works on CPUs without vector instructions.
+
+`std.simd.pairs` operates on `U64x2`, an alias for `uint64[2]`.
+On AMD64 and ARM64, `std.simd.crypto` exposes AES rounds and carry-less
+products under the corresponding `std.cpu` guards. The AES round functions
+add the supplied key last on both architectures. `std.crypto.aesgcm`
+selects these paths independently and has portable ATL fallbacks.

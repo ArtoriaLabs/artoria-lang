@@ -1,0 +1,92 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Reflected GHASH and Karatsuba multiplication, adapted from Go.
+// Copyright 2024 The Go Authors. All rights reserved. See licenses/go.txt.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/aes/gcm/_asm/gcm/gcm_amd64_asm.go#L57-L220
+
+#platform ARCH_AMD64 || ARCH_ARM64
+
+from std.cpu import Feature, requires_cpu
+from std.memory.layout import bit_cast
+from std.simd import U64x2
+from std.simd.pairs import xor_u64x2 as combine, swap_u64x2, zip_low_u64x2, zip_high_u64x2
+from std.simd.crypto import clmul_low, clmul_high
+
+@private const reduction uint64 = 0xc200000000000000
+@private const polynomial = uint64[2]{reduction, 0}
+
+// Keep the coefficients in reflected order. This needs only a byte
+// swap on input and output, without reversing the bits within each byte.
+@private @pure @inline
+func decode(@borrow data byte[16]) U64x2 {
+	words := bit_cast<U64x2>(data)
+	return U64x2{words[1].swap_bytes(), words[0].swap_bytes()}
+}
+
+@private @pure @inline
+func halves(a U64x2) U64x2 => combine(a, swap_u64x2(a))
+
+@private @pure @inline
+@requires_cpu(Feature.carryless_multiply)
+func fold(low U64x2) U64x2 => combine(swap_u64x2(low), clmul_low(low, polynomial))
+
+@private
+struct Multiplier {
+	var factor, middle U64x2
+
+	// Multiplication by x in the reflected field compensates for the
+	// extra bit shifted out by the two 64-bit reduction steps.
+	@pure
+	static func prepare(@borrow key byte[16]) Multiplier {
+		h := decode(key)
+		mask := unchecked(uint64(0) - (h[1] >> 63))
+		low := (h[0] << 1) ^ (mask & 1)
+		high := ((h[1] << 1) | (h[0] >> 63)) ^ (mask & reduction)
+		doubled := U64x2{low, high}
+		return Multiplier{factor: doubled, middle: halves(doubled)}
+	}
+
+	@pure @inline
+	@requires_cpu(Feature.carryless_multiply)
+	func product(a U64x2) U64x2 {
+		first := clmul_low(a, this.factor)
+		last := clmul_high(a, this.factor)
+		cross := combine(clmul_low(halves(a), this.middle), combine(first, last))
+		var zero U64x2
+		low := combine(first, zip_low_u64x2(zero, cross))
+		high := combine(last, zip_high_u64x2(cross, zero))
+		return combine(fold(fold(low)), high)
+	}
+
+	@pure
+	@requires_cpu(Feature.carryless_multiply)
+	func absorb(initial U64x2, input byte[]) U64x2 {
+		sum := initial
+		var pos usize
+		for pos < input.len && input.len - pos >= 16 {
+			@borrow block := input[pos..+16]
+			sum = this.product(combine(sum, decode(block)))
+			pos += 16
+		}
+		if pos < input.len {
+			var tail byte[16]
+			for (@borrow_mut dst), src in zip_shortest(tail, input[pos..]) {
+				dst = src
+			}
+			sum = this.product(combine(sum, decode(tail)))
+		}
+		return sum
+	}
+}
+
+@pure
+@requires_cpu(Feature.carryless_multiply)
+func authenticate(@borrow subkey, mask byte[16], header, body byte[]) byte[16] {
+	h := Multiplier.prepare(subkey)
+	var start U64x2
+	sum := h.absorb(h.absorb(start, header), body)
+	lengths := U64x2{uint64(body.len) << 3, uint64(header.len) << 3}
+	tag := combine(h.product(combine(sum, lengths)), decode(mask))
+	return bit_cast<byte[16]>(U64x2{tag[1].swap_bytes(), tag[0].swap_bytes()})
+}

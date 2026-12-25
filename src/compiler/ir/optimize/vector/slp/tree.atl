@@ -20,12 +20,14 @@ from compiler.ir.optimize.vector.profit import Price
 from compiler.ir.optimize.vector.report import Decision
 from compiler.target.vector.capabilities import Simd
 from compiler.ir.optimize.vector.operations import operation, shift_step
+from compiler.ir.optimize.vector.slp.permutation import Permutation
 
 // One lane's pattern in reverse execution order. Matching establishes
 // a single address permutation before any instructions are scheduled.
 @private
 struct Term {
 	var op Operation
+	var order Permutation
 	var left, value int64
 	var slot, offset, pointer_value, origin int64
 }
@@ -59,7 +61,7 @@ struct Tree {
 
 	// The source order can differ from the address order. Distinct,
 	// element-aligned offsets in a single span form a complete set once
-	// every lane is present. Each load must follow that same permutation.
+	// every lane is present. Input lanes can have their own permutation.
 	@no_heap
 	func begin_lane(at, byte_offset int64) bool {
 		span := this.shape.span()
@@ -120,10 +122,17 @@ struct Tree {
 			if this.position == this.terms.len {
 				return false
 			}
-			@borrow first := this.terms.at(this.position)?
-			stride := term.op == Operation.read ? this.delta : int64(0)
-			if term.op != first.op || term.slot != first.slot || term.pointer_value != first.pointer_value ||
-				term.offset != unchecked(first.offset + stride) {
+			@borrow_mut first := this.terms.at_mut(this.position)?
+			if term.op != first.op || term.slot != first.slot || term.pointer_value != first.pointer_value {
+				return false
+			}
+			if term.op == Operation.read {
+				stride := checked(term.offset - first.offset)?
+				if stride != this.delta && (this.shape.span() != 16 ||
+						!first.order.record(this.delta, stride, this.shape.width)) {
+					return false
+				}
+			} else if term.offset != first.offset {
 				return false
 			}
 		}
@@ -133,13 +142,18 @@ struct Tree {
 
 	@private
 	func memory(g Graph, id int64, @borrow use Transfer) Result<bool> {
-		pointer_value := g.input(id, Role.address)?
-		if pointer_value == 0 {
+		var pointer_value int64
+		if use.indirect {
+			pointer_value = g.input(id, Role.address)?
+			if pointer_value == 0 {
+				return false
+			}
+			address := g.values.at(pointer_value)?
+			if address.block == (g.values.at(id)?).block && address.at >= this.floor {
+				this.floor = checked(address.at + 1)?
+			}
+		} else if !(g.storage.homes.at(use.slot)?).private_memory() {
 			return false
-		}
-		address := g.values.at(pointer_value)?
-		if address.block == (g.values.at(id)?).block && address.at >= this.floor {
-			this.floor = unchecked(address.at + 1)
 		}
 		if use.slot == this.pointer {
 			if pointer_value != this.pointer_value {
@@ -152,7 +166,8 @@ struct Tree {
 				this.reason = Decision.memory
 				return false
 			}
-		} else if (g.storage.homes.at(this.pointer)?).loan != Mode.write || (g.storage.homes.at(use.slot)?).loan == Mode.plain {
+		} else if this.pointer_value != 0 && use.indirect &&
+				((g.storage.homes.at(this.pointer)?).loan != Mode.write || (g.storage.homes.at(use.slot)?).loan == Mode.plain) {
 			this.reason = Decision.memory
 			return false
 		}
@@ -222,7 +237,7 @@ struct Tree {
 				if use.slot == 0 || use.global_id != 0 || use.reference {
 					return false
 				}
-				if use.indirect {
+				if use.indirect || (g.storage.homes.at(use.slot)?).exposed {
 					return this.memory(g, id, use)
 				}
 				source := g.input(id, Role.operand)?
@@ -255,8 +270,21 @@ struct Tree {
 			i--
 			term := this.terms.at(i)?
 			if term.op == Operation.read || term.op == Operation.splat {
-				address := term.op == Operation.read ? unchecked(term.offset + this.low) : term.offset
-				term.value = expr.input(Part{op: term.op, slot: term.slot, offset: address, origin: term.origin})?
+				address := term.op == Operation.read ? checked(term.offset + this.low)? : term.offset
+				var mask int64
+				if term.order.reordered {
+					if shuffle := term.order.layout(this.low) {
+						address = checked(address + shuffle.offset)?
+						mask = shuffle.mask
+					} else {
+						return Decision.memory
+					}
+				}
+				term.value = expr.input(Part{op: term.op, slot: term.slot, offset: address, origin: term.origin,
+					local: term.op == Operation.read && term.pointer_value == 0})?
+				if term.order.reordered {
+					term.value = expr.compute(Operation.shuffle, term.value, 0, mask)?
+				}
 			} else if term.left == 0 {
 				term.value = expr.compute(term.op, (this.terms.at(next)?).value, 0, term.offset)?
 			} else {
@@ -279,7 +307,7 @@ struct Tree {
 	func publish(expr Expression, s Schedule, @borrow_mut plan Layout, at int64) Result {
 		output := emit(expr, s, plan, at)?
 		plan.before(at, Step{
-			op: Operation.write, args: Args.indirect, target: this.pointer,
+			op: Operation.write, args: this.pointer_value == 0 ? Args.local : Args.indirect, target: this.pointer,
 			value: unchecked(this.offset + this.low), dst: output, width: byte.wrap(this.shape.span()),
 		})?
 	}

@@ -81,8 +81,8 @@ startup, application code cannot call hooks directly.
 
 Use the same uppercase, prefixed target names in source and manifests,
 including custom targets. Reserve `OS_` and `ARCH_` for target facts so
-project flags cannot assert a second OS or architecture. Support `&&`,
-`||`, `!` and grouping in file constraints.
+project flags cannot assert a second OS or architecture. Use `&&`,
+`||`, `!` and grouping with `#platform` or source `#if`.
 
 ```atl
 #platform OS_WINDOWS && ARCH_AMD64
@@ -96,3 +96,32 @@ An OS named `amd64` on ARM64 selects `OS_AMD64 && ARCH_ARM64`. Keep CPU
 features, execution constraints and available services separate. In
 particular, ARM64 firmware with the MMU off needs alignment-safe loads,
 stores and aggregate copies even when SIMD is available.
+
+## Optional instructions
+
+Use `#if ARCH_AMD64 || ARCH_ARM64` around imports and code that require
+those backends. Within a target, `std.cpu` reports the features available
+to the running program. Select a path outside the hot loop.
+
+```atl
+import std.cpu
+from std.cpu import Feature, requires_cpu
+
+@requires_cpu(Feature.aes, Feature.carryless_multiply)
+@no_heap
+func accelerated() { /* ... */ }
+
+@no_heap
+func process() {
+	if cpu.has(Feature.aes | Feature.carryless_multiply) {
+		accelerated()
+	} else {
+		portable()
+	}
+}
+```
+
+Every path to a direct call must establish all required features, either
+by a guard with a constant mask or by the caller's own requirements.
+The attribute adds no check at function entry. A guarded function cannot
+escape as an ordinary callback. Put the guard in a wrapper to pass one.

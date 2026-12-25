@@ -1,0 +1,120 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// FIPS 197, sections 4 and 5. The key schedule and all rounds avoid
+// indexing memory by secret data.
+// https://doi.org/10.6028/NIST.FIPS.197-upd1
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/aes/aes_generic.go#L148-L165
+
+from std.crypto.internal.aes.layers import add_key, mix_columns, shift_rows
+from std.crypto.internal.aes.planes import Batch, ColumnBlock, pack, unpack, sub_word
+from std.crypto.internal.aes.substitute import Planes, substitute
+from std.memory.layout import bit_cast
+#if ARCH_AMD64 || ARCH_ARM64
+import std.cpu
+from std.cpu import Feature, requires_cpu
+from std.simd import xor_u32x4
+from std.simd.crypto import aes_round, aes_last_round
+#endif
+
+// AES uses 4, 6 or 8 key words and exactly NK + 6 rounds. Store only
+// the round keys needed by this instantiation, including the initial key.
+struct Schedule<const NK usize> {
+	@private @required var rounds ColumnBlock[NK + 7]
+
+	@pure
+	static func keyed(@borrow key byte[NK * 4]) Schedule<NK> {
+		var expanded uint32[(NK + 7) * 4]
+		seed := bit_cast<uint32[NK]>(key)
+		for (@borrow_mut word), part in zip_shortest(expanded, seed) {
+			word = part
+		}
+		var constant uint32 = 1
+		for i in NK..expanded.len {
+			temp := expanded[i - 1]
+			if i % NK == 0 {
+				temp = sub_word(temp.rotate_right(8)) ^ constant
+				constant = ((constant & 0x7f) << 1) ^ ((constant >> 7) * 0x1b)
+			} else if NK == 8 && i % NK == 4 {
+				temp = sub_word(temp)
+			}
+			expanded[i] = expanded[i - NK] ^ temp
+		}
+		return Schedule<NK>{rounds: bit_cast<ColumnBlock[NK + 7]>(expanded)}
+	}
+
+	// Pack once for a stream of blocks on machines without AES instructions.
+	@pure
+	func portable() Portable<NK> {
+		var rounds_packed Planes[NK + 7]
+		for (@borrow_mut output), words in zip_shortest(rounds_packed, this.rounds) {
+			output = pack(Batch{words, words, words, words})
+		}
+		return Portable<NK>{rounds: rounds_packed}
+	}
+
+	@no_heap @readonly @thread_safe
+	func encrypt(@borrow input byte[16]) byte[16] {
+#if ARCH_AMD64 || ARCH_ARM64
+		if cpu.has(Feature.aes) {
+			state := xor_u32x4(bit_cast<ColumnBlock>(input), this.rounds[0])
+			for i in usize(1)..this.rounds.len - 1 {
+				state = aes_round(state, this.rounds[i])
+			}
+			last := aes_last_round(state, this.rounds[this.rounds.len - 1])
+			return bit_cast<byte[16]>(last)
+		}
+#endif
+		return this.portable().encrypt(input)
+	}
+
+#if ARCH_AMD64 || ARCH_ARM64
+	// Independent chains let the processor overlap four rounds and
+	// reuse each round key. Select the implementation before the loop.
+	@requires_cpu(Feature.aes)
+	@pure
+	func encrypt_four(@borrow input Batch) Batch {
+		a := xor_u32x4(input[0], this.rounds[0])
+		b := xor_u32x4(input[1], this.rounds[0])
+		c := xor_u32x4(input[2], this.rounds[0])
+		d := xor_u32x4(input[3], this.rounds[0])
+		for i in usize(1)..this.rounds.len - 1 {
+			key := this.rounds[i]
+			a = aes_round(a, key)
+			b = aes_round(b, key)
+			c = aes_round(c, key)
+			d = aes_round(d, key)
+		}
+		last := this.rounds[this.rounds.len - 1]
+		return Batch{aes_last_round(a, last), aes_last_round(b, last),
+			aes_last_round(c, last), aes_last_round(d, last)}
+	}
+#endif
+}
+
+struct Portable<const NK usize> {
+	@required var rounds Planes[NK + 7]
+
+	@pure
+	func encrypt_batch(@borrow input Batch) Batch {
+		state := pack(input)
+		add_key(state, this.rounds[0])
+		for i in usize(1)..this.rounds.len {
+			state = substitute(state)
+			shift_rows(state)
+			if i != this.rounds.len - 1 {
+				mix_columns(state)
+			}
+			add_key(state, this.rounds[i])
+		}
+		return unpack(state)
+	}
+
+	@pure
+	func encrypt(@borrow input byte[16]) byte[16] {
+		var batch Batch
+		batch[0] = bit_cast<ColumnBlock>(input)
+		output := this.encrypt_batch(batch)
+		return bit_cast<byte[16]>(output[0])
+	}
+}
