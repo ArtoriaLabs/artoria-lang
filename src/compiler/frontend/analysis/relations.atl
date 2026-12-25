@@ -33,7 +33,7 @@ from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Form
 
 @private @pure
-func covers(m Model, a, b Place) bool => a.same(b) || declared(m, a, b)
+func covers(m Model, a, b Place, typ int64) bool => a.same(b) || declared(m, a, b, typ)
 
 struct Change {
 	var trend Trend
@@ -574,18 +574,18 @@ struct Relations {
 		for links.at != 0 {
 			fact := this.entries.at(unchecked(links.at - 1))?
 			links.advance(fact)
-			// A full view copies a length unchanged. A widened integer
-			// projection may refer to a different physical width.
-			if !fact.relation() || fact.typ != input.typ ||
-					(fact.source_type != 0 && fact.source_type != input.typ) {
+			if !fact.relation() {
 				continue
 			}
-			if fact.a.same(current) {
+			// Preserve the direction of a lossless cast. Its input can
+			// have a different type and width from the saved result.
+			source_type := fact.source_type != 0 ? fact.source_type : fact.typ
+			if fact.typ == input.typ && fact.a.same(current) {
 				if fact.b.same(prior) && fact.op == Operator.equal {
 					return
 				}
 				fact.a = prior
-			} else if fact.b.same(current) {
+			} else if source_type == input.typ && fact.b.same(current) {
 				fact.b = prior
 			} else {
 				continue
@@ -593,6 +593,7 @@ struct Relations {
 			this.entries.append(Comparison{
 				a: fact.a, b: fact.b, typ: fact.typ, op: fact.op, previous: head,
 				distance: fact.distance, exact: fact.exact, derived: fact.derived, term: fact.term,
+				source_type: fact.source_type, same_order: fact.same_order,
 			})?
 			head = this.entries.len
 		}
@@ -662,8 +663,19 @@ struct Relations {
 				src = this.frozen_alias(src, value.typ)?
 			}
 			if !src.overlaps(target) {
+				// A converted temporary can die at the end of this statement.
+				// Preserve the value relation to its live input, never a
+				// relation to a temporary slot after that slot is reused.
+				projected := this.projection(src, value.typ)?
+				if projected != 0 {
+					cast := this.entries.at(projected - 1)?
+					cast.a = place(target)
+					cast.previous = this.head
+					this.entries.append(cast)?
+					this.restore(this.entries.len)?
+				}
 				this.entries.append(Comparison{
-					a: place(target), b: src, typ: target.typ, previous: this.head, op: Operator.equal,
+					a: place(target), b: src, typ: target.typ, previous: this.head, op: Operator.equal, derived: true,
 				})?
 				this.restore(this.entries.len)?
 			}
@@ -1524,7 +1536,26 @@ struct Relations {
 	@private @readonly
 	func compare_values(m Model, @borrow a, b Value, strict, direct bool) Result<bool> {
 		if a.typ == b.typ {
-			return this.in_domain(m, a, b, strict, direct)
+			if this.in_domain(m, a, b, strict, direct)? {
+				return true
+			}
+			// An equal-width conversion may reuse the original location.
+			// If both endpoints fit both orders, retry the whole path in
+			// the other order. Never switch order at an intermediate node.
+			// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L357-L363
+			if direct || this.head == 0 || a.slot == 0 || b.slot == 0 ||
+				!a.bounds.nonnegative_in_both(a.size) || !b.bounds.nonnegative_in_both(b.size) ||
+				m.typ(a.typ).parameter {
+				return false
+			}
+			signed := a.form == Form.signed_number
+			other := switch a.size {
+				1 => signed ? m.u8 : m.i8,
+				2 => signed ? m.u16 : m.i16,
+				4 => signed ? m.u32 : m.i32,
+				_ => signed ? m.u64 : m.i64,
+			}
+			return this.in_domain(m, shape(m, a, other), shape(m, b, other), strict, false)
 		}
 		x := m.typ(a.typ)
 		y := m.typ(b.typ)
@@ -1552,7 +1583,7 @@ struct Relations {
 		}
 		a := place(x)
 		b := place(y)
-		if !strict && covers(m, a, b) {
+		if !strict && covers(m, a, b, x.typ) {
 			return true
 		}
 		var indirect, weak bool
@@ -1565,7 +1596,7 @@ struct Relations {
 			}
 			if fact.op == Operator.unequal {
 				if strict && fact.connects(a, b) {
-					if weak || hi == lo || covers(m, a, b) {
+					if weak || hi == lo || covers(m, a, b, x.typ) {
 						return true
 					}
 					strict = false
@@ -1573,7 +1604,7 @@ struct Relations {
 				continue
 			}
 			if a.same(fact.a) {
-				if covers(m, fact.b, b) {
+				if covers(m, fact.b, b, x.typ) {
 					if !strict || fact.op == Operator.less {
 						return true
 					}
@@ -1582,7 +1613,7 @@ struct Relations {
 				indirect = true
 			}
 			if fact.op == Operator.equal && a.same(fact.b) {
-				if covers(m, fact.a, b) {
+				if covers(m, fact.a, b, x.typ) {
 					if !strict {
 						return true
 					}
@@ -1735,7 +1766,7 @@ struct Relations {
 					return true
 				}
 			}
-			if current.field > 0 {
+			if current.field > 0 && m.info(current.field).typ == typ {
 				info := m.info(current.field)
 				@borrow field := m.field_ranges.at(unchecked(info.field_range - 1))?
 				if field.bounds.known && ((field.bounds.hi == minimum && enough) ||
