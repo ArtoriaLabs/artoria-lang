@@ -6,65 +6,66 @@
 import std.thread
 
 func both(data byte[]) Result<int64> {
-	pending job := thread.start(checksum, data)?
+	pending job := thread.start_read(checksum, data)?
 	other_work()?
 	return thread.join(move(job))
 }
 ```
 
-Each start creates an OS thread. The named worker takes one argument and
-returns a self-contained Result. Plain inputs are copied. A string, plain
-slice or thread-safe handle can be borrowed until join. An exclusive borrow
-of a transferable owner also excludes reads. A borrowed worker must finish within
-the starting function, even with `@depends`. It can hold a local descriptor.
+Each start creates an OS thread. The callback takes one input and returns
+a `Result`. Use a struct for multiple fields. ATL infers the types from the
+callback and the input.
 
-Import `transferable` from `std.memory.ownership` and apply `@transferable`
-to a struct, oneof or `@sealed` class to allow ownership to cross threads.
-Stored types must also transfer. Both success and failure payloads are
-checked. Concurrent access requires a separate guarantee. For raw storage
-the author must ensure another thread may use and release it.
+| Function | Callback | What the caller can do before join |
+| --- | --- | --- |
+| `start` | `Worker<I, R>` | Reuse the original plain value immediately |
+| `start_read` | `Reader<I, R>` | Keep reading the shared input |
+| `start_mut` | `Writer<I, R>` | Leave the input to the worker exclusively |
 
-Use `SelfContained` from `std.generics` when a type must retain no outside
-loans. Use `Transferable` when it must also be safe to move to another
-thread. Plain values and owned strings satisfy both.
+`thread.join(move(job))` returns the original result, including its error
+type. Dropping a job waits and discards the result. A pending job therefore
+finishes on an early error before an earlier pending input is freed. Scoped
+cleanup runs first. Keep a scoped input in a caller or use a scoped job.
 
-`thread.join(move(job))` consumes the owner and returns the worker's typed
-result. Destruction waits and releases any result. A pending job therefore
-finishes on an early error, before an earlier pending input is freed. If
-the input is scoped, start and join in a helper taking a borrow, as above.
-A scoped input would otherwise be destroyed before pending cleanup.
+`Shareable` permits concurrent readonly borrows. `Transferable` permits
+exclusive transfer between threads. A moved owner must be self-contained.
+Import `transferable` from `std.memory.ownership` to declare this on a
+struct, oneof or sealed class. Stored owners must also transfer safely.
+`TransferableResult` checks both payloads. These bounds are in `std.generics`.
 
-Checks follow callees, including interface methods. Workers may read files.
-Mutable globals and direct console output are excluded. `std.os` provides
-`parallelism()`, an estimate of at least one available CPU.
+A function type marked `@thread_safe` requires its targets to pass the
+transitive effect check. Workers may read files. Unsynchronized mutable
+globals and direct console output are excluded. `std.os.parallelism()`
+estimates the available CPU count.
 
-## Library schedulers
+## Ordered batches
 
 ```atl
-from std.generics import ResultType
+from std.concurrent import gather_with
+from std.net.http import Client, Response
 
-@worker_start
-func schedule<R ResultType>(entry, input, copy_size usize) Result<Task<R>> {
-	return Task<R>.new(entry, input, copy_size)
+func fetch(client Client, url string) Result<Response> => client.get(url)
+
+func download(client Client, urls string[]) Result {
+	scoped batch := gather_with(client, urls, fetch, workers: 8)?
+	for batch.remaining > 0 {
+		scoped response := batch.next()?
+		println(response.status)
+	}
 }
-
-// Callers see only the worker and its input.
-pending task := schedule(checksum, data)?
 ```
 
-The compiler checks the worker and infers its **whole** return type `R`.
-The adapter must return an owning struct parameterized by `R`. Passing
-addresses directly, providing explicit type arguments or taking the
-adapter as a callback is invalid.
+Use `gather(items, work, workers: n)` for a one-argument callback. Both
+functions wait for the batch. The positive limit includes the caller.
+Helpers are native threads created for this batch. Each item runs once
+on successful scheduling. A launch failure joins existing helpers before
+releasing the inputs. Already started work can have side effects.
 
-The scheduler owns the execution policy. If `copy_size` is positive, copy
-that many bytes from `input` before returning. Otherwise preserve the word
-as supplied, including a possible address. Call `raw.invoke_result` once
-with separate aligned storage for `R`, then move the result out exactly
-once with `raw.take<R>`. For a fresh native thread use `std.thread.context`
-to prepare shared state before launch and enter the thread heap
-on the worker. Failure or destruction must leave no work using the input.
-A cooperative scheduler can cancel a task that has yet to start.
+The outer `Result` reports scheduling failures. Consume each job's own
+`Result` in input order with `next()`. Prove `remaining > 0` first.
+Bind `outcome := batch.next()` to handle errors individually. Using `?`
+propagates the first error encountered and cleanup drops unread items.
+Use a direct loop when the work is tiny.
 
 ## Protected storage
 

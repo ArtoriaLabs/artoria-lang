@@ -166,6 +166,23 @@ type Inbox = List<@owned Packet>
 the same capacity, cleanup obligation and API as `List<uint8>.new(256)?`.
 Use `byte[]` for a borrowed slice.
 
+## Function types
+
+```atl
+from std.generics import Plain
+
+type Transform<I Plain, O Plain> = func(item I) O
+
+func apply<I Plain, O Plain>(item I, work Transform<I, O>) O => work(item)
+
+@pure
+func widen(item int32) int64 => int64(item)
+```
+
+`apply(12, widen)` infers both types from the signature. Write
+`identity<int32>` to pass a particular specialization of a generic function.
+The callback must match the parameter modes, result and caller obligations.
+
 ## Distinct integers
 
 `type UserId int32` creates a distinct integer with the storage and alignment

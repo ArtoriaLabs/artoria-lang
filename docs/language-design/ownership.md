@@ -43,8 +43,12 @@ explicit mechanisms for persistent references. Check functions against contracts
   an explicit contract connecting their validity to a live owner or access token.
   Forwarding temporary borrows is allowed. Read borrows can coexist; a mutable
   borrow excludes competing access to the protected storage at its level.
-- `value.destroy()`: consume the owner and run its defined resource cleanup.
-  Reject subsequent use, double destruction, and overwriting a live owner.
+- `value.destroy()` consumes the owner. Every destructor declares `@no_heap`
+  and returns nothing. The compiler checks calls, deferred work and cleanup of
+  nested owners. Freeing storage and waiting for a job to release a borrow
+  are allowed. Put fallible work such as flushing in an explicit `close()`
+  or `finish()` that can report an error.
+- Reject subsequent use, double destruction, and overwriting a live owner.
 - Every normal scope exit must release or transfer its outstanding resources,
   including explicitly deferred cleanup. All branches/loops must satisfy this;
   unsupported or unprovable cases are errors. Error returns are normal exits too.
