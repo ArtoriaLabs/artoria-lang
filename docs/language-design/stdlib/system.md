@@ -50,7 +50,16 @@ to reuse a connection, check `session.ready()` before another request,
 and use `move(session).close()?` to send the TLS shutdown alert and observe
 any write error. Dropping an abandoned session only releases resources.
 
-TLS is experimental. It supports TLS 1.3 with X25519 and HTTP/1.1. The
-verifier checks a bundled list of distrusted keys and local Windows
+HTTPS negotiates TLS 1.3 or 1.2. Import `Config`, `Version`, `Ciphers` and
+`Groups` from `std.net.tls` to restrict the offer. For example,
+`Client{tls: Config{minimum: Version.tls13}}` requires 1.3. After opening
+a session, `session.tls_info()` reports the suite, group, `version()` and
+ALPN `protocol()`.
+
+TLS is experimental. Both versions support X25519, P-256, P-384,
+AES-128/256-GCM and ChaCha20-Poly1305. TLS 1.2 requires ECDHE, extended
+master secret and secure renegotiation signaling. Connections use a full
+handshake without resumption or client credentials.
+The verifier checks a bundled list of distrusted keys and local Windows
 disallow entries. It does not fetch CRLs or OCSP responses or implement
 all system trust policies. The implementation needs independent review.

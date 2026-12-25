@@ -1,102 +1,135 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// TLS 1.3 record protection, RFC 8446 sections 5.2 to 5.5 and 7.2.
+// Record protection per RFCs 5246 §6.2.3.3, 5288 §3, 7905 §2 and 8446 §5.
 // https://www.rfc-editor.org/rfc/rfc8446#section-5.2
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/conn.go#L320-L450
 
-import std.crypto.chacha20poly1305 as chacha
-from std.crypto.aesgcm import Aes128
-from std.net.tls.schedule import derive, expand_label
+from std.net.tls.aead import Cipher
+from std.net.tls.protocol import Suite, Version
+from std.net.tls.transcript import Digest
+from std.net.tls.v13.schedule import derive, expand_label
 from std.errors import CommonError
 
-enum Suite: uint16 {
-	@default none = 0, aes128 = 0x1301, chacha20 = 0x1303
-}
+// One direction of one connection. Rotate well before the AES-GCM
+// per-key limit. TLS 1.2 must start a new connection at the limit.
+@private const limit uint64 = 1 << 23
 
 @private
-oneof Cipher {
-	@default Inactive
-	Aes(Aes128)
-	ChaCha(byte[32])
-}
+struct Protection {
+	var nonce byte[12]
+	var additional byte[13]
+	var size usize
 
-// One direction of one connection. Never copy a sequence counter.
-// Rotate well before the TLS 1.3 AES-GCM per-key limit.
-@private const limit uint64 = 1 << 23
+	@pure @inline
+	func aad() @borrow(this) byte[] => this.additional.prefix(this.size)
+}
 
 @no_copy
 struct Traffic {
 	@private var cipher Cipher
 	@private var iv byte[12]
 	@private var sequence uint64
-	@private var material byte[32]
-	@private var suite Suite
+	@private var material Digest
+	@private_set var suite Suite
 
 	@no_heap
-	func install(algorithm Suite, @borrow secret byte[32]) Result {
-		this.cipher = Cipher.Inactive
-		expand_label(secret, "iv", "", this.iv.view_mut())?
-		switch algorithm {
-			case .aes128:
-				var key byte[16]
-				expand_label(secret, "key", "", key.view_mut())?
-				this.cipher = Cipher.Aes(Aes128.keyed(key))
-			case .chacha20:
-				this.cipher = Cipher.ChaCha(derive(secret, "key", "")?)
-			case .none:
-				return_err CommonError.Unsupported
+	func install(algorithm Suite, secret byte[]) Result {
+		if algorithm.version() != Version.tls13 || secret.len != algorithm.prf().size() {
+			return_err CommonError.InvalidArgument
 		}
+		var key byte[32]
+		size := algorithm.key_size()
+		expand_label(secret, "key", "", key[..size])?
+		expand_label(secret, "iv", "", this.iv.view_mut())?
+		this.cipher = Cipher.keyed(algorithm.cipher(), key[..size])?
+		this.material = Digest.from_bytes(secret)?
 		this.suite = algorithm
 		this.sequence = 0
-		this.material = secret
+	}
+
+	@no_heap
+	func install12(algorithm Suite, key, salt byte[]) Result {
+		if algorithm.version() != Version.tls12 || salt.len != algorithm.iv_size() {
+			return_err CommonError.InvalidArgument
+		}
+		this.cipher = Cipher.keyed(algorithm.cipher(), key)?
+		var padded byte[12]
+		for (@borrow_mut dst), src in zip_shortest(padded, salt) {
+			dst = src
+		}
+		this.iv = padded
+		this.suite = algorithm
+		this.sequence = 0
+	}
+
+	// Finished uses the first TLS 1.2 record key. Move it and its current
+	// sequence together, disabling the source before application traffic.
+	@no_heap
+	func transfer(@borrow_mut destination Traffic) {
+		destination.cipher = this.cipher
+		destination.iv = this.iv
+		destination.sequence = this.sequence
+		destination.material = this.material
+		destination.suite = this.suite
+		this.cipher = Cipher.Inactive
+		this.suite = Suite.none
 	}
 
 	@pure
-	func needs_update() bool => this.sequence >= limit - 1
+	func needs_update() bool => this.suite.version() == Version.tls13 && this.sequence >= limit - 1
 
 	@no_heap
 	func update() Result {
+		if this.suite.version() != Version.tls13 {
+			return_err CommonError.InvalidValue
+		}
 		next := derive(this.material, "traffic upd", "")?
 		return this.install(this.suite, next)
 	}
 
+	@pure
+	func explicit_value() uint64 => this.sequence.swap_bytes()
+
+	// In TLS 1.2 the authenticated length excludes the tag and explicit
+	// nonce. The peer's explicit nonce is independent of its sequence.
 	@private @no_heap
-	func next_nonce() Result<byte[12]> {
-		seq := this.sequence
-		if unlikely(seq >= limit) {
+	func protect(@borrow header byte[5], length usize, explicit uint64) Result<Protection> {
+		index := this.sequence
+		if unlikely(index >= limit || length > 65535) {
 			return_err CommonError.CapacityExceeded
 		}
-		nonce := this.iv
-		mask := seq.swap_bytes()
-		nonce.write_le(4, nonce.read_le<uint64>(4)? ^ mask)?
-		this.sequence = seq + 1
-		return nonce
+		var fields Protection
+		fields.nonce = this.iv
+		seq := index.swap_bytes()
+		mask := this.suite.explicit_nonce() ? explicit : seq
+		fields.nonce.write_le(4, this.iv.read_le<uint64>(4)? ^ mask)?
+		if this.suite.version() == Version.tls12 {
+			fields.additional.write_le(0, seq)?
+			fields.additional[8] = header[0]
+			fields.additional[9] = header[1]
+			fields.additional[10] = header[2]
+			fields.additional[11] = byte.wrap(length >> 8)
+			fields.additional[12] = byte.wrap(length)
+			fields.size = 13
+		} else {
+			fields.additional.write_le(0, header)?
+			fields.size = 5
+		}
+		this.sequence = index + 1
+		return fields
 	}
 
 	@no_heap
 	func seal(@borrow header byte[5], @borrow_mut body byte[]) Result<byte[16]> {
-		nonce := this.next_nonce()?
-		switch this.cipher {
-			case .Aes(key):
-				return key.seal(nonce, header, body)
-			case .ChaCha(key):
-				return chacha.seal(key, nonce, header, body)
-			case .Inactive:
-				return_err CommonError.InvalidValue
-		}
+		explicit := this.explicit_value()
+		fields := this.protect(header, body.len, explicit)?
+		return this.cipher.seal(fields.nonce, fields.aad(), body)
 	}
 
 	@no_heap
-	func open(@borrow header byte[5], @borrow_mut body byte[], @borrow tag byte[16]) Result {
-		nonce := this.next_nonce()?
-		switch this.cipher {
-			case .Aes(key):
-				return key.open(nonce, header, body, tag)
-			case .ChaCha(key):
-				return chacha.open(key, nonce, header, body, tag)
-			case .Inactive:
-				return_err CommonError.InvalidValue
-		}
+	func open(@borrow header byte[5], @borrow_mut body byte[], @borrow tag byte[16], explicit uint64 = 0) Result {
+		fields := this.protect(header, body.len, explicit)?
+		return this.cipher.open(fields.nonce, fields.aad(), body, tag)
 	}
 }

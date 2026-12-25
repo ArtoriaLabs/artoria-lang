@@ -131,7 +131,11 @@
     }
     'hashing/openssl' = @{
         Repository = 'openssl/openssl'
-        Paths = 'crypto/sha', 'crypto/perlasm', 'include/openssl/sha.h', 'providers/implementations/digests/sha*.c'
+        Paths = 'crypto/sha', 'crypto/aes', 'crypto/modes', 'crypto/perlasm', 'include/openssl/sha.h', 'providers/implementations/digests/sha*.c'
+    }
+    'crypto/block-ciphers' = @{
+        Repository = 'RustCrypto/block-ciphers'
+        Paths = 'aes'
     }
     'swift/swift' = @{
         Repository = 'swiftlang/swift'

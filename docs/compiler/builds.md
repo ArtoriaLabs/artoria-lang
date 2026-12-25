@@ -7,6 +7,9 @@
   to choose the status. Tests and benchmarks use generated entry points. Calls,
   callbacks, dispatch, cleanup and selected hooks determine which code and
   storage a build needs. `check` also analyzes unused imported bodies.
+- `atl check -all src/stdlib` checks every source in a directory tree for
+  the selected target. It skips nested modules, hidden directories, tests
+  and benchmarks. It does not link an application.
 - `build -timings` reports code and constant sizes before linking, compilation
   phases and cache reuse. Static descriptors count toward constants.
 - Debug builds include class-qualified DWARF method names and source lines.

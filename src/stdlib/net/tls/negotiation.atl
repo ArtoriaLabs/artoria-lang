@@ -1,244 +1,134 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// Full TLS 1.3 client handshake. Receive one complete record at a time.
-// No socket calls, callbacks or application bytes before authentication.
-// RFC 8446 sections 4.4, 5.1 and 7.1.
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client_tls13.go#L46-L160
+// Carry the handshake over TLS records. QUIC has its own packet
+// protection and consumes the same handshake transitions directly.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/conn.go#L620-L757
 
-import std.crypto.random
-import std.crypto.x25519
-import std.net.tls.authentication
-import std.net.tls.client_auth
-import std.net.tls.hello
 import std.net.tls.record
-from std.crypto.subtle import equal
 from std.crypto.x509.anchors import Anchor
-from std.crypto.x509.names import Identity
 from std.errors import CommonError
-from std.hash.sha256.portable import Sha256
+from std.net.tls.handshake import Handshake
+from std.net.tls.protocol import Config, Info, Version
 from std.net.tls.record import Content
-from std.net.tls.schedule import Handshake, TrafficSecrets, finished
-from std.net.tls.traffic import Suite, Traffic
-from std.net.tls.wire import message_size
-from std.time import Time
+from std.net.tls.traffic import Traffic
 
-@private const flight_limit usize = 1048576
+@private const change = "\x14\x03\x03\x00\x01\x01"
 
 @private
 enum Stage: byte {
-	@default initial, hello_sent, extensions, credentials, certificate, proof, finish, ready, closed
-}
-
-@private @no_copy
-struct State {
-	var stage Stage
-	var session, secret byte[32]
-	var transcript Sha256
-	var suite Suite
-	var keys Handshake?
-	var application TrafficSecrets?
-	var sender, receiver Traffic
-	var sent_name, requested bool
-	var cert_start, cert_end usize
-
-	func start(name string, @borrow_mut data, output bytes) Result {
-		var nonce byte[32]
-		random.fill(nonce.view_mut())?
-		random.fill(this.session.view_mut())?
-		random.fill(this.secret.view_mut())?
-		share := x25519.public_key(this.secret)
-		hello.client(data, name, nonce, this.session, share)?
-		this.sent_name = name.len != 0
-		this.transcript.update(data.view())?
-		record.client_hello(output, data.text())?
-		data.clear()
-		this.stage = Stage.hello_sent
-	}
-
-	@no_heap
-	func select(message string) Result {
-		if (message.get(0) ?? 0) != 2 {
-			return_err CommonError.InvalidValue
-		}
-		selected := hello.server(message.drop(4), this.session)?
-		this.transcript.update(message.view())?
-		shared := x25519.shared_secret(this.secret, selected.share)?
-		secrets := Handshake.start(shared, this.transcript.digest()?)?
-		this.suite = selected.suite
-		this.sender.install(this.suite, secrets.traffic.client)?
-		this.receiver.install(this.suite, secrets.traffic.server)?
-		this.keys = secrets
-		this.stage = Stage.extensions
-	}
-
-	// Certificate is retained as offsets into the flight only until
-	// CertificateVerify. The key is borrowed during that single step.
-	@no_heap
-	func authenticate(flight string, offset usize, message string, anchors Anchor[], host string) Result {
-		kind := message.at(0)?
-		body := message.drop(4)
-		switch this.stage {
-			case .extensions:
-				if kind != 8 {
-					return_err CommonError.InvalidValue
-				}
-				hello.encrypted_extensions(body, this.sent_name)?
-				this.stage = Stage.credentials
-			case .credentials, .certificate:
-				if this.stage == Stage.credentials && kind == 13 {
-					client_auth.request(body)?
-					this.requested = true
-					this.stage = Stage.certificate
-				} else if kind == 11 {
-					this.cert_start = checked(offset + 4)?
-					this.cert_end = checked(offset + message.len)?
-					this.stage = Stage.proof
-				} else {
-					return_err CommonError.InvalidValue
-				}
-			case .proof:
-				if kind != 15 {
-					return_err CommonError.InvalidValue
-				}
-				encoded := flight.slice(this.cert_start, this.cert_end)?
-				key := authentication.certificate(encoded, anchors, host, Time.now().unix())?
-				authentication.proof(body, key, this.transcript.digest()?)?
-				this.stage = Stage.finish
-			default:
-				return_err CommonError.InvalidValue
-		}
-		this.transcript.update(message.view())?
-	}
-
-	func confirm(message string, @borrow_mut output bytes) Result {
-		if message.len != 36 || message[0] != 20 {
-			return_err CommonError.InvalidValue
-		}
-		if secrets := this.keys {
-			expected := finished(secrets.traffic.server, this.transcript.digest()?)?
-			if !equal(message.drop(4).view(), expected) {
-				return_err CommonError.PermissionDenied
-			}
-			this.transcript.update(message.view())?
-			this.application = secrets.application(this.transcript.digest()?)?
-			// Middlebox compatibility CCS precedes the second flight.
-			output.extend("\x14\x03\x03\x00\x01\x01")?
-			if this.requested {
-				this.transcript.update(client_auth.empty_certificate.view())?
-				record.seal(this.sender, output, Content.handshake, client_auth.empty_certificate)?
-			}
-			value := finished(secrets.traffic.client, this.transcript.digest()?)?
-			var reply byte[36]
-			reply[0] = 20
-			reply[3] = 32
-			for i, c in value {
-				reply[4 + i] = c
-			}
-			record.seal(this.sender, output, Content.handshake, reply.text())?
-			this.stage = Stage.ready
-			return
-		}
-		return_err CommonError.InvalidValue
-	}
+	@default negotiating, ready, closed
 }
 
 struct Negotiation {
-	@private @readonly @borrow var host string
-	@private @readonly @borrow var trust Anchor[]
-	@private var messages bytes
-	@private var state State
-	@private var pos usize
-	@private var compatibility bool
+	@private var exchange Handshake
+	@private var sender, receiver Traffic
+	@private var stage Stage
+	@private var compatibility usize
 
-	@depends(origin, anchors)
-	func new(origin string, anchors Anchor[], @borrow_mut output bytes) {
-		identity := Identity.parse(origin)?
-		this.host = origin
-		this.trust = anchors
-		pending this.messages = bytes.new(512)?
+	@depends(origin, anchors, protocols)
+	func new(origin string, anchors Anchor[], protocols string[], options Config, @borrow_mut output bytes) {
+		pending this.exchange = Handshake.new(origin, anchors, protocols, options)?
 		output.clear()
-		this.state.start(identity.server_name, this.messages, output)?
+		record.cleartext(output, this.exchange.reply())?
 	}
 
 	@no_heap
-	func destroy() => this.messages.destroy()
+	func destroy() => this.exchange.destroy()
 
-	// Key changes must coincide with a record boundary. Consume each
-	// complete message once, retaining any partial header or body.
+	@pure
+	func info() Info => this.exchange.info()
+
+	@private @no_heap
+	func change_cipher() Result {
+		if this.exchange.version() == Version.tls12 {
+			this.exchange.change_cipher()?
+			return
+		}
+		// A compatibility CCS is ignored in TLS 1.3. Bound the number
+		// of records that can arrive without any handshake progress.
+		if this.compatibility >= 32 {
+			return_err CommonError.CapacityExceeded
+		}
+		this.compatibility++
+	}
+
 	@private
 	func consume(@borrow_mut packet byte[], @borrow_mut output bytes) Result<bool> {
-		clear := this.state.stage == Stage.hello_sent
-		item := record.open(this.state.receiver, packet, !clear, true)?
+		item := record.open(this.receiver, packet, this.exchange.encrypted(), true)?
 		if item.kind == Content.compatibility {
-			if this.compatibility {
-				return_err CommonError.InvalidValue
-			}
-			this.compatibility = true
+			this.change_cipher()?
 			return false
 		}
-		if item.kind != Content.handshake || checked(this.messages.len + item.length)? > flight_limit {
+		if item.kind != Content.handshake {
 			return_err CommonError.InvalidValue
 		}
-		this.messages.extend(item.payload(packet.text()))?
-		for {
-			remaining := this.messages.text().drop(this.pos)
-			if remaining.len < 4 {
-				return false
-			}
-			size := message_size(remaining)?
-			if checked(this.pos + size)? > flight_limit || (clear && size > 65539) {
-				return_err CommonError.CapacityExceeded
-			}
-			if size > remaining.len {
-				return false
-			}
-			if clear {
-				if size != remaining.len {
-					return_err CommonError.InvalidValue
-				}
-				this.state.select(remaining)?
-				this.pos = this.messages.len
-				return false
-			}
-			if this.state.stage == Stage.finish {
-				if size != remaining.len {
-					return_err CommonError.InvalidValue
-				}
-				this.state.confirm(remaining, output)?
-				return true
-			}
-			this.state.authenticate(this.messages.text(), this.pos, remaining.prefix(size), this.trust, this.host)?
-			this.pos = checked(this.pos + size)?
+		event := this.exchange.receive(item.payload(packet.text()))?
+		if this.exchange.version() == Version.tls12 && this.compatibility != 0 {
+			return_err CommonError.InvalidValue
 		}
+		switch event {
+			case .more:
+				return false
+			case .retry:
+				output.extend(change)?
+				record.cleartext(output, this.exchange.reply())?
+			case .handshake_keys:
+				keys := this.exchange.traffic()
+				suite := this.exchange.info().suite
+				this.sender.install(suite, keys.client)?
+				this.receiver.install(suite, keys.server)?
+			case .client_flight:
+				record.cleartext(output, this.exchange.reply())?
+				output.extend(change)?
+				this.exchange.install12(this.sender, this.receiver)?
+				record.seal(this.sender, output, Content.handshake, this.exchange.finished12())?
+			case .established:
+				if this.exchange.version() == Version.tls13 {
+					if !this.exchange.retried() {
+						output.extend(change)?
+					}
+					record.seal(this.sender, output, Content.handshake, this.exchange.reply())?
+				}
+				this.stage = Stage.ready
+				return true
+		}
+		return false
 	}
 
 	func receive(@borrow_mut packet byte[], @borrow_mut output bytes) Result<bool> {
 		output.clear()
-		if this.state.stage == Stage.closed || this.state.stage == Stage.ready {
+		if this.stage != Stage.negotiating {
 			return_err CommonError.InvalidValue
 		}
 		status := this.consume(packet, output)
 		if status is Result.Err {
-			this.state.stage = Stage.closed
+			this.stage = Stage.closed
 			output.clear()
+			if this.sender.suite.version() == Version.automatic {
+				output.extend("\x15\x03\x03\x00\x02\x02\x28").ignore_error()
+			} else {
+				record.seal(this.sender, output, Content.alert, "\x02\x28").ignore_error()
+			}
 		}
 		return status
 	}
 
-	// One successful handshake may initialize exactly one pair of
-	// application record sequences.
+	// A successful handshake can initialize application traffic once.
 	@no_heap
 	func activate(@borrow_mut send, receive Traffic) Result {
-		if this.state.stage != Stage.ready {
+		if this.stage != Stage.ready {
 			return_err CommonError.InvalidValue
 		}
-		this.state.stage = Stage.closed
-		if material := this.state.application {
-			send.install(this.state.suite, material.client)?
-			receive.install(this.state.suite, material.server)?
-			return
+		this.stage = Stage.closed
+		if this.exchange.version() == Version.tls12 {
+			this.sender.transfer(send)
+			this.receiver.transfer(receive)
+		} else {
+			keys := this.exchange.traffic()
+			suite := this.exchange.info().suite
+			send.install(suite, keys.client)?
+			receive.install(suite, keys.server)?
 		}
-		return_err CommonError.InvalidValue
 	}
 }

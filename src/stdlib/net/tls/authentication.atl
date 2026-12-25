@@ -1,7 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// TLS 1.3 server certificates and proof of key possession, RFC 8446
+// Server certificates and proof of key possession, RFC 5246 §7.4 and RFC 8446
 // sections 4.4.2 and 4.4.3. Bind the signature to the transcript through
 // Certificate, excluding CertificateVerify itself.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client_tls13.go#L618-L710
@@ -13,11 +13,32 @@ from std.crypto.x509.verify import Chain
 from std.encoding.binary.reader import input
 from std.errors import CommonError
 from std.net.tls.wire import word
+from std.net.tls.protocol import Scheme, Version
+from std.net.tls.transcript import Digest
+from std.time import Time
+
+// Retain offsets while the handshake buffer grows. Verify the chain
+// once, when the next message supplies the signature to check.
+struct Credentials {
+	@private var start, end usize
+
+	@no_heap
+	func capture(offset, size usize) Result {
+		this.start = checked(offset + 4)?
+		this.end = checked(offset + size)?
+	}
+
+	@no_heap
+	func verify(flight string, roots Anchor[], host string, version Version) Result<@borrow(flight) PublicKey> {
+		encoded := flight.slice(this.start, this.end)?
+		return certificate(encoded, roots, host, Time.now().unix(), version)
+	}
+}
 
 @pure
-func certificate(body string, roots Anchor[], host string, now int64) Result<@borrow(body) PublicKey> {
+func certificate(body string, roots Anchor[], host string, now int64, version Version) Result<@borrow(body) PublicKey> {
 	src := input(body)
-	if src.read_byte()? != 0 {
+	if version == Version.tls13 && src.read_byte()? != 0 {
 		return_err CommonError.InvalidValue
 	}
 	entries := input(src.take_prefixed_be(3)?)
@@ -29,50 +50,56 @@ func certificate(body string, roots Anchor[], host string, now int64) Result<@bo
 		entries.advance(size)?
 		chain.add(start, entries.pos)?
 		// No per-certificate extensions were offered.
-		if word(entries)? != 0 {
+		if version == Version.tls13 && word(entries)? != 0 {
 			return_err CommonError.Unsupported
 		}
 	}
 	return chain.verify(roots, host, now)
 }
 
-@private @pure
-func scheme(kind Kind, value uint16) Result<Signature> {
-	if kind == Kind.rsa_encryption {
-		switch value {
-			case 0x0804:
-				return Signature{operation: Operation.rsa_pss, hash: Hash.sha256}
-			case 0x0805:
-				return Signature{operation: Operation.rsa_pss, hash: Hash.sha384}
-			case 0x0806:
-				return Signature{operation: Operation.rsa_pss, hash: Hash.sha512}
-		}
-	}
-	if value == 0x0403 && kind == Kind.p256 {
-		return Signature{operation: Operation.elliptic, hash: Hash.sha256}
-	}
-	if value == 0x0503 && kind == Kind.p384 {
-		return Signature{operation: Operation.elliptic, hash: Hash.sha384}
+// TLS 1.3 binds each ECDSA scheme to its named curve and disallows
+// PKCS#1 v1.5 for CertificateVerify. TLS 1.2 negotiates the hash separately.
+@pure
+func scheme(kind Kind, id Scheme, version Version) Result<Signature> {
+	switch id {
+		case .ecdsa256:
+			if kind == Kind.p256 || (version == Version.tls12 && kind == Kind.p384) {
+				return Signature{operation: Operation.elliptic, hash: Hash.sha256}
+			}
+		case .ecdsa384:
+			if kind == Kind.p384 || (version == Version.tls12 && kind == Kind.p256) {
+				return Signature{operation: Operation.elliptic, hash: Hash.sha384}
+			}
+		case .pss256, .pss384, .pss512:
+			if kind == Kind.rsa_encryption {
+				hash := id == Scheme.pss256 ? Hash.sha256 : (id == Scheme.pss384 ? Hash.sha384 : Hash.sha512)
+				return Signature{operation: Operation.rsa_pss, hash: hash}
+			}
+		case .pkcs256, .pkcs384, .pkcs512:
+			if version == Version.tls12 && kind == Kind.rsa_encryption {
+				hash := id == Scheme.pkcs256 ? Hash.sha256 : (id == Scheme.pkcs384 ? Hash.sha384 : Hash.sha512)
+				return Signature{operation: Operation.rsa_pkcs1, hash: hash}
+			}
 	}
 	return_err CommonError.Unsupported
 }
 
 @pure
-func proof(body string, key PublicKey, @borrow digest byte[32]) Result {
+func proof(body string, key PublicKey, digest Digest) Result {
 	src := input(body)
-	algorithm := scheme(key.kind, word(src)?)?
+	algorithm := scheme(key.kind, Scheme.new(word(src)?)?, Version.tls13)?
 	signature := src.take_prefixed_be(2)?
 	src.finish()?
 	const context = "TLS 1.3, server CertificateVerify\x00"
-	var message byte[130]
+	var message byte[146]
 	for i in 0..64 {
 		message[i] = 0x20
 	}
 	for i, c in context {
 		message[64 + i] = c
 	}
-	for i, c in digest {
-		message[98 + i] = c
+	for (@borrow_mut dst), c in zip_shortest(message[98..], digest.view()) {
+		dst = c
 	}
-	return key.verify(algorithm, message.view().text(), signature)
+	return key.verify(algorithm, message[..98 + digest.algorithm.size()].text(), signature)
 }

@@ -1,0 +1,207 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Reassemble handshake messages independently of record boundaries.
+// RFC 8446 sections 4.1.4 and 4.4.1, RFC 5246 section 7.4.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client_tls13.go#L245-L397
+
+import std.crypto.random
+from std.crypto.ecdh import PrivateKey, PublicKey
+from std.crypto.x509.anchors import Anchor
+from std.crypto.x509.names import Identity
+from std.errors import CommonError
+from std.net.tls.flight import Context, Incoming
+from std.net.tls.protocol import Config, Event, Group, Info, Message, Suite, Version
+from std.net.tls.server_hello import Selection
+from std.net.tls.traffic import Traffic
+from std.net.tls.transcript import Transcript
+from std.net.tls.v12.client import Client as Client12
+from std.net.tls.v13.client import Client as Client13
+from std.net.tls.v13.schedule import TrafficSecrets
+from std.net.tls.wire import message_size
+
+@private const flight_limit usize = 1048576
+
+@private @no_copy
+struct Machine {
+	var context Context
+	var key PrivateKey
+	var retry_suite Suite
+	var legacy Client12
+	var modern Client13
+
+	func start(name string, options Config, protocols string[], @borrow_mut out bytes) Result {
+		this.context.offer.options = options
+		this.context.offer.sent_name = name.len != 0
+		random.fill(this.context.offer.nonce.view_mut())?
+		var share PublicKey
+		if options.supports(Version.tls13) {
+			random.fill(this.context.offer.session.view_mut())?
+			group := options.initial_group()?
+			this.context.offer.group = group
+			this.key.generate(group.curve())?
+			share = this.key.public_key()?
+		}
+		this.context.offer.encode(out, name, share, protocols, "")?
+	}
+
+	@private
+	func retry(input Incoming, selected Selection, @borrow_mut out bytes) Result {
+		if this.retry_suite != Suite.none {
+			return_err CommonError.InvalidValue
+		}
+		this.retry_suite = selected.info.suite
+		// Replace ClientHello1 with the synthetic message_hash before
+		// hashing the retry and the replacement ClientHello.
+		first := this.context.transcript.digest()?
+		this.context.transcript = Transcript.start(first.algorithm)
+		header := byte[4]{byte(Message.message_hash), 0, 0, byte.wrap(first.algorithm.size())}
+		this.context.transcript.update(header)?
+		this.context.transcript.update(first)?
+		this.context.transcript.update(input.message)?
+		if selected.info.group != Group.none {
+			this.context.offer.group = selected.info.group
+			this.key.generate(selected.info.group.curve())?
+		}
+		identity := Identity.parse(input.host)?
+		share := this.key.public_key()?
+		cookie := selected.payload(input.message.drop(4))
+		this.context.offer.encode(out, identity.server_name, share, input.protocols, cookie)?
+	}
+
+	@private
+	func select(input Incoming, @borrow_mut out bytes) Result<Event> {
+		if input.kind != Message.server_hello {
+			return_err CommonError.InvalidValue
+		}
+		body := input.message.drop(4)
+		selected := Selection.parse(body, this.context.offer, input.protocols)?
+		if this.retry_suite == Suite.none {
+			this.context.transcript = Transcript.start(selected.info.suite.prf())
+		} else if this.retry_suite != selected.info.suite {
+			return_err CommonError.InvalidValue
+		}
+		// The transport retained precisely the bytes of the last offer.
+		this.context.transcript.update(out.view())?
+		if selected.retried {
+			this.retry(input, selected, out)?
+			return Event.retry
+		}
+		this.context.transcript.update(input.message)?
+		this.context.info = selected.info
+		this.context.server = selected.nonce
+		out.clear()
+		if selected.info.version() == Version.tls12 {
+			return Event.more
+		}
+		shared := this.key.shared_secret(selected.payload(body))?
+		this.modern.start(shared, this.context.transcript)?
+		return Event.handshake_keys
+	}
+
+	func consume(input Incoming, @borrow_mut out bytes) Result<Event> => switch this.context.info.version() {
+		.automatic => this.select(input, out),
+		.tls12 => this.legacy.receive(input, this.context, out),
+		.tls13 => this.modern.receive(input, this.context, out),
+	}
+}
+
+struct Handshake {
+	@private @readonly @borrow var host string
+	@private @readonly @borrow var trust Anchor[]
+	@private @readonly @borrow var protocols string[]
+	@private var messages, response bytes
+	@private var machine Machine
+	@private var pos usize
+	@private var terminal bool
+
+	@depends(origin, anchors, offered)
+	func new(origin string, anchors Anchor[], offered string[], options Config) {
+		identity := Identity.parse(origin)?
+		this.host = origin
+		this.trust = anchors
+		this.protocols = offered
+		pending this.messages = bytes.new(4096)?
+		pending this.response = bytes.new(512)?
+		this.machine.start(identity.server_name, options, offered, this.response)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.response.destroy()
+		this.messages.destroy()
+	}
+
+	@pure
+	func reply() @borrow(this) string => this.response.text()
+
+	@pure
+	func info() Info => this.machine.context.info
+
+	@pure
+	func version() Version => this.machine.context.info.version()
+
+	@pure
+	func retried() bool => this.machine.retry_suite != Suite.none
+
+	@pure
+	func encrypted() bool => this.version() == Version.tls13 || this.machine.legacy.encrypted()
+
+	@pure
+	func traffic() TrafficSecrets => this.machine.modern.traffic
+
+	@pure
+	func finished12() @borrow(this) string => this.machine.legacy.finished.view().text()
+
+	@readonly @no_heap
+	func install12(@borrow_mut sender, receiver Traffic) Result =>
+		this.machine.legacy.install(this.machine.context.offer.nonce, this.machine.context.server, sender, receiver)
+
+	@no_heap
+	func change_cipher() Result {
+		if this.pos != this.messages.len || this.version() != Version.tls12 {
+			return_err CommonError.InvalidValue
+		}
+		this.machine.legacy.change_cipher()?
+	}
+
+	// Every transition that changes the protection level must coincide
+	// with a flight boundary. Keep incomplete headers and bodies intact.
+	func receive(fragment string) Result<Event> {
+		if this.terminal || checked(this.messages.len + fragment.len)? > flight_limit {
+			return_err CommonError.InvalidValue
+		}
+		this.terminal = true
+		this.messages.extend(fragment)?
+		for {
+			remaining := this.messages.text().drop(this.pos)
+			if remaining.len < 4 {
+				break
+			}
+			size := message_size(remaining)?
+			end := checked(this.pos + size)?
+			if end > flight_limit {
+				return_err CommonError.CapacityExceeded
+			}
+			if size > remaining.len {
+				break
+			}
+			incoming := Incoming{
+				kind: Message.new(remaining[0])?, offset: this.pos,
+				message: remaining.prefix(size), flight: this.messages.text(),
+				host: this.host, anchors: this.trust, protocols: this.protocols,
+			}
+			event := this.machine.consume(incoming, this.response)?
+			this.pos = end
+			if event != Event.more {
+				if end != this.messages.len {
+					return_err CommonError.InvalidValue
+				}
+				this.terminal = event == Event.established
+				return event
+			}
+		}
+		this.terminal = false
+		return Event.more
+	}
+}

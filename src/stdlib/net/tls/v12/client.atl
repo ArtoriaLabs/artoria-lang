@@ -1,0 +1,133 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 5246 section 7.3, full ECDHE handshake. The client flight ends
+// with ChangeCipherSpec followed by a protected Finished message.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client.go#L680-L941
+
+from std.crypto.ecdh import PrivateKey, PublicKey, SharedSecret
+from std.crypto.subtle import equal
+from std.errors import CommonError
+from std.net.tls.authentication import Credentials
+from std.net.tls.flight import Context, Incoming
+from std.net.tls.protocol import Event, Info, Message, Version
+from std.net.tls.traffic import Traffic
+from std.net.tls.transcript import Transcript
+from std.net.tls.v12.exchange import certificate_request, verify
+from std.net.tls.v12.schedule import Secrets
+from std.net.tls.wire import put24
+
+@private
+enum Stage: byte {
+	@default certificate, exchange, request, done, change, finish, ready
+}
+
+struct Client {
+	@private var stage Stage
+	@private var credentials Credentials
+	@private var requested bool
+	@private var shared SharedSecret
+	@private var share PublicKey
+	@private var secrets Secrets?
+	@private_set var finished byte[16]
+
+	@pure
+	func encrypted() bool => this.stage == Stage.finish || this.stage == Stage.ready
+
+	@no_heap
+	func change_cipher() Result {
+		if this.stage != Stage.change {
+			return_err CommonError.InvalidValue
+		}
+		this.stage = Stage.finish
+	}
+
+	@readonly @no_heap
+	func install(@borrow client, server byte[32], @borrow_mut sender, receiver Traffic) Result {
+		if keys := this.secrets {
+			return keys.install(client, server, sender, receiver)
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@private
+	func send(info Info, @borrow_mut transcript Transcript, @borrow_mut out bytes) Result {
+		out.clear()
+		if this.requested {
+			out.extend("\x0b\x00\x00\x03\x00\x00\x00")?
+		}
+		out.append(byte(Message.client_key_exchange))?
+		put24(out, checked(this.share.len + 1)?)?
+		out.append(byte.wrap(this.share.len))?
+		out.extend(this.share)?
+		transcript.update(out.view())?
+		digest := transcript.digest()?
+		keys := Secrets.derive(info.suite, this.shared, digest)?
+		this.secrets = keys
+		this.finished[0] = byte(Message.finished)
+		this.finished[3] = 12
+		this.finished.write_le(4, keys.finished(digest, false)?)?
+		transcript.update(this.finished)?
+		this.stage = Stage.change
+	}
+
+	@private @no_heap
+	func confirm(value string, transcript Transcript) Result {
+		if this.stage != Stage.finish || value.len != 12 {
+			return_err CommonError.InvalidValue
+		}
+		if keys := this.secrets {
+			if !equal(value, keys.finished(transcript.digest()?, true)?) {
+				return_err CommonError.PermissionDenied
+			}
+			this.stage = Stage.ready
+			return
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	func receive(input Incoming, @borrow_mut context Context, @borrow_mut out bytes) Result<Event> {
+		body := input.message.drop(4)
+		switch input.kind {
+			case .certificate:
+				if this.stage != Stage.certificate {
+					return_err CommonError.InvalidValue
+				}
+				this.credentials.capture(input.offset, input.message.len)?
+				this.stage = Stage.exchange
+			case .server_key_exchange:
+				if this.stage != Stage.exchange {
+					return_err CommonError.InvalidValue
+				}
+				key := this.credentials.verify(input.flight, input.anchors, input.host, Version.tls12)?
+				selected := verify(body, context.offer, context.server, context.info.suite, key)?
+				var ephemeral PrivateKey
+				ephemeral.generate(selected.group.curve())?
+				this.shared = ephemeral.shared_secret(selected.point)?
+				this.share = ephemeral.public_key()?
+				context.info.group = selected.group
+				this.stage = Stage.request
+			case .certificate_request:
+				if this.stage != Stage.request {
+					return_err CommonError.InvalidValue
+				}
+				certificate_request(body)?
+				this.requested = true
+				this.stage = Stage.done
+			case .hello_done:
+				if body.len != 0 || (this.stage != Stage.request && this.stage != Stage.done) {
+					return_err CommonError.InvalidValue
+				}
+				context.transcript.update(input.message)?
+				this.send(context.info, context.transcript, out)?
+				return Event.client_flight
+			case .finished:
+				this.confirm(body, context.transcript)?
+				return Event.established
+			default:
+				return_err CommonError.InvalidValue
+		}
+		context.transcript.update(input.message)?
+		return Event.more
+	}
+}

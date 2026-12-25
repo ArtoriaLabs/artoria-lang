@@ -5,7 +5,7 @@ ATL uses the MIT license in the repository root. File headers identify adapted m
 | Upstream | Notice |
 | --- | --- |
 | Go, including adapted test cases and X.509 public key fingerprints | [BSD-3-Clause](go.txt) |
-| Rust, .NET Runtime, Roslyn, Zig, SSE2NEON, SSG and CCL | [MIT notices and shared terms](mit.txt) |
+| Rust, RustCrypto AES, .NET Runtime, Roslyn, Zig, SSE2NEON, SSG and CCL | [MIT notices and shared terms](mit.txt) |
 | LLVM | [Apache 2.0 with LLVM exceptions and historic notices](llvm.txt) |
 | Swift | [Apache 2.0 with Runtime Library Exception](swift.txt) |
 | CPython | [Python licenses](python.txt) |

@@ -168,12 +168,35 @@ def build(compiler, work, name):
 
 def verify_tls(client, fixtures):
     directory = fixtures.directory
-    for leaf, suite in (("leaf", "TLS_CHACHA20_POLY1305_SHA256"), ("rsa", "TLS_AES_128_GCM_SHA256")):
+    # Force the protocol and group independently. The P-256 and P-384
+    # TLS 1.3 cases need a second ClientHello from an X25519-first client.
+    v12, v13 = ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3
+    groups = {29: "X25519", 23: "prime256v1", 24: "secp384r1"}
+    for version, leaf, group, code, suite in (
+        (v12, "rsa", 29, 0xC02F, "ECDHE-RSA-AES128-GCM-SHA256"),
+        (v12, "rsa", 24, 0xC030, "ECDHE-RSA-AES256-GCM-SHA384"),
+        (v12, "rsa", 23, 0xCCA8, "ECDHE-RSA-CHACHA20-POLY1305"),
+        (v12, "leaf", 23, 0xC02B, "ECDHE-ECDSA-AES128-GCM-SHA256"),
+        (v12, "leaf", 29, 0xC02C, "ECDHE-ECDSA-AES256-GCM-SHA384"),
+        (v12, "leaf", 23, 0xCCA9, "ECDHE-ECDSA-CHACHA20-POLY1305"),
+        (v13, "leaf", 29, 0x1303, "TLS_CHACHA20_POLY1305_SHA256"),
+        (v13, "rsa", 23, 0x1301, "TLS_AES_128_GCM_SHA256"),
+        (v13, "leaf", 24, 0x1302, "TLS_AES_256_GCM_SHA384"),
+    ):
         names = []
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_3
-        if hasattr(context, "set_ciphersuites"):
+        context.minimum_version = context.maximum_version = version
+        if hasattr(context, "set_groups"):
+            context.set_groups(groups[group])
+        else:
+            context.set_ecdh_curve(groups[group])
+        if version == v12:
+            context.set_ciphers(suite)
+        elif hasattr(context, "set_ciphersuites"):
             context.set_ciphersuites(suite)
+        else:
+            # Older Python only exposes TLS 1.2 cipher selection.
+            code = 0
         context.load_cert_chain(directory / f"{leaf}.chain", directory / f"{leaf}.key")
         context.set_alpn_protocols(["http/1.1"])
         context.sni_callback = lambda sock, name, ctx: names.append(name)
@@ -182,12 +205,15 @@ def verify_tls(client, fixtures):
             context.load_verify_locations(directory / "root.pem")
         closed = threading.Event()
         with serve("127.0.0.1", HTTP, context, closed) as port:
-            run([client, directory / "root.pem", port, directory / "other.pem"], timeout=30)
+            run([
+                client, directory / "root.pem", port, directory / "other.pem",
+                str(version.value), str(code), str(group),
+            ], timeout=35)
         if not closed.is_set():
             raise ValueError("no authenticated TLS shutdown")
         if not {"localhost", "other.localhost", None}.issubset(names):
             raise ValueError(f"wrong DNS/IP server names: {names}")
-        print("Verified TLS 1.3 HTTP sessions with", leaf, suite if hasattr(context, "set_ciphersuites") else "")
+        print("Verified", version.name, leaf, groups[group], suite if code else "server preference")
 
 
 def verify(compiler, work):

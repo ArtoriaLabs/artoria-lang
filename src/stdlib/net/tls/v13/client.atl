@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 8446 sections 4.3 and 4.4. Authentication is independent of the
+// transport that carries the handshake messages.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client_tls13.go#L456-L719
+
+import std.net.tls.authentication
+import std.net.tls.v13.client_auth
+from std.crypto.subtle import equal
+from std.errors import CommonError
+from std.net.tls.authentication import Credentials
+from std.net.tls.flight import Context, Incoming
+from std.net.tls.protocol import Event, Message, Version
+from std.net.tls.server_hello import encrypted_extensions
+from std.net.tls.transcript import Transcript
+from std.net.tls.v13.schedule import Handshake, TrafficSecrets, finished
+from std.net.tls.wire import put24
+
+@private
+enum Stage: byte {
+	@default extensions, credentials, certificate, proof, finish, ready
+}
+
+struct Client {
+	@private var stage Stage
+	@private var chain Credentials
+	@private var keys Handshake?
+	@private var requested bool
+	@private_set var traffic TrafficSecrets
+
+	@no_heap
+	func start(shared byte[], transcript Transcript) Result {
+		secrets := Handshake.start(shared, transcript.digest()?)?
+		this.traffic = secrets.traffic
+		this.keys = secrets
+	}
+
+	@private
+	func confirm(message string, @borrow_mut transcript Transcript, @borrow_mut out bytes) Result {
+		if secrets := this.keys {
+			expected := finished(secrets.traffic.server, transcript.digest()?)?
+			if !equal(message.drop(4), expected) {
+				return_err CommonError.PermissionDenied
+			}
+			transcript.update(message)?
+			this.traffic = secrets.application(transcript.digest()?)?
+			out.clear()
+			if this.requested {
+				transcript.update(client_auth.empty_certificate)?
+				out.extend(client_auth.empty_certificate)?
+			}
+			value := finished(secrets.traffic.client, transcript.digest()?)?
+			out.append(byte(Message.finished))?
+			put24(out, value.algorithm.size())?
+			out.extend(value)?
+			this.stage = Stage.ready
+			return
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	func receive(input Incoming, @borrow_mut context Context, @borrow_mut out bytes) Result<Event> {
+		body := input.message.drop(4)
+		switch this.stage {
+			case .extensions:
+				if input.kind != Message.extensions {
+					return_err CommonError.InvalidValue
+				}
+				encrypted_extensions(body, context.offer.sent_name, input.protocols, context.info)?
+				this.stage = Stage.credentials
+			case .credentials, .certificate:
+				if this.stage == Stage.credentials && input.kind == Message.certificate_request {
+					client_auth.request(body)?
+					this.requested = true
+					this.stage = Stage.certificate
+				} else if input.kind == Message.certificate {
+					this.chain.capture(input.offset, input.message.len)?
+					this.stage = Stage.proof
+				} else {
+					return_err CommonError.InvalidValue
+				}
+			case .proof:
+				if input.kind != Message.certificate_verify {
+					return_err CommonError.InvalidValue
+				}
+				key := this.chain.verify(input.flight, input.anchors, input.host, Version.tls13)?
+				authentication.proof(body, key, context.transcript.digest()?)?
+				this.stage = Stage.finish
+			case .finish:
+				if input.kind != Message.finished {
+					return_err CommonError.InvalidValue
+				}
+				this.confirm(input.message, context.transcript, out)?
+				return Event.established
+			case .ready:
+				return_err CommonError.InvalidValue
+		}
+		context.transcript.update(input.message)?
+		return Event.more
+	}
+}

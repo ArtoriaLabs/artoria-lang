@@ -1,0 +1,195 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// ServerHello selects the protocol. Never reconnect to negotiate down.
+// RFC 8446 sections 4.1, 4.2, 4.3 and D.4. RFC 7301 for ALPN.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/handshake_client_tls13.go#L162-L229
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.tls.client_hello import Offer
+from std.net.tls.protocol import Info, Suite, Version, Group, Extension
+from std.net.tls.wire import word
+
+@private const retry = "\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+
+@private @no_heap
+func application(data string, offered string[], @borrow_mut info Info) Result {
+	src := input(data)
+	names := input(src.take_prefixed_be(2)?)
+	src.finish()?
+	protocol := names.take_prefixed_be(1)?
+	names.finish()?
+	info.select_protocol(protocol, offered)?
+}
+
+// Key shares and cookies are only needed during this transition. Store
+// their span in the authenticated transcript buffer instead of copying it.
+struct Selection {
+	var info Info
+	var nonce byte[32]
+	var retried bool
+	@private var offset, length usize
+
+	@pure
+	func payload(body string) @borrow(body) string => body.drop(this.offset).prefix(this.length)
+
+	@private @no_heap
+	func read_tls13(body string, start usize, offer Offer) Result {
+		fields := input(body)
+		fields.advance(start)?
+		var version bool
+		for fields.remaining() != 0 {
+			kind := Extension.new(word(fields)?)?
+			data := fields.take_prefixed_be(2)?
+			switch kind {
+				case .versions:
+					if version || data != "\x03\x04" {
+						return_err CommonError.InvalidValue
+					}
+					version = true
+				case .key_share:
+					key := input(data)
+					selected := Group.new(word(key)?)?
+					if this.info.group != Group.none || !offer.options.offers(selected) {
+						return_err CommonError.InvalidValue
+					}
+					this.info.group = selected
+					if this.retried {
+						if selected == offer.group {
+							return_err CommonError.InvalidValue
+						}
+					} else {
+						share := key.take_prefixed_be(2)?
+						if selected != offer.group || share.len == 0 {
+							return_err CommonError.InvalidValue
+						}
+						this.offset = checked(fields.pos - share.len)?
+						this.length = share.len
+					}
+					key.finish()?
+				case .cookie:
+					value := input(data)
+					if !this.retried || this.length != 0 || (value.take_prefixed_be(2)?).len == 0 {
+						return_err CommonError.InvalidValue
+					}
+					value.finish()?
+					this.offset = checked(fields.pos - data.len)?
+					this.length = data.len
+				default:
+					return_err CommonError.Unsupported
+			}
+		}
+		if !version || (this.info.group == Group.none && this.length == 0) {
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@private @no_heap
+	func read_tls12(data string, sent_name bool, protocols string[]) Result {
+		fields := input(data)
+		var name, formats, secure, extended bool
+		for fields.remaining() != 0 {
+			kind := Extension.new(word(fields)?)?
+			value := fields.take_prefixed_be(2)?
+			switch kind {
+				case .name:
+					if !sent_name || name || value.len != 0 {
+						return_err CommonError.InvalidValue
+					}
+					name = true
+				case .alpn:
+					application(value, protocols, this.info)?
+				case .renegotiation:
+					if secure || value != "\x00" {
+						return_err CommonError.InvalidValue
+					}
+					secure = true
+				case .extended_master_secret:
+					if extended || value.len != 0 {
+						return_err CommonError.InvalidValue
+					}
+					extended = true
+				case .point_formats:
+					points := input(value)
+					if formats || !(points.take_prefixed_be(1)?).contains("\x00") {
+						return_err CommonError.InvalidValue
+					}
+					points.finish()?
+					formats = true
+				default:
+					return_err CommonError.Unsupported
+			}
+		}
+		if !secure || !extended {
+			return_err CommonError.PermissionDenied
+		}
+	}
+
+	@pure
+	static func parse(body string, offer Offer, protocols string[]) Result<Selection> {
+		src := input(body)
+		if word(src)? != uint16(Version.tls12) {
+			return_err CommonError.Unsupported
+		}
+		var result Selection
+		random := src.take(32)?
+		result.nonce = random.view().read_le<byte[32]>(0)?
+		result.retried = random == retry
+		session := src.take_prefixed_be(1)?
+		result.info.suite = Suite.new(word(src)?)?
+		if session.len > 32 || !offer.options.allows(result.info.suite) || src.read_byte()? != 0 {
+			return_err CommonError.InvalidValue
+		}
+		if src.read_size_be(2)? != src.remaining() {
+			return_err CommonError.InvalidValue
+		}
+		switch result.info.version() {
+			case .tls13:
+				if session != offer.session.view().text() {
+					return_err CommonError.InvalidValue
+				}
+				result.read_tls13(body, src.pos, offer)?
+			case .tls12:
+				if result.retried || (offer.options.supports(Version.tls13) &&
+						(random.ends_with("DOWNGRD\x01") || random.ends_with("DOWNGRD\x00"))) {
+					return_err CommonError.PermissionDenied
+				}
+				result.read_tls12(body.drop(src.pos), offer.sent_name, protocols)?
+			case .automatic:
+				return_err CommonError.InvalidValue
+		}
+		return result
+	}
+}
+
+@no_heap
+func encrypted_extensions(body string, sent_name bool, protocols string[], @borrow_mut info Info) Result {
+	src := input(body)
+	fields := input(src.take_prefixed_be(2)?)
+	src.finish()?
+	var name, groups bool
+	for fields.remaining() != 0 {
+		kind := Extension.new(word(fields)?)?
+		data := fields.take_prefixed_be(2)?
+		switch kind {
+			case .name:
+				if !sent_name || name || data.len != 0 {
+					return_err CommonError.InvalidValue
+				}
+				name = true
+			case .alpn:
+				application(data, protocols, info)?
+			case .groups:
+				list := input(data)
+				values := list.take_prefixed_be(2)?
+				if groups || values.len == 0 || (values.len & 1) != 0 {
+					return_err CommonError.InvalidValue
+				}
+				list.finish()?
+				groups = true
+			default:
+				return_err CommonError.Unsupported
+		}
+	}
+}
