@@ -141,6 +141,21 @@ def syntax_inputs(compiler, root):
     write(app / "atl.mod", "module rules\n")
     write(app / "score.atl", """#define SCALE(x) unchecked(x * RATE)
 
+// Reusing the unbound tree must preserve which operands only read
+// their values. The inner induction bounds depend on both endpoints.
+@pure
+func window(input int16) int64 {
+	lo := int64(input)
+	hi := lo + 3
+	var result int64
+	for _ in 0..2 {
+		for index in lo..hi {
+			result = index * hi + lo
+		}
+	}
+	return result
+}
+
 @pure
 func score(input int32) int32 {
 #ifdef DOUBLE
@@ -154,7 +169,11 @@ func score(input int32) int32 {
     # the option arena. Change the option value without changing its size.
     for options in [("-D", "RATE=5"), ("-D", "DOUBLE", "-D", "RATE=7")]:
         for i in (1, 127):
-            source = "from rules.score import score\n\n@pure\nfunc main() int32 => score(2)\n"
+            source = """from rules.score import score, window
+
+@pure
+func main() int32 => window(0) == 6 ? score(2) : int32(1)
+"""
             write(app / "main.atl", "// " + "x" * i + "\n" + source)
             result = build(compiler, app, cache, out, *options, hit=False, parsed=1 if i == 127 else None)
             if result != reference(compiler, app, root, options):

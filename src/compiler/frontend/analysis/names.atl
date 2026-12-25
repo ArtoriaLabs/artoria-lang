@@ -8,7 +8,14 @@ from std.hash.fnv import fnv1a32
 
 @private
 struct Name {
-	var token, last, last_place, local int64
+	var token, last, local int64
+	var possible usize
+}
+
+@private
+struct Use {
+	var node, receiver int64
+	var next usize
 }
 
 @private
@@ -22,21 +29,27 @@ struct Loop {
 struct Names {
 	@private var slots List<Name>
 	@private var loops List<Loop>
+	@private var uses List<Use>
+	@private var cursor int64
 
 	@no_heap
 	func new() {
 		pending this.slots = List<Name>.new()?
 		pending this.loops = List<Loop>.new()?
+		pending this.uses = List<Use>.new()?
 	}
 
 	@no_heap
 	func destroy() {
+		this.uses.destroy()
 		this.loops.destroy()
 		this.slots.destroy()
 	}
 
 	@no_heap
 	func clear() {
+		this.cursor = 0
+		this.uses.clear()
 		this.slots.clear()
 		this.loops.clear()
 	}
@@ -63,9 +76,8 @@ struct Names {
 	func lookup(tree Syntax, locals List<Local>, text string) int64 {
 		index := this.slot(tree, text)
 		item := this.slots.get(index) ?? Name{}
-		if item.local != 0 && item.local <= locals.len {
-			current := locals.get(unchecked(item.local - 1)) ?? Local{}
-			if current.token == item.token {
+		if item.local > 0 && item.local <= locals.len {
+			if locals[item.local - 1].token == item.token {
 				return item.local
 			}
 		}
@@ -74,7 +86,8 @@ struct Names {
 
 	func prepare(m Model, fn int64, locals List<Local>) Result {
 		decl := m.node(fn)
-		first := m.tree.node(decl.third).right
+		block := m.tree.node(decl.third)
+		first := block.right
 		// One slot per expression/declaration suffices. Include parameters
 		// and the optional second loop binding, and keep the load below 1/2.
 		start := decl.left != 0 ? decl.left : first
@@ -84,7 +97,13 @@ struct Names {
 			size = size << 1
 		}
 		this.slots.resize(size)?
-		for i in first..decl.third {
+		// In reverse parse order a loop precedes its children. Prepend
+		// possible address uses so each name's chain runs forward.
+		var key, receiver int64
+		earliest := block.third
+		i := decl.third
+		for i > first {
+			i--
 			n := m.tree.node(i)
 			if n.op == Op.name {
 				at := this.slot(m.tree, m.tree.text(n.token))
@@ -93,12 +112,20 @@ struct Names {
 					used.token = n.token
 					used.last = n.token
 				}
-				if !n.flags.has(NodeFlags.value_operand) && n.token > used.last_place {
-					used.last_place = n.token
+				if n.token >= earliest && !n.flags.has(NodeFlags.value_operand) {
+					source := i == key ? receiver : int64(0)
+					this.uses.append(Use{node: i, receiver: source, next: used.possible})?
+					used.possible = this.uses.len
 				}
 			} else if n.op == Op.loop {
 				end := m.tree.node(n.right).third
 				this.loops.append(Loop{start: n.token, end: end})?
+				if n.token < earliest {
+					earliest = n.token
+				}
+			} else if n.op == Op.index {
+				key = n.right
+				receiver = n.left
 			}
 		}
 		this.nest()?
@@ -109,13 +136,12 @@ struct Names {
 		}
 	}
 
-	// The parser finishes a loop after its children. Walking backwards
-	// visits the parent first. Each link is pushed and popped at most once.
+	// Loops are ordered by decreasing end. Each parent link is
+	// pushed and popped at most once, including across siblings.
 	@private @no_heap
 	func nest() Result {
 		parent := this.loops.len
-		for step in 0..this.loops.len {
-			i := this.loops.len - 1 - step
+		for i in 0..this.loops.len {
 			start := this.loops[i].start
 			for parent < this.loops.len && this.loops[parent].start > start {
 				parent = this.loops[parent].parent
@@ -133,12 +159,16 @@ struct Names {
 		end := this.loops.len
 		for first < end {
 			mid := first + (end - first) / 2
-			if this.loops[mid].end <= last {
+			if this.loops[mid].end > last {
 				first = mid + 1
 			} else {
 				end = mid
 			}
 		}
+		if first == 0 {
+			return last
+		}
+		first--
 		for first < this.loops.len {
 			@borrow loop := this.loops[first]
 			if loop.start <= token {
@@ -152,15 +182,60 @@ struct Names {
 		return last
 	}
 
-	// Only a private scalar can use this shortcut. Every unknown use
-	// counts as an address use, including calls and reference bindings.
-	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp#L66-L103
-	@pure
-	func value_only(tree Syntax, token, start int64) bool {
-		if @borrow item := this.slots.get(this.slot(tree, tree.text(token))) {
-			return item.token == token && item.last_place < start
+	// A contiguous subscript reads the key by value. A custom
+	// operator can borrow its key for writing. Require a resolved
+	// receiver before classifying that use.
+	@private @pure
+	func reads_key(m Model, locals List<Local>, receiver int64) bool {
+		if receiver == 0 {
+			return false
+		}
+		subject := m.tree.node(receiver)
+		if subject.op != Op.name {
+			return false
+		}
+		id := this.lookup(m.tree, locals, m.tree.text(subject.token))
+		if id > 0 {
+			if @borrow item := locals.get(id - 1) {
+				t := m.typ(item.value.typ)
+				return t.form.sequence() || t.index_view()
+			}
 		}
 		return false
+	}
+
+	// Visit headers in source order. Consume each earlier use at
+	// most once. Stop at the first possible write inside this loop
+	// or the first node beyond its body, even for nested loops.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/PromoteMemoryToRegister.cpp#L66-L103
+	@no_heap
+	func value_only(m Model, locals List<Local>, token, start, body int64) Result<bool> {
+		if start < this.cursor {
+			return false
+		}
+		this.cursor = start
+		at := this.slot(m.tree, m.tree.text(token))
+		item := this.slots.at(at)?
+		if item.token != token {
+			return false
+		}
+		id := item.possible
+		var write bool
+		for id != 0 {
+			@borrow use := this.uses.at(id - 1)?
+			if use.node > body {
+				break
+			}
+			if m.tree.node(use.node).token >= start && !this.reads_key(m, locals, use.receiver) {
+				write = true
+				break
+			}
+			id = use.next
+		}
+		if id != item.possible {
+			(this.slots.at_mut(at)?).possible = id
+		}
+		return !write
 	}
 
 	@no_heap
