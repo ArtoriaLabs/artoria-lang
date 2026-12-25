@@ -90,6 +90,28 @@ The standard library should be one of the most demanding consumers of the langua
 
 Every time we solve one of these problems properly, we also make ATL more powerful for everyone else. we should draw the boundary carefully: Knowing how to generate an atomic compare-and-exchange instruction is a reasonable compiler responsibility. Knowing how to establish a TCP connection is an entirely different matter.
 
+## CORRECTNESS IS TOP PRIORITY
+
+### DO NOT ABUSE `unchecked`
+When writing code, whether for stdlib or the compiler, **DO NOT ABUSE** `unchecked`; **THAT IS NOT A ESCAPE HATCH**! If we wanted to use escape hatch, then why even have a strict compiler? it just beats the point. **DO NOT BE LAZY**. Properly use `@always`, `@ensures`, `@requires` and so on and write proper and correct code.
+Only use `unchecked` (and other wrapping methods) when it's TRULY TRULY TRULY intended to wrap around. otherwise we will end up getting silent logical errors anyway and we will have to return back and refactor things again.
+
+### WRITE CORRECT, REUSABLE AND EXTENSABLE IMPLEMENTATIONS
+E.g. when implementing the http client, FULLY ADD SUPPORT for ALL currently supported HTTP protocols. And write the code/abstractions in a way that would be possible to add/use support for higher HTTP protocol versions (e.g. http4 in future). **DO NOT** hardcode `TLS1.3` only. some sites only support TLS1.2 etc. Write code in a proper way that would be possible to add/use another TLS version in future without pain, e.g. `TLS1.4` or `TLS2`; whenever implementing a feature, ask these questions from yourself:
+  - How easy would be **FOR US** to add/use a new protocol/algorithm for this feature tomorrow?
+  - How easy would that be **FOR THE END USERS** without rewriting our entire stdlib or forking our entire project?
+When you are done implementing a feature, **ALWAYS** measure the time compiler spent on recompiling the entire stdlib/compiler projects; if the speed regressed, check where the time is going. Properly add utillities for measuring the time (in ATL itself).
+
+**DO NOT** slop features only because you want to imlement something in least possible time. **THAT IS NOT THE PRIORITY**. The priority is to have HIGH QUALITY CORRECT code. Do the correct abstractions when needed, use the correct features when needed, instead of reaching for whatever need less efforts to implement. **YOU NEED TO SPEND TIME AND EFFORT** to do the correct implementation.
+
+**WE DO NOT WANT AN INCOMPLETE LANGUAGE/STDLIB**. If you implement things in an incomplete way, we will **HAVE TO** eventually return back and complete the implementation in future anyway, but we will have to go through lots of more suffering for refactoring everything. So instead try to implement things AS COMPLETE AS POSSIBLE.
+
+### PROPERLY USE LANGUAGE FEATURES SUCH AS `enum` AND `bitflags`
+These features are not decoratives, **YOU HAVE TO USE THEM**. They make the code more readable, understandable **AND** maintainable.
+
+## EXPLOIT THE COMPILER STRICTNESS RULES IN OPTIMIZATIONS
+Our compiler is already very very strict, it requires LOTS OF PROOFS, so exploit those proofs and safety rules in the optimization passes as much as possible. Rust->LLVM **CANNOT DO THAT** properly; because lots of information is lost in the middle. But we have our own backend, so **YOU SHOULD USE** all the information available in optimization.
+
 ## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
 This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.
 
