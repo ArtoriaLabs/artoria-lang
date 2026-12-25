@@ -1,0 +1,190 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Fixed-width arithmetic for signature verification on public data only.
+// Montgomery representation and reduction follow the method used by Go.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/bigmod/nat.go#L489-L552
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/bigmod/nat.go#L780-L852
+
+from std.errors import CommonError
+
+// Little-endian words. The product of two 32-bit words, a destination
+// word and an incoming carry fit exactly in 64 bits.
+struct Nat<const N usize> {
+	var limbs uint32[N]
+
+	@pure
+	static func decode(input byte[]) Result<Nat<N>> {
+		var n Nat<N>
+		for i, octet in input {
+			offset := input.len - 1 - i
+			index := offset / 4
+			if index >= N {
+				return_err CommonError.InvalidValue
+			}
+			n.limbs[index] |= uint32(octet) << ((offset & 3) * 8)
+		}
+		return n
+	}
+
+	@readonly @no_heap
+	func encode(@borrow_mut output byte[]) Result {
+		if output.len != N * 4 {
+			return_err CommonError.LengthMismatch
+		}
+		for i, word in this.limbs {
+			output.write_le((N - 1 - i) * 4, word.swap_bytes())?
+		}
+	}
+
+	@pure
+	func is_zero() bool {
+		for word in this.limbs {
+			if word != 0 {
+				return false
+			}
+		}
+		return true
+	}
+
+	@pure
+	func compare(@borrow other Nat<N>) int32 {
+		for offset in usize(0)..N {
+			i := N - 1 - offset
+			x := this.limbs[i]
+			y := other.limbs[i]
+			if x != y {
+				return x < y ? -1 : 1
+			}
+		}
+		return 0
+	}
+
+	@no_heap
+	func add(@borrow other Nat<N>) bool {
+		var carry uint64
+		for i in usize(0)..N {
+			sum := unchecked(uint64(this.limbs[i]) + uint64(other.limbs[i]) + carry)
+			this.limbs[i] = uint32.wrap(sum)
+			carry = sum >> 32
+		}
+		return carry != 0
+	}
+
+	@no_heap
+	func subtract(@borrow other Nat<N>) bool {
+		var borrow uint64
+		for i in usize(0)..N {
+			diff := unchecked(uint64(this.limbs[i]) - uint64(other.limbs[i]) - borrow)
+			this.limbs[i] = uint32.wrap(diff)
+			borrow = diff >> 63
+		}
+		return borrow != 0
+	}
+
+	@no_heap
+	func accumulate(@borrow x Nat<N>, y uint32) uint64 {
+		var carry uint64
+		for j in usize(0)..N {
+			sum := unchecked(uint64(this.limbs[j]) + uint64(x.limbs[j]) * uint64(y) + carry)
+			this.limbs[j] = uint32.wrap(sum)
+			carry = sum >> 32
+		}
+		return carry
+	}
+
+	// Add a multiple of m whose low word cancels the current low word.
+	// Discard that zero word while storing each subsequent word.
+	@no_heap
+	func reduce(@borrow m Nat<N>, factor uint32) uint64 {
+		q := uint64(unchecked(this.limbs[0] * factor))
+		carry := unchecked(uint64(this.limbs[0]) + uint64(m.limbs[0]) * q) >> 32
+		for j in usize(1)..N {
+			sum := unchecked(uint64(this.limbs[j]) + uint64(m.limbs[j]) * q + carry)
+			this.limbs[j - 1] = uint32.wrap(sum)
+			carry = sum >> 32
+		}
+		return carry
+	}
+}
+
+// All supported moduli are odd and have the high bit set. Inputs to
+// modular operations must be reduced. R = 2^(32*N).
+struct Modulus<const N usize> {
+	@required var value, one Nat<N>
+	@private @required var factor uint32
+
+	@pure
+	static func create(@borrow n Nat<N>) Result<Modulus<N>> {
+		if (n.limbs[0] & 1) == 0 || (n.limbs[N - 1] >> 31) == 0 {
+			return_err CommonError.InvalidValue
+		}
+		x := n.limbs[0]
+		inverse := x
+		for _ in 0..4 {
+			inverse = unchecked(inverse * (2 - x * inverse))
+		}
+		var r Nat<N>
+		_ = r.subtract(n)
+		return Modulus<N>{value: n, one: r, factor: unchecked(uint32(0) - inverse)}
+	}
+
+	@pure
+	func add(@borrow x, y Nat<N>) Nat<N> {
+		out := x
+		if out.add(y) || out.compare(this.value) >= 0 {
+			_ = out.subtract(this.value)
+		}
+		return out
+	}
+
+	@pure
+	func sub(@borrow x, y Nat<N>) Nat<N> {
+		out := x
+		if out.subtract(y) {
+			_ = out.add(this.value)
+		}
+		return out
+	}
+
+	@pure
+	func mul(@borrow x, y Nat<N>) Nat<N> {
+		var out Nat<N>
+		var top uint64
+		for word in y.limbs {
+			first := out.accumulate(x, word)
+			second := out.reduce(this.value, this.factor)
+			sum := unchecked(first + second + top)
+			out.limbs[N - 1] = uint32.wrap(sum)
+			top = sum >> 32
+		}
+		if top != 0 || out.compare(this.value) >= 0 {
+			_ = out.subtract(this.value)
+		}
+		return out
+	}
+
+	@pure
+	func square(@borrow x Nat<N>) Nat<N> => this.mul(x, x)
+
+	// Compute R^2 for converting inputs. Starting with R, N doublings
+	// and five Montgomery squarings give R * 2^(32*N) modulo m.
+	@pure
+	func conversion() Nat<N> {
+		r := this.one
+		for _ in usize(0)..N {
+			r = this.add(r, r)
+		}
+		for _ in 0..5 {
+			r = this.square(r)
+		}
+		return r
+	}
+
+	@pure
+	func canonical(@borrow x Nat<N>) Nat<N> {
+		var unit Nat<N>
+		unit.limbs[0] = 1
+		return this.mul(x, unit)
+	}
+}

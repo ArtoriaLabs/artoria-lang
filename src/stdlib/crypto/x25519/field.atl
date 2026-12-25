@@ -1,0 +1,150 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Arithmetic for RFC 7748 section 5. Pairs of 64-bit words hold products
+// of five 51-bit limbs. See Go's bounds for this representation.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/edwards25519/field/fe_generic.go#L69-L169
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/edwards25519/field/fe.go#L56-L152
+
+from std.math.bits import Product, mul_wide
+from std.memory.layout import bit_cast
+
+@private const mask uint64 = 0x7ffffffffffff
+
+// The carry is a bit, computed without branching on either operand.
+@private @pure @inline
+func accumulate(sum Product, x, y uint64) Product {
+	p := mul_wide(x, y)
+	low := unchecked(sum.low + p.low)
+	overflow := ((sum.low & p.low) | ((sum.low | p.low) & ~low)) >> 63
+	return Product{low: low, high: unchecked(sum.high + p.high + overflow)}
+}
+
+@private @pure @inline
+func carry51(p Product) uint64 => (p.high << 13) | (p.low >> 51)
+
+struct Field {
+	@private var a, b, c, d, e uint64
+
+	@private @pure @inline
+	static func carry(v0, v1, v2, v3, v4 uint64) Field => Field{
+		a: unchecked((v0 & mask) + (v4 >> 51) * 19),
+		b: (v1 & mask) + (v0 >> 51),
+		c: (v2 & mask) + (v1 >> 51),
+		d: (v3 & mask) + (v2 >> 51),
+		e: (v4 & mask) + (v3 >> 51),
+	}
+
+	@pure
+	static func small(value uint32) Field => Field{a: uint64(value)}
+
+	@pure
+	static func decode(@borrow input byte[32]) Field {
+		w := bit_cast<uint64[4]>(input)
+		return Field{
+			a: w[0] & mask,
+			b: ((w[0] >> 51) | (w[1] << 13)) & mask,
+			c: ((w[1] >> 38) | (w[2] << 26)) & mask,
+			d: ((w[2] >> 25) | (w[3] << 39)) & mask,
+			e: (w[3] >> 12) & mask,
+		}
+	}
+
+	@pure
+	func encode() byte[32] {
+		t := Field.carry(this.a, this.b, this.c, this.d, this.e)
+		// Adding 19 overflows bit 254 precisely when t >= 2^255 - 19.
+		r := unchecked(t.a + 19) >> 51
+		r = unchecked(t.b + r) >> 51
+		r = unchecked(t.c + r) >> 51
+		r = unchecked(t.d + r) >> 51
+		r = unchecked(t.e + r) >> 51
+		a0 := unchecked(t.a + r * 19)
+		a1 := unchecked(t.b + (a0 >> 51))
+		a2 := unchecked(t.c + (a1 >> 51))
+		a3 := unchecked(t.d + (a2 >> 51))
+		a4 := unchecked(t.e + (a3 >> 51))
+		words := uint64[4]{
+			(a0 & mask) | (a1 << 51),
+			((a1 & mask) >> 13) | (a2 << 38),
+			((a2 & mask) >> 26) | (a3 << 25),
+			((a3 & mask) >> 39) | ((a4 & mask) << 12),
+		}
+		return bit_cast<byte[32]>(words)
+	}
+
+	@pure @inline
+	func add(@borrow y Field) Field =>
+		Field.carry(unchecked(this.a + y.a), unchecked(this.b + y.b), unchecked(this.c + y.c),
+			unchecked(this.d + y.d), unchecked(this.e + y.e))
+
+	// Add twice the modulus before subtraction to keep every limb positive.
+	@pure @inline
+	func sub(@borrow y Field) Field =>
+		Field.carry(unchecked(this.a + 2 * (mask - 18) - y.a), unchecked(this.b + 2 * mask - y.b),
+			unchecked(this.c + 2 * mask - y.c), unchecked(this.d + 2 * mask - y.d),
+			unchecked(this.e + 2 * mask - y.e))
+
+	@private @pure @inline
+	func column(v, w, x, y, z uint64) Product {
+		p := accumulate(mul_wide(this.a, v), this.b, w)
+		q := accumulate(p, this.c, x)
+		return accumulate(accumulate(q, this.d, y), this.e, z)
+	}
+
+	// Limbs above the fifth wrap around with a factor of 19. Each sum
+	// fits 111 bits and the last column's carry fits 56 bits.
+	@pure
+	func mul(@borrow y Field) Field {
+		w := unchecked(y.b * 19)
+		x := unchecked(y.c * 19)
+		u := unchecked(y.d * 19)
+		z := unchecked(y.e * 19)
+		p0 := this.column(y.a, z, u, x, w)
+		p1 := this.column(y.b, y.a, z, u, x)
+		p2 := this.column(y.c, y.b, y.a, z, u)
+		p3 := this.column(y.d, y.c, y.b, y.a, z)
+		p4 := this.column(y.e, y.d, y.c, y.b, y.a)
+		return Field.carry(unchecked((p0.low & mask) + 19 * carry51(p4)),
+			unchecked((p1.low & mask) + carry51(p0)), unchecked((p2.low & mask) + carry51(p1)),
+			unchecked((p3.low & mask) + carry51(p2)), unchecked((p4.low & mask) + carry51(p3)))
+	}
+
+	@pure @inline
+	func square() Field => this.mul(this)
+
+	@private @pure
+	func squares(n usize) Field {
+		term := this
+		for _ in usize(0)..n {
+			term = term.square()
+		}
+		return term
+	}
+
+	// Fixed addition chain for p - 2. Each tN is this^(2^N - 1).
+	@pure
+	func inverse() Field {
+		two := this.square()
+		nine := two.squares(2).mul(this)
+		eleven := nine.mul(two)
+		t5 := eleven.square().mul(nine)
+		t10 := t5.squares(5).mul(t5)
+		t20 := t10.squares(10).mul(t10)
+		t40 := t20.squares(20).mul(t20)
+		t50 := t40.squares(10).mul(t10)
+		t100 := t50.squares(50).mul(t50)
+		t200 := t100.squares(100).mul(t100)
+		t250 := t200.squares(50).mul(t50)
+		return t250.squares(5).mul(eleven)
+	}
+
+	@pure @inline
+	func select(@borrow other Field, bits uint64) Field => Field{
+		a: this.a ^ ((this.a ^ other.a) & bits),
+		b: this.b ^ ((this.b ^ other.b) & bits),
+		c: this.c ^ ((this.c ^ other.c) & bits),
+		d: this.d ^ ((this.d ^ other.d) & bits),
+		e: this.e ^ ((this.e ^ other.e) & bits),
+	}
+}

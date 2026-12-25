@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 8439 sections 2.5 and 2.8. The AEAD pads both inputs separately
+// to full blocks, then authenticates their original lengths.
+// https://www.rfc-editor.org/rfc/rfc8439#section-2.8
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/crypto/chacha20poly1305/chacha20poly1305_generic.go#L13-L48
+
+from std.memory.layout import bit_cast
+
+@private const mask uint64 = 0x3ffffff
+
+// In radix 2^26 each product of a message limb and a key limb fits
+// in 54 bits. Coefficients above bit 129 fold back with factor five.
+@private
+struct Accumulator {
+	var a, b, c, d, e uint64
+	var r0, r1, r2, r3, r4 uint64
+
+	@no_heap
+	func process(low, high uint64) {
+		x0 := unchecked(this.a + (low & mask))
+		x1 := unchecked(this.b + ((low >> 26) & mask))
+		x2 := unchecked(this.c + (((low >> 52) | (high << 12)) & mask))
+		x3 := unchecked(this.d + ((high >> 14) & mask))
+		x4 := unchecked(this.e + (high >> 40) + 0x1000000)
+		p0 := unchecked(x0 * this.r0 + 5 * (x1 * this.r4 + x2 * this.r3 + x3 * this.r2 + x4 * this.r1))
+		p1 := unchecked((p0 >> 26) + x0 * this.r1 + x1 * this.r0 + 5 * (x2 * this.r4 + x3 * this.r3 + x4 * this.r2))
+		p2 := unchecked((p1 >> 26) + x0 * this.r2 + x1 * this.r1 + x2 * this.r0 + 5 * (x3 * this.r4 + x4 * this.r3))
+		p3 := unchecked((p2 >> 26) + x0 * this.r3 + x1 * this.r2 + x2 * this.r1 + x3 * this.r0 + 5 * x4 * this.r4)
+		p4 := unchecked((p3 >> 26) + x0 * this.r4 + x1 * this.r3 + x2 * this.r2 + x3 * this.r1 + x4 * this.r0)
+		fold := (p0 & mask) + (p4 >> 26) * 5
+		this.a = fold & mask
+		this.b = (p1 & mask) + (fold >> 26)
+		this.c = p2 & mask
+		this.d = p3 & mask
+		this.e = p4 & mask
+	}
+
+	@no_heap
+	func padded(data byte[]) {
+		var pos usize
+		for pos < data.len && data.len - pos >= 16 {
+			@borrow piece := data[pos..+16]
+			words := bit_cast<uint64[2]>(piece)
+			this.process(words[0], words[1])
+			pos += 16
+		}
+		if pos < data.len {
+			var tail byte[16]
+			for (@borrow_mut dst), src in zip_shortest(tail, data[pos..]) {
+				dst = src
+			}
+			words := bit_cast<uint64[2]>(tail)
+			this.process(words[0], words[1])
+		}
+	}
+
+	@pure
+	func finish(pad0, pad1 uint64) byte[16] {
+		// Normalize b through e, then select h or h + 5 using the
+		// carry at bit 130. Only the low 128 bits enter the tag.
+		c2 := unchecked(this.c + (this.b >> 26))
+		c3 := unchecked(this.d + (c2 >> 26))
+		c4 := unchecked(this.e + (c3 >> 26))
+		c0 := unchecked(this.a + (c4 >> 26) * 5)
+		c1 := (this.b & mask) + (c0 >> 26)
+		g0 := (c0 & mask) + 5
+		g1 := c1 + (g0 >> 26)
+		g2 := (c2 & mask) + (g1 >> 26)
+		g3 := (c3 & mask) + (g2 >> 26)
+		g4 := (c4 & mask) + (g3 >> 26)
+		pick := unchecked(uint64(0) - (g4 >> 26))
+		lo := (c0 & mask) | ((c1 & mask) << 26) | (c2 << 52)
+		hi := ((c2 & mask) >> 12) | ((c3 & mask) << 14) | (c4 << 40)
+		reduced_lo := (g0 & mask) | ((g1 & mask) << 26) | (g2 << 52)
+		reduced_hi := ((g2 & mask) >> 12) | ((g3 & mask) << 14) | (g4 << 40)
+		x := (lo & ~pick) | (reduced_lo & pick)
+		y := (hi & ~pick) | (reduced_hi & pick)
+		sum := unchecked(x + pad0)
+		carry := ((x & pad0) | ((x | pad0) & ~sum)) >> 63
+		return bit_cast<byte[16]>(uint64[2]{sum, unchecked(y + pad1 + carry)})
+	}
+}
+
+@pure
+func authenticate(@borrow block byte[64], header, body byte[]) byte[16] {
+	k := bit_cast<uint64[8]>(block)
+	lo := k[0] & 0x0ffffffc0fffffff
+	hi := k[1] & 0x0ffffffc0ffffffc
+	mac := Accumulator{
+		r0: lo & mask,
+		r1: (lo >> 26) & mask,
+		r2: ((lo >> 52) | (hi << 12)) & mask,
+		r3: (hi >> 14) & mask,
+		r4: hi >> 40,
+	}
+	mac.padded(header)
+	mac.padded(body)
+	mac.process(uint64(header.len), uint64(body.len))
+	return mac.finish(k[2], k[3])
+}
