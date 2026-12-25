@@ -1,7 +1,11 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Validate virtual addresses separately from file offsets.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/lld/ELF/Writer.cpp#L2797-L2810
+
 from std.encoding.endian import append_le
+from std.errors import CommonError
 from compiler.link.tables import pad
 from compiler.link.elf.machine import machine
 from compiler.target.platform import Arch, System
@@ -21,22 +25,55 @@ const (
 	section_size int64 = 64
 	symbol_size int64 = 24
 	relocation_size int64 = 24
-	image_base int64 = 0x400000
+	image_base uint64 = 0x400000
 )
 
-@no_heap
-func segment(@borrow_mut out bytes, index int64, kind, flags uint32, offset, size, memory, alignment int64, load_address int64) Result {
-	at := unchecked(header_size + index * program_size)
-	out.write_le(at, kind)?
-	out.write_le(unchecked(at + 4), flags)?
-	out.write_le(unchecked(at + 8), offset)?
-	if memory != 0 {
-		out.write_le(unchecked(at + 16), unchecked(load_address + offset))?
-		out.write_le(unchecked(at + 24), unchecked(load_address + offset))?
+// Offsets are relative to a page-aligned origin, including in the
+// upper half of the address space. Test the last byte, so a region may
+// end exactly at 2**64 without needing that value in a machine word.
+@pure
+func virtual_address(origin uint64, offset, size int64) Result<uint64, Error> {
+	location := checked(origin + uint64(offset))
+	if location is Result.Err {
+		location.ignore_error()
+		return_err Error.literal("ELF address outside the address space")
 	}
-	out.write_le(unchecked(at + 32), size)?
-	out.write_le(unchecked(at + 40), memory)?
-	out.write_le(unchecked(at + 48), alignment)?
+	start := location.value
+	if size < 0 || (size > 0 && uint64(size - 1) > ~start) {
+		return_err Error.literal("ELF region extends beyond the address space")
+	}
+	return start
+}
+
+@no_heap
+func segment(@borrow_mut out bytes, index uint16, kind, flags uint32, offset, size, memory, alignment int64,
+		load_address uint64) Result<void, Error> {
+	at := header_size + int64(index) * program_size
+	out.write_le(at, kind)?
+	out.write_le(at + 4, flags)?
+	out.write_le(at + 8, offset)?
+	if memory != 0 {
+		address := virtual_address(load_address, offset, memory)?
+		out.write_le(at + 16, address)?
+		out.write_le(at + 24, address)?
+	}
+	out.write_le(at + 32, size)?
+	out.write_le(at + 40, memory)?
+	out.write_le(at + 48, alignment)?
+}
+
+// ELF64_Rela is shared by the object writer and the dynamic loader
+// tables. Prove the extent once for all four fields.
+@no_heap
+func write_rela(@borrow_mut out bytes, at int64, offset uint64, kind, symbol uint32, addend uint64) Result {
+	if at < 0 || at > out.len || relocation_size > out.len - at {
+		return_err CommonError.Bounds
+	}
+	@borrow_mut record := out[at..+relocation_size]
+	record.write_le(0, offset)?
+	record.write_le(8, kind)?
+	record.write_le(12, symbol)?
+	record.write_le(16, addend)?
 }
 
 enum Kind: uint32 {
@@ -45,7 +82,8 @@ enum Kind: uint32 {
 
 struct Section {
 	var kind Kind
-	var flags, address, offset, size int64
+	var flags, offset, size int64
+	var address uint64
 	var link, info int64
 	var alignment, stride int64
 }
@@ -69,8 +107,8 @@ func section_flags(part Part) int64 => switch part {
 	_ => 0,
 }
 
-func header(@borrow_mut out bytes, programs int64, arch Arch, system System) Result<void, Error> {
-	out.resize(checked(usize(header_size + program_size * programs))?)?
+func header(@borrow_mut out bytes, programs uint16, arch Arch, system System) Result<void, Error> {
+	out.resize(usize(header_size + program_size * int64(programs)))?
 	out.write_le(0, uint32(0x464c457f))?
 	out.write_le(4, uint32(0x010102))?
 	if system == System.freestanding {
@@ -94,7 +132,7 @@ func header(@borrow_mut out bytes, programs int64, arch Arch, system System) Res
 	if programs != 0 {
 		out.write_le(32, header_size)?
 		out.write_le(54, uint16(program_size))?
-		out.write_le(56, uint16.try_from(programs)?)?
+		out.write_le(56, programs)?
 	}
 	out.write_le(58, uint16(section_size))?
 }
@@ -103,8 +141,8 @@ struct Sections {
 	@private var headers, strings bytes
 
 	func new(capacity usize = 10) {
-		pending this.headers = bytes.new(unchecked(capacity * section_size))?
-		pending this.strings = bytes.new(unchecked(capacity * 16))?
+		pending this.headers = bytes.new(checked(capacity * section_size)?)?
+		pending this.strings = bytes.new(checked(capacity * 16)?)?
 		this.headers.resize(section_size)?
 		this.strings.append(0)?
 	}
@@ -137,7 +175,7 @@ struct Sections {
 		name := ".shstrtab"
 		out.write_le(62, uint16.try_from(this.next())?)?
 		this.append(name, Section{
-			kind: Kind.strings, offset: out.len, size: unchecked(int64(this.strings.len) + name.len + 1), alignment: 1,
+			kind: Kind.strings, offset: out.len, size: checked(int64(this.strings.len) + name.len + 1)?, alignment: 1,
 		})?
 		out.extend(this.strings)?
 		pad(out, 8)?

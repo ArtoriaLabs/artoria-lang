@@ -89,6 +89,53 @@ def reject_invalid_settings(compiler, folder):
     expect_status([compiler, "check", "-target", "linux-riscv64", entry], 1)
 
 
+def verify_address_space(compiler, folder, linked_program):
+    """Move the same ARM64 program across the sign bit and to the last page."""
+    source = folder / "high"
+    source.mkdir(exist_ok=True)
+    (source / "main.atl").write_text("@pure func main() int32 => 0\n", encoding="utf-8")
+
+    def configure(origin):
+        (source / "atl.mod").write_text(
+            f"module high\nimage_base {origin:#x}\nstack_size 65536\n", encoding="utf-8",
+        )
+
+    def link(origin):
+        configure(origin)
+        binary = linked_program(compiler, folder, "freestanding-arm64", source, "release")
+        data = binary.read_bytes()
+        entry, table = struct.unpack_from("<QQ", data, 24)
+        stride, count = struct.unpack_from("<HH", data, 54)
+        code = None
+        limit = 0
+        for i in range(count):
+            kind, flags, offset, address, physical, size, memory, _ = struct.unpack_from(
+                "<II6Q", data, table + i * stride,
+            )
+            if kind != 1:
+                continue
+            if address != origin + offset or physical != address or address + memory > 1 << 64:
+                raise RuntimeError(f"Invalid ELF load range at {address:#x} for origin {origin:#x}")
+            limit = max(limit, offset + memory)
+            if flags & 1 and address <= entry < address + size:
+                code = data[offset:offset + size]
+        if not code:
+            raise RuntimeError(f"Entry {entry:#x} outside executable code")
+        return code, entry - origin, limit
+
+    reference = link(0)
+    # Shifting the entire load image by a page-aligned bias leaves all
+    # PC-relative instructions in this program unchanged.
+    top = ((1 << 64) - reference[2]) & -4096
+    for origin in ((1 << 63) - 8192, top):
+        if link(origin) != reference:
+            raise RuntimeError(f"PC-relative code changed at image base {origin:#x}")
+    for origin in (top + 4096, (1 << 64) - 4096):
+        configure(origin)
+        expect_status([compiler, "build", "-release", "-target", "freestanding-arm64",
+                       "-o", folder / "overflow", source], 1)
+
+
 def verify(compiler, directory, linked_program):
     folder = directory / "firmware"
     folder.mkdir(exist_ok=True)
@@ -100,3 +147,4 @@ def verify(compiler, directory, linked_program):
         action = "link and boot" if executed else "link only"
         print(f"Verified {target} {action} with standard library source")
     reject_invalid_settings(compiler, folder)
+    verify_address_space(compiler, folder, linked_program)
