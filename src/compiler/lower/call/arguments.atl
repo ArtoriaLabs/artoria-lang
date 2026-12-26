@@ -28,6 +28,7 @@ from compiler.lower.call.inline import prepare_inline, inline_call
 from compiler.lower.frozen.specialize import project_search
 from compiler.lower.call.constants import constant_call
 from compiler.lower.collections.views import full_view, project, projected_length
+from compiler.lower.collections.ranges import subslice
 from compiler.lower.call.contracts import Context, conditions, captured, promises, invalidate_inputs
 from compiler.lower.feedback import hit
 from compiler.lower.call.targets import invoke_symbol
@@ -63,7 +64,8 @@ func require_static(m Model, @borrow value Value, token, param int64) Result<voi
 	}
 }
 
-func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow arg Argument, typ int64, mode Mode) Result<Value, Error> {
+func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow arg Argument,
+			typ int64, mode Mode, siblings bool = false) Result<Value, Error> {
 	if arg.packed {
 		return pack_values(m, c, arg, typ)
 	}
@@ -80,7 +82,11 @@ func evaluate_argument(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borro
 	}
 	var actual Value
 	if mode == Mode.read || mode == Mode.write {
-		actual = borrow_place(m, c, arg.expr, typ, mode == Mode.write)?
+		if siblings && !c.math.active && m.tree.node(arg.expr).op.slicing() {
+			actual = subslice(m, c, m.tree.node(arg.expr), write: mode == Mode.write, expected: typ, operand: true)?
+		} else {
+			actual = borrow_place(m, c, arg.expr, typ, mode == Mode.write)?
+		}
 	} else {
 		actual = eval(m, c, arg.expr, typ)?
 	}
@@ -145,6 +151,24 @@ func retain_source(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow s
 		out.transient = out.transient || transient
 		out.via = out.source.id != 0 ? int64(0) : source.local != 0 ? source.local : source.via
 		out.source = c.flow.sets.combine(out.source, root)?
+	}
+}
+
+// Select all fields of this input, even when other parameters' sources
+// occur between them. A descriptor lends its referent read-only.
+@private
+func retain_inputs(m Model, @borrow_mut c Code, @borrow_mut out Value, @borrow source Value,
+				first, owner int64, retained, write bool) Result<void, Error> {
+	root := m.tree.text(m.tree.node(first).token)
+	binding := first
+	for binding != 0 {
+		item := m.tree.node(binding)
+		var field int64
+		if item.left != 0 {
+			field = m.field(owner, m.tree.text(m.tree.node(item.left).token))
+		}
+		retain_source(m, c, out, source, retained, false, field, write && field == 0)?
+		binding = m.tree.find(item.next, root)
 	}
 }
 
@@ -258,6 +282,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 	out.mode = info.mode
 	out.immutable = info.immutable
 	@readonly mark := c.flow.loans.len
+	@readonly segments := c.flow.segments.len
 	contract := info.conditions != 0 || info.guarantees != 0
 	inputs.param = m.first_param(fn)
 	scalar := receiver.form.scalar_receiver()
@@ -289,14 +314,8 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 				pass_reference(m, c, receiver, fn, -1, inputs.site, inputs.direct)?
 			}
 		}
-		for binding != 0 {
-			item := m.tree.node(binding)
-			var field int64
-			if item.left != 0 {
-				field = m.field(info.receiver, m.tree.text(m.tree.node(item.left).token))
-			}
-			retain_source(m, c, out, receiver, info.retained, false, field, !info.readonly && field == 0)?
-			binding = m.tree.find(item.next, "this")
+		if binding != 0 {
+			retain_inputs(m, c, out, receiver, binding, info.receiver, info.retained, !info.readonly)?
 		}
 		if scalar {
 			if defer_reads || receiver.immediate {
@@ -333,7 +352,13 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		before := c.next_slot
 		projected := info.projection != 0 && arg.slot == 0
 		typ := projected ? m.local_info(inputs.callee).typ : spec.typ
-		v := evaluate_argument(m, c, fn, arg, typ, spec.mode)?
+		before_slices := c.flow.segments.len
+		siblings := inputs.arg != 0 || before_slices != segments
+		v := evaluate_argument(m, c, fn, arg, typ, spec.mode, siblings)?
+		var segment uint32
+		if c.flow.segments.len > before_slices {
+			segment = uint32.try_from(c.flow.segments.len)?
+		}
 		if fn == m.tree.cpu_query && inputs.callee != 0 {
 			// A runtime mask remains a valid query but proves no specific
 			// feature. Never carry a previous specialization's assumption.
@@ -345,6 +370,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		if spec.static_storage {
 			require_static(m, v, token, arg.param)?
 		}
+		var descriptor bool
 		switch spec.mode {
 			case Mode.owner:
 				if v.immutable && !spec.immutable {
@@ -360,7 +386,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 				if v.mode == Mode.owner && v.local == 0 && !v.temporary {
 					return_err m.tree.error_at(token, "bind the owner before borrowing it")
 				}
-				reserve(m, c.flow, v, spec.mode == Mode.write, mark, contract)?
+				reserve(m, c.flow, v, spec.mode == Mode.write, mark, contract, segment)?
 				if v.form == Form.object || v.form == Form.contract {
 					pass_reference(m, c, v, fn, unchecked(arg.slot + 1), inputs.site, inputs.direct)?
 				}
@@ -369,8 +395,10 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 				}
 				if info.dependency != 0 || info.allocator != 0 {
 					name := m.tree.text(m.tree.node(arg.param).token)
-					if m.tree.find(info.dependency, name) != 0 {
-						retain_source(m, c, out, v, info.retained, false, exclusive: spec.mode == Mode.write)?
+					binding := m.tree.find(info.dependency, name)
+					if binding != 0 {
+						descriptor = m.tree.node(binding).left != 0 && !v.indirect && m.typ(v.typ).inline_view()
+						retain_inputs(m, c, out, v, binding, spec.typ, info.retained, spec.mode == Mode.write)?
 					}
 					if m.tree.find(info.allocator, name) != 0 {
 						retain_source(m, c, out, v, info.retained, true)?
@@ -397,7 +425,7 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 					v = saved
 				}
 		}
-		if carries && v.depends.id != 0 {
+		if carries && v.depends.id != 0 && !descriptor {
 			c.flow.sets.include(out, v)?
 		}
 		if m.typ(v.typ).aggregate() {
@@ -407,6 +435,9 @@ func prepare_call(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow rec
 		put_argument(c.args, unchecked(first + arg.slot), v)?
 	}
 	c.flow.loans.truncate(mark)?
+	if c.flow.segments.len != segments {
+		c.flow.segments.truncate(segments)?
+	}
 	// A virtual slot guarantees a signature and effects. Only a direct
 	// call (including base.method) guarantees this particular formula.
 	if info.arithmetic_rule != 0 && (info.slot == 0 || inputs.direct) {

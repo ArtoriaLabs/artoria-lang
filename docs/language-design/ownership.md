@@ -150,7 +150,7 @@ growth can relocate storage. The attribute adds no runtime state.
   `@depends(source)` on constructors and factories that return an owner
   retaining borrowed data. Both contracts are checked at compile time.
 - A source can name a parameter, `this`, or a readonly borrowed string or
-  slice such as `this.input`. Borrowing the field's data lets a copied cursor
+  slice such as `this.input` or `source.data`. Borrowing the field's data lets a copied cursor
   advance or leave scope. Borrowing an inline array requires the receiver
   itself to stay alive. If several inputs could supply a field, all those
   inputs must remain valid.

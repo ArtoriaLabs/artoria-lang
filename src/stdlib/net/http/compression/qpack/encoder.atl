@@ -1,0 +1,232 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Pre-base and post-base references use one fixed base per field section.
+// https://www.rfc-editor.org/rfc/rfc9204#section-4.5
+// https://github.com/ngtcp2/nghttp3/blob/9f2c6106d253655de74b3ac5283e5be36100c90a/lib/nghttp3_qpack.c#L1200-L1250
+
+import std.net.http.compression.qpack.dictionary
+import std.net.http.compression.qpack.instructions
+import std.net.http.compression.qpack.prefix
+import std.net.http.compression.wire
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.compression.fields import Field, Fields, Indexing, Match, sensitive
+from std.net.http.compression.search import SearchTable
+from std.net.http.compression.qpack.references import References
+
+@private
+struct Section {
+	var base_index, first, required uint64
+	var may_block bool
+
+	@private @no_heap
+	func include(index uint64) Result {
+		if index < this.first {
+			this.first = index
+		}
+		if index >= this.required {
+			this.required = checked(index + 1)?
+		}
+	}
+
+	func indexed(@borrow_mut out bytes, index uint64) Result {
+		this.include(index)?
+		if index < this.base_index {
+			return wire.put(out, 0x80, 6, this.base_index - 1 - index)
+		}
+		wire.put(out, 0x10, 4, index - this.base_index)?
+	}
+
+	func name(@borrow_mut out bytes, index uint64, never bool) Result {
+		this.include(index)?
+		if index < this.base_index {
+			return wire.put(out, never ? 0x60 : 0x40, 4, this.base_index - 1 - index)
+		}
+		wire.put(out, never ? 8 : 0, 3, index - this.base_index)?
+	}
+}
+
+struct Encoder {
+	@private var table SearchTable
+	@private var refs References
+	@private var lines bytes
+	@private var maximum uint64
+	@private var failed bool
+
+	// The peer's maximum determines the wire modulus. Start at capacity
+	// zero until set_capacity sends the actual local memory budget.
+	func new(max_capacity uint64 = 0, max_blocked uint64 = 0) {
+		if max_capacity > prefix.maximum || max_blocked > prefix.maximum {
+			return_err CommonError.InvalidArgument
+		}
+		pending this.table = SearchTable.new(0)?
+		pending this.refs = References.new(max_blocked)?
+		pending this.lines = bytes.new()?
+		this.maximum = max_capacity
+	}
+
+	@no_heap
+	func destroy() {
+		this.lines.destroy()
+		this.refs.destroy()
+		this.table.destroy()
+	}
+
+	@pure
+	func inserted() uint64 => this.table.entries.inserted
+
+	@pure
+	func known() uint64 => this.refs.known
+
+	@pure
+	func blocked() usize => this.refs.blocked_count()
+
+	@pure
+	func pending_sections() usize => this.refs.pending_count()
+
+	@pure
+	func size() usize => this.table.entries.size()
+
+	@pure
+	func capacity() usize => this.table.entries.capacity()
+
+	@private @pure
+	func protected(first uint64) Result<usize> {
+		live := this.refs.first_live()?
+		return this.table.entries.retained(first < live ? first : live)
+	}
+
+	func set_capacity(limit usize, @borrow_mut control bytes) Result {
+		if this.failed || uint64(limit) > this.maximum {
+			return_err CommonError.InvalidArgument
+		}
+		if limit == this.table.entries.capacity() {
+			return
+		}
+		if limit < this.protected(prefix.maximum)? {
+			return_err CommonError.Busy
+		}
+		this.failed = true
+		wire.put(control, 0x20, 5, uint64(limit))?
+		this.table.resize(limit)?
+		this.failed = false
+	}
+
+	@private
+	func insert(@borrow_mut control bytes, field Field, fixed, recent Match) Result {
+		if recent.exact {
+			wire.put(control, 0, 5, uint64(recent.index))?
+		} else {
+			if fixed.found {
+				wire.put(control, 0xc0, 6, uint64(fixed.index))?
+			} else if recent.found {
+				wire.put(control, 0x80, 6, uint64(recent.index))?
+			} else {
+				wire.literal(control, 0x40, 5, field.name)?
+			}
+			wire.literal(control, 0, 7, field.value)?
+		}
+		this.table.insert(field.name, field.value)?
+	}
+
+	@private
+	func write_field(@borrow_mut control bytes, @borrow_mut section Section, field Field) Result {
+		mode := sensitive(field.name) ? Indexing.never : field.indexing
+		automatic := mode == Indexing.automatic
+		fixed := dictionary.find(field.name, field.value, automatic)?
+		if fixed.exact {
+			return wire.put(this.lines, 0xc0, 6, uint64(fixed.index))
+		}
+
+		indexable := automatic || mode == Indexing.incremental
+		var recent Match
+		var index uint64
+		var usable bool
+		if this.table.entries.len != 0 && (indexable || !fixed.found) {
+			recent = this.table.find(field.name, field.value, indexable)?
+			if recent.found {
+				index = checked(this.table.entries.inserted - 1 - uint64(recent.index))?
+				usable = section.may_block || index < this.refs.known
+				if automatic && recent.exact && usable {
+					return section.indexed(this.lines, index)
+				}
+			}
+		}
+
+		// A full blocked-stream budget still permits speculative inserts.
+		// Encode this occurrence literally until the peer receives the entry.
+		if indexable && (!recent.exact || !automatic) && this.table.entries.inserted < prefix.maximum {
+			charge := field.size()?
+			capacity := this.table.entries.capacity()
+			if charge <= capacity && this.protected(section.first)? <= capacity - charge {
+				added := this.table.entries.inserted
+				this.insert(control, field, fixed, recent)?
+				if section.may_block {
+					return section.indexed(this.lines, added)
+				}
+				// The insertion may have evicted the old name.
+				usable = false
+			}
+		}
+		never := mode == Indexing.never
+		if fixed.found {
+			wire.put(this.lines, never ? 0x70 : 0x50, 4, uint64(fixed.index))?
+		} else if usable {
+			section.name(this.lines, index, never)?
+		} else {
+			wire.literal(this.lines, never ? 0x30 : 0x20, 3, field.name)?
+		}
+		wire.literal(this.lines, 0, 7, field.value)?
+	}
+
+	// Append to the request stream and encoder stream independently.
+	// If either write fails, retire the compression context.
+	func encode(stream uint64, fields Fields, @borrow_mut output bytes, @borrow_mut control bytes) Result {
+		if this.failed || stream > prefix.maximum {
+			return_err CommonError.InvalidArgument
+		}
+		this.failed = true
+		this.lines.clear()
+		section := Section{base_index: this.table.entries.inserted, first: prefix.maximum, may_block: this.refs.may_block(stream)?}
+		for i in usize(0)..fields.len {
+			this.write_field(control, section, fields.at(i)?)?
+		}
+		prefix.write(output, section.required, section.base_index, this.maximum)?
+		output.extend(this.lines)?
+		this.refs.record(stream, section.first, section.required)?
+		this.failed = false
+	}
+
+	// As in Decoder.consume, the caller retains an incomplete suffix.
+	@no_heap
+	func consume(data string) Result<usize> {
+		if this.failed {
+			return_err CommonError.InvalidValue
+		}
+		this.failed = true
+		src := input(data)
+		for src.remaining() != 0 {
+			start := src.pos
+			item := instructions.decoder(src)?
+			if item.number > prefix.maximum {
+				return_err CommonError.InvalidValue
+			}
+			switch item.action {
+				case .incomplete:
+					this.failed = false
+					return start
+				case .increment:
+					this.refs.increment(item.number, this.table.entries.inserted)?
+				case .acknowledge:
+					this.refs.acknowledge(item.number)?
+				case .cancel:
+					this.refs.cancel(item.number)?
+				default:
+					return_err CommonError.InvalidValue
+			}
+		}
+		this.failed = false
+		return src.pos
+	}
+}

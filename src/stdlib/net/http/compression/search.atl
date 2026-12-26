@@ -1,0 +1,132 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Go indexes both names and exact pairs. Like nghttp3, keep collisions
+// newest first. Absolute IDs let eviction retire a whole prefix at once.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/http2/hpack/tables.go#L13-L136
+// https://github.com/ngtcp2/nghttp3/blob/9f2c6106d253655de74b3ac5283e5be36100c90a/lib/nghttp3_qpack.c#L763-L849
+
+from std.errors import CommonError
+from std.hash.strings import table as hash_text
+from std.net.http.compression.fields import Match, Table
+
+@private const minimum usize = 8
+
+@private
+struct Slot {
+	var name_head, pair_head uint64
+	var older_name, older_pair uint64
+}
+
+@private @pure @inline
+func pair(key uint32, value string) uint32 => key.rotate_left(13) ^ hash_text(value)
+
+// Only encoders need an index. Each entry has a one-based insertion ID.
+// Live IDs are consecutive, so a ring at least as large as the table
+// never overwrites a live link. Stale heads cost no deletion scan.
+struct SearchTable {
+	@private_set var entries Table
+	@private var slots List<Slot>
+
+	@no_heap
+	func new(budget usize) {
+		pending this.entries = Table.new(budget)?
+		pending this.slots = List<Slot>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.slots.destroy()
+		this.entries.destroy()
+	}
+
+	@no_heap
+	func resize(budget usize) Result => this.entries.resize(budget)
+
+	@private @no_heap
+	func link(id uint64, key, both uint32) Result {
+		mask := checked(this.slots.len - 1)?
+		name_slot := usize.wrap(key) & mask
+		pair_slot := usize.wrap(both) & mask
+		// Only the low bits of the insertion ID address the ring.
+		row := usize.wrap(id) & mask
+		if name_slot >= this.slots.len || pair_slot >= this.slots.len || row >= this.slots.len {
+			return_err CommonError.Bounds
+		}
+		this.slots[row].older_name = this.slots[name_slot].name_head
+		this.slots[row].older_pair = this.slots[pair_slot].pair_head
+		this.slots[name_slot].name_head = id
+		this.slots[pair_slot].pair_head = id
+	}
+
+	@private
+	func grow() Result {
+		count := this.entries.len
+		buckets := this.slots.len == 0 ? minimum : checked(this.slots.len * 2)?
+		this.slots.clear()
+		this.slots.resize(buckets)?
+		for i in usize(0)..count {
+			relative := count - 1 - i
+			var key, both uint32
+			{
+				entry := this.entries.relative(relative)?
+				key = hash_text(entry.name)
+				both = pair(key, entry.value)
+			}
+			this.link(checked(this.entries.inserted - uint64(relative))?, key, both)?
+		}
+	}
+
+	func insert(name, value string) Result {
+		this.entries.insert(name, value)?
+		count := this.entries.len
+		if count == 0 {
+			return
+		}
+		if count > this.slots.len {
+			if count >= minimum {
+				this.grow()?
+			}
+			return
+		}
+		key := hash_text(name)
+		this.link(this.entries.inserted, key, pair(key, value))?
+	}
+
+	@pure @inline
+	func find(name, value string, compare bool) Result<Match> {
+		if this.slots.len == 0 {
+			return this.entries.find(name, value, compare)
+		}
+		return this.indexed(name, value, compare, this.slots.len - 1)
+	}
+
+	@private @pure
+	func indexed(name, value string, compare bool, mask usize) Result<Match> {
+		key := hash_text(name)
+		last := this.entries.inserted
+		old := checked(last - uint64(this.entries.len))?
+		if compare {
+			slot := usize.wrap(pair(key, value)) & mask
+			id := (this.slots.at(slot)?).pair_head
+			for id > old {
+				index := usize.try_from(checked(last - id)?)?
+				field := this.entries.relative(index)?
+				if field.name == name && field.value == value {
+					return Match{index: index, found: true, exact: true}
+				}
+				id = (this.slots.at(usize.wrap(id) & mask)?).older_pair
+			}
+		}
+		slot := usize.wrap(key) & mask
+		id := (this.slots.at(slot)?).name_head
+		for id > old {
+			index := usize.try_from(checked(last - id)?)?
+			if (this.entries.relative(index)?).name == name {
+				return Match{index: index, found: true}
+			}
+			id = (this.slots.at(usize.wrap(id) & mask)?).older_name
+		}
+		return Match{}
+	}
+}
