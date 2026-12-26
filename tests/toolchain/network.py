@@ -5,6 +5,7 @@
 
 import contextlib
 import http.server
+import json
 import os
 import re
 import shutil
@@ -220,18 +221,41 @@ def verify_tls(client, fixtures):
         print("Verified", version.name, leaf, groups[group], suite if code else "server preference")
 
 
+def verify_http3(compiler, work, directory, go, env):
+    # The HTTP/3 server is currently available to Go's net/http tests.
+    # Compile our loopback peer using a read-only overlay on that package.
+    root = subprocess.check_output([go, "env", "GOROOT"], env=env, timeout=10, text=True).strip()
+    package = Path(root) / "src" / "net" / "http"
+    if not all((package / name).is_file() and symbol in (package / name).read_text(encoding="utf-8")
+               for name, symbol in (("clientserver_test.go", "func registerHTTP3Server("),
+                                    ("export_test.go", "ProtocolSetHTTP3"))):
+        print("Skipping HTTP/3 loopback peer (Go net/http test server unavailable)")
+        return
+    overlay = work / "http3-overlay.json"
+    source = FIXTURES / "http3peer" / "main_test.go"
+    overlay.write_text(json.dumps({"Replace": {str(package / "atl_http3_test.go"): str(source)}}),
+                       encoding="utf-8")
+    peer = work / ("http3peer.exe" if sys.platform == "win32" else "http3peer")
+    subprocess.run([go, "test", "-c", "-overlay", overlay, "-o", peer, "net/http"],
+                   env=env, timeout=180, check=True)
+    client = build(compiler, work, "http3")
+    subprocess.run([peer, "-test.run=^TestATLHTTP3$", "-test.timeout=70s"], timeout=80, check=True,
+                   env={**env, "ATL_PEER_ROOT": str(directory), "ATL_PEER_CLIENT": str(client)})
+    print("Verified HTTP/3 over QUIC, multiplexing, trailers and recovery from datagram loss")
+
+
 def verify_protocols(compiler, work, directory):
     # Use the host's net/http as an independent peer when available.
     # The frame, HPACK and connection tests themselves need only ATL.
     go = shutil.which("go")
     if not go or os.environ.get("ATL_DARLING") == "1":
-        print("Skipping HTTP/2 loopback peer (needs native Go 1.24+)")
+        print("Skipping HTTP/2 and HTTP/3 loopback peers (need native Go)")
         return
     env = {**os.environ, "GOTOOLCHAIN": "local"}
     version = subprocess.check_output([go, "env", "GOVERSION"], env=env, timeout=10, text=True)
     parsed = re.search(r"go(\d+)\.(\d+)", version)
     if not parsed or tuple(map(int, parsed.groups())) < (1, 24):
-        print("Skipping HTTP/2 loopback peer (needs Go 1.24+)")
+        print("Skipping HTTP/2 and HTTP/3 loopback peers (need Go 1.24+)")
         return
     peer = work / ("httppeer.exe" if sys.platform == "win32" else "httppeer")
     subprocess.run(
@@ -240,6 +264,7 @@ def verify_protocols(compiler, work, directory):
     )
     run([peer, build(compiler, work, "http2"), build(compiler, work, "protocol"), directory], timeout=60)
     print("Verified HTTP/2 multiplexing, flow control and an external protocol over TLS")
+    verify_http3(compiler, work, directory, go, env)
 
 
 def verify(compiler, work):

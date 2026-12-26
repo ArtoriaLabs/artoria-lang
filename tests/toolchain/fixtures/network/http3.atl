@@ -1,0 +1,108 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Exercise the public client over both its normal UDP socket and a
+// user-provided datagram endpoint that deliberately loses packets.
+
+import std.os.arguments as os
+from std.fs.path import Path
+from std.net.http import Client, Destination, Headers, Method, Transport, TrustStore, Version, Versions
+from std.net.http.http3.session import Session as Http3
+from std.net.tls import Version as TLS
+from std.net.udp import Udp
+from std.time import Deadline
+
+bitflags Lost: byte {
+	none = 0, initial, upload, download
+}
+
+@private var dropped Lost
+
+struct Link {
+	@private var socket Udp
+
+	func new(host string, port uint16, deadline Deadline) {
+		this.socket = Udp.new(host, port, deadline.budget()?)?
+	}
+
+	@no_heap
+	func destroy() => this.socket.destroy()
+
+	func send_until(data string, deadline Deadline) Result {
+		if !dropped.has(Lost.initial) {
+			dropped |= Lost.initial
+			return
+		}
+		if !dropped.has(Lost.upload) && data.len > 1000 && data[0] & 0x80 == 0 {
+			dropped |= Lost.upload
+			return
+		}
+		this.socket.send_until(data, deadline)?
+	}
+
+	func receive_until(@borrow_mut buffer bytes, limit usize, deadline Deadline) Result<usize> {
+		start := buffer.len
+		count := this.socket.receive_until(buffer, limit, deadline)?
+		if !dropped.has(Lost.download) && count > 1000 && start < buffer.len && buffer[start] & 0x80 == 0 {
+			dropped |= Lost.download
+			buffer.truncate(start)?
+			return this.socket.receive_until(buffer, limit, deadline)
+		}
+		return count
+	}
+}
+
+struct Lossy {
+	type Connection = Http3<@owned Link>
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		socket := Link.new(destination.host, destination.port, deadline)?
+		return Connection.new(move(socket), destination, deadline)
+	}
+}
+
+func exchange<T Transport>(client Client<T>, origin string, copies usize) Result<void, Error> {
+	pending session := client.open(origin).return_err("opening HTTP/3")
+	assert(session.version() == Version.http3 && session.tls_info().version() == TLS.tls13)?
+	first := session.submit(Method.get, "/first").return_err("submitting first request")
+	next := session.submit(Method.get, "/second").return_err("submitting second request")
+	scoped later := session.receive(next).return_err("receiving concurrent response")
+	scoped earlier := session.receive(first).return_err("receiving unblocked response")
+	assert(later.body() == "second" && earlier.body() == "first")?
+	scoped headers := Headers.new()?
+	headers.add("X-Source", "ATL")?
+	scoped data := "hello\x00\xff".repeat(copies)?
+	scoped echo := session.post("/echo?full=true#client", data, headers).return_err("binary HTTP/3 exchange")
+	assert(echo.body() == data && (echo.trailers.get("x-finished") ?? "") == "yes")?
+	scoped empty := session.get("/empty").return_err("reusing HTTP/3 connection")
+	assert(empty.status == 204 && empty.body().len == 0 && session.ready())?
+	move(session).close().return_err("closing HTTP/3")
+}
+
+func run() Result<void, Error> {
+	scoped file := Path.argument(0)?
+	scoped pem := file.read_text()?
+	scoped roots := TrustStore.from_pem(pem)?
+	origin := os.arg(1)?
+	client := Client{versions: Versions.http3, trust: roots}
+	scoped basic := client.get(origin).return_err("one-shot HTTP/3")
+	assert(basic.version == Version.http3 && basic.body() == "HTTP/3.0")?
+	assert((basic.headers.get("x-protocol") ?? "") == "HTTP/3.0")?
+	client.versions |= Versions.http2 | Versions.http11
+	exchange(client, origin, 720001)?
+	lossy := Client<Lossy>{transport: Lossy{}, trust: roots}
+	exchange(lossy, origin, 65537)?
+	assert(dropped.has(Lost.initial | Lost.upload | Lost.download))?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}

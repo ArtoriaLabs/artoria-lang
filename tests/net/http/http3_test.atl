@@ -1,0 +1,147 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Interleaving, extensions, trailers, and draining a connection.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/roundtrip_test.go#L65-L90
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/roundtrip_test.go#L792-L837
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/transport_test.go#L218-L264
+
+from std.errors import CommonError
+from std.net.http.http3.connection import Action, Connection
+from std.net.http.http3.wire import Code
+from std.net.http.protocol import Version
+from std.net.http.request import Method
+from std.net.http.transport import Request
+
+@private const ok = "\x01\x03\x00\x00\xd9"
+@private const reply = "\x40\x40\x03ext\x01\x03\x00\x00\xd8\x01\x03\x00\x00\xd9\x00\x05hello\x01\x06\x00\x00\x21x\x01y"
+@private const pending_response = "\x01\x04\x02\x00\xd9\x80"
+
+@private
+func start(@borrow_mut client Connection, id uint64) Result {
+	scoped out := bytes.new()?
+	request := Request{authority: "example.com", target: "/", body: ""}
+	client.prepare(request, null)?
+	client.open(id, Method.get, 0, out)?
+	assert(out.len > 2)?
+}
+
+@test
+func fragmented_response_and_trailers() Result {
+	for cut in usize(0)..reply.len + 1 {
+		scoped client := Connection.new(1024, 5)?
+		start(client, 0)?
+		action := client.receive(0, reply.prefix(cut))?
+		if action is Action.Read(used) {
+			tail := reply.drop(used)
+			final := client.receive(0, tail, true)?
+			if final is Action.Finish(count) {
+				assert(count == tail.len)?
+			} else {
+				return_err CommonError.AssertionFailed
+			}
+		} else {
+			return_err CommonError.AssertionFailed
+		}
+		scoped response := client.take(0)?
+		assert(response.version == Version.http3 && response.status == 200 && response.body() == "hello")?
+		value := response.trailers.get("x")
+		assert(value != null && value == "y")?
+	}
+}
+
+@test
+func qpack_does_not_block_other_responses() Result {
+	scoped client := Connection.new(1024, 32)?
+	start(client, 0)?
+	start(client, 4)?
+	start(client, 8)?
+	_ = client.receive(0, pending_response)?
+	_ = client.receive(4, pending_response)?
+	assert(client.sections.wake()? == null && !client.done(0)?)?
+	_ = client.receive(8, ok, true)?
+	scoped third := client.take(8)?
+	assert(third.ok())?
+	_ = client.receive(4, "", reset: uint64(Code.cancelled))?
+	assert(client.done(4)?)?
+	// Set capacity to 128, then insert x: y at absolute index zero.
+	_ = client.receive(3, "\x02\x3f\x61\x41x\x01y")?
+	ready := client.sections.wake()?
+	assert(ready != null && ready == 0 && client.sections.wake()? == null)?
+	_ = client.receive(0, "\x00\x03end", true, resume: true)?
+	scoped first := client.take(0)?
+	field := first.headers.get("x")
+	assert(first.body() == "end" && field != null && field == "y")?
+	assert(client.sections.feedback.text() == "\x44\x80")?
+}
+
+@test
+func settings_and_draining() Result {
+	scoped client := Connection.new(1024, 128)?
+	start(client, 0)?
+	start(client, 4)?
+	start(client, 8)?
+	_ = client.receive(3, "\x00\x04\x00\x07\x01\x08")?
+	last := client.reject()?
+	assert(last != null && last == 8 && !client.ready() && !client.done(4)?)?
+	_ = client.receive(3, "\x07\x01\x04")?
+	next := client.reject()?
+	assert(next != null && next == 4 && client.reject()? == null)?
+	_ = client.receive(0, ok, true)?
+	scoped first := client.take(0)?
+	assert(first.ok())?
+	err := client.receive(3, "\x07\x01\x08")
+	if err is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	err.ignore_error()
+	assert(client.error_code == Code.id_error)?
+}
+
+@test
+func isolate_message_errors_and_reject_invalid_framing() Result {
+	scoped client := Connection.new(1024, 16)?
+	start(client, 0)?
+	start(client, 4)?
+	start(client, 8)?
+	// Status 200 and a content-length of zero, followed by one byte.
+	malformed := client.receive(0, "\x01\x04\x00\x00\xd9\xc4\x00\x01x", true)?
+	if malformed is Action.Cancel(reason) {
+		assert(reason == uint64(Code.message_error))?
+	} else {
+		return_err CommonError.AssertionFailed
+	}
+	assert(client.ready() && client.done(0)?)?
+	_ = client.receive(4, ok, true)?
+	scoped second := client.take(4)?
+	assert(second.ok())?
+	truncated := client.receive(8, "\x01\x03\x00\x00", true)
+	if truncated is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	truncated.ignore_error()
+	assert(!client.ready() && client.error_code == Code.frame_error)?
+}
+
+@test
+func critical_stream_lifetime() Result {
+	scoped client := Connection.new(1024, 32)?
+	assert(client.receive(3, "\x40", true)? is Action.Cancel)?
+	assert(client.receive(7, "\x3fother")? is Action.Cancel)?
+	_ = client.receive(11, "\x00\x04\x00")?
+	duplicate := client.receive(15, "\x00")
+	if duplicate is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	duplicate.ignore_error()
+	assert(client.error_code == Code.stream_creation)?
+
+	scoped peer := Connection.new(1024, 32)?
+	_ = peer.receive(3, "\x03")?
+	closed := peer.receive(3, "", true)
+	if closed is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	closed.ignore_error()
+	assert(peer.error_code == Code.critical_closed)?
+}

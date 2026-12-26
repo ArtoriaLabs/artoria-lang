@@ -1,0 +1,196 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Drive QUIC and HTTP/3 together, without coupling frame parsing to sockets.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/transport.go#L243-L294
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/roundtrip.go#L294-L348
+
+from std.errors import CommonError
+from std.net.datagram import Endpoint
+from std.net.http.headers import Headers
+from std.net.http.http3.connection import Connection, Action
+from std.net.http.http3.settings import preface, blocked_limit
+from std.net.http.http3.wire import Kind, Code, begin
+from std.net.http.protocol import Version
+from std.net.http.response import Response
+from std.net.http.transport import Destination, Request
+from std.net.quic import Session as Link, Config, Offer, Direction, defaults
+from std.net.tls.alpn import ProtocolList
+from std.net.tls.protocol import Info
+from std.net.udp import Udp
+from std.time import Deadline
+
+struct Session<@owned D Endpoint = @owned Udp> {
+	@private var link Link<@owned D>
+	@private var connection Connection
+	@private var scratch bytes
+	@private var control_id, encoder_id, decoder_id uint64
+	@private var encoder_started, decoder_started bool
+	@private var failed bool
+
+	func new(transport @owned D, destination Destination, deadline Deadline, versions Offer? = null) {
+		pending socket := move(transport)
+		if !destination.secure {
+			return_err CommonError.Unsupported
+		}
+		scoped protocols := ProtocolList.new()?
+		protocols.add(Version.http3.alpn())?
+		policy := defaults()
+		policy.streams_bidi = 0
+		// Blocked field sections must leave connection-level credit for
+		// the encoder stream, even with a full window on each request.
+		policy.bidi_local = policy.data / (2 * blocked_limit)
+		options := Config{tls: destination.tls, versions: versions, limits: policy}
+		pending this.link = Link<@owned D>.new(move(socket), destination.host, destination.trust,
+									options, protocols, deadline)?
+		pending this.connection = Connection.new(destination.max_headers, destination.max_body)?
+		pending this.scratch = bytes.new()?
+		info := this.link.tls_info()
+		if info.protocol() != Version.http3.alpn() || this.link.limits().streams_uni < 3 {
+			this.link.shutdown(deadline, uint64(Code.stream_creation)).ignore_error()
+			return_err CommonError.InvalidValue
+		}
+		this.control_id = this.link.open(Direction.uni)?
+		this.encoder_id = this.link.open(Direction.uni)?
+		this.decoder_id = this.link.open(Direction.uni)?
+		preface(this.scratch, destination.max_headers)?
+		this.link.write(this.control_id, this.scratch.text())?
+		this.scratch.clear()
+		this.link.flush(deadline)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.scratch.destroy()
+		this.connection.destroy()
+		this.link.destroy()
+	}
+
+	@pure
+	func version() Version => Version.http3
+
+	@pure
+	func ready() bool => !this.failed && this.link.ready() && this.connection.ready()
+
+	@pure
+	func tls_info() Info => this.link.tls_info()
+
+	@private
+	func flush(deadline Deadline) Result {
+		// Reserve both QPACK streams at startup, but send each type prefix
+		// with its first instruction. Static-only exchanges need neither.
+		// https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+		if this.connection.critical.instructions.len != 0 {
+			if !this.encoder_started {
+				this.link.write(this.encoder_id, "\x02")?
+				this.encoder_started = true
+			}
+			this.link.write(this.encoder_id, this.connection.critical.instructions.text())?
+			this.connection.critical.instructions.clear()
+		}
+		@borrow_mut sections := this.connection.sections
+		sections.flush()?
+		if sections.feedback.len != 0 {
+			if !this.decoder_started {
+				this.link.write(this.decoder_id, "\x03")?
+				this.decoder_started = true
+			}
+			this.link.write(this.decoder_id, sections.feedback.text())?
+			sections.feedback.clear()
+		}
+		this.link.flush(deadline)?
+	}
+
+	@private
+	func parse(id uint64, resume bool) Result<Action> {
+		input := this.link.peek(id)?
+		return this.connection.receive(id, input.data, input.fin, input.reset, resume)
+	}
+
+	@private
+	func stream(id uint64, resume bool) Result {
+		switch this.parse(id, resume)? {
+			case .Read(count):
+				if count != 0 {
+					this.link.consume(id, count)?
+				}
+			case .Finish(count):
+				this.link.consume(id, count)?
+				if (this.link.peek(id)?).sent {
+					this.link.retire(id)?
+				} else {
+					// An early final response can make a queued upload unnecessary.
+					this.link.cancel(id, uint64(Code.success))?
+				}
+			case .Cancel(code):
+				this.link.cancel(id, code)?
+		}
+	}
+
+	@private
+	func pump(deadline Deadline) Result {
+		this.link.step(deadline)?
+		for id := this.link.poll()? {
+			this.stream(id, false)?
+			for rejected := this.connection.reject()? {
+				this.link.cancel(rejected, uint64(Code.rejected))?
+			}
+			for awake := this.connection.sections.wake()? {
+				this.stream(awake, true)?
+			}
+		}
+		this.flush(deadline)?
+	}
+
+	func submit(deadline Deadline, message Request, headers Headers?) Result<uint64> {
+		if !this.ready() || !this.link.permits(Direction.bidi) {
+			return_err CommonError.Busy
+		}
+		this.connection.prepare(message, headers)?
+		this.failed = true
+		id := this.link.open(Direction.bidi)?
+		this.scratch.clear()
+		this.connection.open(id, message.method, message.body.len, this.scratch)?
+		this.link.write(id, this.scratch.text(), message.body.len == 0)?
+		if message.body.len != 0 {
+			this.link.write(id, message.body, true)?
+		}
+		this.flush(deadline)?
+		this.failed = false
+		return id
+	}
+
+	func receive(deadline Deadline, id uint64) Result<Response> {
+		if this.failed {
+			return_err CommonError.IO
+		}
+		for !this.connection.done(id)? {
+			switch this.pump(deadline) {
+				case .Err(error):
+					this.failed = true
+					code := this.connection.error_code
+					this.link.shutdown(deadline, uint64(code == Code.success ? Code.internal : code)).ignore_error()
+					return_err error
+				case .Success:
+			}
+		}
+		return this.connection.take(id)
+	}
+
+	func request(deadline Deadline, message Request, headers Headers?) Result<Response> {
+		id := this.submit(deadline, message, headers)?
+		return this.receive(deadline, id)
+	}
+
+	func shutdown(deadline Deadline) Result {
+		if this.link.ready() && !this.failed {
+			// No push IDs were granted. Refuse any future push.
+			this.scratch.clear()
+			begin(this.scratch, Kind.goaway, 1)?
+			this.scratch.append(0)?
+			this.link.write(this.control_id, this.scratch.text())?
+			this.flush(deadline)?
+		}
+		this.link.shutdown(deadline, uint64(this.connection.error_code))?
+	}
+}

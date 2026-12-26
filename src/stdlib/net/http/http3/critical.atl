@@ -1,0 +1,138 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Track each peer critical stream independently. Other streams may arrive
+// before SETTINGS, including encoder instructions and responses.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/conn.go#L38-L114
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/transport.go#L388-L460
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.compression.fields import Fields
+from std.net.http.compression.qpack.encoder import Encoder
+from std.net.http.http3.sections import Sections
+from std.net.http.http3.settings import Control, capacity
+from std.net.http.http3.wire import Role, Code
+from std.net.quic.varint import partial
+
+@private @pure
+func matches(known uint64?, id uint64) bool => known != null && known == id
+
+struct Critical {
+	@private var control_id, encoder_id, decoder_id uint64?
+	var control Control
+	@private var encoder Encoder
+	var instructions bytes
+
+	func new() {
+		pending this.encoder = Encoder.new()?
+		pending this.instructions = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.instructions.destroy()
+		this.encoder.destroy()
+	}
+
+	func encode(id uint64, fields Fields, @borrow_mut out bytes) Result =>
+		this.encoder.encode(id, fields, out, this.instructions)
+
+	@private @pure
+	func lookup(id uint64) Role? {
+		if matches(this.control_id, id) {
+			return Role.control
+		}
+		if matches(this.encoder_id, id) {
+			return Role.encoder
+		}
+		if matches(this.decoder_id, id) {
+			return Role.decoder
+		}
+		return null
+	}
+
+	@private @no_heap
+	func register(id uint64, kind Role, @borrow_mut fault Code) Result {
+		fault = Code.stream_creation
+		switch kind {
+			case .control:
+				if this.control_id != null {
+					return_err CommonError.InvalidValue
+				}
+				this.control_id = id
+			case .encoder:
+				if this.encoder_id != null {
+					return_err CommonError.InvalidValue
+				}
+				this.encoder_id = id
+			case .decoder:
+				if this.decoder_id != null {
+					return_err CommonError.InvalidValue
+				}
+				this.decoder_id = id
+			case .push:
+				fault = Code.id_error
+				return_err CommonError.InvalidValue
+			case .extension:
+		}
+	}
+
+	@private
+	func settings(data string, @borrow_mut fault Code) Result<usize> {
+		initialized := this.control.received
+		used := this.control.consume(data, fault)?
+		if !initialized && this.control.received {
+			fault = Code.settings_error
+			peer := this.control.settings
+			this.encoder.configure(peer.table, peer.blocked)?
+			limit := peer.table < capacity ? usize.try_from(peer.table)? : capacity
+			this.encoder.set_capacity(limit, this.instructions)?
+		}
+		return used
+	}
+
+	// Null requests STOP_SENDING. Retain a partial type prefix unless the
+	// stream ended before we could identify it (RFC 9114 `6.2).
+	func receive(id uint64, data string, ended bool, @borrow_mut sections Sections,
+				@borrow_mut fault Code) Result<usize?> {
+		src := input(data)
+		known := this.lookup(id)
+		var kind Role
+		if known == null {
+			number := partial(src)?
+			if number == null {
+				if ended {
+					return null
+				}
+				return 0
+			}
+			kind = Role.identify(number)
+			if kind == Role.extension {
+				return null
+			}
+			this.register(id, kind, fault)?
+		} else {
+			kind = known
+		}
+		if ended {
+			fault = Code.critical_closed
+			return_err CommonError.InvalidValue
+		}
+		tail := data.drop(src.pos)
+		var used usize
+		switch kind {
+			case .control:
+				used = this.settings(tail, fault)?
+			case .encoder:
+				fault = Code.encoder_error
+				used = sections.decoder.consume(tail)?
+			case .decoder:
+				fault = Code.decoder_error
+				used = this.encoder.consume(tail)?
+			default:
+				return_err CommonError.InvalidValue
+		}
+		return checked(src.pos + used)?
+	}
+}

@@ -5,6 +5,7 @@ from std.errors import CommonError
 from std.net.http.headers import Headers
 from std.net.http.http1.session import Session as Session1
 from std.net.http.http2.session import Session as Session2
+from std.net.http.http3.session import Session as Session3
 from std.net.http.protocol import Version, Versions
 from std.net.http.transport import Destination, Request
 from std.net.http.stream import Stream
@@ -12,31 +13,125 @@ from std.net.http.response import Response
 from std.net.stream import Duplex, TcpStream
 from std.net.tls.stream import TcpTls
 from std.net.tls.alpn import ProtocolList
-from std.net.tls.protocol import Info
-from std.time import Deadline
+from std.net.tls.protocol import Info, Version as TlsVersion
+from std.net.quic import Offer
+from std.net.udp import Udp
+from std.time import Deadline, Duration, second
+
+@private type TcpChannel = StreamConnection<@owned Stream>
 
 struct Network {
-	type Connection = StreamConnection<@owned Stream>
+	type Connection = NetworkConnection
+	var quic_versions Offer?
 
+	@private @readonly
+	func datagram(destination Destination, deadline Deadline) Result<Connection> {
+		socket := Udp.new(destination.host, destination.port, deadline.budget()?)?
+		return Connection.Quic(Session3.new(move(socket), destination, deadline, this.quic_versions)?)
+	}
+
+	// Try an explicitly requested HTTP/3 connection before TCP. Reserve
+	// time for the other allowed protocols. Only transport unavailability
+	// can fall back, and no HTTP request has been sent at this point.
 	@readonly
 	func open(destination Destination, deadline Deadline) Result<Connection> {
 		allowed := destination.versions.enabled()
-		if !allowed.has_any(Versions.http10 | Versions.http11 | Versions.http2) {
+		tcp := allowed.has_any(Versions.http10 | Versions.http11 | Versions.http2)
+		if allowed.has(Versions.http3) && destination.secure && destination.tls.supports(TlsVersion.tls13) {
+			if !tcp {
+				return this.datagram(destination, deadline)
+			}
+			half := (deadline.budget()?).ns / 2
+			attempt := Deadline.after(Duration{ns: half < 2 * second ? half : 2 * second})
+			switch this.datagram(destination, attempt) {
+				case .Success(channel):
+					return move(channel)
+				case .Err(error):
+					if !(error is CommonError.TimedOut || error is CommonError.IO || error is CommonError.Unsupported) {
+						return_err error
+					}
+			}
+		}
+		if !tcp {
 			return_err CommonError.Unsupported
 		}
-		if !destination.secure {
-			selected := allowed.stream(false, "")?
-			socket := TcpStream.new(destination.host, destination.port, deadline)?
-			return Connection.start(Stream.Clear(move(socket)), selected, destination, deadline)
-		}
+		return Connection.Tcp(open_stream(destination, allowed, deadline)?)
+	}
+}
 
-		scoped protocols := ProtocolList.new()?
-		allowed.offer(protocols)?
+@private
+func open_stream(destination Destination, allowed Versions, deadline Deadline) Result<TcpChannel> {
+	if !destination.secure {
+		selected := allowed.stream(false, "")?
 		socket := TcpStream.new(destination.host, destination.port, deadline)?
-		pending tls := TcpTls.new(move(socket), destination.host, destination.trust,
-								destination.tls, protocols, deadline)?
-		selected := allowed.stream(true, tls.tls_info().protocol())?
-		return Connection.start(Stream.Secure(move(tls)), selected, destination, deadline)
+		return TcpChannel.start(Stream.Clear(move(socket)), selected, destination, deadline)
+	}
+
+	scoped protocols := ProtocolList.new()?
+	allowed.offer(protocols)?
+	socket := TcpStream.new(destination.host, destination.port, deadline)?
+	pending tls := TcpTls.new(move(socket), destination.host, destination.trust,
+							destination.tls, protocols, deadline)?
+	selected := allowed.stream(true, tls.tls_info().protocol())?
+	return TcpChannel.start(Stream.Secure(move(tls)), selected, destination, deadline)
+}
+
+oneof NetworkConnection {
+	Tcp(@owned TcpChannel)
+	Quic(@owned Session3)
+
+	@pure
+	func version() Version => switch this {
+		.Tcp(session) => session.version(),
+		.Quic(_) => Version.http3,
+	}
+
+	@pure
+	func ready() bool => switch this {
+		.Tcp(session) => session.ready(),
+		.Quic(session) => session.ready(),
+	}
+
+	@pure
+	func tls_info() Info => switch this {
+		.Tcp(session) => session.tls_info(),
+		.Quic(session) => session.tls_info(),
+	}
+
+	func shutdown(deadline Deadline) Result {
+		switch @borrow_mut this {
+			case .Tcp(session):
+				return session.shutdown(deadline)
+			case .Quic(session):
+				return session.shutdown(deadline)
+		}
+	}
+
+	func request(deadline Deadline, message Request, headers Headers?) Result<Response> {
+		switch @borrow_mut this {
+			case .Tcp(session):
+				return session.request(deadline, message, headers)
+			case .Quic(session):
+				return session.request(deadline, message, headers)
+		}
+	}
+
+	func submit(deadline Deadline, message Request, headers Headers?) Result<uint64> {
+		switch @borrow_mut this {
+			case .Tcp(session):
+				return session.submit(deadline, message, headers)
+			case .Quic(session):
+				return session.submit(deadline, message, headers)
+		}
+	}
+
+	func receive(deadline Deadline, id uint64) Result<Response> {
+		switch @borrow_mut this {
+			case .Tcp(session):
+				return session.receive(deadline, id)
+			case .Quic(session):
+				return session.receive(deadline, id)
+		}
 	}
 }
 

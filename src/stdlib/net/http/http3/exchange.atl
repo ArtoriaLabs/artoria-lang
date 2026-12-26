@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Incremental response processing (RFC 9114 ``4.1, 7.1).
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/roundtrip.go#L305-L345
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/body.go#L155-L207
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+from std.net.http.http3.sections import Sections
+from std.net.http.http3.wire import Header, Kind, Code
+from std.net.http.message import Message, Phase
+from std.net.http.protocol import Version
+from std.net.http.request import Method
+from std.net.http.response import Response
+
+enum State: byte {
+	@default reading, blocked, complete, failed
+}
+
+struct Exchange {
+	@private var response Response
+	@private var message Message
+	@private var block bytes
+	@private var remaining uint64
+	@private var kind Kind
+	@private_set var state State
+	@private_set var reason uint64
+
+	@no_heap
+	func new(method Method, max_headers, max_body usize) {
+		pending this.response = Response.new()?
+		pending this.block = bytes.new()?
+		this.message = Message{method: method, max_body: max_body, remaining_headers: max_headers}
+		this.response.version = Version.http3
+	}
+
+	@no_heap
+	func destroy() {
+		this.block.destroy()
+		this.response.destroy()
+	}
+
+	@pure
+	func done() bool => this.state == State.complete || this.state == State.failed
+
+	@no_heap
+	func fail(code uint64) {
+		this.state = State.failed
+		this.reason = code
+	}
+
+	@no_heap
+	func take() Result<Response> {
+		if this.state == State.failed {
+			return_err CommonError.IO
+		}
+		if this.state != State.complete {
+			return_err CommonError.Busy
+		}
+		pending result := Response.new()?
+		swap_storage(result, this.response)
+		return move(result)
+	}
+
+	@private @no_heap
+	func begin(header Header, @borrow_mut fault Code) Result {
+		switch header.kind {
+			case .headers:
+				if this.message.phase == Phase.trailers {
+					fault = Code.unexpected
+					return_err CommonError.InvalidValue
+				}
+				// Bound the compressed input as well as the decoded fields.
+				// A Huffman symbol occupies at most 30 bits.
+				fault = Code.excessive_load
+				if header.size > checked(uint64(this.message.remaining_headers) * 4 + 32)? {
+					return_err CommonError.CapacityExceeded
+				}
+			case .data:
+				if this.message.phase != Phase.content {
+					fault = Code.unexpected
+					return_err CommonError.InvalidValue
+				}
+			case .extension:
+			case .push_promise:
+				fault = Code.id_error
+				return_err CommonError.InvalidValue
+			default:
+				fault = Code.unexpected
+				return_err CommonError.InvalidValue
+		}
+		this.kind = header.kind
+		this.remaining = header.size
+	}
+
+	@private
+	func section(id uint64, chunk string, @borrow_mut sections Sections, @borrow_mut fault Code) Result<bool> {
+		fault = Code.decompression
+		if this.block.len != 0 && chunk.len != 0 {
+			this.block.extend(chunk)?
+		}
+		encoded := this.block.len == 0 ? chunk : this.block.text()
+		switch sections.decoder.decode(id, encoded, sections.fields, sections.feedback)? {
+			case .Blocked(required):
+				if this.block.len == 0 {
+					this.block.extend(chunk)?
+				}
+				sections.block(id, required)?
+				this.state = State.blocked
+				return false
+			case .Ready:
+				fault = Code.message_error
+				this.message.section(this.response, sections.fields)?
+				this.block.clear()
+				this.state = State.reading
+				return true
+		}
+	}
+
+	// A blocked section is retried only after Sections.wake releases it.
+	// Partial DATA and unknown frames never need a frame-sized allocation.
+	func receive(id uint64, data string, fin bool, @borrow_mut sections Sections, @borrow_mut fault Code) Result<usize> {
+		if this.state == State.blocked && !this.section(id, "", sections, fault)? {
+			return 0
+		}
+		src := input(data)
+		for src.remaining() != 0 {
+			if this.remaining == 0 {
+				fault = Code.frame_error
+				header := Header.parse(data.drop(src.pos))?
+				if header == null {
+					if fin {
+						return_err CommonError.InvalidValue
+					}
+					return src.pos
+				}
+				this.begin(header, fault)?
+				src.advance(header.width)?
+			}
+
+			fault = Code.internal
+			count := this.remaining < uint64(src.remaining()) ? usize.try_from(this.remaining)? : src.remaining()
+			chunk := src.take(count)?
+			this.remaining = checked(this.remaining - uint64(count))?
+			if this.kind == Kind.data {
+				fault = Code.message_error
+				this.message.data(this.response, chunk)?
+			} else if this.kind == Kind.headers {
+				// Decode a contiguous section directly out of the receive buffer.
+				if this.remaining != 0 {
+					this.block.extend(chunk)?
+				} else if !this.section(id, chunk, sections, fault)? {
+					return src.pos
+				}
+			}
+		}
+		if fin {
+			if this.remaining != 0 {
+				fault = Code.frame_error
+				return_err CommonError.InvalidValue
+			}
+			fault = Code.message_error
+			this.message.finish(this.response)?
+			this.state = State.complete
+		}
+		return src.pos
+	}
+}

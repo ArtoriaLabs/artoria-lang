@@ -1,0 +1,153 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Dependency order for global values. Resume an initializer at its next
+// syntax node, visiting each reference once, even on a long reversed chain.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/types/decl.go#L72-L111
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/PostOrderIterator.h#L107-L135
+
+from std.collections.map import Map
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.scope import resolve_name
+from compiler.frontend.syntax.tree import Syntax, Op
+from compiler.frontend.syntax.predeclared import Modifier
+
+struct Item {
+	var id, owner int64
+}
+
+@private
+enum State: byte {
+	@default unseen, visiting, ready
+}
+
+@private
+struct Frame {
+	var item Item
+	var file, cursor int64
+}
+
+@private @pure
+func frame(s Syntax, item Item) Frame {
+	decl := s.node(item.id)
+	return Frame{item: item, file: s.file_of(decl.token), cursor: decl.third}
+}
+
+// Type layout can request a constant before lowering starts. Nested
+// requests use a separate part of the same stack and share the marks.
+struct Order {
+	@private var marks Map<int64, State>
+	@private var stack List<Frame>
+
+	func new() {
+		pending this.marks = Map<int64, State>.new()?
+		pending this.stack = List<Frame>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.stack.destroy()
+		this.marks.destroy()
+	}
+
+	func begin(s Syntax, root Item, site int64) Result<bool, Error> {
+		@borrow_mut mark := this.marks.entry(root.id, State.unseen)?
+		switch mark {
+			case .ready:
+				return false
+			case .visiting:
+				return_err cycle(s, root.id, site)
+			case .unseen:
+				mark = State.visiting
+				this.stack.append(frame(s, root))?
+				return true
+		}
+	}
+
+	// Only const names can supply values. Module-qualified references and
+	// named imports already have file bindings. Field names and argument
+	// labels are different syntax nodes.
+	@private
+	func dependency(s Syntax, @borrow_mut current Frame) Result<bool, Error> {
+		for current.cursor != 0 && current.cursor < current.item.id {
+			use := s.node(current.cursor)
+			current.cursor++
+			if use.op != Op.name {
+				continue
+			}
+			id := resolve_name(s, current.file, s.text(use.token))
+			target := s.node(id)
+			if target.op == Op.variable && s.has(target.attrs, Modifier.constant) &&
+					this.begin(s, Item{id: id}, use.token)? {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Yield in postorder. Keep the yielded item grey during evaluation
+	// so a reference through a function body can still close a cycle.
+	func next(s Syntax) Result<Item, Error> {
+		for {
+			index := checked(this.stack.len - 1)?
+			current := this.stack[index]
+			if !this.dependency(s, current)? {
+				return current.item
+			}
+			this.stack.set(index, current)?
+		}
+	}
+
+	func finish() Result {
+		item := (this.stack.pop()?).item
+		this.marks.set(item.id, State.ready)?
+	}
+
+	func schedule(s Syntax, root Item, @borrow_mut out List<Item>) Result<void, Error> {
+		if this.begin(s, root, s.node(root.id).token)? {
+			for {
+				item := this.next(s)?
+				out.append(item)?
+				this.finish()?
+				if item.id == root.id {
+					return
+				}
+			}
+		}
+	}
+}
+
+@private
+func cycle(s Syntax, decl, token int64) Error {
+	source := s.node(decl)
+	return s.issue(token, Reason.initializer_cycle, "circular constant initializer", source.token)
+}
+
+// Reuse this order for declarations, checking, and emission. Retaining
+// external declarations here also avoids scanning every function again.
+func plan(s Syntax) Result<List<Item>, Error> {
+	pending out := List<Item>.new()?
+	scoped order := Order.new()?
+	for file in s.files {
+		id := s.node(file.root).left
+		for id != 0 {
+			item := s.node(id)
+			if item.op == Op.variable {
+				order.schedule(s, Item{id: id}, out)?
+			} else if item.op == Op.function && s.has(item.attrs, Modifier.extern) {
+				out.append(Item{id: id})?
+			} else if item.op == Op.record {
+				field := item.left
+				for field != 0 {
+					child := s.node(field)
+					if child.op == Op.field && s.has(child.attrs, Modifier.static_decl) {
+						order.schedule(s, Item{id: field, owner: id}, out)?
+					}
+					field = child.next
+				}
+			}
+			id = item.next
+		}
+	}
+	return move(out)
+}

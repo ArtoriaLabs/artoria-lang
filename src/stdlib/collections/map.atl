@@ -1,7 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// Retry insertion only after rehashing and copy live indexes directly, as in Go.
+// Skip key comparisons after rehashing and copy live indexes directly, as in Go.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/table.go#L267-L365
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L978-L1011
 
@@ -10,7 +10,7 @@ from std.generics import Any, Hashable, Owned
 from std.contracts import always, ensures, requires
 from std.errors import CommonError
 from std.collections.maps.keys import hash_key
-from std.collections.maps.linear import Slot, capacity_of, grow_index, slots_for
+from std.collections.maps.linear import Slot, capacity_of, grow_and_find, grow_index, slots_for
 from std.collections.constraints import Duplicable
 from std.collections.maps.storage import Rows, copy_column
 
@@ -122,35 +122,40 @@ struct Map<K Hashable, V Any> {
 		return this.rows.values.at_mut(index)
 	}
 
-	// Find a writable slot without publishing a key. Growth can relocate
-	// slots, so only retry the search after a successful rehash.
-	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L673-L718
+	@private @cold @ensures(return < this.slots.len)
+	func grow_slot(hash uint32) Result<usize> {
+		size := slots_for(this.slots.len, this.rows.keys.len + 1)?
+		this.rows.reserve(capacity_of(size))?
+		return grow_and_find(this.slots, size, hash)
+	}
+
+	// Only a missing key needs space. A rehash invalidates the previous
+	// empty slot but never changes whether the key was present.
 	@private @inline @ensures(return < this.slots.len)
-	func prepare(key K, hash uint32) Result<usize> {
-		for {
-			if this.slots.len != 0 {
-				slot := this.probe(key, hash)?
-				if this.slots[slot].id != 0 || likely(this.rows.keys.len < this.capacity()) {
-					return slot
-				}
-			}
-			this.reserve(this.rows.keys.len + 1)?
+	func insertion_slot(candidate usize, hash uint32) Result<usize> {
+		if likely(candidate < this.slots.len && this.rows.keys.len < this.capacity()) {
+			return candidate
 		}
+		return this.grow_slot(hash)
 	}
 
 	// Dense row for a side column. Updates need no free space.
 	@always(V is Duplicable)
 	func upsert(key K, value V, replace bool = true) Result<usize> {
 		hash := hash_key(key)
-		slot := this.prepare(key, hash)?
-		id := this.slots[slot].id
-		if id != 0 {
-			at := usize(id) - 1
-			if replace {
-				this.rows.replace(at, value)?
+		var candidate usize
+		if this.slots.len != 0 {
+			candidate = this.probe(key, hash)?
+			id := this.slots[candidate].id
+			if id != 0 {
+				at := usize(id) - 1
+				if replace {
+					this.rows.replace(at, value)?
+				}
+				return at
 			}
-			return at
 		}
+		slot := this.insertion_slot(candidate, hash)?
 		index := this.rows.keys.len
 		next := uint32.try_from(index + 1)?
 		this.rows.append(key, value)?
@@ -165,11 +170,15 @@ struct Map<K Hashable, V Any> {
 	func set_owned(key K, value @owned V) Result {
 		pending item := move(value)
 		hash := hash_key(key)
-		slot := this.prepare(key, hash)?
-		id := this.slots[slot].id
-		if id != 0 {
-			return this.rows.values.set(usize(id) - 1, move(item))
+		var candidate usize
+		if this.slots.len != 0 {
+			candidate = this.probe(key, hash)?
+			id := this.slots[candidate].id
+			if id != 0 {
+				return this.rows.values.set(usize(id) - 1, move(item))
+			}
 		}
+		slot := this.insertion_slot(candidate, hash)?
 		next := uint32.try_from(this.rows.keys.len + 1)?
 		this.rows.append_owned(key, move(item))?
 		this.slots[slot] = Slot{hash: hash, id: next}

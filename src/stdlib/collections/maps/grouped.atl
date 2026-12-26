@@ -10,7 +10,7 @@ from std.collections.maps.sizing import groups_for
 from std.memory.layout import max_elements
 from std.contracts import requires, always
 from std.memory.ownership import swap_storage
-from std.generics import Any, Hashable
+from std.generics import Any, Hashable, Owned
 from std.errors import CommonError
 from std.collections.maps.keys import hash_key
 from std.collections.constraints import Duplicable
@@ -35,11 +35,42 @@ struct Group {
 	var control uint64
 	var rows uint32[8]
 
+	@requires(lane < 8) @pure @inline
+	func erased(lane usize) bool =>
+		(this.control >> ((uint64(lane) << 3) & 63)) & 1 != 0
+
+	@requires(lane < 8) @pure @inline
+	func after_insert(lane, occupied usize) Result<usize> {
+		if this.erased(lane) {
+			return occupied
+		}
+		return checked(occupied + 1)
+	}
+
 	@requires(lane < 8) @inline @no_heap
 	func put(lane usize, marker uint64, id uint32) {
 		shift := (uint64.wrap(lane) << 3) & 63
 		this.rows[lane] = id
 		this.control = (this.control & ~(uint64(255) << shift)) | (marker << shift)
+	}
+}
+
+// A fresh index has no tombstones. Rehashing a known-absent key only
+// needs the first available lane in its probe sequence.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L686-L699
+@private @pure @inline @requires(groups.len > 0)
+func fresh_slot(groups Group[], hash uint32) usize {
+	@readonly mask := groups.len - 1
+	offset := usize.wrap(hash)
+	var step usize
+	for {
+		pos := offset & mask
+		free := ~groups[pos].control & highs
+		if free != 0 {
+			return (pos << 3) | usize(free.trailing_zeros() >> 3)
+		}
+		unchecked(step++)
+		offset = unchecked(pos + step)
 	}
 }
 
@@ -128,23 +159,10 @@ struct GroupedMap<K Hashable, V Any> {
 		scoped next := List<Group>.new(size)?
 		next.resize(size)?
 		@borrow_mut groups := next.view_mut()
-		@readonly mask := groups.len - 1
 		for i, key in this.rows.keys {
 			hash := hash_key(key)
-			offset := usize.wrap(hash)
-			var step usize
-			for {
-				pos := offset & mask
-				@borrow_mut group := groups[pos]
-				free := ~group.control & highs
-				if free != 0 {
-					lane := usize(free.trailing_zeros() >> 3)
-					group.put(lane, tag(hash), uint32.wrap(i + 1))
-					break
-				}
-				unchecked(step++)
-				offset = unchecked(pos + step)
-			}
+			slot := fresh_slot(groups, hash)
+			groups[(slot >> 3) & (groups.len - 1)].put(slot & 7, tag(hash), uint32.try_from(i + 1)?)
 		}
 		swap_storage(this.groups, next)
 		this.occupied = this.rows.keys.len
@@ -225,43 +243,77 @@ struct GroupedMap<K Hashable, V Any> {
 		return this.rows.values.at_mut(index)
 	}
 
+	@private @cold
+	func grow_slot(hash uint32) Result<usize> {
+		size := this.groups.len
+		if size == 0 || this.rows.keys.len >= size * 6 {
+			this.reserve(size * 7 + 1)?
+		} else {
+			// Removing tombstones alone brings the load below the limit.
+			this.rebuild(size)?
+		}
+		if unlikely(this.groups.len == 0) {
+			return_err CommonError.CapacityExceeded
+		}
+		return fresh_slot(this.groups, hash)
+	}
+
+	@private @inline
+	func prepare(key K, hash uint32) Result<usize> {
+		if this.groups.len != 0 {
+			slot := this.probe(key, hash)?
+			if likely(this.occupied < this.capacity()) {
+				return slot
+			}
+			@borrow group := this.groups.at(slot >> 3)?
+			lane := slot & 7
+			if group.rows[lane] != 0 || group.erased(lane) {
+				return slot
+			}
+		}
+		return this.grow_slot(hash)
+	}
+
 	// Dense row for a side column. A missing key always appends.
 	@always(V is Duplicable)
 	func upsert(key K, value V, replace bool = true) Result<usize> {
 		hash := hash_key(key)
-		size := this.groups.len
-		var slot usize
-		var erased bool
-		if size != 0 {
-			slot = this.probe(key, hash)?
-			@borrow group := this.groups.at(slot >> 3)?
-			lane := slot & 7
-			id := group.rows[lane]
-			if id != 0 {
-				at := usize(id) - 1
-				if replace {
-					this.rows.replace(at, value)?
-				}
-				return at
-			}
-			erased = (group.control >> ((uint64.wrap(lane) << 3) & 63)) & 1 != 0
-		}
-		count := this.rows.keys.len + 1
-		if unlikely(!erased && this.occupied == size * 7) {
-			if size == 0 || count > size * 6 {
-				this.reserve(size * 7 + 1)?
-			} else {
-				this.rebuild(size)?
-			}
-			slot = this.probe(key, hash)?
-		}
-		this.rows.append(key, value)?
+		slot := this.prepare(key, hash)?
 		@borrow_mut group := this.groups.at_mut(slot >> 3)?
-		group.put(slot & 7, tag(hash), uint32.wrap(count))
-		if !erased {
-			unchecked(this.occupied++)
+		lane := slot & 7
+		id := group.rows[lane]
+		if id != 0 {
+			at := usize(id) - 1
+			if replace {
+				this.rows.replace(at, value)?
+			}
+			return at
 		}
-		return count - 1
+		at := this.rows.keys.len
+		next := uint32.try_from(at + 1)?
+		used := group.after_insert(lane, this.occupied)?
+		this.rows.append(key, value)?
+		group.put(lane, tag(hash), next)
+		this.occupied = used
+		return at
+	}
+
+	@always(V is Owned) @requires_mutable(V) @retains(this, value)
+	func set_owned(key K, value @owned V) Result {
+		pending item := move(value)
+		hash := hash_key(key)
+		slot := this.prepare(key, hash)?
+		@borrow_mut group := this.groups.at_mut(slot >> 3)?
+		lane := slot & 7
+		id := group.rows[lane]
+		if id != 0 {
+			return this.rows.values.set(usize(id) - 1, move(item))
+		}
+		next := uint32.try_from(this.rows.keys.len + 1)?
+		used := group.after_insert(lane, this.occupied)?
+		this.rows.append_owned(key, move(item))?
+		group.put(lane, tag(hash), next)
+		this.occupied = used
 	}
 
 	func take(key K) Result<@owned V> {

@@ -1,0 +1,207 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// HTTP/3 application state over reliable QUIC streams (RFC 9114 ``4–8).
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/conn.go#L72-L143
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/transport.go#L388-L460
+
+import std.net.http.message
+import std.net.http.http3.wire
+from std.collections.map import Map
+from std.errors import CommonError
+from std.net.http.headers import Headers
+from std.net.http.http3.critical import Critical
+from std.net.http.http3.exchange import Exchange, State
+from std.net.http.http3.sections import Sections
+from std.net.http.http3.wire import Code, Kind
+from std.net.http.request import Method
+from std.net.http.response import Response
+from std.net.http.transport import Request
+from std.net.quic.streams.flow import direction, local, Direction
+from std.net.quic.varint import maximum
+from std.text.format import ReprWriter
+
+oneof Action {
+	Read(usize)
+	Finish(usize)
+	Cancel(uint64)
+}
+
+struct StreamError {
+	var id, code uint64
+
+	@readonly
+	func repr(@borrow_mut out ReprWriter) Result => out.write("HTTP/3 stream ", this.id, " reset with code ", this.code)
+}
+
+struct Connection {
+	@private var requests Map<uint64, Exchange>
+	@private var encoded bytes
+	@private var max_body, max_headers usize
+	@private var next_id uint64
+	var critical Critical
+	var sections Sections
+	@private_set var error_code Code
+	@private_set var last_error StreamError?
+
+	func new(header_limit, body_limit usize) {
+		pending this.requests = Map<uint64, Exchange>.new()?
+		pending this.encoded = bytes.new()?
+		pending this.critical = Critical.new()?
+		pending this.sections = Sections.new(header_limit)?
+		this.max_headers = header_limit
+		this.max_body = body_limit
+	}
+
+	@no_heap
+	func destroy() {
+		this.sections.destroy()
+		this.critical.destroy()
+		this.encoded.destroy()
+		this.requests.destroy()
+	}
+
+	@pure
+	func ready() bool => this.error_code == Code.success && this.critical.control.goaway == null
+
+	// Validate before allocating a stream or changing the compression table.
+	func prepare(request Request, headers Headers?) Result {
+		if !this.ready() {
+			return_err CommonError.Busy
+		}
+		message.request(this.sections.fields, request.method, true, request.authority,
+						request.target, request.body.len, headers)?
+		if this.critical.control.received &&
+				uint64(this.sections.fields.size) > this.critical.control.settings.field_size {
+			return_err CommonError.CapacityExceeded
+		}
+	}
+
+	// Append the frame headers to out. The caller writes the body separately
+	// so a large upload needs no second contiguous copy.
+	func open(id uint64, method Method, size usize, @borrow_mut out bytes) Result {
+		if !this.ready() || id != this.next_id || id > maximum {
+			return_err CommonError.InvalidArgument
+		}
+		this.error_code = Code.internal
+		this.requests.set_owned(id, Exchange.new(method, this.max_headers, this.max_body)?)?
+		this.encoded.clear()
+		this.critical.encode(id, this.sections.fields, this.encoded)?
+		wire.append(out, Kind.headers, this.encoded.text())?
+		if size != 0 {
+			wire.begin(out, Kind.data, size)?
+		}
+		this.next_id = checked(id + 4)?
+		this.error_code = Code.success
+	}
+
+	@pure
+	func done(id uint64) Result<bool> => (this.requests.get(id)?).done()
+
+	@no_heap
+	func take(id uint64) Result<Response> {
+		if !this.done(id)? {
+			return_err CommonError.Busy
+		}
+		scoped stream := this.requests.take(id)?
+		this.last_error = null
+		if stream.state == State.failed {
+			this.last_error = StreamError{id: id, code: stream.reason}
+			return_err switch stream.reason {
+				uint64(Code.cancelled) => CommonError.Cancelled,
+				uint64(Code.rejected) => CommonError.Busy,
+				uint64(Code.message_error) => CommonError.InvalidValue,
+				uint64(Code.excessive_load) => CommonError.CapacityExceeded,
+				_ => CommonError.IO,
+			}
+		}
+		return stream.take()
+	}
+
+	func cancel(id uint64, code uint64) Result {
+		@borrow_mut stream := this.requests.get_mut(id)?
+		if stream.done() {
+			return_err CommonError.InvalidArgument
+		}
+		this.sections.cancel(id)?
+		stream.fail(code)
+	}
+
+	// A GOAWAY cutoff can only decrease. Walk just the newly rejected
+	// interval, bounded by the number of streams actually opened locally.
+	func reject() Result<uint64?> {
+		if cutoff := this.critical.control.goaway {
+			for this.next_id > cutoff {
+				this.next_id = checked(this.next_id - 4)?
+				id := this.next_id
+				if this.requests.find(id)? != null && !this.done(id)? {
+					this.cancel(id, uint64(Code.rejected))?
+					return id
+				}
+			}
+		}
+		return null
+	}
+
+	@private
+	func accept(id uint64, data string, fin bool, reset uint64?, resume bool, @borrow_mut fault Code) Result<Action> {
+		if !local(id) {
+			if direction(id) != Direction.uni {
+				fault = Code.stream_creation
+				return_err CommonError.InvalidValue
+			}
+			count := this.critical.receive(id, data, fin || reset != null, this.sections, fault)?
+			if count == null {
+				return Action.Cancel(uint64(Code.stream_creation))
+			}
+			return Action.Read(count)
+		}
+		if direction(id) == Direction.uni {
+			// The peer asked us to stop one of our three critical streams.
+			fault = Code.critical_closed
+			return_err CommonError.InvalidValue
+		}
+
+		if reset != null {
+			this.cancel(id, reset)?
+			return Action.Cancel(uint64(Code.cancelled))
+		}
+		@borrow_mut stream := this.requests.get_mut(id)?
+		if stream.state == State.blocked && !resume {
+			return Action.Read(0)
+		}
+		switch stream.receive(id, data, fin, this.sections, fault) {
+			case .Success(count):
+				if stream.done() {
+					return Action.Finish(count)
+				}
+				return Action.Read(count)
+			case .Err(error):
+				if error is CommonError.CapacityExceeded {
+					fault = Code.excessive_load
+				}
+				if fault != Code.message_error && fault != Code.excessive_load {
+					return_err error
+				}
+				code := uint64(fault)
+				this.sections.cancel(id)?
+				stream.fail(code)
+				return Action.Cancel(code)
+		}
+	}
+
+	func receive(id uint64, data string, fin bool = false, reset uint64? = null,
+				resume bool = false) Result<Action> {
+		if this.error_code != Code.success {
+			return_err CommonError.IO
+		}
+		fault := Code.internal
+		switch this.accept(id, data, fin, reset, resume, fault) {
+			case .Success(action):
+				return action
+			case .Err(error):
+				this.error_code = fault == Code.success ? Code.internal : fault
+				return_err error
+		}
+	}
+}

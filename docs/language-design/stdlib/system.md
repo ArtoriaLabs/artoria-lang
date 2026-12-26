@@ -49,16 +49,19 @@ before sending a request. It never falls back to HTTP.
 `Client{versions: Versions.http2 | Versions.http11}` for ALPN negotiation.
 `Versions.http2` alone requires HTTP/2 over TLS or uses prior knowledge
 on plaintext connections. `Versions.http10` requests HTTP/1.0.
+`Versions.http3` requires HTTPS over QUIC. Combine it with `Versions.http2`
+or `Versions.http11` to permit TCP fallback on transport unavailability.
+QUIC gets half the remaining deadline, up to two seconds, when TCP is allowed.
 Inspect `session.version()` or `response.version` for the selected protocol.
 The client never replays a request to change versions.
 
-On HTTP/2, `id := session.submit(Method.get, "/prices")?` starts a stream.
+On HTTP/2 and HTTP/3, `id := session.submit(Method.get, "/prices")?` starts a stream.
 Submit other requests before calling `session.receive(id)?` in any order.
 `headers.add("X-Token", token, sensitive: true)?` prevents indexing its value.
 
 A response owns its headers, trailers and body. Use `client.open(origin)?`
 to reuse a connection, check `session.ready()` before another request,
-and use `move(session).close()?` to send the TLS shutdown alert and observe
+and use `move(session).close()?` to send the protocol shutdown and observe
 any write error. Dropping an abandoned session only releases resources.
 
 Use `Client<Http4>{transport: Http4{...}}` for a custom protocol. The
@@ -74,6 +77,9 @@ For a custom byte stream, implement `ByteStream` from `std.net.stream`.
 reuses HTTP/1 or HTTP/2 over it. `std.net.tls.Stream<@owned S>` adds TLS
 independently of HTTP. Use `TcpTls` for TCP. Offer ALPN names with
 `ProtocolList` and check `stream.tls_info().protocol()` before sending data.
+For a datagram endpoint, implement `Datagram` from `std.net.datagram` and
+use `Session<@owned D>` from `std.net.http.http3.session` or `std.net.quic`.
+The latter exposes QUIC streams independently of HTTP.
 
 HTTPS negotiates TLS 1.3 or 1.2. Import `Config`, `Version`, `Ciphers` and
 `Groups` from `std.net.tls` to restrict the offer. For example,
