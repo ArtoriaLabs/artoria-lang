@@ -1,0 +1,146 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Keep a contiguous suffix across writes, so matches can use ordinary
+// slice copies. Slide only after another full window has accumulated.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/compress/flate/dict_decoder.go#L14-L53
+
+from std.errors import CommonError
+from std.io import Writer
+
+// Output may overlap its source. Copy one period, then use the entire
+// initialized prefix, doubling the available run on each iteration.
+func repeat(@borrow_mut data bytes, distance, length usize) Result {
+	if unlikely(distance == 0 || distance > data.len) {
+		return_err CommonError.InvalidValue
+	}
+	start := data.len - distance
+	data.ensure_capacity(checked(data.len + length)?)?
+	left := length
+	for left != 0 {
+		if unlikely(start >= data.len || left > data.capacity - data.len) {
+			return_err CommonError.Bounds
+		}
+		available := data.len - start
+		take := left < available ? left : available
+		data.extend_from_within(start, take)
+		left -= take
+	}
+}
+
+struct Window {
+	@private var history bytes
+	@private var emitted, span, budget usize
+	@private_set var written usize
+
+	@no_heap
+	func new(limit, max_distance usize) {
+		this.history = bytes.new()?
+		this.span = max_distance
+		this.budget = limit
+	}
+
+	@no_heap
+	func destroy() => this.history.destroy()
+
+	@no_heap
+	func reset(limit, max_distance usize) {
+		this.history.clear()
+		this.emitted = 0
+		this.written = 0
+		this.span = max_distance
+		this.budget = limit
+	}
+
+	// Called at an independent block boundary after flushing pending data.
+	func seed(dictionary byte[]) Result {
+		if this.emitted != this.history.len {
+			return_err CommonError.InvalidArgument
+		}
+		this.history.clear()
+		if dictionary.len > this.span {
+			this.history.extend(dictionary[dictionary.len - this.span..])?
+		} else {
+			this.history.extend(dictionary)?
+		}
+		this.emitted = this.history.len
+	}
+
+	@pure @inline
+	func remaining() usize => this.written < this.budget ? this.budget - this.written : 0
+
+	func flush(@borrow_mut out Writer) Result {
+		if this.emitted < this.history.len {
+			out.write_bytes(this.history[this.emitted..])?
+			this.emitted = this.history.len
+		}
+	}
+
+	@private @inline
+	func prepare(length usize, @borrow_mut out Writer) Result {
+		if unlikely(this.written > this.budget || length > this.budget - this.written) {
+			return_err CommonError.CapacityExceeded
+		}
+		this.written += length
+		n := this.history.len
+		if this.emitted <= n && n - this.emitted >= 32768 {
+			this.flush(out)?
+		}
+		if n > this.span && n - this.span >= this.span && n >= 32768 {
+			discard := n - this.span
+			this.flush(out)?
+			this.history.remove_range(0, discard)?
+			this.emitted = this.history.len
+		}
+	}
+
+	@inline
+	func literal(value byte, @borrow_mut out Writer) Result {
+		this.prepare(1, out)?
+		this.history.append(value)?
+	}
+
+	func write(data byte[], @borrow_mut out Writer) Result {
+		this.prepare(data.len, out)?
+		this.history.extend(data)?
+	}
+
+	func copy(distance, length usize, @borrow_mut out Writer) Result {
+		if unlikely(distance > this.span) {
+			return_err CommonError.InvalidValue
+		}
+		this.prepare(length, out)?
+		repeat(this.history, distance, length)?
+	}
+
+	// Zstandard permits the entire external dictionary as long as the
+	// frame has produced less than one window. A single match can cross
+	// the boundary from the end of that dictionary into the frame.
+	func copy_external(dictionary byte[], distance, length usize, @borrow_mut out Writer) Result {
+		if distance <= this.written || this.written >= this.span {
+			return this.copy(distance, length, out)
+		}
+		back := distance - this.written
+		if back > dictionary.len {
+			return_err CommonError.InvalidValue
+		}
+		this.prepare(length, out)?
+		this.history.extend(dictionary[dictionary.len - back..].prefix(length))?
+		if length > back {
+			repeat(this.history, distance, length - back)?
+		}
+	}
+
+
+	func run(value byte, length usize, @borrow_mut out Writer) Result {
+		if length == 0 {
+			return
+		}
+		this.prepare(length, out)?
+		this.history.append(value)?
+		if length > 1 {
+			repeat(this.history, 1, length - 1)?
+		}
+	}
+
+}

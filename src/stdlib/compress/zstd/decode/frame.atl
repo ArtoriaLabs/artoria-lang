@@ -1,0 +1,211 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.compress.internal.framed import Part
+from std.compress.internal.window import Window
+from std.compress.zstd.decode.block import State
+from std.compress.zstd.frame import Descriptor, Header, Kind, magic, skip_magic
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.hash.xxhash import Xxh64
+from std.io import Writer
+
+@private
+enum Phase { @default magic_number, descriptor, parameters, block_header, payload, checksum, skip_size, skip }
+
+@private @no_copy
+struct Sink {
+	@required @borrow_mut var destination Writer
+	var digest Xxh64
+
+	func write_bytes(chunk byte[]) Result {
+		this.digest.update(chunk)
+		this.destination.write_bytes(chunk)?
+	}
+}
+
+struct Frame {
+	@private var phase Phase
+	@private var history Window
+	@private var state State
+	@private var scratch, dictionary bytes
+	@private var raw_dictionary bool
+	@private var descriptor Descriptor
+	@private var header Header
+	@private var kind Kind
+	@private var digest Xxh64
+	@private var final, seen bool
+	@private var budget, max_window, length usize
+	@private_set var written usize
+
+	@no_heap
+	func new(limit, window_limit usize) {
+		pending this.history = Window.new(limit, 0)?
+		pending this.scratch = bytes.new()?
+		pending this.dictionary = bytes.new()?
+		this.max_window = window_limit
+		this.budget = limit
+	}
+
+	@no_heap
+	func destroy() {
+		this.dictionary.destroy()
+		this.scratch.destroy()
+		this.history.destroy()
+	}
+
+	@no_heap
+	func reset(limit usize) {
+		this.phase = Phase.magic_number
+		this.budget = limit
+		this.dictionary.clear()
+		this.seen = false
+		this.written = 0
+	}
+
+	func set_dictionary(data byte[], raw bool) Result {
+		if this.phase != Phase.magic_number {
+			return_err CommonError.InvalidArgument
+		}
+		this.dictionary.clear()
+		this.dictionary.extend(data)?
+		this.raw_dictionary = raw
+	}
+
+	@pure
+	func complete() bool => this.seen && this.phase == Phase.magic_number
+
+	@pure
+	func next() Part => switch this.phase {
+		(.magic_number, .checksum, .skip_size) => Part{size: 4},
+		.descriptor => Part{size: 1},
+		.parameters => Part{size: this.descriptor.size()},
+		.block_header => Part{size: 3},
+		.payload => Part{size: this.kind == Kind.run ? 1 : this.length},
+		.skip => Part{size: this.length, skip: true},
+	}
+
+	@private @no_heap
+	func begin(data byte[]) Result {
+		info := this.descriptor.parse(data)?
+		if info.window > this.max_window || this.written > this.budget {
+			return_err CommonError.CapacityExceeded
+		}
+		allowed := this.budget - this.written
+		if size := info.size {
+			if size > allowed {
+				return_err CommonError.CapacityExceeded
+			}
+			allowed = usize(size)
+		}
+		this.state.configure(this.dictionary.view(), this.raw_dictionary)?
+		if info.id != 0 && this.state.id != info.id {
+			return_err CommonError.InvalidArgument
+		}
+		this.history.reset(allowed, info.window)
+		this.digest = Xxh64{}
+		this.header = info
+		this.phase = Phase.block_header
+	}
+
+	@private @no_heap
+	func end_frame() {
+		this.seen = true
+		this.phase = Phase.magic_number
+	}
+
+	@private @no_heap
+	func end_block() Result {
+		if !this.final {
+			this.phase = Phase.block_header
+			return
+		}
+		if size := this.header.size {
+			if size != this.history.written {
+				return_err CommonError.InvalidValue
+			}
+		}
+		if this.header.checksum {
+			this.phase = Phase.checksum
+		} else {
+			this.end_frame()
+		}
+	}
+
+	@private
+	func decode(data byte[], @borrow_mut out Writer) Result {
+		before := this.history.written
+		switch this.kind {
+			case .raw:
+				this.history.write(data, out)?
+			case .run:
+				this.history.run(data.at(0)?, this.length, out)?
+			case .compressed:
+				this.state.decode(data, this.dictionary.view(), this.header.maximum(), this.scratch, this.history, out)?
+		}
+		this.history.flush(out)?
+		this.written = checked(this.written + (this.history.written - before))?
+		this.end_block()?
+	}
+
+	func consume(data byte[], @borrow_mut out Writer) Result {
+		switch this.phase {
+			case .magic_number:
+				word := data.read_le<uint32>(0)?
+				if word == magic {
+					this.phase = Phase.descriptor
+				} else if (word & 0xfffffff0) == skip_magic {
+					this.phase = Phase.skip_size
+				} else {
+					return_err CommonError.InvalidValue
+				}
+			case .skip_size:
+				this.length = usize(data.read_le<uint32>(0)?)
+				if this.length == 0 {
+					this.end_frame()
+				} else {
+					this.phase = Phase.skip
+				}
+			case .skip:
+				this.length = checked(this.length - data.len)?
+				if this.length == 0 {
+					this.end_frame()
+				}
+			case .descriptor:
+				this.descriptor = Descriptor{header: data.at(0)?}
+				this.phase = Phase.parameters
+			case .parameters:
+				this.begin(data)?
+			case .block_header:
+				src := input(data.text())
+				word := src.read_size_le(3)?
+				this.final = (word & 1) != 0
+				this.kind = Kind.new(byte((word >> 1) & 3))?
+				this.length = word >> 3
+				if this.length > this.header.maximum() {
+					return_err CommonError.InvalidValue
+				}
+				if this.length == 0 && this.kind != Kind.run {
+					if this.kind != Kind.raw {
+						return_err CommonError.InvalidValue
+					}
+					this.end_block()?
+				} else {
+					this.phase = Phase.payload
+				}
+			case .payload:
+				if this.header.checksum {
+					sink := Sink{destination: out, digest: this.digest}
+					this.decode(data, sink)?
+					this.digest = sink.digest
+				} else {
+					this.decode(data, out)?
+				}
+			case .checksum:
+				if data.read_le<uint32>(0)? != uint32.wrap(this.digest.digest()) {
+					return_err CommonError.InvalidValue
+				}
+				this.end_frame()
+		}
+	}
+}

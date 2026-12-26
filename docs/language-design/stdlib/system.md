@@ -57,6 +57,9 @@ The client never replays a request to change versions.
 
 On HTTP/2 and HTTP/3, `id := session.submit(Method.get, "/prices")?` starts a stream.
 Submit other requests before calling `session.receive(id)?` in any order.
+Use `session.cancel(id)?` to release one request and discard its response.
+The server may have already processed it. Set `Network{qpack: Qpack{}}`
+to use HTTP/3 without dynamic compression tables.
 `headers.add("X-Token", token, sensitive: true)?` prevents indexing its value.
 
 A response owns its headers, trailers and body. Use `client.open(origin)?`
@@ -70,7 +73,8 @@ Use `Client<Http4>{transport: Http4{...}}` for a custom protocol. The
 The client parses the URL, validates headers and supplies limits. The
 transport must enforce those limits and authenticate secure destinations.
 Return a response even for a 404. Implement `Multiplexed` for `submit` and
-`receive`. Use `session.connection()` for protocol-specific queries.
+`receive` and optionally `Cancellable` for `cancel`. Access protocol-specific
+operations with `session.connection()` or `session.connection_mut()`.
 
 For a custom byte stream, implement `ByteStream` from `std.net.stream`.
 `StreamConnection<@owned S>.start(move(stream), version, destination, deadline)`

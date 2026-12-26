@@ -1,0 +1,252 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 1951. A decoder consumes complete tokens. It commits the prefix
+// of a match only after its length, offset and all extra bits are present.
+
+from std.compress.deflate.codes import lengths, length_bits, distances, distance_bits
+from std.compress.internal.little import Bits
+from std.compress.deflate.decode.trees import Trees
+from std.compress.internal.window import Window
+from std.errors import CommonError
+from std.io import Writer
+
+@private
+enum Phase { @default header, stored_size, stored_data, dynamic, symbols, done }
+
+struct Decoder {
+	@private var output Window
+	@private var trees Trees
+	@private var word uint64
+	@private var count byte
+	@private var phase Phase
+	@private var last, failed bool
+	@private var left usize
+
+	@no_heap
+	func new(limit usize, window_bits byte = 15) {
+		if window_bits < 8 || window_bits > 15 {
+			return_err CommonError.InvalidArgument
+		}
+		pending this.output = Window.new(limit, usize(1) << window_bits)?
+	}
+
+	@no_heap
+	func destroy() => this.output.destroy()
+
+	@no_heap
+	func reset(limit usize, window_bits byte = 15) Result {
+		if window_bits < 8 || window_bits > 15 {
+			return_err CommonError.InvalidArgument
+		}
+		this.output.reset(limit, usize(1) << window_bits)
+		this.trees.reset()
+		this.word = 0
+		this.count = 0
+		this.phase = Phase.header
+		this.last = false
+		this.failed = false
+		this.left = 0
+	}
+
+	func set_dictionary(dictionary byte[]) Result {
+		if this.failed || this.phase != Phase.header || this.count != 0 || this.output.written != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		this.output.seed(dictionary)?
+	}
+
+	@pure
+	func written() usize => this.output.written
+
+	@pure
+	func complete() bool => !this.failed && this.phase == Phase.done
+
+	@pure
+	func aligned() bool => !this.failed && this.phase == Phase.header && this.count == 0
+
+	@private @inline
+	func match(@borrow_mut bits Bits, entry uint16, @borrow_mut out Writer) Result<bool> {
+		symbol := entry >> 4
+		if unlikely(symbol < 257 || symbol > 285) {
+			return_err CommonError.InvalidValue
+		}
+		i := symbol - 257
+		extra := length_bits[i]
+		if extra > 5 {
+			return_err CommonError.InvalidValue
+		}
+		n := byte(entry & 15)
+		offset := n + extra
+		if offset >= bits.count {
+			return false
+		}
+		length := usize(lengths[i]) + usize((bits.word >> n) & ((uint64(1) << extra) - 1))
+		code := this.trees.distances.lookup(bits.word >> offset)
+		j := code >> 4
+		if unlikely(code == 0 || j >= distances.len) {
+			return_err CommonError.InvalidValue
+		}
+		start := offset + byte(code & 15)
+		d := distance_bits[j]
+		if d > 13 {
+			return_err CommonError.InvalidValue
+		}
+		width := start + d
+		if width > bits.count {
+			return false
+		}
+		distance := usize(distances[j]) + usize((bits.word >> start) & ((uint64(1) << d) - 1))
+		bits.drop(width)
+		this.output.copy(distance, length, out)?
+		return true
+	}
+
+	@private
+	func symbols(@borrow_mut bits Bits, @borrow_mut out Writer) Result<bool> {
+		for {
+			if bits.count < 48 {
+				bits.fill()
+			}
+			if bits.count == 0 {
+				return false
+			}
+			entry := this.trees.literals.lookup(bits.word)
+			n := byte(entry & 15)
+			if n > bits.count {
+				return false
+			}
+			if unlikely(n == 0) {
+				return_err CommonError.InvalidValue
+			}
+			symbol := entry >> 4
+			if likely(symbol < 256) {
+				bits.drop(n)
+				this.output.literal(byte(symbol), out)?
+			} else if symbol == 256 {
+				bits.drop(n)
+				return true
+			} else if !this.match(bits, entry, out)? {
+				return false
+			}
+		}
+	}
+
+	@private
+	func stored(@borrow_mut bits Bits, @borrow_mut out Writer) Result<bool> {
+		for this.left != 0 && bits.count >= 8 {
+			this.left -= 1
+			this.output.literal(byte(bits.take(8) & 255), out)?
+		}
+		if this.left == 0 {
+			return true
+		}
+		start := bits.pos
+		if start >= bits.data.len {
+			return false
+		}
+		available := bits.data.len - start
+		needed := this.left
+		n := needed < available ? needed : available
+		end := start + n
+		this.output.write(bits.data[start..end], out)?
+		bits.pos = end
+		this.left = needed - n
+		return this.left == 0
+	}
+
+	@private
+	func decode(@borrow_mut bits Bits, @borrow_mut out Writer) Result {
+		for {
+			if this.phase == Phase.header {
+				bits.fill()
+				if bits.count < 3 {
+					return
+				}
+				header := bits.take(3)
+				this.last = (header & 1) != 0
+				switch header >> 1 {
+				case 0:
+					bits.align()
+					this.phase = Phase.stored_size
+				case 1:
+					this.trees.use_fixed()?
+					this.phase = Phase.symbols
+				case 2:
+					this.phase = Phase.dynamic
+				default:
+					return_err CommonError.InvalidValue
+				}
+			}
+			if this.phase == Phase.stored_size {
+				bits.fill()
+				if bits.count < 32 {
+					return
+				}
+				field := bits.take(32)
+				if (field & 65535) != (~field >> 16) {
+					return_err CommonError.InvalidValue
+				}
+				this.left = usize(field & 65535)
+				this.phase = Phase.stored_data
+			}
+			if this.phase == Phase.dynamic {
+				if !this.trees.dynamic(bits)? {
+					return
+				}
+				this.phase = Phase.symbols
+			}
+			if this.phase == Phase.stored_data {
+				if !this.stored(bits, out)? {
+					return
+				}
+			} else if !this.symbols(bits, out)? {
+				return
+			}
+			if this.last {
+				this.phase = Phase.done
+				return
+			}
+			this.phase = Phase.header
+		}
+	}
+
+	// A wrapper may own bytes following the final padded block. Report
+	// only bytes belonging to this stream, even after word lookahead.
+	func feed(data byte[], @borrow_mut out Writer) Result<usize> {
+		if this.failed {
+			return_err CommonError.InvalidArgument
+		}
+		if this.phase == Phase.done {
+			return 0
+		}
+		this.failed = true
+		bits := Bits{data: data, word: this.word, count: this.count}
+		this.decode(bits, out)?
+		this.output.flush(out)?
+		used := bits.pos
+		if this.phase == Phase.done {
+			used = bits.consumed()?
+		} else {
+			this.word = bits.word
+			this.count = bits.count
+		}
+		this.failed = false
+		return used
+	}
+
+	func write(data byte[], @borrow_mut out Writer) Result {
+		if this.feed(data, out)? != data.len {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap
+	func finish(@borrow_mut out Writer) Result {
+		if !this.complete() {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+}

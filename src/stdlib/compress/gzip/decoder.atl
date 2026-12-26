@@ -1,0 +1,153 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A sequence of RFC 1952 members shares one output budget. With multi
+// disabled, feed stops after the first trailer for embedding in a stream.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/compress/gzip/gunzip.go#L117-L135
+
+import std.compress.deflate
+from std.compress.gzip.header import Header, Parser
+from std.errors import CommonError
+from std.hash.crc32 import crc32
+from std.io import Writer
+from std.memory.layout import bit_cast
+
+@private @no_copy
+struct Sink {
+	@required @borrow_mut var destination Writer
+	var checksum uint32
+
+	func write_bytes(chunk byte[]) Result {
+		this.checksum = crc32(chunk, this.checksum)
+		this.destination.write_bytes(chunk)?
+	}
+}
+
+@private
+enum Phase { @default header, body, trailer, between }
+
+struct Decoder {
+	@private var raw deflate.Decoder
+	@private var parser Parser
+	@private var phase Phase
+	@private var multiple, failed bool
+	@private var budget, used usize
+	@private var trailer byte[8]
+	@private var checksum uint32
+	@private_set var members, written usize
+
+	@no_heap
+	func new(limit usize, multi bool = true, max_header usize = 1048576) {
+		this.budget = limit
+		this.multiple = multi
+		pending this.raw = deflate.Decoder.new(limit)?
+		pending this.parser = Parser.new(max_header)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.parser.destroy()
+		this.raw.destroy()
+	}
+
+	@no_heap
+	func reset(limit usize) Result {
+		this.budget = limit
+		this.raw.reset(limit)?
+		this.parser.reset()
+		this.members = 0
+		this.written = 0
+		this.used = 0
+		this.checksum = 0
+		this.phase = Phase.header
+		this.failed = false
+	}
+
+	@pure
+	func complete() bool => !this.failed && this.phase == Phase.between
+
+	@pure
+	func header() Result<@borrow(this) Header> => this.parser.header()
+
+	@private @no_heap
+	func check() Result {
+		words := bit_cast<uint32[2]>(this.trailer)
+		if words[0] != this.checksum || words[1] != uint32.wrap(this.raw.written()) {
+			return_err CommonError.InvalidValue
+		}
+		this.members = checked(this.members + 1)?
+		this.phase = Phase.between
+		this.used = 0
+	}
+
+	func feed(data byte[], @borrow_mut out Writer) Result<usize> {
+		if this.failed {
+			return_err CommonError.InvalidArgument
+		}
+		this.failed = true
+		var pos usize
+		for pos < data.len {
+			switch this.phase {
+				case .between:
+					if !this.multiple {
+						break
+					}
+					if data[pos] == 0 {
+						// Accept zero padding used by gzip file writers.
+						pos += 1
+						continue
+					}
+					this.raw.reset(checked(this.budget - this.written)?)?
+					this.parser.reset()
+					this.checksum = 0
+					this.phase = Phase.header
+				case .header:
+					this.parser.push(data[pos])?
+					pos += 1
+					if this.parser.complete() {
+						this.phase = Phase.body
+					}
+				case .body:
+					sink := Sink{destination: out, checksum: this.checksum}
+					before := this.raw.written()
+					n := this.raw.feed(data[pos..], sink)?
+					this.checksum = sink.checksum
+					this.written = checked(this.written + (this.raw.written() - before))?
+					if n > data.len - pos || (n == 0 && !this.raw.complete()) {
+						return_err CommonError.InvalidValue
+					}
+					pos += n
+					if this.raw.complete() {
+						this.phase = Phase.trailer
+					}
+				case .trailer:
+					if this.used >= this.trailer.len {
+						return_err CommonError.InvalidValue
+					}
+					this.trailer[this.used] = data[pos]
+					this.used += 1
+					pos += 1
+					if this.used == this.trailer.len {
+						this.check()?
+					}
+			}
+		}
+		this.failed = false
+		return pos
+	}
+
+	func write(data byte[], @borrow_mut out Writer) Result {
+		if this.feed(data, out)? != data.len {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap
+	func finish(@borrow_mut out Writer) Result {
+		if !this.complete() {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+}

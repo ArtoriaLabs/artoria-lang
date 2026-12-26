@@ -1,0 +1,152 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 1950. The two-byte header selects the window and optional
+// dictionary. The checksum covers only the expanded payload.
+
+import std.compress.deflate
+from std.errors import CommonError
+from std.hash.adler32 import adler32
+from std.io import Writer
+
+@private @no_copy
+struct Sink {
+	@required @borrow_mut var destination Writer
+	var checksum uint32
+
+	func write_bytes(chunk byte[]) Result {
+		this.checksum = adler32(chunk, this.checksum)
+		this.destination.write_bytes(chunk)?
+	}
+}
+
+@private
+enum Phase { @default header, preset, body, trailer, done }
+
+struct Decoder {
+	@private var raw deflate.Decoder
+	@private var dictionary bytes
+	@private var budget usize
+	@private var phase Phase
+	@private var expected uint32?
+	@private var field, checksum uint32
+	@private var used byte
+	@private var failed bool
+
+	@no_heap
+	func new(limit usize) {
+		pending this.raw = deflate.Decoder.new(limit)?
+		pending this.dictionary = bytes.new()?
+		this.budget = limit
+		this.checksum = 1
+	}
+
+	@no_heap
+	func destroy() {
+		this.dictionary.destroy()
+		this.raw.destroy()
+	}
+
+	@no_heap
+	func reset(limit usize) {
+		this.phase = Phase.header
+		this.budget = limit
+		this.checksum = 1
+		this.used = 0
+		this.field = 0
+		this.failed = false
+		this.dictionary.clear()
+		this.expected = null
+	}
+
+	func set_dictionary(data byte[]) Result {
+		if this.phase != Phase.header || this.failed {
+			return_err CommonError.InvalidArgument
+		}
+		this.expected = null
+		this.dictionary.clear()
+		if data.len > 32768 {
+			this.dictionary.extend(data[data.len - 32768..])?
+		} else {
+			this.dictionary.extend(data)?
+		}
+		this.expected = adler32(data)
+	}
+
+	@private
+	func accept(value uint32) Result {
+		switch this.phase {
+			case .header:
+				if (value & 0x0f00) != 0x0800 || (value >> 12) > 7 || value % 31 != 0 {
+					return_err CommonError.InvalidValue
+				}
+				bits := byte((value >> 12) & 7) + 8
+				this.raw.reset(this.budget, bits)?
+				this.phase = (value & 32) == 0 ? Phase.body : Phase.preset
+			case .preset:
+				if this.expected == null || (this.expected ?? 0) != value {
+					return_err CommonError.InvalidArgument
+				}
+				this.raw.set_dictionary(this.dictionary.view())?
+				this.phase = Phase.body
+			case .trailer:
+				if value != this.checksum {
+					return_err CommonError.InvalidValue
+				}
+				this.phase = Phase.done
+			default:
+				return_err CommonError.InvalidValue
+		}
+	}
+
+	@pure
+	func complete() bool => !this.failed && this.phase == Phase.done
+
+	func feed(data byte[], @borrow_mut out Writer) Result<usize> {
+		if this.failed {
+			return_err CommonError.InvalidArgument
+		}
+		this.failed = true
+		var pos usize
+		for pos < data.len && this.phase != Phase.done {
+			if this.phase == Phase.body {
+				sink := Sink{destination: out, checksum: this.checksum}
+				n := this.raw.feed(data[pos..], sink)?
+				this.checksum = sink.checksum
+				if n > data.len - pos || (n == 0 && !this.raw.complete()) {
+					return_err CommonError.InvalidValue
+				}
+				pos += n
+				if this.raw.complete() {
+					this.phase = Phase.trailer
+				}
+				continue
+			}
+			this.field = (this.field << 8) | uint32(data[pos])
+			pos += 1
+			this.used = checked(this.used + 1)?
+			if this.used == 4 || (this.used == 2 && this.phase == Phase.header) {
+				this.accept(this.field)?
+				this.used = 0
+				this.field = 0
+			}
+		}
+		this.failed = false
+		return pos
+	}
+
+	func write(data byte[], @borrow_mut out Writer) Result {
+		if this.feed(data, out)? != data.len {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap
+	func finish(@borrow_mut out Writer) Result {
+		if !this.complete() {
+			this.failed = true
+			return_err CommonError.InvalidValue
+		}
+	}
+}

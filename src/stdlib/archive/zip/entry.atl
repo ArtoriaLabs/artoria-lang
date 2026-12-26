@@ -1,0 +1,119 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.archive.zip.format import Flags, Method, relative
+from std.archive.zip.read.payload import locate
+from std.archive.zip.read.record import Record
+from std.compress import Transform
+import std.compress.deflate
+import std.compress.zstd
+from std.errors import CommonError
+from std.hash.crc32 import crc32
+from std.io import Writer
+
+@private @no_copy
+struct Verified {
+	@required @borrow_mut var destination Writer
+	var remaining usize
+	var checksum uint32
+
+	func write_bytes(chunk byte[]) Result {
+		if chunk.len > this.remaining {
+			return_err CommonError.LengthMismatch
+		}
+		this.remaining -= chunk.len
+		this.checksum = crc32(chunk, this.checksum)
+		this.destination.write_bytes(chunk)?
+	}
+
+	@pure
+	func finish(expected uint32) Result {
+		if this.remaining != 0 || this.checksum != expected {
+			return_err CommonError.InvalidValue
+		}
+	}
+}
+
+// A directory entry borrows the archive. Decompression is always
+// explicit and independent of filesystem access.
+struct Entry {
+	@readonly @borrow var name string
+	@readonly var info Record
+	@private @readonly @borrow var data string
+	@private @readonly var directory usize
+
+	@pure
+	static func view(source, path string, record Record, end usize) @borrow(source, path) Entry =>
+		Entry{name: path, info: record, data: source, directory: end}
+
+	@pure
+	func comment() @borrow(this) string => this.info.comment(this.data)
+
+	@pure
+	func extra() @borrow(this) string => this.info.extra(this.data)
+
+	@pure
+	func is_directory() bool => this.name.ends_with("/")
+
+	@pure
+	func is_symlink() bool =>
+		(this.info.system >> 8) == 3 && (this.info.attributes >> 28) == 10
+
+	@pure
+	func relative_name() bool => relative(this.name)
+
+	@pure
+	func raw() Result<@borrow(this) byte[]> => locate(this.data, this.info, this.directory)
+
+	@private @pure
+	func check(limit usize) Result {
+		if this.info.size > limit {
+			return_err CommonError.CapacityExceeded
+		}
+		if this.info.flags.has_any(Flags.encrypted | Flags.strong_encryption | Flags.masked | Flags.patched) {
+			return_err CommonError.Unsupported
+		}
+	}
+
+	// The same size and checksum validation applies to user codecs.
+	@readonly
+	func extract_with(@borrow_mut decoder Transform, @borrow_mut out Writer, limit usize) Result {
+		this.check(limit)?
+		sink := Verified{destination: out, remaining: this.info.size}
+		decoder.write(this.raw()?, sink)?
+		decoder.finish(sink)?
+		sink.finish(this.info.checksum)?
+	}
+
+	@readonly
+	func extract(@borrow_mut out Writer, limit usize) Result {
+		this.check(limit)?
+		code := this.info.method
+		if code == uint16(Method.store) {
+			content := this.raw()?
+			if content.len != this.info.size || crc32(content) != this.info.checksum {
+				return_err CommonError.InvalidValue
+			}
+			return out.write_bytes(content)
+		}
+		if code == uint16(Method.deflate) {
+			scoped decoder := deflate.Decoder.new(this.info.size)?
+			return this.extract_with(decoder, out, limit)
+		}
+		// APPNOTE 6.3.7 assigned 20 before 6.3.8 moved Zstandard to 93.
+		if code == uint16(Method.zstd) || code == 20 {
+			scoped decoder := zstd.Decoder.new(this.info.size)?
+			return this.extract_with(decoder, out, limit)
+		}
+		return_err CommonError.Unsupported
+	}
+
+	@readonly
+	func read(limit usize) Result<@owned bytes> {
+		this.check(limit)?
+		out := bytes.new()?
+		@on_error defer out.destroy()
+		this.extract(out, limit)?
+		return move(out)
+	}
+}

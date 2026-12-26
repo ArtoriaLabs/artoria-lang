@@ -1,0 +1,139 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// The symbol tables survive block boundaries, but never frame boundaries.
+// https://www.rfc-editor.org/rfc/rfc8878#section-3.1.1.3.2
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/zstd/block.go#L105-L246
+
+from std.compress.internal.window import Window
+from std.compress.zstd.entropy.reverse import Reverse
+from std.compress.zstd.entropy.table import Table
+from std.compress.zstd.sequences.codes import (
+	Mode, Kind, Offsets, literal_start, literal_bits, match_start, match_bits
+)
+from std.encoding.binary.reader import Input
+from std.errors import CommonError
+from std.io import Writer
+
+@private @no_heap
+func count(@borrow_mut src Input) Result<usize> {
+	first := src.read_byte()?
+	if first < 128 {
+		return usize(first)
+	}
+	if first == 255 {
+		return 0x7f00 + usize(src.read_le<uint16>()?)
+	}
+	return (usize(first & 127) << 8) | usize(src.read_byte()?)
+}
+
+@private @no_heap
+func configure(@borrow_mut table Table, @borrow_mut src Input, kind Kind, mode Mode) Result {
+	switch mode {
+		case .predefined:
+			table.build(kind.standard())?
+		case .single:
+			symbol := src.read_byte()?
+			if symbol > kind.maximum() {
+				return_err CommonError.InvalidValue
+			}
+			table.single(symbol)
+		case .compressed:
+			n := table.read(src.data.view().drop(src.pos), kind.maximum(), kind.max_log())?
+			src.advance(n)?
+		case .repeat:
+			if table.size == 0 {
+				return_err CommonError.InvalidValue
+			}
+	}
+}
+
+struct Sequences {
+	@private var literals, offsets, matches Table
+	var recent Offsets
+
+	@no_heap
+	func reset() {
+		this.literals.clear()
+		this.offsets.clear()
+		this.matches.clear()
+		this.recent = Offsets.initial()
+	}
+
+	@no_heap
+	func dictionary(@borrow_mut src Input) Result {
+		configure(this.offsets, src, Kind.offset, Mode.compressed)?
+		configure(this.matches, src, Kind.length, Mode.compressed)?
+		configure(this.literals, src, Kind.literals, Mode.compressed)?
+		indices := src.read_le<uint32[3]>()?
+		for distance in indices {
+			if distance == 0 || distance > src.remaining() {
+				return_err CommonError.InvalidValue
+			}
+		}
+		this.recent = Offsets{first: indices[0], second: indices[1], third: indices[2]}
+	}
+
+	@private @no_heap
+	func tables(@borrow_mut src Input) Result {
+		modes := src.read_byte()?
+		if (modes & 3) != 0 {
+			return_err CommonError.InvalidValue
+		}
+		configure(this.literals, src, Kind.literals, Mode.new(modes >> 6)?)?
+		configure(this.offsets, src, Kind.offset, Mode.new((modes >> 4) & 3)?)?
+		configure(this.matches, src, Kind.length, Mode.new((modes >> 2) & 3)?)?
+	}
+
+	func execute(@borrow_mut src Input, data, prefix byte[], limit usize,
+		@borrow_mut history Window, @borrow_mut out Writer) Result {
+		n := count(src)?
+		if data.len > limit || n > (limit - data.len) / 3 {
+			return_err CommonError.InvalidValue
+		}
+		if n == 0 {
+			src.finish()?
+			return history.write(data, out)
+		}
+		this.tables(src)?
+		content := src.take(src.remaining())?
+		stream := Reverse{data: content.view()}
+		stream.start()?
+		literal_state := stream.read(this.literals.accuracy)?
+		offset_state := stream.read(this.offsets.accuracy)?
+		match_state := stream.read(this.matches.accuracy)?
+		var pos usize
+		budget := limit - data.len
+		for i in usize(0)..n {
+			l := this.literals.lookup(literal_state)?
+			d := this.offsets.lookup(offset_state)?
+			m := this.matches.lookup(match_state)?
+			if d.symbol > 31 || l.symbol >= literal_bits.len || m.symbol >= match_bits.len {
+				return_err CommonError.InvalidValue
+			}
+			offset := (uint32(1) << d.symbol) | stream.read(d.symbol)?
+			length := usize(match_start[m.symbol]) + usize(stream.read(match_bits[m.symbol])?)
+			run := usize(literal_start[l.symbol]) + usize(stream.read(literal_bits[l.symbol])?)
+			if i + 1 < n {
+				literal_state = l.next(stream)?
+				match_state = m.next(stream)?
+				offset_state = d.next(stream)?
+			}
+			if pos > data.len || run > data.len - pos || length > budget {
+				return_err CommonError.InvalidValue
+			}
+			if run != 0 {
+				end := pos + run
+				history.write(data[pos..end], out)?
+				pos = end
+			}
+			distance := this.recent.resolve(offset, run == 0)?
+			history.copy_external(prefix, usize(distance), length, out)?
+			budget -= length
+		}
+		if !stream.empty() {
+			return_err CommonError.InvalidValue
+		}
+		history.write(data.drop(pos), out)?
+	}
+}

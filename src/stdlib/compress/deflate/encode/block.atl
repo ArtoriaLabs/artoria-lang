@@ -1,0 +1,158 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Compare the complete encoded cost of the three RFC 1951 block forms,
+// including alignment and the run-length coded dynamic header.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/compress/flate/huffman_bit_writer.go#L396-L508
+
+from std.compress.deflate.codes import Alphabet, fixed_width, lengths, length_bits, distances, distance_bits
+from std.compress.deflate.encode.header import Header
+from std.compress.deflate.encode.symbols import Code, compile, fixed, length_code, distance_code
+import std.compress.internal.huffman
+from std.encoding.binary.bits import BitWriter
+from std.compress.internal.lz import Match
+from std.errors import CommonError
+
+@private
+enum Kind: byte { stored, predefined, dynamic }
+
+@private
+struct Plan {
+	var literal_count uint32[286]
+	var distance_count uint32[30]
+	var literal_widths byte[286]
+	var distance_widths byte[30]
+	var header Header
+	var extra usize
+
+	@private @no_heap
+	func count(data byte[]) Result {
+		for value in data {
+			this.literal_count[value] = checked(this.literal_count[value] + 1)?
+		}
+	}
+
+	@no_heap
+	func measure(data byte[], start usize, matches Match[]) Result {
+		pos := start
+		for item in matches {
+			end := usize(item.start)
+			n := item.length
+			d := item.distance
+			if end < pos || end > data.len || n < 3 || n > 258 || d < 1 || d > 32768 || n > data.len - end {
+				return_err CommonError.InvalidArgument
+			}
+			this.count(data[pos..end])?
+			pos = end + usize(n)
+			i := length_code(n)
+			j := distance_code(d)
+			code := 257 + usize(i)
+			this.literal_count[code] = checked(this.literal_count[code] + 1)?
+			this.distance_count[j] = checked(this.distance_count[j] + 1)?
+			this.extra = checked(this.extra + usize(length_bits[i]) + usize(distance_bits[j]))?
+		}
+		this.count(data.drop(pos))?
+		this.literal_count[256] = 1
+	}
+
+	@no_heap
+	func choose(stored_cost usize) Result<Kind> {
+		var predefined usize = this.extra
+		for i, frequency in this.literal_count {
+			predefined = checked(predefined + usize(frequency) * usize(fixed_width(i)))?
+		}
+		for frequency in this.distance_count {
+			predefined = checked(predefined + usize(frequency) * 5)?
+		}
+		// No dynamic header can beat fewer than 14 + 4*3 bits.
+		if predefined > 26 {
+			huffman.lengths(this.literal_count, this.literal_widths.view_mut(), 15)?
+			huffman.lengths(this.distance_count, this.distance_widths.view_mut(), 15)?
+			this.header.build(this.literal_widths, this.distance_widths)?
+			dynamic := checked(this.header.cost + this.extra)?
+			for i, frequency in this.literal_count {
+				dynamic = checked(dynamic + usize(frequency) * usize(this.literal_widths[i]))?
+			}
+			for i, frequency in this.distance_count {
+				dynamic = checked(dynamic + usize(frequency) * usize(this.distance_widths[i]))?
+			}
+			if dynamic < predefined && dynamic < stored_cost {
+				return Kind.dynamic
+			}
+		}
+		return stored_cost <= predefined ? Kind.stored : Kind.predefined
+	}
+}
+
+@private
+struct Encoding {
+	var literal Code[288]
+	var distance Code[32]
+
+	@readonly
+	func write_match(@borrow_mut out BitWriter, item Match) Result {
+		n := item.length
+		d := item.distance
+		if n < 3 || n > 258 || d < 1 || d > 32768 {
+			return_err CommonError.InvalidArgument
+		}
+		i := length_code(n)
+		j := distance_code(d)
+		this.literal[257 + usize(i)].send(out)?
+		out.put(checked(n - lengths[i])?, length_bits[i])?
+		this.distance[j].send(out)?
+		out.put(checked(d - distances[j])?, distance_bits[j])?
+	}
+
+	@readonly
+	func send(@borrow_mut out BitWriter, data byte[], start usize, matches Match[]) Result {
+		pos := start
+		for item in matches {
+			end := usize(item.start)
+			if end < pos || end > data.len {
+				return_err CommonError.InvalidArgument
+			}
+			for value in data[pos..end] {
+				this.literal[value].send(out)?
+			}
+			this.write_match(out, item)?
+			pos = checked(end + usize(item.length))?
+		}
+		for value in data.drop(pos) {
+			this.literal[value].send(out)?
+		}
+		this.literal[256].send(out)?
+	}
+}
+
+func store(@borrow_mut out BitWriter, data byte[], final bool) Result {
+	n := uint16.try_from(data.len)?
+	out.put(final ? uint32(1) : uint32(0), 3)?
+	out.align()?
+	out.put(uint32(n) | (uint32(~n) << 16), 32)?
+	out.buffer.extend(data)?
+}
+
+func write(@borrow_mut out BitWriter, data byte[], start usize, matches Match[], final bool) Result {
+	if start > data.len || data.len - start > 65535 {
+		return_err CommonError.InvalidArgument
+	}
+	var plan Plan
+	plan.measure(data, start, matches)?
+	pad := (13 - (usize(out.count) & 7)) & 7
+	kind := plan.choose(checked(32 + pad + (data.len - start) * 8)?)?
+	if kind == Kind.stored {
+		return store(out, data[start..], final)
+	}
+	var codes Encoding
+	last := final ? uint32(1) : uint32(0)
+	out.put((uint32(kind) << 1) | last, 3)?
+	if kind == Kind.predefined {
+		fixed(codes.literal.view_mut(), codes.distance.view_mut())?
+	} else {
+		plan.header.send(out)?
+		compile(plan.literal_widths, codes.literal.view_mut(), Alphabet.symbols)?
+		compile(plan.distance_widths, codes.distance.view_mut(), Alphabet.offsets)?
+	}
+	codes.send(out, data, start, matches)?
+}

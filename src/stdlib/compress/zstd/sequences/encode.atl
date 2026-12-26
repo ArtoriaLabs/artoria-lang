@@ -1,0 +1,243 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 8878 section 3.1.1.3.2. Write sequences in reverse, with the
+// inverse state transitions in reverse decoder order, then end marker.
+
+from std.encoding.binary.bits import BitWriter
+from std.compress.internal.lz import Match
+from std.compress.zstd.entropy.distribution import Distribution
+from std.compress.zstd.entropy.encode import Coder, Histogram
+from std.compress.zstd.entropy.weights import width
+from std.compress.zstd.sequences.codes import (
+	Kind, Mode, Offsets, literal_start, literal_bits, match_start, match_bits
+)
+from std.errors import CommonError
+
+@private @pure
+func code(starts uint32[], value uint32) Result<byte> {
+	var low usize
+	high := starts.len
+	for low < high {
+		middle := low + (high - low) / 2
+		cut := starts.at(middle)?
+		if cut <= value {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	if low == 0 || low > 53 {
+		return_err CommonError.InvalidArgument
+	}
+	return byte(low - 1)
+}
+
+struct Sequence {
+	var ll, of, ml byte
+	var run, distance, length uint32
+
+	@pure
+	static func create(run_size, offset, size uint32) Result<Sequence> {
+		if offset == 0 || size < 3 {
+			return_err CommonError.InvalidArgument
+		}
+		l := run_size < 16 ? byte(run_size) : code(literal_start, run_size)?
+		m := size < 35 ? byte(size - 3) : code(match_start, size)?
+		return Sequence{
+			ll: l, of: checked(width(offset) - 1)?, ml: m,
+			run: run_size, distance: offset, length: size,
+		}
+	}
+
+	@readonly
+	func extras(@borrow_mut bits BitWriter) Result {
+		literal := this.ll
+		match := this.ml
+		if literal >= literal_bits.len || match >= match_bits.len {
+			return_err CommonError.InvalidValue
+		}
+		extra_l := checked(this.run - literal_start[literal])?
+		extra_m := checked(this.length - match_start[match])?
+		bits.put(extra_l, literal_bits[literal])?
+		bits.put(extra_m, match_bits[match])?
+		bits.put(this.distance, this.of)?
+	}
+}
+
+@private
+struct Previous {
+	var dist Distribution
+	var mode Mode
+	var symbol byte
+
+	@pure
+	func same(@borrow other Distribution) bool {
+		if this.mode != Mode.compressed || this.dist.accuracy != other.accuracy {
+			return false
+		}
+		for i, n in this.dist.counts {
+			if n != other.counts[i] {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+struct History {
+	@private var literal, offset, length Previous
+	var recent Offsets
+
+	@no_heap
+	func reset(offsets Offsets) {
+		this.literal.mode = Mode.predefined
+		this.offset.mode = Mode.predefined
+		this.length.mode = Mode.predefined
+		this.recent = offsets
+	}
+
+	func write(items Sequence[], @borrow_mut bits BitWriter) Result {
+		n := items.len
+		number(n, bits)?
+		if n == 0 {
+			return
+		}
+		var l, d, m Channel
+		for item in items {
+			l.stats.add(item.ll)?
+			d.stats.add(item.of)?
+			m.stats.add(item.ml)?
+		}
+		slot := bits.buffer.len
+		bits.buffer.append(0)?
+		lm := l.begin(Kind.literals, this.literal, bits)?
+		dm := d.begin(Kind.offset, this.offset, bits)?
+		mm := m.begin(Kind.length, this.length, bits)?
+		bits.buffer.set(slot, (byte(lm) << 6) | (byte(dm) << 4) | (byte(mm) << 2))?
+		last := items[n - 1]
+		l.init(last.ll)?
+		d.init(last.of)?
+		m.init(last.ml)?
+		last.extras(bits)?
+		for i in usize(1)..n {
+			entry := items[n - 1 - i]
+			d.send(entry.of, bits)?
+			m.send(entry.ml, bits)?
+			l.send(entry.ll, bits)?
+			entry.extras(bits)?
+		}
+		m.finish(bits)?
+		d.finish(bits)?
+		l.finish(bits)?
+		bits.put(1, 1)?
+		bits.align()?
+	}
+}
+
+@private
+struct Channel {
+	var stats Histogram
+	var coder Coder
+	var state uint32
+	var single bool
+
+	func begin(kind Kind, @borrow_mut prev Previous, @borrow_mut bits BitWriter) Result<Mode> {
+		h := this.stats
+		if h.active == 1 && h.total > 1 {
+			this.single = true
+			if prev.mode == Mode.single && prev.symbol == h.last {
+				return Mode.repeat
+			}
+			prev.mode = Mode.single
+			prev.symbol = h.last
+			bits.buffer.append(h.last)?
+			return Mode.single
+		}
+		// Predefined tables have no description cost. Offset codes
+		// above 28 always need an explicit alphabet.
+		needs_table := kind == Kind.offset && (h.counts[29] != 0 || h.counts[30] != 0 || h.counts[31] != 0)
+		if h.total < 48 && !needs_table {
+			prev.mode = Mode.predefined
+			this.coder.build(kind.standard())?
+			return Mode.predefined
+		}
+		if h.active == 1 {
+			this.single = true
+			prev.mode = Mode.single
+			prev.symbol = h.last
+			bits.buffer.append(h.last)?
+			return Mode.single
+		}
+		log := kind.max_log()
+		if h.total < 128 && h.active <= 32 {
+			log = 5
+		} else if h.total < 512 {
+			log = 7
+		}
+		dist := h.normalize(log)?
+		this.coder.build(dist)?
+		if prev.same(dist) {
+			return Mode.repeat
+		}
+		prev.mode = Mode.compressed
+		prev.dist = dist
+		dist.write(bits)?
+		return Mode.compressed
+	}
+
+	@no_heap
+	func init(symbol byte) Result {
+		if !this.single {
+			this.state = this.coder.first(symbol)?
+		}
+	}
+
+	func send(symbol byte, @borrow_mut bits BitWriter) Result {
+		if !this.single {
+			this.state = this.coder.push(symbol, this.state, bits)?
+		}
+	}
+
+	@readonly
+	func finish(@borrow_mut bits BitWriter) Result {
+		if !this.single {
+			bits.put(this.state, this.coder.accuracy)?
+		}
+	}
+}
+
+@private
+func number(n usize, @borrow_mut bits BitWriter) Result {
+	if n < 128 {
+		bits.buffer.append(byte(n))?
+	} else if n < 0x7f00 {
+		bits.buffer.append(128 | byte(n >> 8))?
+		bits.buffer.append(byte(n & 255))?
+	} else if n <= 0x17eff {
+		bits.buffer.append(255)?
+		bits.put(uint32(n - 0x7f00), 16)?
+		bits.align()?
+	} else {
+		return_err CommonError.InvalidArgument
+	}
+}
+
+func collect(data byte[], start usize, matches Match[], @borrow_mut history History,
+	@borrow_mut items List<Sequence>, @borrow_mut literals bytes) Result {
+	items.clear()
+	literals.clear()
+	pos := start
+	for match in matches {
+		end := usize(match.start)
+		if end < pos || end > data.len || end - pos > 131071 {
+			return_err CommonError.InvalidValue
+		}
+		run := end - pos
+		value := history.recent.encode(match.distance, run == 0)?
+		items.append(Sequence.create(uint32(run), value, match.length)?)?
+		literals.extend(data[pos..end])?
+		pos = checked(end + usize(match.length))?
+	}
+	literals.extend(data.drop(pos))?
+}

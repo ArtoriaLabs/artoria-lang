@@ -1,0 +1,222 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Length-limited Huffman codes by package-merge (Larmore & Hirschberg).
+// https://doi.org/10.1145/79147.79150
+// Compare Go's level-at-a-time leaf accounting:
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/compress/flate/huffman_code.go#L198-L306
+// Only two sorted rows and one selection bit per item per depth survive.
+// For n symbols and a maximum width w, time is O(n*w), space O(n*w) bits
+// in addition to the weights. All storage is bounded by the alphabet.
+
+from std.errors import CommonError
+
+@private
+struct Leaf {
+	var weight uint32
+	var symbol uint16
+}
+
+@private
+struct Alphabet {
+	var leaves Leaf[288]
+	var used usize
+
+	// Stable byte passes preserve symbol order for equal frequencies.
+	@no_heap
+	func sort(high uint32) Result {
+		n := this.used
+		if n > 288 {
+			return_err CommonError.InvalidArgument
+		}
+		var scratch Leaf[288]
+		for shift in byte(0)..4 {
+			bits := shift * 8
+			if (high >> bits) == 0 {
+				break
+			}
+			var positions uint16[256]
+			for leaf in this.leaves.prefix(n) {
+				key := byte((leaf.weight >> bits) & 255)
+				positions[key] = checked(positions[key] + 1)?
+			}
+			var sum uint16
+			for @borrow_mut count in positions {
+				freq := count
+				count = sum
+				sum = checked(sum + freq)?
+			}
+			for leaf in this.leaves.prefix(n) {
+				key := byte((leaf.weight >> bits) & 255)
+				index := positions[key]
+				if index >= scratch.len {
+					return_err CommonError.InvalidValue
+				}
+				scratch[index] = leaf
+				positions[key] = index + 1
+			}
+			for (@borrow_mut dst), src in zip_shortest(this.leaves, scratch.prefix(n)) {
+				dst = src
+			}
+		}
+	}
+
+	@no_heap
+	func init(counts uint32[], pair bool) Result {
+		if counts.len < 2 || counts.len > this.leaves.len {
+			return_err CommonError.InvalidArgument
+		}
+		var high uint32
+		for i, weight in counts {
+			if weight != 0 {
+				if this.used >= this.leaves.len {
+					return_err CommonError.InvalidValue
+				}
+				this.leaves[this.used] = Leaf{weight: weight, symbol: uint16(i)}
+				this.used += 1
+				if weight > high {
+					high = weight
+				}
+			}
+		}
+		if this.used == 0 {
+			this.leaves[0] = Leaf{weight: 1, symbol: 0}
+			this.used = 1
+		}
+		if this.used == 1 && pair {
+			other := this.leaves[0].symbol == 0 ? uint16(1) : uint16(0)
+			this.leaves[1] = Leaf{weight: 1, symbol: other}
+			this.used = 2
+		}
+		if this.used > 2 {
+			this.sort(high)?
+		}
+	}
+}
+
+@private
+struct Row {
+	var weights uint32[576]
+	var used usize
+}
+
+@private
+struct Choices {
+	var selected uint64[9]
+
+	@pure
+	func leaves(k usize) Result<usize> {
+		var count usize
+		for i in usize(0)..this.selected.len {
+			start := i * 64
+			if start >= k {
+				break
+			}
+			word := this.selected[i]
+			bits := k - start
+			if bits < 64 {
+				word &= (uint64(1) << bits) - 1
+			}
+			count = checked(count + usize(word.count_ones()))?
+		}
+		return count
+	}
+
+	// The cheapest packages are the adjacent pairs in the previous row.
+	// Merge them with a fresh copy of the sorted symbols at this depth.
+	@no_heap
+	func merge(@borrow prev Row, symbols Leaf[], @borrow_mut next Row, limit usize) Result {
+		if prev.used > prev.weights.len || limit > next.weights.len {
+			return_err CommonError.InvalidArgument
+		}
+		items := prev.weights.prefix(prev.used)
+		var index, paired, size usize
+		for size < limit {
+			var have_pair bool
+			var combined uint32
+			if paired < items.len && items.len - paired >= 2 {
+				have_pair = true
+				@borrow block := items[paired..+2]
+				combined = checked(block[0] + block[1])?
+			}
+			if index < symbols.len && (!have_pair || symbols[index].weight <= combined) {
+				next.weights[size] = symbols[index].weight
+				this.selected[size >> 6] |= uint64(1) << (size & 63)
+				index += 1
+			} else if have_pair {
+				next.weights[size] = combined
+				paired = checked(paired + 2)?
+			} else {
+				break
+			}
+			size += 1
+		}
+		next.used = size
+	}
+}
+
+@no_heap
+func lengths(counts uint32[], @borrow_mut widths byte[], maximum byte, pair bool = false) Result {
+	if counts.len != widths.len || maximum == 0 || maximum > 15 {
+		return_err CommonError.InvalidArgument
+	}
+	var alphabet Alphabet
+	alphabet.init(counts, pair)?
+	for @borrow_mut width in widths {
+		width = 0
+	}
+	n := alphabet.used
+	if n == 0 || n > alphabet.leaves.len || n > (usize(1) << maximum) {
+		return_err CommonError.InvalidArgument
+	}
+	if n <= 2 {
+		for leaf in alphabet.leaves.prefix(n) {
+			widths.set(leaf.symbol, 1)?
+		}
+		return
+	}
+	limit := n * 2 - 2
+	depth := n - 1 < maximum ? n - 1 : usize(maximum)
+	var odd, even Row
+	var rows Choices[16]
+	for i in usize(0)..n {
+		odd.weights[i] = alphabet.leaves[i].weight
+	}
+	odd.used = n
+	end := depth + 1
+	if end > rows.len {
+		return_err CommonError.InvalidArgument
+	}
+	for d in usize(2)..end {
+		if (d & 1) == 0 {
+			rows[d].merge(odd, alphabet.leaves.prefix(n), even, limit)?
+		} else {
+			rows[d].merge(even, alphabet.leaves.prefix(n), odd, limit)?
+		}
+	}
+	// At each row the selected leaves form a prefix. Every selected
+	// package expands to two items on the preceding row.
+	k := limit
+	for depth != 0 {
+		if depth >= rows.len {
+			return_err CommonError.InvalidValue
+		}
+		take := depth == 1 ? k : rows[depth].leaves(k)?
+		if take > k || take > n || k > 576 {
+			return_err CommonError.InvalidValue
+		}
+		for leaf in alphabet.leaves.prefix(take) {
+			i := leaf.symbol
+			if i >= widths.len {
+				return_err CommonError.InvalidValue
+			}
+			width := widths[i]
+			if width >= maximum || width >= 15 {
+				return_err CommonError.InvalidValue
+			}
+			widths[i] = width + 1
+		}
+		k = 2 * (k - take)
+		depth -= 1
+	}
+}

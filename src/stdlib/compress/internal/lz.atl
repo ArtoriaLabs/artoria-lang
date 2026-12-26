@@ -1,0 +1,242 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Hash chains and bounded match search, informed by Go's DEFLATE encoder.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/compress/flate/deflate.go#L52-L95
+// The format chooses its own match limits and required literal suffix.
+
+from std.compress import Level
+from std.errors import CommonError
+from std.memory.layout import bit_cast
+
+@private const max_position usize = 0xffffffff
+
+@private @pure
+func index_capacity(available, limit usize) usize {
+	target := available < limit ? available : limit
+	var size usize = 256
+	for size < target && size < 0x80000000 {
+		size = size << 1
+	}
+	return size
+}
+
+struct Rules {
+	@required var minimum, maximum, distance usize
+	var last_start, tail usize
+}
+
+struct Match {
+	var start, distance, length uint32
+}
+
+@private
+struct Effort {
+	var depth, lazy, enough usize
+}
+
+@private @pure
+func effort(level Level) Effort => switch level {
+	.fast => Effort{depth: 1, enough: 4},
+	.balanced => Effort{depth: 8, lazy: 8, enough: 32},
+	.dense => Effort{depth: 32, lazy: 32, enough: 128},
+	.best => Effort{depth: 256, lazy: 128, enough: 512},
+	_ => Effort{},
+}
+
+// A full word at a time, with no read past the shorter match candidate.
+@pure
+func common(first, second byte[]) usize {
+	n := first.len < second.len ? first.len : second.len
+	var pos usize
+	for pos < n {
+		if n - pos < 8 {
+			break
+		}
+		@borrow a := first[pos..+8]
+		@borrow b := second[pos..+8]
+		diff := bit_cast<uint64>(a) ^ bit_cast<uint64>(b)
+		if diff != 0 {
+			return pos + usize(diff.trailing_zeros() >> 3)
+		}
+		pos += 8
+	}
+	for pos < n && first[pos] == second[pos] {
+		pos += 1
+	}
+	return pos
+}
+
+@private @pure @inline
+func hash(data byte[], at usize, three bool) usize {
+	if at > data.len || data.len - at < 3 {
+		return 0
+	}
+	var word uint32
+	if three {
+		@borrow block := data[at..+3]
+		word = uint32(block[0]) | (uint32(block[1]) << 8) | (uint32(block[2]) << 16)
+	} else if data.len - at >= 4 {
+		@borrow block := data[at..+4]
+		word = bit_cast<uint32>(block)
+	}
+	// Multiplicative hashing intentionally keeps only the low word.
+	return usize(unchecked(word * 0x9e3779b1) >> 17)
+}
+
+struct Finder {
+	@private var heads, previous List<uint32>
+	@private var processed, indexed usize
+	var matches List<Match>
+
+	@no_heap
+	func new() {
+		pending this.heads = List<uint32>.new()?
+		pending this.previous = List<uint32>.new()?
+		pending this.matches = List<Match>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.matches.destroy()
+		this.previous.destroy()
+		this.heads.destroy()
+	}
+
+	@no_heap
+	func reset() {
+		this.heads.clear()
+		this.previous.clear()
+		this.matches.clear()
+		this.processed = 0
+		this.indexed = 0
+	}
+
+	// Absolute positions are stored plus one. Zero terminates a chain.
+	@private @no_heap @inline
+	func insert(key, position usize) Result {
+		if key >= this.heads.len || position >= max_position {
+			return_err CommonError.Bounds
+		}
+		if this.previous.len != 0 {
+			slot := position & (this.previous.len - 1)
+			this.previous[slot] = this.heads[key]
+		}
+		this.heads[key] = uint32(position + 1)
+	}
+
+	@private @pure
+	func search(data byte[], origin, pos, key, cap usize, rules Rules, policy Effort) Match {
+		var best Match
+		if pos >= data.len || key >= this.heads.len || pos > max_position {
+			return best
+		}
+		part := data[pos..].prefix(cap)
+		candidate := usize(this.heads[key])
+		for _ in usize(0)..policy.depth {
+			if candidate <= origin {
+				break
+			}
+			index := candidate - 1 - origin
+			if index >= pos || pos - index > rules.distance {
+				break
+			}
+			size := common(part, data[index..])
+			if size >= rules.minimum && size > best.length && size <= max_position {
+				best = Match{start: uint32(pos), distance: uint32(pos - index), length: uint32(size)}
+				if size == part.len || size >= policy.enough {
+					break
+				}
+			}
+			if this.previous.len == 0 {
+				break
+			}
+			slot := (candidate - 1) & (this.previous.len - 1)
+			candidate = usize(this.previous[slot])
+		}
+		return best
+	}
+
+	// Also advance past blocks emitted without a search (e.g. a run).
+	// Index their bytes only if a later block can still reference them.
+	@no_heap
+	func advance(length, begin usize) Result<usize> {
+		if begin > length || length > max_position {
+			return_err CommonError.InvalidArgument
+		}
+		if this.processed < begin || this.processed > max_position - length {
+			this.reset()
+			this.processed = begin
+		}
+		origin := checked(this.processed - begin)?
+		this.processed = checked(origin + length)?
+		return origin
+	}
+
+	// Input is a suffix of the last block followed by unencoded bytes.
+	// Index only new positions. Rebase before the 32-bit sentinel wraps.
+	func find(data byte[], begin usize, rules Rules, level Level) Result {
+		if rules.minimum < 3 || rules.maximum < rules.minimum {
+			return_err CommonError.InvalidArgument
+		}
+		this.matches.clear()
+		origin := this.advance(data.len, begin)?
+		policy := effort(level)
+		if policy.depth == 0 {
+			return
+		}
+		if begin > data.len || data.len < rules.minimum || data.len - begin < rules.tail {
+			return
+		}
+		// Grow geometrically. Rebuild bucket heads only on growth. Before
+		// the first wrap, old links still live at their absolute positions.
+		buckets := index_capacity(data.len, 32768)
+		if buckets > this.heads.len {
+			this.heads.clear()
+			this.heads.resize(buckets)?
+			this.indexed = origin
+		}
+		mask := checked(this.heads.len - 1)?
+		if policy.depth > 1 {
+			links := index_capacity(this.processed, rules.distance)
+			if links > this.previous.len {
+				this.previous.resize(links)?
+			}
+		}
+		first := this.indexed < origin ? usize(0) : this.indexed - origin
+		limit := data.len - rules.tail
+		pos := begin
+		three := rules.minimum == 3
+		for pos < limit && limit - pos >= rules.minimum && data.len - pos >= rules.last_start {
+			for first < pos {
+				this.insert(hash(data, first, three) & mask, checked(origin + first)?)?
+				first += 1
+			}
+			key := hash(data, pos, three) & mask
+			room := limit - pos
+			cap := room < rules.maximum ? room : rules.maximum
+			best := this.search(data, origin, pos, key, cap, rules, policy)
+			this.insert(key, checked(origin + pos)?)?
+			first = pos + 1
+			if best.length == 0 {
+				pos += 1
+				continue
+			}
+			if best.length < policy.lazy && room > rules.minimum && data.len - pos > rules.last_start {
+				next := hash(data, first, three) & mask
+				next_cap := cap == room ? room - 1 : cap
+				later := this.search(data, origin, first, next, next_cap, rules, policy)
+				if later.length > best.length {
+					pos += 1
+					continue
+				}
+			}
+			this.matches.append(best)?
+			pos = checked(pos + usize(best.length))?
+			if level == Level.fast {
+				first = pos
+			}
+		}
+		this.indexed = checked(origin + first)?
+	}
+}

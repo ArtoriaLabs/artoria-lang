@@ -1,0 +1,207 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// XXH32 and XXH64, defined by the xxHash format specification.
+// https://github.com/Cyan4973/xxHash/blob/v0.8.3/doc/xxhash_spec.md
+// Streaming state informed by Go's Zstandard checksum.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/zstd/xxhash.go#L20-L155
+
+from std.generics import UnsignedInteger
+from std.memory.layout import bit_cast
+
+@private type Word = UnsignedInteger & (uint32 | uint64)
+type Xxh32 = XxHash<uint32>
+type Xxh64 = XxHash<uint64>
+
+@private
+struct Primes<T Word> {
+	var p1, p2, p3, p4, p5 T
+}
+
+@private @pure @inline
+func primes<T Word>() Primes<T> {
+	if T is uint32 {
+		return Primes<T>{
+			p1: 0x9e3779b1, p2: 0x85ebca77, p3: 0xc2b2ae3d,
+			p4: 0x27d4eb2f, p5: 0x165667b1,
+		}
+	}
+	return Primes<T>{
+		p1: 0x9e3779b185ebca87, p2: 0xc2b2ae3d27d4eb4f, p3: 0x165667b19e3779f9,
+		p4: 0x85ebca77c2b2ae63, p5: 0x27d4eb2f165667c5,
+	}
+}
+
+@private @pure @inline
+func mix<T Word>(state, lane T) T {
+	p := primes<T>()
+	sum := unchecked(state + lane * p.p2)
+	if T is uint32 {
+		return unchecked(sum.rotate_left(13) * p.p1)
+	}
+	return unchecked(sum.rotate_left(31) * p.p1)
+}
+
+@private
+struct Lanes<T Word> {
+	var a, b, c, d T
+
+	@pure @inline
+	func feed(@borrow x T[4]) Lanes<T> => Lanes<T>{
+		a: mix(this.a, x[0]), b: mix(this.b, x[1]),
+		c: mix(this.c, x[2]), d: mix(this.d, x[3]),
+	}
+
+	@pure @inline
+	func combine() T {
+		left := unchecked(this.a.rotate_left(1) + this.b.rotate_left(7))
+		right := unchecked(this.c.rotate_left(12) + this.d.rotate_left(18))
+		h := unchecked(left + right)
+		if T is uint64 {
+			p := primes<T>()
+			words := T[4]{this.a, this.b, this.c, this.d}
+			for lane in words {
+				h = unchecked((h ^ mix(T(0), lane)) * p.p1 + p.p4)
+			}
+		}
+		return h
+	}
+}
+
+@private @pure
+func finish<T Word>(value T, tail byte[]) T {
+	h := value
+	p := primes<T>()
+	var pos usize
+	if T is uint64 {
+		for pos < tail.len {
+			if tail.len - pos < 8 {
+				break
+			}
+			@borrow word := tail[pos..+8]
+			h ^= mix(T(0), bit_cast<T>(word))
+			h = unchecked(h.rotate_left(27) * p.p1 + p.p4)
+			pos += 8
+		}
+	}
+	for pos < tail.len {
+		if tail.len - pos < 4 {
+			break
+		}
+		@borrow word := tail[pos..+4]
+		x := T(bit_cast<uint32>(word))
+		if T is uint32 {
+			h = unchecked((h + x * p.p3).rotate_left(17) * p.p4)
+		} else {
+			h = unchecked((h ^ (x * p.p1)).rotate_left(23) * p.p2 + p.p3)
+		}
+		pos += 4
+	}
+	for octet in tail.drop(pos) {
+		if T is uint32 {
+			h = unchecked((h + T(octet) * p.p5).rotate_left(11) * p.p1)
+		} else {
+			h = unchecked((h ^ (T(octet) * p.p5)).rotate_left(11) * p.p1)
+		}
+	}
+	if T is uint32 {
+		h = unchecked((h ^ (h >> 15)) * p.p2)
+		h = unchecked((h ^ (h >> 13)) * p.p3)
+		return h ^ (h >> 16)
+	}
+	h = unchecked((h ^ (h >> 33)) * p.p2)
+	h = unchecked((h ^ (h >> 29)) * p.p3)
+	return h ^ (h >> 32)
+}
+
+// Size is added modulo the word width. Keep a separate flag so a long
+// XXH32 stream still uses all four lanes after the counter wraps.
+struct XxHash<T Word> {
+	@readonly var seed T
+	@private var lanes Lanes<T>
+	@private var partial byte[32]
+	@private var size T
+	@private var started bool
+
+	@no_heap @thread_safe
+	func update(data byte[]) {
+		var width usize = 32
+		if T is uint32 {
+			width = 16
+		}
+		used := usize(this.size) & (width - 1)
+		this.size = unchecked(this.size + T.wrap(data.len))
+		var pos usize
+		state := this.lanes
+		if !this.started {
+			p := primes<T>()
+			state = Lanes<T>{
+				a: unchecked(this.seed + p.p1 + p.p2), b: unchecked(this.seed + p.p2),
+				c: this.seed, d: unchecked(this.seed - p.p1),
+			}
+		}
+		if used != 0 {
+			for (@borrow_mut dst), src in zip_shortest(this.partial[used..], data) {
+				dst = src
+			}
+			pos = width - used
+			if data.len < pos {
+				return
+			}
+			if T is uint32 {
+				@borrow block := this.partial[..+16]
+				state = state.feed(bit_cast<T[4]>(block))
+			} else {
+				state = state.feed(bit_cast<T[4]>(this.partial))
+			}
+			this.started = true
+		}
+		for pos < data.len {
+			if T is uint32 {
+				if data.len - pos < 16 {
+					break
+				}
+				@borrow block := data[pos..+16]
+				state = state.feed(bit_cast<T[4]>(block))
+				pos += 16
+			} else {
+				if data.len - pos < 32 {
+					break
+				}
+				@borrow block := data[pos..+32]
+				state = state.feed(bit_cast<T[4]>(block))
+				pos += 32
+			}
+			this.started = true
+		}
+		this.lanes = state
+		for (@borrow_mut dst), src in zip_shortest(this.partial, data.drop(pos)) {
+			dst = src
+		}
+	}
+
+	@pure @thread_safe
+	func digest() T {
+		var mask usize = 31
+		if T is uint32 {
+			mask = 15
+		}
+		p := primes<T>()
+		h := this.started ? this.lanes.combine() : unchecked(this.seed + p.p5)
+		return finish(unchecked(h + this.size), this.partial.prefix(usize(this.size) & mask))
+	}
+}
+
+@pure @thread_safe
+func xxh32(data byte[], seed uint32 = 0) uint32 {
+	h := Xxh32{seed: seed}
+	h.update(data)
+	return h.digest()
+}
+
+@pure @thread_safe
+func xxh64(data byte[], seed uint64 = 0) uint64 {
+	h := Xxh64{seed: seed}
+	h.update(data)
+	return h.digest()
+}

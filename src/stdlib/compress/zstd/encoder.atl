@@ -1,0 +1,199 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// The history of entropy codes and repeat offsets changes only when
+// the chosen block actually sends sequences or a new literal tree.
+
+from std.compress import Level
+from std.compress.internal.blocks import Blocks
+from std.compress.internal.lz import Finder, Rules
+from std.compress.zstd.decode.block import State as Dictionary
+import std.compress.zstd.encode.frame
+import std.compress.zstd.encode.literals
+from std.compress.zstd.encode.huffman import Tree
+from std.compress.zstd.frame import Kind, max_block
+from std.compress.zstd.sequences.codes import Offsets
+from std.compress.zstd.sequences.encode import History, Sequence, collect
+from std.encoding.binary.bits import BitWriter
+from std.errors import CommonError
+from std.hash.xxhash import Xxh64
+from std.io import Writer
+from std.memory.layout import bit_cast
+
+@private @pure
+func repeated(data byte[]) bool {
+	if data.len < 2 {
+		return false
+	}
+	value := data[0]
+	for octet in data {
+		if value != octet {
+			return false
+		}
+	}
+	return true
+}
+
+struct Encoder {
+	@private var input Blocks
+	@private var finder Finder
+	@private var scratch, bits BitWriter
+	@private var items List<Sequence>
+	@private var plain bytes
+	@private var history History
+	@private var tree Tree
+	@private var effort Level
+	@private var distance usize
+	@private var log byte
+	@private var id uint32
+	@private var digest Xxh64
+	@private var checksum, closed, started bool
+	@private var expected uint64?
+	@private var written uint64
+
+	@no_heap
+	func new(level Level = Level.balanced, content_size uint64? = null, checksum_enabled bool = true,
+		window_log byte = 20) {
+		if window_log < 10 || window_log > 31 {
+			return_err CommonError.InvalidArgument
+		}
+		window := usize(1) << window_log
+		size := window < max_block ? window : max_block
+		pending this.input = Blocks.new(size, window)?
+		pending this.finder = Finder.new()?
+		pending this.scratch = BitWriter.new()?
+		pending this.bits = BitWriter.new()?
+		pending this.items = List<Sequence>.new()?
+		pending this.plain = bytes.new()?
+		this.distance = window
+		this.log = window_log
+		this.effort = level
+		this.expected = content_size
+		this.checksum = checksum_enabled
+		this.history.reset(Offsets.initial())
+	}
+
+	@no_heap
+	func destroy() {
+		this.plain.destroy()
+		this.items.destroy()
+		this.bits.destroy()
+		this.scratch.destroy()
+		this.finder.destroy()
+		this.input.destroy()
+	}
+
+	@no_heap
+	func reset(content_size uint64? = null) {
+		this.expected = content_size
+		this.started = false
+		this.closed = false
+		this.written = 0
+		this.id = 0
+		this.input.reset()
+		this.finder.reset()
+		this.history.reset(Offsets.initial())
+		this.tree = Tree{}
+		this.digest = Xxh64{}
+	}
+
+	func set_dictionary(data byte[], raw bool = false) Result {
+		if this.started || this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		var dictionary Dictionary
+		dictionary.configure(data, raw)?
+		this.input.seed(data.drop(dictionary.start))?
+		this.id = dictionary.id
+		this.history.reset(dictionary.sequences.recent)
+	}
+
+	@private
+	func begin(@borrow_mut out Writer) Result {
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		this.closed = true
+		if !this.started {
+			frame.start(this.bits, this.log, this.expected, this.checksum, this.id, out)?
+			this.started = true
+		}
+	}
+
+	@private
+	func block(final bool, @borrow_mut out Writer) Result {
+		data := this.input.data.view()
+		start := this.input.start
+		chunk := data.drop(start)
+		if this.effort == Level.store || chunk.len < 3 {
+			_ = this.finder.advance(data.len, start)?
+			return frame.block(chunk, Kind.raw, chunk.len, final, out)
+		}
+		if repeated(chunk) {
+			_ = this.finder.advance(data.len, start)?
+			return frame.block(chunk.prefix(1), Kind.run, chunk.len, final, out)
+		}
+		rules := Rules{minimum: 4, maximum: max_block, distance: this.distance}
+		this.finder.find(data, start, rules, this.effort)?
+		next := this.history
+		tree_copy := this.tree
+		collect(data, start, this.finder.matches.view(), next, this.items, this.plain)?
+		this.bits.reset()
+		literals.write(this.plain.view(), tree_copy, this.scratch, this.bits)?
+		next.write(this.items.view(), this.bits)?
+		if this.bits.buffer.len >= chunk.len {
+			return frame.block(chunk, Kind.raw, chunk.len, final, out)
+		}
+		this.tree = tree_copy
+		this.history = next
+		frame.block(this.bits.buffer.view(), Kind.compressed, this.bits.buffer.len, final, out)?
+	}
+
+	func write(data byte[], @borrow_mut out Writer) Result {
+		this.begin(out)?
+		this.written = checked(this.written + uint64(data.len))?
+		if size := this.expected {
+			if this.written > size {
+				return_err CommonError.LengthMismatch
+			}
+		}
+		if this.checksum {
+			this.digest.update(data)
+		}
+		var pos usize
+		for pos < data.len {
+			if this.input.full() {
+				this.block(false, out)?
+				this.input.advance()?
+			}
+			n := this.input.append(data[pos..])?
+			if n == 0 || n > data.len - pos {
+				return_err CommonError.InvalidValue
+			}
+			pos += n
+		}
+		this.closed = false
+	}
+
+	func flush(@borrow_mut out Writer) Result {
+		this.begin(out)?
+		if this.input.buffered() != 0 {
+			this.block(false, out)?
+			this.input.advance()?
+		}
+		this.closed = false
+	}
+
+	func finish(@borrow_mut out Writer) Result {
+		this.begin(out)?
+		if size := this.expected {
+			if this.written != size {
+				return_err CommonError.LengthMismatch
+			}
+		}
+		this.block(true, out)?
+		if this.checksum {
+			out.write_bytes(bit_cast<byte[4]>(uint32.wrap(this.digest.digest())))?
+		}
+	}
+}

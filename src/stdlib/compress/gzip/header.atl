@@ -1,0 +1,180 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 1952 section 2.3.1. Name and comment are the original Latin-1
+// bytes. Neither field is ever interpreted as a filesystem path.
+
+from std.compress import Level
+from std.errors import CommonError
+from std.hash.crc32 import crc32
+from std.io import Writer
+from std.memory.layout import bit_cast
+
+@private
+bitflags Flags: byte {
+	none = 0, text = 1, crc = 2, extra = 4, name = 8, comment = 16
+}
+
+struct Header {
+	@readonly @borrow var name, comment string
+	@readonly @borrow var extra byte[]
+	var modified uint32
+	var system byte?
+	var text, checksum bool
+
+	@private @pure
+	func flags() Flags {
+		result := Flags.none
+		if this.text {
+			result |= Flags.text
+		}
+		if this.checksum {
+			result |= Flags.crc
+		}
+		if this.extra.len != 0 {
+			result |= Flags.extra
+		}
+		if this.name.len != 0 {
+			result |= Flags.name
+		}
+		if this.comment.len != 0 {
+			result |= Flags.comment
+		}
+		return result
+	}
+
+	@readonly
+	func send(level Level, @borrow_mut out Writer) Result {
+		if this.extra.len > 65535 || this.name.index_byte(0) != null || this.comment.index_byte(0) != null {
+			return_err CommonError.InvalidArgument
+		}
+		var speed byte
+		if level == Level.best {
+			speed = 2
+		} else if level == Level.fast {
+			speed = 4
+		}
+		mask := this.flags()
+		prefix := byte[10]{0x1f, 0x8b, 8, byte(mask), 0, 0, 0, 0, speed, this.system ?? 255}
+		prefix.write_le(4, this.modified)?
+		if !mask.has_any(Flags.extra | Flags.name | Flags.comment | Flags.crc) {
+			return out.write_bytes(prefix)
+		}
+		scoped data := bytes.copy_of(prefix)?
+		if mask.has(Flags.extra) {
+			data.extend(bit_cast<byte[2]>(uint16.try_from(this.extra.len)?))?
+			data.extend(this.extra)?
+		}
+		if mask.has(Flags.name) {
+			data.append_text(this.name)?
+			data.append(0)?
+		}
+		if mask.has(Flags.comment) {
+			data.append_text(this.comment)?
+			data.append(0)?
+		}
+		if this.checksum {
+			crc := uint16.wrap(crc32(data.view()))
+			data.extend(bit_cast<byte[2]>(crc))?
+		}
+		out.write_bytes(data.view())?
+	}
+}
+
+struct Parser {
+	@private var data bytes
+	@private var remaining Flags
+	@private var extra_end, name_end, comment_end usize
+	@private var budget usize
+
+	@no_heap
+	func new(limit usize) {
+		this.data = bytes.new()?
+		this.budget = limit
+	}
+
+	@no_heap
+	func destroy() => this.data.destroy()
+
+	@no_heap
+	func reset() {
+		this.data.clear()
+		this.remaining = Flags.none
+		this.extra_end = 10
+		this.name_end = 0
+		this.comment_end = 0
+	}
+
+	@pure
+	func complete() bool => this.data.len >= 10 && this.remaining == Flags.none
+
+	func push(octet byte) Result {
+		if this.data.len >= this.budget {
+			return_err CommonError.CapacityExceeded
+		}
+		this.data.append(octet)?
+		n := this.data.len
+		if n < 10 {
+			return
+		}
+		if n == 10 {
+			if this.data.read_le<uint16>(0)? != 0x8b1f || this.data.at(2)? != 8 {
+				return_err CommonError.InvalidValue
+			}
+			this.extra_end = 10
+			this.remaining = (Flags.new(this.data.at(3)?)?).without(Flags.text)
+		} else if this.remaining.has(Flags.extra) {
+			if n == 12 {
+				this.extra_end = 12 + usize(this.data.read_le<uint16>(10)?)
+			}
+			if n == this.extra_end {
+				this.remaining = this.remaining.without(Flags.extra)
+			}
+		} else if this.remaining.has(Flags.name) {
+			if octet == 0 {
+				this.name_end = n
+				this.remaining = this.remaining.without(Flags.name)
+			}
+		} else if this.remaining.has(Flags.comment) {
+			if octet == 0 {
+				this.comment_end = n
+				this.remaining = this.remaining.without(Flags.comment)
+			}
+		} else if this.remaining.has(Flags.crc) {
+			start := this.payload_end()
+			if n >= start && n - start == 2 {
+				expected := this.data.read_le<uint16>(start)?
+				if uint16.wrap(crc32(this.data.prefix(start))) != expected {
+					return_err CommonError.InvalidValue
+				}
+				this.remaining = Flags.none
+			}
+		}
+	}
+
+	@private @pure
+	func payload_end() usize {
+		if this.comment_end != 0 {
+			return this.comment_end
+		}
+		return this.name_end != 0 ? this.name_end : this.extra_end
+	}
+
+	@pure
+	func header() Result<@borrow(this) Header> {
+		if !this.complete() {
+			return_err CommonError.InvalidArgument
+		}
+		flags := Flags.new(this.data.at(3)?)?
+		first := this.extra_end
+		second := this.name_end != 0 ? this.name_end : first
+		last := this.payload_end()
+		return Header{
+			modified: this.data.read_le<uint32>(4)?, system: this.data.at(9)?,
+			text: flags.has(Flags.text), checksum: flags.has(Flags.crc),
+			extra: this.data.slice(first >= 12 ? usize(12) : first, first)?,
+			name: (this.data.slice(first, second > first ? second - 1 : first)?).text(),
+			comment: (this.data.slice(second, last > second ? last - 1 : second)?).text(),
+		}
+	}
+}

@@ -1,0 +1,159 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Build inverse transitions from the actual decoding rows. For a
+// symbol occurring f times, its rows advance cursors f .. 2*f-1.
+// Each state therefore has exactly one possible predecessor per symbol.
+// https://www.rfc-editor.org/rfc/rfc8878#section-4.1.1
+
+from std.encoding.binary.bits import BitWriter
+from std.compress.zstd.entropy.distribution import Distribution
+from std.compress.zstd.entropy.table import Table
+from std.compress.zstd.entropy.weights import width
+from std.errors import CommonError
+
+struct Histogram {
+	var counts uint32[53]
+	@private_set var total uint32
+	@private_set var active, last byte
+
+	@no_heap @inline
+	func add(symbol byte) Result {
+		if symbol >= this.counts.len {
+			return_err CommonError.InvalidArgument
+		}
+		if this.counts[symbol] == 0 {
+			this.active = checked(this.active + 1)?
+			this.last = symbol
+		}
+		this.counts[symbol] = checked(this.counts[symbol] + 1)?
+		this.total = checked(this.total + 1)?
+	}
+
+	// Reserve one state for every sub-unit frequency. Divide the
+	// remaining mass using cumulative rounded endpoints, so rounding
+	// error cannot accumulate and the last endpoint is exact.
+	@pure
+	func normalize(log byte) Result<Distribution> {
+		var result Distribution
+		result.accuracy = log
+		size := result.size()?
+		sum := this.total
+		if this.active < 2 || this.active > size || sum == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		threshold := sum / size
+		var remaining uint32
+		for i, frequency in this.counts {
+			if frequency == 0 {
+				continue
+			}
+			if frequency <= threshold {
+				result.counts[i] = -1
+				sum = checked(sum - frequency)?
+				size = checked(size - 1)?
+			} else {
+				remaining = checked(remaining + 1)?
+			}
+		}
+		if remaining == 0 {
+			return result
+		}
+		var mass uint64
+		var assigned uint32
+		for i, frequency in this.counts {
+			if frequency <= threshold {
+				continue
+			}
+			mass = checked(mass + uint64(frequency) * uint64(size))?
+			remaining = checked(remaining - 1)?
+			end := uint32.try_from(checked((mass + uint64(sum >> 1)) / uint64(sum))?)?
+			upper := checked(size - remaining)?
+			if end <= assigned {
+				end = checked(assigned + 1)?
+			}
+			if end > upper {
+				end = upper
+			}
+			if end <= assigned || end > 512 {
+				return_err CommonError.InvalidValue
+			}
+			result.counts[i] = int16(end - assigned)
+			assigned = end
+		}
+		return result
+	}
+}
+
+@private
+struct Span {
+	var start, count uint16
+	var shift byte
+}
+
+struct Coder {
+	@private var slots uint16[512]
+	@private var ranges Span[53]
+	@private var size uint32
+	@private_set var accuracy byte
+
+	@no_heap
+	func build(@borrow dist Distribution) Result {
+		var table Table
+		table.build(dist)?
+		this.size = table.size
+		this.accuracy = table.accuracy
+		var cursor uint16[53]
+		var start uint16
+		for i, n in dist.counts {
+			cursor[i] = start
+			if n == 0 {
+				this.ranges[i] = Span{}
+				continue
+			}
+			count := n < 0 ? uint16(1) : uint16(n)
+			shift := checked(this.accuracy + 1 - width(uint32(count)))?
+			this.ranges[i] = Span{start: start, count: count, shift: shift}
+			start = checked(start + count)?
+		}
+		for i, entry in table.states.prefix(table.size) {
+			symbol := entry.symbol
+			if symbol >= cursor.len || i >= this.slots.len {
+				return_err CommonError.InvalidValue
+			}
+			index := cursor[symbol]
+			if index >= this.slots.len {
+				return_err CommonError.InvalidValue
+			}
+			this.slots[index] = uint16(i)
+			cursor[symbol] = index + 1
+		}
+	}
+
+	@pure @inline
+	func first(symbol byte) Result<uint32> {
+		if symbol >= this.ranges.len || this.ranges[symbol].count == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		return uint32(this.slots.at(this.ranges[symbol].start)?)
+	}
+
+	@readonly @inline
+	func push(symbol byte, state uint32, @borrow_mut stream BitWriter) Result<uint32> {
+		if symbol >= this.ranges.len || state >= this.size || state >= 512 {
+			return_err CommonError.InvalidArgument
+		}
+		span := this.ranges[symbol]
+		bits := span.shift
+		if span.count == 0 || bits == 0 || bits > 9 || this.size > 512 {
+			return_err CommonError.InvalidValue
+		}
+		scaled := state + this.size
+		if (scaled >> bits) < span.count {
+			bits -= 1
+		}
+		index := checked(uint32(span.start) + ((scaled >> bits) - span.count))?
+		stream.put(state, bits)?
+		return uint32(this.slots.at(index)?)
+	}
+}

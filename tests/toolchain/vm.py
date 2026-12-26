@@ -30,7 +30,7 @@ PREFIX = ROOT / "darling"
 CACHE_BUDGET = 128 * 1024 * 1024
 MAX_IDLE = 7 * 24 * 60 * 60
 TOOLCHAIN = (
-    "arithmetic", "cleanup", "encoding", "incremental", "network", "objects",
+    "arithmetic", "cleanup", "compression_streams", "encoding", "incremental", "network", "objects",
     "optimizer", "providers", "specialization", "standalone", "backends",
 )
 
