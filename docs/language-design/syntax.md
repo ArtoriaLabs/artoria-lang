@@ -556,6 +556,10 @@ is itself an interface, another type implementing it does not have that
 identity. A bound such as `C Source & ReaderOf<C.Item>` can use `C.Item`
 because `Source` independently guarantees it.
 
+`if S.Item is Reader` selects the branch for that associated type at
+specialization. Inside a generic record, `type Input = S.Item` lets you
+write the same test as `if Input is Reader`.
+
 On a single method, `@always(U is S.Item)` applies
 the same restriction without restricting the enclosing type. With
 `@always(S is Source && U is S.Item)`, the promise about `S` is also

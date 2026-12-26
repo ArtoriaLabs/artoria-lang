@@ -61,6 +61,20 @@ to reuse a connection, check `session.ready()` before another request,
 and use `move(session).close()?` to send the TLS shutdown alert and observe
 any write error. Dropping an abandoned session only releases resources.
 
+Use `Client<Http4>{transport: Http4{...}}` for a custom protocol. The
+`Transport` contract in `std.net.http` names an owned `Connection` and
+`open(destination, deadline)`. Implement `Channel` on the connection.
+The client parses the URL, validates headers and supplies limits. The
+transport must enforce those limits and authenticate secure destinations.
+Return a response even for a 404. Implement `Multiplexed` for `submit` and
+`receive`. Use `session.connection()` for protocol-specific queries.
+
+For a custom byte stream, implement `ByteStream` from `std.net.stream`.
+`StreamConnection<@owned S>.start(move(stream), version, destination, deadline)`
+reuses HTTP/1 or HTTP/2 over it. `std.net.tls.Stream<@owned S>` adds TLS
+independently of HTTP. Use `TcpTls` for TCP. Offer ALPN names with
+`ProtocolList` and check `stream.tls_info().protocol()` before sending data.
+
 HTTPS negotiates TLS 1.3 or 1.2. Import `Config`, `Version`, `Ciphers` and
 `Groups` from `std.net.tls` to restrict the offer. For example,
 `Client{tls: Config{minimum: Version.tls13}}` requires 1.3. After opening

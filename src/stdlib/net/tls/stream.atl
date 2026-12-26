@@ -1,0 +1,166 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// The TLS stream shares one monotonic deadline across connection,
+// verification and every partial read and write.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/tls/conn.go#L891-L938
+
+from std.errors import CommonError
+from std.crypto.x509.anchors import Anchor
+from std.crypto.x509.trust import TrustStore
+from std.net.stream import ByteStream, Duplex, TcpStream, read_exact, read_some
+from std.net.tls.alpn import ProtocolList
+from std.net.tls.channel import Channel
+from std.net.tls.negotiation import Negotiation
+from std.net.tls.protocol import Config, Info
+from std.net.tls.record import Content, header_size, max_data, packet_size
+from std.time import Deadline
+
+// Read ahead on an empty buffer. Complete a split record exactly, so
+// unread bytes never require shifting or unbounded buffer growth.
+@private
+struct Packets {
+	var data bytes
+	var cursor, body usize
+
+	@no_heap
+	func new() {
+		this.data = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() => this.data.destroy()
+
+	func next<S ByteStream>(@borrow_mut socket S, deadline Deadline) Result<@borrow_mut(this) byte[]> {
+		if this.cursor == this.data.len {
+			this.data.clear()
+			this.cursor = 0
+			if read_some(socket, this.data, 32768, deadline)? == 0 {
+				// Transport EOF alone cannot authenticate TLS closure.
+				return_err CommonError.IO
+			}
+		}
+		start := this.cursor
+		available := checked(this.data.len - start)?
+		if available < header_size {
+			read_exact(socket, this.data, header_size - available, deadline)?
+		}
+		size := packet_size(this.data.drop(start))?
+		end := checked(start + size)?
+		if end > this.data.len {
+			missing := end - this.data.len
+			read_exact(socket, this.data, missing, deadline)?
+		}
+		this.cursor = end
+		this.body = checked(start + header_size)?
+		if start > end || end > this.data.len {
+			return_err CommonError.IO
+		}
+		return this.data[start..end]
+	}
+}
+
+type TcpTls = Stream<@owned TcpStream>
+
+// Transport can be a socket, a tunnel or any other reliable byte stream.
+// The application chooses the ALPN offer and checks the selected protocol.
+struct Stream<@owned S Duplex> {
+	@private var socket S
+	@private var packets Packets
+	@private var output bytes
+	@private var channel Channel
+	@private var available usize
+
+	func new(transport @owned S, host string, trust Anchor[], options Config, protocols ProtocolList,
+			deadline Deadline) {
+		pending this.socket = move(transport)
+		pending this.packets = Packets.new()?
+		pending this.output = bytes.new()?
+		pending this.channel = Channel.new()?
+		if trust.len == 0 {
+			scoped roots := TrustStore.system()?
+			this.negotiate(host, roots, options, deadline, protocols)?
+		} else {
+			this.negotiate(host, trust, options, deadline, protocols)?
+		}
+	}
+
+	@no_heap
+	func destroy() {
+		this.channel.destroy()
+		this.output.destroy()
+		this.packets.destroy()
+		this.socket.destroy()
+	}
+
+	@pure
+	func tls_info() Info => this.channel.info
+
+	func shutdown(deadline Deadline) Result {
+		if this.channel.can_close() {
+			this.channel.close(this.output)?
+			this.flush(deadline)?
+		}
+		this.socket.shutdown(deadline)?
+	}
+
+	@private
+	func flush(deadline Deadline) Result {
+		if this.output.len != 0 {
+			this.socket.write(this.output.text(), deadline)?
+		}
+	}
+
+	@private
+	func negotiate(host string, trust Anchor[], options Config, deadline Deadline, protocols ProtocolList) Result {
+		scoped handshake := Negotiation.new(host, trust, protocols, options, this.output)?
+		this.flush(deadline)?
+		for {
+			@borrow_mut packet := this.packets.next(this.socket, deadline)?
+			status := handshake.receive(packet, this.output)
+			if status is Result.Err {
+				this.flush(deadline).ignore_error()
+				return_err status.error
+			}
+			this.flush(deadline)?
+			if status.value {
+				this.channel.activate(handshake)?
+				return
+			}
+		}
+	}
+
+	func write(data string, deadline Deadline) Result {
+		var pos usize
+		for pos < data.len {
+			part := data.drop(pos).prefix(max_data)
+			this.channel.send(part, this.output)?
+			this.flush(deadline)?
+			pos = checked(pos + part.len)?
+		}
+	}
+
+	func read(@borrow_mut out bytes, limit usize, deadline Deadline) Result<usize> {
+		if limit == 0 {
+			return 0
+		}
+		for this.available == 0 {
+			if this.channel.eof() {
+				return 0
+			}
+			@borrow_mut packet := this.packets.next(this.socket, deadline)?
+			item := this.channel.receive(packet, this.output)?
+			if item.kind == Content.application {
+				this.packets.body = checked(this.packets.body + item.prefix_size)?
+				this.available = item.length
+			} else {
+				this.flush(deadline)?
+			}
+		}
+		count := this.available < limit ? this.available : limit
+		out.extend(this.packets.data.drop(this.packets.body).prefix(count))?
+		this.packets.body = checked(this.packets.body + count)?
+		this.available = checked(this.available - count)?
+		return count
+	}
+}

@@ -1,0 +1,100 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Fragmented chunked responses and a truncated fixed-length body.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/chunked_test.go#L42-L65
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/response_test.go#L988-L1016
+
+from std.errors import CommonError
+from std.net.http import Client, Destination, StreamConnection, Version
+from std.time import Deadline
+
+enum Reply {
+	@default complete, truncated, inconsistent
+}
+
+struct Replay {
+	type Connection = StreamConnection<@owned Fragments>
+	var reply Reply
+	var width usize
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		if destination.secure || destination.host != "example.test" {
+			return_err CommonError.Unsupported
+		}
+		stream := Fragments.new(this.width, this.reply)?
+		return Connection.start(move(stream), Version.http11, destination, deadline)
+	}
+}
+
+struct Fragments {
+	@private var storage bytes
+	@private var width, cursor usize
+	@private var reply Reply
+
+	func new(size usize, kind Reply) {
+		pending this.storage = bytes.new(256)?
+		this.width = size
+		this.reply = kind
+	}
+
+	@no_heap
+	func destroy() => this.storage.destroy()
+
+	func write(data string, deadline Deadline) Result {
+		assert(data.starts_with("GET /demo HTTP/1.1\r\nHost: example.test\r\n"))?
+		assert(this.cursor == this.storage.len)?
+		this.storage.clear()
+		this.cursor = 0
+		if this.reply == Reply.truncated {
+			this.storage.extend("HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort")?
+		} else {
+			this.storage.extend("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\n")?
+			this.storage.extend("Transfer-Encoding: chunked\r\nTrailer: X-End\r\n\r\n")?
+			this.storage.extend("3\r\nfoo\r\n3\r\nbar\r\n0\r\nX-End: yes\r\n\r\n")?
+		}
+	}
+
+	func read(@borrow_mut out bytes, limit usize, deadline Deadline) Result<usize> {
+		fragment := this.storage.text().drop(this.cursor).prefix(this.width).prefix(limit)
+		out.extend(fragment)?
+		this.cursor = checked(this.cursor + fragment.len)?
+		return this.reply == Reply.inconsistent ? usize(0) : fragment.len
+	}
+
+	@no_heap
+	func shutdown(deadline Deadline) Result {}
+}
+
+@test
+func ordinary_http_over_a_custom_stream() Result {
+	for width in usize(1)..160 {
+		client := Client<Replay>{transport: Replay{width: width}}
+		pending session := client.open("http://example.test")?
+		for i in 0..2 {
+			scoped response := session.get("/demo")?
+			assert(response.version == Version.http11 && response.status == 200)?
+			assert(response.body() == "foobar" && (response.trailers.get("X-End") ?? "") == "yes")?
+			assert(session.ready() && session.version() == Version.http11)?
+		}
+		move(session).close()?
+	}
+}
+
+@test
+func incomplete_streams_retire_the_session() Result {
+	kinds := Reply[2]{Reply.truncated, Reply.inconsistent}
+	for kind in kinds {
+		client := Client<Replay>{transport: Replay{width: 1, reply: kind}}
+		scoped session := client.open("http://example.test")?
+		response := session.get("/demo")
+		if response is Result.Success {
+			invalid := move(response.value)
+			invalid.destroy()
+			return_err CommonError.InvalidValue
+		}
+		response.ignore_error()
+		assert(!session.ready())?
+	}
+}

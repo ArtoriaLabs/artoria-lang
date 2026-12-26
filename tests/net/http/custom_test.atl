@@ -1,0 +1,135 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// The test protocol lives entirely outside std. Its in-memory peer has
+// neither HTTP/1 text lines nor an HTTP/2 or HTTP/3 frame dispatcher.
+
+import std.testing
+from std.encoding.binary.reader import input
+from std.encoding.endian import append_be
+from std.errors import CommonError
+from std.net.http import Client, Destination, Headers, Method, Request, Response, Version
+from std.time import Deadline
+
+struct Http4 {
+	type Connection = Pipe
+	@readonly @required @borrow var host string
+	var port uint16
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		if destination.secure || destination.host != this.host || destination.port != this.port {
+			return_err CommonError.Unsupported
+		}
+		return Pipe.new(destination.max_body)
+	}
+}
+
+@private
+func field(@borrow_mut wire bytes, text string) Result {
+	append_be(wire, uint32.try_from(text.len)?)?
+	wire.extend(text)?
+}
+
+@private
+func reply(data string, limit usize) Result<Response> {
+	source := input(data)
+	assert(source.take(2)? == "H4")?
+	last := source.read_byte()?
+	method := source.take_prefixed_be(4)?
+	authority := source.take_prefixed_be(4)?
+	path := source.take_prefixed_be(4)?
+	token := source.take_prefixed_be(4)?
+	body := source.take_prefixed_be(4)?
+	assert(source.remaining() == 0)?
+
+	pending response := Response.new()?
+	response.status = path == "/missing" ? 404 : 200
+	response.headers.add("X-Route", authority)?
+	response.headers.add("X-Mode", last == 1 ? "close" : "continue")?
+	response.headers.add("X-Echo", token)?
+	response.append_body(method, limit)?
+	response.append_body(path, limit)?
+	response.append_body(body, limit)?
+	return move(response)
+}
+
+struct Pipe {
+	@private var wire bytes
+	@private var limit usize
+	@private var closed bool
+	@private_set var exchanges usize
+
+	func new(max_body usize) {
+		pending this.wire = bytes.new(128)?
+		this.limit = max_body
+	}
+
+	@no_heap
+	func destroy() => this.wire.destroy()
+
+	@pure
+	func ready() bool => !this.closed
+
+	func request(deadline Deadline, message Request, headers Headers?) Result<Response> {
+		assert(this.ready() && deadline.remaining().ns > 0)?
+		this.wire.clear()
+		this.wire.extend("H4")?
+		this.wire.append(message.close ? 1 : 0)?
+		field(this.wire, message.method.text())?
+		field(this.wire, message.authority)?
+		field(this.wire, message.target)?
+		if headers != null {
+			field(this.wire, headers.get("X-Token") ?? "")?
+		} else {
+			field(this.wire, "")?
+		}
+		field(this.wire, message.body)?
+		this.exchanges = checked(this.exchanges + 1)?
+		return reply(this.wire.text(), this.limit)
+	}
+
+	@no_heap
+	func shutdown(deadline Deadline) Result {
+		this.closed = true
+	}
+}
+
+@test
+func external_protocol(@borrow_mut t testing.T) Result {
+	client := Client<Http4>{transport: Http4{host: "board.test", port: 4000}, max_body: 32}
+	scoped headers := Headers.new()?
+	headers.add("X-Token", "private", sensitive: true)?
+	scoped first := client.post("http://board.test:4000/a?q#local", "x\x00y", headers)?
+	assert(first.body() == "POST/a?qx\x00y" && first.version == Version.custom)?
+	assert((first.headers.get("X-Route") ?? "") == "board.test:4000")?
+	assert((first.headers.get("X-Mode") ?? "") == "close" && (first.headers.get("X-Echo") ?? "") == "private")?
+
+	pending session := client.open("http://board.test:4000")?
+	scoped absent := session.get("/missing")?
+	scoped next := session.post("/b#fragment", "123")?
+	assert(absent.status == 404 && absent.body() == "GET/missing")?
+	assert(next.body() == "POST/b123" && (next.headers.get("X-Mode") ?? "") == "continue")?
+	assert(session.ready() && session.connection().exchanges == 2 && session.version() == Version.custom)?
+	unsupported := session.submit(Method.get, "/")
+	t.check(unsupported is Result.Err(CommonError.Unsupported))
+	unsupported.ignore_error()
+	move(session).close()?
+
+	bad := client.get("https://board.test:4000/")
+	t.check(bad is Result.Err(CommonError.Unsupported))
+	if bad is Result.Success {
+		response := move(bad.value)
+		response.destroy()
+	} else {
+		bad.ignore_error()
+	}
+	large := client.get("http://board.test:4000/this-target-would-exceed-the-budget")
+	t.check(large is Result.Err(CommonError.CapacityExceeded))
+	if large is Result.Success {
+		response := move(large.value)
+		response.destroy()
+	} else {
+		large.ignore_error()
+	}
+}

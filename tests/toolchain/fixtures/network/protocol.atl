@@ -1,0 +1,123 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Example alternate protocol, unrelated to any real HTTP specification.
+// A request has a method byte, two lengths, a path and an arbitrary body.
+// A response has a status, a length and bytes. All integers are big endian.
+
+import std.os.arguments as os
+from std.encoding.binary.reader import input
+from std.encoding.endian import append_be
+from std.errors import CommonError
+from std.fs.path import Path
+from std.net.http import Client, Destination, Headers, Method, Request, Response, Version
+from std.net.stream import TcpStream, read_exact
+from std.net.tls import Info, ProtocolList, TcpTls, TrustStore
+from std.time import Deadline
+
+const protocol = "atl-test/4"
+
+struct Http4 {
+	type Connection = Exchange
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		if !destination.secure {
+			return_err CommonError.Unsupported
+		}
+		scoped offers := ProtocolList.new()?
+		offers.add(protocol)?
+		socket := TcpStream.new(destination.host, destination.port, deadline)?
+		pending stream := TcpTls.new(move(socket), destination.host, destination.trust,
+									destination.tls, offers, deadline)?
+		if stream.tls_info().protocol() != protocol {
+			return_err CommonError.Unsupported
+		}
+		return Exchange.new(move(stream), destination.max_body)
+	}
+}
+
+struct Exchange {
+	@private var stream TcpTls
+	@private var packet bytes
+	@private var limit usize
+	@private var busy bool
+
+	func new(transport @owned TcpTls, max_body usize) {
+		pending this.stream = move(transport)
+		pending this.packet = bytes.new(256)?
+		this.limit = max_body
+	}
+
+	@no_heap
+	func destroy() {
+		this.packet.destroy()
+		this.stream.destroy()
+	}
+
+	@pure
+	func ready() bool => !this.busy
+
+	@pure
+	func tls_info() Info => this.stream.tls_info()
+
+	func shutdown(deadline Deadline) Result => this.stream.shutdown(deadline)
+
+	func request(deadline Deadline, message Request, headers Headers?) Result<Response> {
+		if this.busy || headers != null || (message.method != Method.get && message.method != Method.post) {
+			return_err CommonError.Unsupported
+		}
+		this.packet.clear()
+		this.packet.append(message.method == Method.get ? 1 : 2)?
+		append_be(this.packet, uint16.try_from(message.target.len)?)?
+		append_be(this.packet, uint32.try_from(message.body.len)?)?
+		this.packet.extend(message.target)?
+		this.busy = true
+		this.stream.write(this.packet.text(), deadline)?
+		this.stream.write(message.body, deadline)?
+
+		this.packet.clear()
+		read_exact(this.stream, this.packet, 6, deadline)?
+		pending response := Response.new()?
+		var size usize
+		{
+			head := input(this.packet.text())
+			response.status = int32(head.read_be<uint16>()?)
+			size = usize(head.read_be<uint32>()?)
+		}
+		if size > this.limit {
+			return_err CommonError.CapacityExceeded
+		}
+		this.packet.clear()
+		read_exact(this.stream, this.packet, size, deadline)?
+		response.append_body(this.packet.text(), this.limit)?
+		this.busy = false
+		return move(response)
+	}
+}
+
+func run() Result<void, Error> {
+	scoped file := Path.argument(0)?
+	scoped pem := file.read_text()?
+	scoped roots := TrustStore.from_pem(pem)?
+	client := Client<Http4>{transport: Http4{}, trust: roots}
+	pending session := client.open(os.arg(1)?).return_err("negotiating atl-test/4")
+	assert(session.version() == Version.custom && session.tls_info().protocol() == protocol)?
+	scoped hello := session.get("/hello#local")?
+	assert(hello.body() == "hello" && hello.status == 200)?
+	scoped payload := "exchange\xff\x00".repeat(4096)?
+	scoped echo := session.post("/echo", payload)?
+	assert(echo.body() == payload && echo.status == 201 && session.ready())?
+	move(session).close()?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}

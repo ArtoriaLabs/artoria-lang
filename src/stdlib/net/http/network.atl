@@ -1,0 +1,116 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.errors import CommonError
+from std.net.http.headers import Headers
+from std.net.http.http1.session import Session as Session1
+from std.net.http.http2.session import Session as Session2
+from std.net.http.protocol import Version, Versions
+from std.net.http.transport import Destination, Request
+from std.net.http.stream import Stream
+from std.net.http.response import Response
+from std.net.stream import Duplex, TcpStream
+from std.net.tls.stream import TcpTls
+from std.net.tls.alpn import ProtocolList
+from std.net.tls.protocol import Info
+from std.time import Deadline
+
+struct Network {
+	type Connection = StreamConnection<@owned Stream>
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		allowed := destination.versions.enabled()
+		if !allowed.has_any(Versions.http10 | Versions.http11 | Versions.http2) {
+			return_err CommonError.Unsupported
+		}
+		if !destination.secure {
+			selected := allowed.stream(false, "")?
+			socket := TcpStream.new(destination.host, destination.port, deadline)?
+			return Connection.start(Stream.Clear(move(socket)), selected, destination, deadline)
+		}
+
+		scoped protocols := ProtocolList.new()?
+		allowed.offer(protocols)?
+		socket := TcpStream.new(destination.host, destination.port, deadline)?
+		pending tls := TcpTls.new(move(socket), destination.host, destination.trust,
+								destination.tls, protocols, deadline)?
+		selected := allowed.stream(true, tls.tls_info().protocol())?
+		return Connection.start(Stream.Secure(move(tls)), selected, destination, deadline)
+	}
+}
+
+// Reuse HTTP framing over any reliable byte stream. The provider performs
+// negotiation before handing over the stream. No request is resubmitted.
+oneof StreamConnection<@owned S Duplex> {
+	Http1(@owned Session1<@owned S>)
+	Http2(@owned Session2<@owned S>)
+
+	static func start(transport @owned S, selected Version, destination Destination,
+					deadline Deadline) Result<StreamConnection<@owned S>> {
+		pending stream := move(transport)
+		if selected == Version.http2 {
+			return StreamConnection<@owned S>.Http2(Session2<@owned S>.new(move(stream),
+				destination.secure, deadline, destination.max_body, destination.max_headers)?)
+		}
+		if selected != Version.http10 && selected != Version.http11 {
+			return_err CommonError.Unsupported
+		}
+		return StreamConnection<@owned S>.Http1(Session1<@owned S>.new(move(stream),
+			selected, deadline, destination.max_body, destination.max_headers)?)
+	}
+
+	@pure
+	func version() Version => switch this {
+		.Http1(session) => session.version(),
+		.Http2(_) => Version.http2,
+	}
+
+	@pure
+	func ready() bool => switch this {
+		.Http1(session) => session.ready(),
+		.Http2(session) => session.ready(),
+	}
+
+	@pure
+	func tls_info() Info => switch this {
+		.Http1(session) => session.tls_info(),
+		.Http2(session) => session.tls_info(),
+	}
+
+	func shutdown(deadline Deadline) Result {
+		switch @borrow_mut this {
+			case .Http1(session):
+				return session.shutdown(deadline)
+			case .Http2(session):
+				return session.shutdown(deadline)
+		}
+	}
+
+	func request(deadline Deadline, message Request, headers Headers?) Result<Response> {
+		switch @borrow_mut this {
+			case .Http1(session):
+				return session.request(deadline, message.method, message.authority, message.target, message.body, headers, message.close)
+			case .Http2(session):
+				return session.request(deadline, message.method, message.authority, message.target, message.body, headers)
+		}
+	}
+
+	func submit(deadline Deadline, message Request, headers Headers?) Result<uint64> {
+		switch this {
+			case .Http2(@borrow_mut session):
+				return uint64(session.submit(deadline, message.method, message.authority, message.target, message.body, headers)?)
+			case .Http1:
+				return_err CommonError.Unsupported
+		}
+	}
+
+	func receive(deadline Deadline, id uint64) Result<Response> {
+		switch this {
+			case .Http2(@borrow_mut session):
+				return session.receive(deadline, uint32.try_from(id)?)
+			case .Http1:
+				return_err CommonError.Unsupported
+		}
+	}
+}

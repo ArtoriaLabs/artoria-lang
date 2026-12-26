@@ -1,0 +1,143 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Section acknowledgments are FIFO per stream. Only the oldest referenced
+// index and largest required count affect eviction and blocking.
+// https://www.rfc-editor.org/rfc/rfc9204#section-2.1
+// https://github.com/ngtcp2/nghttp3/blob/9f2c6106d253655de74b3ac5283e5be36100c90a/lib/nghttp3_qpack.c#L1440-L1490
+
+from std.collections.map import Map
+from std.collections.priority import MinQueue
+from std.errors import CommonError
+
+@private
+struct Queue {
+	var head, tail uint64
+}
+
+@private
+struct Section {
+	var required, next uint64
+}
+
+// One node per outstanding section and one queue per active stream.
+// Recording or acknowledging a section takes O(log n) expected time.
+// Each newly unblocked stream leaves the heap exactly once.
+struct References {
+	@private var streams Map<uint64, Queue>
+	@private var sections Map<uint64, Section>
+	@private var oldest, blocked MinQueue<uint64, uint64>
+	@private var serial, limit uint64
+	@private_set var known uint64
+
+	func new(max_blocked uint64) {
+		pending this.streams = Map<uint64, Queue>.new()?
+		pending this.sections = Map<uint64, Section>.new()?
+		pending this.oldest = MinQueue<uint64, uint64>.new()?
+		pending this.blocked = MinQueue<uint64, uint64>.new()?
+		this.limit = max_blocked
+	}
+
+	@no_heap
+	func destroy() {
+		this.blocked.destroy()
+		this.oldest.destroy()
+		this.sections.destroy()
+		this.streams.destroy()
+	}
+
+	@pure
+	func blocked_count() usize => this.blocked.len
+
+	@pure
+	func pending_count() usize => this.sections.len
+
+	@pure
+	func may_block(stream uint64) Result<bool> =>
+		uint64(this.blocked.len) < this.limit || this.blocked.get(stream)? != null
+
+	// Unacknowledged inserts also stay live even with no references.
+	@pure
+	func first_live() Result<uint64> {
+		if this.oldest.len != 0 {
+			first := (this.oldest.peek()?).priority
+			if first < this.known {
+				return first
+			}
+		}
+		return this.known
+	}
+
+	func record(stream, first, required uint64) Result {
+		if required == 0 {
+			return
+		}
+		id := checked(this.serial + 1)?
+		this.serial = id
+		this.oldest.set(id, first)?
+		this.sections[id]? = Section{required: required}
+		if index := this.streams.find(stream)? {
+			@borrow_mut queue := this.streams.values_mut().at_mut(index)?
+			(this.sections.get_mut(queue.tail)?).next = id
+			queue.tail = id
+		} else {
+			this.streams[stream]? = Queue{head: id, tail: id}
+		}
+		if required > this.known && required > (this.blocked.get(stream)? ?? 0) {
+			this.blocked.set(stream, required)?
+		}
+	}
+
+	@private @no_heap
+	func advance(count uint64) Result {
+		if count <= this.known {
+			return
+		}
+		this.known = count
+		for this.blocked.len != 0 && (this.blocked.peek()?).priority <= count {
+			_ = this.blocked.pop()?
+		}
+	}
+
+	@no_heap
+	func increment(amount, inserted uint64) Result {
+		if amount == 0 || this.known > inserted || amount > inserted - this.known {
+			return_err CommonError.InvalidValue
+		}
+		this.advance(checked(this.known + amount)?)?
+	}
+
+	@private @no_heap
+	func release(id uint64) Result<Section> {
+		_ = this.oldest.remove(id)?
+		return this.sections.take(id)
+	}
+
+	@no_heap
+	func acknowledge(stream uint64) Result {
+		if index := this.streams.find(stream)? {
+			id := (this.streams.values().at(index)?).head
+			item := this.release(id)?
+			if item.next == 0 {
+				this.streams.remove_at(index)?
+			} else {
+				(this.streams.values_mut().at_mut(index)?).head = item.next
+			}
+			this.advance(item.required)?
+			return
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@no_heap
+	func cancel(stream uint64) Result {
+		if index := this.streams.find(stream)? {
+			id := (this.streams.values().at(index)?).head
+			this.streams.remove_at(index)?
+			_ = this.blocked.remove(stream)?
+			for id != 0 {
+				id = (this.release(id)?).next
+			}
+		}
+	}
+}

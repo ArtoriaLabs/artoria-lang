@@ -220,7 +220,7 @@ def verify_tls(client, fixtures):
         print("Verified", version.name, leaf, groups[group], suite if code else "server preference")
 
 
-def verify_http2(compiler, work, directory):
+def verify_protocols(compiler, work, directory):
     # Use the host's net/http as an independent peer when available.
     # The frame, HPACK and connection tests themselves need only ATL.
     go = shutil.which("go")
@@ -233,13 +233,13 @@ def verify_http2(compiler, work, directory):
     if not parsed or tuple(map(int, parsed.groups())) < (1, 24):
         print("Skipping HTTP/2 loopback peer (needs Go 1.24+)")
         return
-    peer = work / ("http2peer.exe" if sys.platform == "win32" else "http2peer")
+    peer = work / ("httppeer.exe" if sys.platform == "win32" else "httppeer")
     subprocess.run(
-        [go, "build", "-o", peer, FIXTURES / "http2peer" / "main.go"],
+        [go, "build", "-o", peer, *sorted((FIXTURES / "httppeer").glob("*.go"))],
         env=env, timeout=180, check=True,
     )
-    run([peer, build(compiler, work, "http2"), directory], timeout=60)
-    print("Verified HTTP/2 multiplexing, flow control and protocol selection")
+    run([peer, build(compiler, work, "http2"), build(compiler, work, "protocol"), directory], timeout=60)
+    print("Verified HTTP/2 multiplexing, flow control and an external protocol over TLS")
 
 
 def verify(compiler, work):
@@ -263,7 +263,7 @@ def verify(compiler, work):
         run([build(compiler, work, "certificates"), fixtures.directory])
         print("Verified private certificate paths and service identities")
         verify_tls(build(compiler, work, "https"), fixtures)
-        verify_http2(compiler, work, fixtures.directory)
+        verify_protocols(compiler, work, fixtures.directory)
 
 
 if __name__ == "__main__":

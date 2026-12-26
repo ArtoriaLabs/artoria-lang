@@ -6,11 +6,9 @@ from std.net.http.headers export Headers
 from std.net.http.request export Method
 from std.net.http.response export Response
 from std.net.http.protocol export Version, Versions
-from std.net.http.http1.session import Session as Session1
-from std.net.http.http2.session import Session as Session2
-from std.net.http.transport import Transport
+from std.net.http.transport export Transport, Channel, Destination, Request, Multiplexed, Versioned, Secured
+from std.net.http.network export Network, StreamConnection
 from std.net.http.url import Url, validate_target
-from std.net.http.stream import Stream
 from std.net.tls.protocol import Config as TlsConfig, Info as TlsInfo
 from std.crypto.x509.anchors import Anchor
 from std.crypto.x509.trust export TrustStore
@@ -24,7 +22,8 @@ struct Limits {
 
 // A client contains policy only. Requests may run concurrently and each
 // response owns its body, headers and optional chunk trailers.
-struct Client {
+struct Client<T Transport = Network> {
+	@readonly var transport T
 	// A nonempty private bundle replaces system trust for HTTPS.
 	@readonly @borrow var trust Anchor[]
 	var tls TlsConfig
@@ -58,6 +57,15 @@ struct Client {
 		return limits
 	}
 
+	@internal @readonly
+	func connect(text string, url Url, limits Limits, deadline Deadline) Result<T.Connection> {
+		destination := Destination{
+			host: url.host(text), port: url.port, secure: url.secure, trust: this.trust,
+			tls: this.tls, versions: this.versions, max_body: limits.max_body, max_headers: limits.max_headers,
+		}
+		return this.transport.open(destination, deadline)
+	}
+
 	@readonly
 	func request(method Method, url string, body string = "", headers Headers? = null) Result<Response> {
 		limits := this.settings()?
@@ -66,35 +74,30 @@ struct Client {
 		if headers != null {
 			headers.validate_request()?
 		}
-		scoped transport := connect(this, url, parsed, limits, deadline)?
-		response := transport.request(deadline, method, parsed.authority(url), parsed.target(url), body, headers, true)?
+		scoped channel := this.connect(url, parsed, limits, deadline)?
+		message := Request{
+			method: method, authority: parsed.authority(url), target: parsed.target(url), body: body, close: true,
+		}
+		response := channel.request(deadline, message, headers)?
 		// The peer may already be gone. A shutdown failure must not turn a
 		// complete response into a failed request that callers might retry.
-		transport.shutdown(deadline).ignore_error()
+		channel.shutdown(deadline).ignore_error()
 		return move(response)
 	}
 
 	@readonly
-	func open(origin string) Result<Session> => Session.new(origin, this)
-}
-
-@private
-func connect(client Client, text string, url Url, limits Limits, deadline Deadline) Result<Transport> {
-	stream := Stream.new(url.host(text), url.port, url.secure, client.trust, client.tls, deadline, client.versions)?
-	if stream.version == Version.http2 {
-		return Transport.Http2(Session2.new(move(stream), url.secure, deadline, limits.max_body, limits.max_headers)?)
-	}
-	return Transport.Http1(Session1.new(move(stream), deadline, limits.max_body, limits.max_headers)?)
+	func open(origin string) Result<Session<T>> => Session<T>.new(origin, this)
 }
 
 // One origin per session. submit and receive multiplex independent
 // requests over transports supporting concurrent streams.
-struct Session {
+struct Session<T Transport = Network> {
+	type Link = T.Connection
 	@private var limits Limits
 	@private @owned var authority string
-	@private var transport Transport
+	@private var transport Link
 
-	func new(origin string, client Client) {
+	func new(origin string, client Client<T>) {
 		this.limits = client.settings()?
 		deadline := Deadline.after(this.limits.timeout)
 		parsed := Url.parse(origin)?
@@ -103,7 +106,7 @@ struct Session {
 			return_err CommonError.InvalidArgument
 		}
 		pending this.authority = parsed.authority(origin).clone()?
-		pending this.transport = connect(client, origin, parsed, this.limits, deadline)?
+		pending this.transport = client.connect(origin, parsed, this.limits, deadline)?
 	}
 
 	@no_heap
@@ -113,10 +116,23 @@ struct Session {
 	}
 
 	@pure
-	func version() Version => this.transport.version()
+	func version() Version {
+		if Link is Versioned {
+			return this.transport.version()
+		}
+		return Version.custom
+	}
 
 	@pure
-	func tls_info() TlsInfo => this.transport.tls_info()
+	func tls_info() TlsInfo {
+		if Link is Secured {
+			return this.transport.tls_info()
+		}
+		return TlsInfo{}
+	}
+
+	@pure
+	func connection() @borrow(this) Link => this.transport
 
 	@pure
 	func ready() bool => this.transport.ready()
@@ -139,16 +155,31 @@ struct Session {
 		deadline := Deadline.after(this.limits.timeout)
 		target := path.prefix(path.index_byte('#') ?? path.len)
 		validate_target(target)?
-		return this.transport.request(deadline, method, this.authority, target, body, headers, false)
+		if headers != null {
+			headers.validate_request()?
+		}
+		message := Request{method: method, authority: this.authority, target: target, body: body}
+		return this.transport.request(deadline, message, headers)
 	}
 
 	func submit(method Method, path string, body string = "", headers Headers? = null) Result<uint64> {
-		deadline := Deadline.after(this.limits.timeout)
-		target := path.prefix(path.index_byte('#') ?? path.len)
-		validate_target(target)?
-		return this.transport.submit(deadline, method, this.authority, target, body, headers)
+		if Link is Multiplexed {
+			deadline := Deadline.after(this.limits.timeout)
+			target := path.prefix(path.index_byte('#') ?? path.len)
+			validate_target(target)?
+			if headers != null {
+				headers.validate_request()?
+			}
+			message := Request{method: method, authority: this.authority, target: target, body: body}
+			return this.transport.submit(deadline, message, headers)
+		}
+		return_err CommonError.Unsupported
 	}
 
-	func receive(id uint64) Result<Response> =>
-		this.transport.receive(Deadline.after(this.limits.timeout), id)
+	func receive(id uint64) Result<Response> {
+		if Link is Multiplexed {
+			return this.transport.receive(Deadline.after(this.limits.timeout), id)
+		}
+		return_err CommonError.Unsupported
+	}
 }

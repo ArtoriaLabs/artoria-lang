@@ -53,7 +53,7 @@ func endpoint() http.Handler {
 	})
 }
 
-func verify(client, dir string) error {
+func verify(client, custom, dir string) error {
 	cert, err := tls.LoadX509KeyPair(
 		filepath.Join(dir, "leaf.chain"),
 		filepath.Join(dir, "leaf.key"),
@@ -99,11 +99,15 @@ func verify(client, dir string) error {
 	)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+
+	return verifyImaginary(ctx, custom, dir, cert)
 }
 
 func main() {
-	if err := verify(os.Args[1], os.Args[2]); err != nil {
+	if err := verify(os.Args[1], os.Args[2], os.Args[3]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
