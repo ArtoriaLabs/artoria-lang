@@ -7,6 +7,8 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_streams.go#L145-L215
 
 from std.collections.queue import Queue
+from std.net.quic.connection.datagrams import Messages
+from std.net.quic.frames.write import respond
 from std.net.quic.frames.command import Command, Finish
 from std.net.quic.frames.kind import Kind
 from std.net.quic.frames.model import Credit, Fragment, Reset, Stop
@@ -27,6 +29,7 @@ func release(@borrow_mut window Window, @borrow_mut controls Queue<Command>, cou
 oneof Emission {
 	Empty
 	Control
+	Datagram
 	Stream(uint64)
 
 	@pure
@@ -39,19 +42,25 @@ oneof Emission {
 }
 
 struct Mux {
+	var datagrams Messages
+	@private var prefer_datagram bool
 	@private var registry Registry
 	@private var configured bool
 	@private var streams Table
+	@private var responses Queue<byte[8]>
 	@private var controls Queue<Command>
 	@private var window Window
 	@private var received, sent, send_limit uint64
 
 	func new(ours Limits, peer Limits? = null) {
+		pending this.datagrams = Messages.new(ours.datagram_size)?
 		pending this.streams = Table.new()?
+		pending this.responses = Queue<byte[8]>.new()?
 		pending this.controls = Queue<Command>.new()?
 		this.window = Window.initial(ours.data)
 		if remote := peer {
 			this.registry = Registry.initial(ours, remote)
+			this.datagrams.configure(remote.datagram_size)
 			this.send_limit = remote.data
 			this.configured = true
 		}
@@ -64,13 +73,16 @@ struct Mux {
 		}
 		this.configured = true
 		this.registry = Registry.initial(ours, peer)
+		this.datagrams.configure(peer.datagram_size)
 		this.send_limit = peer.data
 	}
 
 	@no_heap
 	func destroy() {
 		this.controls.destroy()
+		this.responses.destroy()
 		this.streams.destroy()
+		this.datagrams.destroy()
 	}
 
 	@pure
@@ -279,16 +291,34 @@ struct Mux {
 		this.registry.retire(id, this.controls)?
 	}
 
-	@pure
-	func waiting() bool => this.controls.len != 0 || (this.sent < this.send_limit && this.streams.waiting())
-
-	// Send one control or one turn of stream data. Even a full-width
-	// NEW_CONNECTION_ID occupies at most 54 bytes.
-	func emit(@borrow_mut out bytes, space usize) Result<Emission> {
-		if space < 64 {
-			return Emission.Empty
+	// One connected path. Keep challenges in arrival order even when the
+	// congestion window temporarily prevents sending a response.
+	func challenge(value byte[8]) Result {
+		if this.responses.len >= 256 {
+			return_err CommonError.CapacityExceeded
 		}
-		if this.controls.len != 0 {
+		this.responses.enqueue(value)?
+	}
+
+	@pure
+	func responding() bool => this.responses.len != 0
+
+	func respond_to_peer(@borrow_mut out bytes, room usize) Result {
+		for room >= 9 && this.responding() {
+			respond(out, this.responses.dequeue()?)?
+			room -= 9
+		}
+	}
+
+	@pure
+	func waiting() bool =>
+		this.responding() || this.controls.len != 0 || this.datagrams.waiting() ||
+			(this.sent < this.send_limit && this.streams.waiting())
+
+	// Serve control frames first, then alternate streams with datagrams.
+	// A full-width NEW_CONNECTION_ID occupies at most 54 bytes.
+	func emit(@borrow_mut out bytes, space usize) Result<Emission> {
+		if space >= 64 && this.controls.len != 0 {
 			command := this.controls.dequeue()?
 			command.encode(out)?
 			if command is Command.End(value) {
@@ -296,10 +326,27 @@ struct Mux {
 			}
 			return Emission.Control
 		}
-		if this.sent >= this.send_limit {
-			return Emission.Empty
+		queued := this.datagrams.waiting()
+		if queued && this.prefer_datagram && this.datagrams.emit(out, space)? {
+			this.prefer_datagram = false
+			return Emission.Datagram
 		}
-		free := this.send_limit - this.sent
+		offset := this.sent
+		limit := this.send_limit
+		if space >= 64 && offset < limit {
+			if id := this.emit_stream(out, space, limit - offset)? {
+				this.prefer_datagram = true
+				return Emission.Stream(id)
+			}
+		}
+		if queued && !this.prefer_datagram && this.datagrams.emit(out, space)? {
+			return Emission.Datagram
+		}
+		return Emission.Empty
+	}
+
+	@private
+	func emit_stream(@borrow_mut out bytes, space usize, free uint64) Result<uint64?> {
 		for id := this.streams.poll(Activity.writable)? {
 			@borrow_mut pipe := this.streams.edit(id)?
 			if count := pipe.output.emit(out, id, space, free)? {
@@ -307,9 +354,9 @@ struct Mux {
 				if pipe.output.ready() {
 					this.streams.schedule(id, Activity.writable)?
 				}
-				return Emission.Stream(id)
+				return id
 			}
 		}
-		return Emission.Empty
+		return null
 	}
 }

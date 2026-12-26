@@ -8,7 +8,8 @@
 
 from std.errors import CommonError
 from std.net.quic.protocol import Level, Kind
-from std.net.quic.packet.write import Draft, Prefix, mtu
+from std.net.quic.packet.write import Draft, Prefix, mtu, frame_room
+from std.math import min
 from std.net.quic.recovery.flight import Flight, Ticket
 from std.net.quic.recovery.path import Path
 from std.net.quic.recovery.rtt import never, after
@@ -129,28 +130,29 @@ struct Space {
 	// Reserve space for future headers with a longer connection ID or
 	// packet number. All reliable chunks must still fit after a change.
 	@private
-	func fresh(@borrow_mut out bytes, @borrow_mut streams Mux, room usize) Result<Ticket?> {
+	func fresh(@borrow_mut out bytes, @borrow_mut streams Mux, room usize, @borrow_mut packet Output) Result {
 		start := out.len
 		var stream uint64?
 		if this.awaiting() {
 			this.crypto(out, room)?
 		} else if this.flight.history.level == Level.application {
 			emitted := streams.emit(out, room)?
-			if emitted is Emission.Empty {
-				return null
+			if emitted is Emission.Datagram {
+				packet.eliciting = true
+				return
 			}
 			stream = emitted.stream_id()
 		}
-		if out.len == start {
-			return null
+		if out.len != start {
+			packet.ticket = this.flight.save(out.text().drop(start), stream)?
+			packet.eliciting = true
 		}
-		return this.flight.save(out.text().drop(start), stream)?
 	}
 
 	// A probe is exempt from the congestion limit. Pure ACKs do not
 	// retain bytes or wait for the pacer. PATH_RESPONSE is sent once.
 	func prepare(@borrow_mut out bytes, @borrow prefix Prefix, token string, now, exponent uint64,
-				allowed, probing bool, @borrow_mut streams Mux, response byte[8]?) Result<Output?> {
+				allowed, probing bool, @borrow_mut streams Mux) Result<Output?> {
 		if !this.active {
 			return null
 		}
@@ -158,42 +160,42 @@ struct Space {
 			return_err CommonError.InvalidArgument
 		}
 		application := prefix.kind == Kind.application
-		pending_send := this.pending_data() || (application && (streams.waiting() || response != null))
+		pending_send := this.pending_data() || (application && streams.waiting())
 		if !(probing || this.ack.due(now) || (allowed && pending_send)) {
 			return null
 		}
 		draft := Draft.begin(out, prefix, this.flight.history.next, this.flight.history.acknowledged, mtu, token)?
 		start := out.len
-		var ticket Ticket?
-		responding := response != null && (allowed || probing)
-		if responding {
-			if challenge := response {
-				write.respond(out, challenge)?
-			}
-		} else if allowed || probing {
-			ticket = this.flight.retry(out, probing)?
+		responding := application && streams.responding() && (allowed || probing)
+		result := Output{draft: draft, eliciting: responding, padded: prefix.kind == Kind.initial || responding}
+		if !responding && (allowed || probing) {
+			result.ticket = this.flight.retry(out, probing)?
+			result.eliciting = result.ticket != null
 		}
-		if ticket == null && this.ack.needed {
+		if result.ticket == null && this.ack.needed {
 			this.ack.write(out, now, exponent)?
 		}
-		if ticket == null && !responding && (allowed || probing) {
+		if responding {
+			streams.respond_to_peer(out, draft.available(out.len))?
+		} else if !result.eliciting && (allowed || probing) {
 			room := draft.available(out.len)
-			// The draft already uses the current ID and number widths.
-			slack := checked(prefix.destination.capacity() + 3 - prefix.destination.len)?
-			if room > slack {
-				ticket = this.fresh(out, streams, room - slack)?
+			if application {
+				this.fresh(out, streams, min(room, frame_room), result)?
+			} else {
+				width := checked(start - draft.offset)?
+				slack := checked(prefix.destination.capacity() + 4 - prefix.destination.len - width)?
+				if room > slack {
+					this.fresh(out, streams, room - slack, result)?
+				}
 			}
 		}
-		if probing && ticket == null && !responding {
+		if probing && !result.eliciting {
 			out.append(1)?
+			result.eliciting = true
 		}
 		if start == out.len {
 			out.clear()
 			return null
-		}
-		result := Output{
-			draft: draft, ticket: ticket, eliciting: ticket != null || probing || responding,
-			padded: prefix.kind == Kind.initial || responding,
 		}
 		draft.finish(out, result.padded ? mtu : 0)?
 		return result

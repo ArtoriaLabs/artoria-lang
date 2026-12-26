@@ -79,7 +79,15 @@ independently of HTTP. Use `TcpTls` for TCP. Offer ALPN names with
 `ProtocolList` and check `stream.tls_info().protocol()` before sending data.
 For a datagram endpoint, implement `Datagram` from `std.net.datagram` and
 use `Session<@owned D>` from `std.net.http.http3.session` or `std.net.quic`.
-The latter exposes QUIC streams independently of HTTP.
+The latter exposes QUIC streams independently of HTTP. To accept unreliable
+messages, set `limits.datagram_size` on `std.net.quic.defaults()` and pass
+those limits in `Config`. `session.datagram_capacity()` gives the largest
+payload the peer can receive, or `null` if it did not opt in. Queue with
+`write_datagram(data)?` or `write_owned_datagram(move(data))?`. Use
+`flush(deadline)?` to send, `step(deadline)?` to make progress and
+`read_datagram()?` to take an owned message when `available_datagrams()`
+is positive. Full send queues report `Busy`. Full receive queues drop
+new messages. Lost messages are never retransmitted.
 
 HTTPS negotiates TLS 1.3 or 1.2. Import `Config`, `Version`, `Ciphers` and
 `Groups` from `std.net.tls` to restrict the offer. For example,

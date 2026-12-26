@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9221 sections 3–5 and RFC 9000 section 8.2.
+// https://github.com/quic-go/quic-go/blob/4b0ab7e48554e4440448c9252a92d7c065d88331/integrationtests/self/datagram_test.go#L22-L163
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.quic.acknowledgments.report import Feedback, Span
+from std.net.quic.connection.space import Output, Space
+from std.net.quic.frames.model import Frame
+from std.net.quic.frames.read import frame
+from std.net.quic.packet.wire import identifier
+from std.net.quic.packet.write import Prefix, frame_room, mtu
+from std.net.quic.parameters.model import Limits
+from std.net.quic.protocol import Kind, Level
+from std.net.quic.recovery.path import Path
+from std.net.quic.streams.flow import Direction
+from std.net.quic.streams.mux import Mux, Emission
+
+@private @pure
+func application() Result<Prefix> =>
+	Prefix{kind: Kind.application, destination: identifier("01234567890123456789")?}
+
+@private @pure
+func payload(packet Output, data string) Result<@borrow(data) string> {
+	width := usize(data.at(0)? & 3) + 1
+	start := checked(packet.draft.offset + width)?
+	return data.slice(start, checked(data.len - 16)?)
+}
+
+@test
+func datagram_directions() Result => round_trip("", "x", "\x00\xff", "atl")
+
+@private
+func round_trip(@vararg messages string[]) Result {
+	scoped receiver := Mux.new(Limits{datagram_size: 4}, Limits{})?
+	scoped sender := Mux.new(Limits{}, Limits{datagram_size: 4})?
+	assert(receiver.datagrams.capacity == null && (sender.datagrams.capacity ?? 0) == 3)?
+	switch receiver.datagrams.write("") {
+		case .Err(CommonError.Unsupported):
+		case .Err(error):
+			return_err error
+		case .Success:
+			return_err CommonError.AssertionFailed
+	}
+	switch sender.datagrams.write("four") {
+		case .Err(CommonError.CapacityExceeded):
+		case .Err(error):
+			return_err error
+		case .Success:
+			return_err CommonError.AssertionFailed
+	}
+
+	// No MAX_DATA, no streams. Empty payloads still elicit ACKs and
+	// must survive sample padding and probes without a trailing PING.
+	scoped space := Space.new(Level.application)?
+	space.enable()
+	scoped out := bytes.new()?
+	scoped spans := List<Span>.new()?
+	path := Path.initial(uint16(mtu))?
+	path.confirmed = true
+	for i, expected in messages {
+		out.clear()
+		sender.datagrams.write_owned(expected.clone()?)?
+		assert(sender.waiting())?
+		if packet := space.prepare(out, application()?, "", 0, 3, true, true, sender)? {
+			assert(packet.eliciting && packet.ticket == null && !sender.waiting())?
+			space.sent(path, uint64(i), out.len, packet, true)?
+			src := input(payload(packet, out.text())?)
+			for src.remaining() > 0 {
+				begin := src.pos
+				item := frame(src, Level.application, spans)?
+				if item is Frame.Datagram(message) {
+					assert(message == expected && src.remaining() == 0)?
+					receiver.datagrams.accept(message, checked(src.pos - begin)?)?
+				} else {
+					assert(item is Frame.Padding)?
+				}
+			}
+		} else {
+			return_err CommonError.AssertionFailed
+		}
+	}
+	assert(path.congestion.flight > 0 && receiver.datagrams.available() == 4)?
+	// Acknowledge only the last packet and expire the rest. Neither
+	// the packet nor the time threshold should queue datagram retries.
+	ranges := Span[1]{Span{low: 3, high: 3}}
+	space.acknowledge(path, 10000, Feedback{largest: 3}, ranges)?
+	space.expire(path, 100000)?
+	assert(path.congestion.flight == 0 && !space.pending_data())?
+	for expected in messages {
+		scoped data := receiver.datagrams.read()?
+		assert(data == expected)?
+	}
+	assert(receiver.datagrams.available() == 0)?
+}
+
+@test
+func pacing_and_credit() Result {
+	remote := Limits{datagram_size: 65535, data: 10, streams_bidi: 1, bidi_remote: 10}
+	scoped mux := Mux.new(Limits{}, remote)?
+	id := mux.open(Direction.bidi)?
+	scoped out := bytes.new()?
+	scoped data := "z".repeat(frame_room - 1)?
+	mux.datagrams.write(data)?
+	mux.datagrams.write("end")?
+	mux.append(id, "ab", false)?
+	assert(mux.emit(out, 100)? is Emission.Stream)?
+	out.clear()
+	assert(mux.emit(out, frame_room - 1)? is Emission.Empty && mux.waiting())?
+	mux.append(id, "cdefghij", true)?
+	assert(mux.emit(out, frame_room)? is Emission.Datagram && out.len == frame_room)?
+	assert(mux.emit(out, 100)? is Emission.Stream)?
+	assert(mux.emit(out, 100)? is Emission.Datagram && !mux.waiting())?
+
+	var queued usize
+	var busy bool
+	for queued < 1024 {
+		switch mux.datagrams.write("x") {
+			case .Success:
+				queued++
+			case .Err(CommonError.Busy):
+				busy = true
+			case .Err(error):
+				return_err error
+		}
+		if busy {
+			break
+		}
+	}
+	assert(busy && queued != 0)?
+	for _ in usize(0)..queued {
+		assert(mux.emit(out, 100)? is Emission.Datagram)?
+	}
+	assert(!mux.waiting())?
+}
+
+@test
+func path_responses() Result {
+	scoped space := Space.new(Level.application)?
+	space.enable()
+	scoped mux := Mux.new(Limits{}, Limits{})?
+	scoped out := bytes.new()?
+	scoped spans := List<Span>.new()?
+	first := byte[8]{1, 2, 3, 4, 5, 6, 7, 8}
+	second := byte[8]{9, 8, 7, 6, 5, 4, 3, 2}
+	mux.challenge(first)?
+	mux.challenge(second)?
+	h := application()?
+	assert(space.prepare(out, h, "", 1, 3, false, false, mux)? == null && mux.waiting())?
+	if packet := space.prepare(out, h, "", 2, 3, true, false, mux)? {
+		assert(packet.eliciting && packet.ticket == null && out.len == mtu && !mux.waiting())?
+		src := input(payload(packet, out.text())?)
+		messages := byte[8][2]{first, second}
+		for expected in messages {
+			if frame(src, Level.application, spans)? is Frame.Response(echo) {
+				assert(echo[..].text() == expected[..].text())?
+			} else {
+				return_err CommonError.AssertionFailed
+			}
+		}
+		assert(frame(src, Level.application, spans)? is Frame.Padding && src.remaining() == 0)?
+	} else {
+		return_err CommonError.AssertionFailed
+	}
+}
