@@ -15,6 +15,7 @@ from std.net.http.compression.hpack import Decoder, Encoder
 from std.net.http.http2.frame import Code, Flags, Header, Kind
 from std.net.http.http2.streams import Streams, StreamError
 from std.net.http.request import Method
+from std.net.http.headers import Headers
 from std.net.http.response import Response
 
 @private
@@ -80,6 +81,15 @@ struct Connection {
 	@no_heap
 	func take(id uint32) Result<Response> => this.streams.take(id)
 
+	@pure
+	func started_preface() bool => this.started
+
+	@pure
+	func received_settings() bool => this.peer.received
+
+	@pure
+	func extended_connect() bool => this.peer.received && this.peer.extended_connect
+
 	func preface(@borrow_mut out bytes) Result {
 		if !this.ready() || this.started {
 			return_err CommonError.InvalidValue
@@ -93,6 +103,9 @@ struct Connection {
 	// The complete HEADERS/CONTINUATION sequence must be sent together.
 	// No other stream is allowed to interrupt it.
 	func open(@borrow_mut out bytes, method Method, fields_in Fields, end_stream bool) Result<uint32> {
+		if method == Method.connect && (!this.extended_connect() || end_stream) {
+			return_err CommonError.Unsupported
+		}
 		if !this.available() {
 			return_err CommonError.Busy
 		}
@@ -140,8 +153,26 @@ struct Connection {
 		this.send_window = checked(this.send_window - amount)?
 		stream.send = checked(stream.send - amount)?
 		stream.sent = last
+		if last && stream.eof_read {
+			this.release(id)?
+		}
 		return n
 	}
+
+	@private @no_heap
+	func release(id uint32) Result {
+		if index := this.streams.states.find(id)? {
+			this.streams.complete(index, false)?
+			scoped discarded := this.streams.remove(index)?
+		}
+	}
+
+	@no_heap
+	func accept_tunnel(id uint32, @borrow_mut response Headers) Result<bool> =>
+		this.streams.accept_tunnel(id, response)
+
+	func read_tunnel(@borrow_mut controls bytes, id uint32, @borrow_mut out bytes, maximum usize) Result<usize?> =>
+		this.streams.read_tunnel(controls, id, out, maximum)
 
 	func cancel(@borrow_mut out bytes, id uint32) Result {
 		index := this.streams.states.find(id)?
@@ -221,6 +252,11 @@ struct Connection {
 	func end_response(@borrow_mut out bytes, id uint32, index usize) Result {
 		state := this.streams.states.values().at(index)?
 		state.message.finish(this.streams.responses.at(index)?)?
+		if state.message.tunnel {
+			@borrow_mut current := this.streams.states.values_mut().at_mut(index)?
+			current.peer_end = true
+			return
+		}
 		if !state.sent {
 			// The final response won the race with our upload.
 			frame.write_reset(out, id, Code.success)?
@@ -239,9 +275,16 @@ struct Connection {
 		if index := this.streams.states.find(h.id)? {
 			@borrow_mut stream := this.streams.states.values_mut().at_mut(index)?
 			if !stream.done {
-				flow.receive(out, h.id, stream.receive, flow.stream_window, h.size, final)?
+				if stream.peer_end {
+					return_err CommonError.InvalidValue
+				}
+				tunnel := stream.message.tunnel
+				flow.receive(out, h.id, stream.receive, flow.stream_window, h.size, final || tunnel)?
 				this.error_code = Code.protocol
 				this.streams.content(index, payload)?
+				if tunnel && !final && h.size != payload.len {
+					this.streams.refund(out, h.id, index)?
+				}
 				if final {
 					this.end_response(out, h.id, index)?
 				}

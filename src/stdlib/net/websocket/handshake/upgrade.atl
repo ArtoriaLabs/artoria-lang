@@ -1,0 +1,134 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc6455#section-4.2
+
+from std.encoding.base64 import decode
+from std.errors import CommonError
+from std.net.http.headers import Headers
+from std.net.http.reader import Reader
+from std.net.http.url import Url, validate_target
+from std.net.stream import ByteStream
+from std.net.websocket.frame import Role
+from std.net.websocket.handshake.server import check_offer, agree
+from std.net.websocket.handshake.fields import (
+	Offers, accept_field, accept_key, check_upgrade, has_token, key_field,
+	unique
+)
+from std.net.websocket.session import Session
+from std.net.websocket.settings import Options
+from std.time import Deadline
+
+@private @pure
+func request_target(line string) Result<@borrow(line) string> {
+	if !line.starts_with("GET /") || !line.ends_with(" HTTP/1.1") {
+		return_err CommonError.InvalidValue
+	}
+	text := line.drop(4)
+	if target := text.cut_suffix(" HTTP/1.1") {
+		if target.index_byte('#') != null {
+			return_err CommonError.InvalidValue
+		}
+		validate_target(target)?
+		return target
+	}
+	return_err CommonError.InvalidValue
+}
+
+@private
+func validate(fields Headers) Result {
+	check_upgrade(fields)?
+	if !has_token(fields, "Upgrade", "websocket")? {
+		return_err CommonError.InvalidValue
+	}
+	host := unique(fields, "Host")? ?? ""
+	scoped address := f"ws://{host}"?
+	url := Url.websocket(address)?
+	if url.authority(address) != host {
+		return_err CommonError.InvalidValue
+	}
+	key := unique(fields, key_field)? ?? ""
+	if key.len != 24 {
+		return_err CommonError.InvalidValue
+	}
+	scoped decoded := decode(key)?
+	if decoded.len != 16 {
+		return_err CommonError.InvalidValue
+	}
+}
+
+// Inspect the target, credentials, Origin and offered protocols before
+// accepting. The application chooses the route and can instead send an
+// ordinary HTTP rejection on the same stream.
+struct Upgrade {
+	@private var request Headers
+	@private var offers Offers
+	@private var input Reader
+	@private var deadline Deadline
+	@private var used bool
+	@readonly @owned var target string
+
+	func new(@borrow_mut wire ByteStream, expires Deadline, limit usize = 65536) {
+		this.deadline = expires
+		pending this.input = Reader.new(expires)?
+		pending this.request = Headers.new()?
+		pending this.offers = Offers.new()?
+		remaining := limit
+		{
+			first := this.input.line(wire, remaining)?
+			remaining = checked(remaining - first.len - 2)?
+			pending this.target = (request_target(first)?).clone()?
+		}
+		for {
+			line := this.input.line(wire, remaining)?
+			remaining = checked(remaining - line.len - 2)?
+			if line.len == 0 {
+				break
+			}
+			if pair := line.cut(":") {
+				this.request.add(pair.before, pair.after)?
+			} else {
+				return_err CommonError.InvalidValue
+			}
+		}
+		validate(this.request)?
+		check_offer(this.request, this.offers)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.target.destroy()
+		this.offers.destroy()
+		this.request.destroy()
+		this.input.destroy()
+	}
+
+	@pure
+	func headers() @borrow(this) Headers => this.request
+
+	@pure
+	func offered(protocol string) Result<bool> => this.offers.offered(protocol)
+
+	// By default only non-browser clients without Origin are accepted.
+	// To accept a browser, specify the exact allowed scheme and authority.
+	func accept(@borrow_mut wire ByteStream, options Options, protocol string = "",
+			origin string = "", extra Headers? = null) Result<Session> {
+		if this.used {
+			return_err CommonError.InvalidArgument
+		}
+		scoped response := Headers.new()?
+		settings := agree(this.request, this.offers, response, options, protocol, origin, extra)?
+		scoped digest := accept_key(this.request.get(key_field) ?? "")?
+		response.add(accept_field, digest)?
+		scoped head := bytes.new(256)?
+		head.extend("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")?
+		head.extend(response.request_text()?)?
+		head.extend("\r\n")?
+		pending tail := bytes.new()?
+		this.used = true
+		this.input.drain(tail)?
+		pending state := Session.new(Role.server, settings, move(tail), protocol)?
+		wire.write(head.text(), this.deadline)?
+		return move(state)
+	}
+}

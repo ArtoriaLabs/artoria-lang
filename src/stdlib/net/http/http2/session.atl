@@ -13,6 +13,7 @@ from std.net.http.http2.connection import Connection
 from std.net.http.http2.frame import Header, default_frame_size
 from std.net.http.reader import Reader
 from std.net.http.request import Method
+from std.net.http.tunnel.channel import Request as TunnelRequest
 from std.net.http.response import Response
 from std.net.http.transport import Secured
 from std.net.stream import Duplex
@@ -23,7 +24,7 @@ struct Session<@owned S Duplex> {
 	@private var stream S
 	@private var input Reader
 	@private var connection Connection
-	@private var fields Fields
+	@private var outbound Fields
 	@private var incoming, outgoing bytes
 	@private var secure, failed bool
 
@@ -31,7 +32,7 @@ struct Session<@owned S Duplex> {
 		pending this.stream = move(transport)
 		pending this.input = Reader.new(deadline)?
 		pending this.connection = Connection.new(max_headers, max_body)?
-		pending this.fields = Fields.new(max_headers)?
+		pending this.outbound = Fields.new(max_headers)?
 		pending this.incoming = bytes.new()?
 		pending this.outgoing = bytes.new()?
 		this.secure = encrypted
@@ -41,7 +42,7 @@ struct Session<@owned S Duplex> {
 	func destroy() {
 		this.outgoing.destroy()
 		this.incoming.destroy()
-		this.fields.destroy()
+		this.outbound.destroy()
 		this.connection.destroy()
 		this.input.destroy()
 		this.stream.destroy()
@@ -84,16 +85,104 @@ struct Session<@owned S Duplex> {
 		this.flush(deadline)?
 	}
 
+	// The first SETTINGS flight determines whether :protocol may be sent.
+	// A peer that does not opt in never receives an extended request.
+	func open_tunnel(deadline Deadline, request TunnelRequest, fields Headers, @borrow_mut response Headers) Result<uint64> {
+		if !this.ready() {
+			return_err CommonError.IO
+		}
+		message.request(this.outbound, Method.connect, this.secure, request.authority, request.target,
+			0, fields, request.protocol)?
+		this.input.begin(deadline)
+		this.failed = true
+		if !this.connection.started_preface() {
+			this.connection.preface(this.outgoing)?
+			this.flush(deadline)?
+		}
+		for !this.connection.received_settings() {
+			this.pump(deadline)?
+		}
+		this.failed = false
+		if !this.connection.extended_connect() {
+			return_err CommonError.Unsupported
+		}
+		if !this.connection.available() {
+			return_err CommonError.Busy
+		}
+		id := this.connection.open(this.outgoing, Method.connect, this.outbound, false)?
+		this.failed = true
+		this.flush(deadline)?
+		for {
+			switch this.connection.accept_tunnel(id, response) {
+				case .Success(ready):
+					if ready {
+						this.failed = false
+						return uint64(id)
+					}
+				case .Err(problem):
+					this.failed = false
+					this.cancel(deadline, id)?
+					return_err problem
+			}
+			this.pump(deadline)?
+		}
+	}
+
+	func read_tunnel(deadline Deadline, id uint64, @borrow_mut out bytes, limit usize) Result<usize> {
+		if this.failed {
+			return_err CommonError.IO
+		}
+		if limit == 0 {
+			return 0
+		}
+		number := uint32.try_from(id)?
+		this.input.begin(deadline)
+		for {
+			if count := this.connection.read_tunnel(this.outgoing, number, out, limit)? {
+				this.failed = true
+				this.flush(deadline)?
+				this.failed = false
+				return count
+			}
+			this.failed = true
+			this.pump(deadline)?
+			this.failed = false
+		}
+	}
+
+	func write_tunnel(deadline Deadline, id uint64, data string, final bool) Result {
+		if this.failed {
+			return_err CommonError.IO
+		}
+		number := uint32.try_from(id)?
+		this.input.begin(deadline)
+		var pos usize
+		for {
+			n := this.connection.send(this.outgoing, number, data.drop(pos), final)?
+			this.failed = true
+			this.flush(deadline)?
+			pos = checked(pos + n)?
+			if pos == data.len {
+				this.failed = false
+				return
+			}
+			if n == 0 {
+				this.pump(deadline)?
+			}
+			this.failed = false
+		}
+	}
+
 	func submit(deadline Deadline, method Method, authority, target, body string, headers Headers?) Result<uint32> {
 		if !this.ready() {
 			return_err CommonError.InvalidValue
 		}
-		message.request(this.fields, method, this.secure, authority, target, body.len, headers)?
+		message.request(this.outbound, method, this.secure, authority, target, body.len, headers)?
 		if !this.connection.available() {
 			return_err CommonError.Busy
 		}
 		this.input.begin(deadline)
-		id := this.connection.open(this.outgoing, method, this.fields, body.len == 0)?
+		id := this.connection.open(this.outgoing, method, this.outbound, body.len == 0)?
 		this.failed = true
 		var pos usize
 		for pos < body.len && !this.connection.finished(id)? {

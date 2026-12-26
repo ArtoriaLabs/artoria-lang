@@ -1,0 +1,163 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Wire negotiation is deliberately separate from the frame codecs.
+// https://www.rfc-editor.org/rfc/rfc7692#section-7.1
+
+from std.errors import CommonError
+from std.net.http.headers import Headers
+from std.net.websocket.settings import Deflate
+
+@private const field = "Sec-WebSocket-Extensions"
+
+@private @pure
+func window(value string) Result<byte> {
+	part := value.trim_space()
+	if part.len >= 2 && part.starts_with("\"") && part.ends_with("\"") {
+		return width(part[1..part.len - 1].text())
+	}
+	return width(part)
+}
+
+@private @pure
+func width(text string) Result<byte> {
+	if text.len == 0 || text.len > 2 || text[0] < '1' || text[0] > '9' {
+		return_err CommonError.InvalidValue
+	}
+	count := byte.parse(text)?
+	if count < 8 || count > 15 {
+		return_err CommonError.InvalidValue
+	}
+	return count
+}
+
+@private
+struct Parameters {
+	var settings Deflate
+	var client_bits bool
+
+	@pure
+	static func parse(value string, offer bool) Result<Parameters> {
+		var result Parameters
+		for i, part in value.split(";") {
+			name := part.trim_space()
+			if i == 0 {
+				if name != "permessage-deflate" {
+					return_err CommonError.Unsupported
+				}
+				continue
+			}
+			if pair := name.cut("=") {
+				key := pair.before.trim_space()
+				if key == "client_max_window_bits" && !result.client_bits {
+					result.client_bits = true
+					result.settings.client_window = window(pair.after)?
+				} else if key == "server_max_window_bits" && result.settings.server_window == 0 {
+					result.settings.server_window = window(pair.after)?
+				} else {
+					return_err CommonError.InvalidValue
+				}
+			} else if name == "server_no_context_takeover" && !result.settings.server_no_context {
+				result.settings.server_no_context = true
+			} else if name == "client_no_context_takeover" && !result.settings.client_no_context {
+				result.settings.client_no_context = true
+			} else if name == "client_max_window_bits" && !result.client_bits && offer {
+				result.client_bits = true
+			} else {
+				return_err CommonError.InvalidValue
+			}
+		}
+		return result
+	}
+}
+
+func advertise(@borrow_mut headers Headers, config Deflate, offer bool) Result {
+	config.validate()?
+	scoped value := bytes.new(128)?
+	value.extend("permessage-deflate")?
+	if config.server_no_context {
+		value.extend("; server_no_context_takeover")?
+	}
+	if config.client_no_context {
+		value.extend("; client_no_context_takeover")?
+	}
+	if config.server_window != 0 {
+		value.write("; server_max_window_bits=", config.server_window)?
+	}
+	if config.client_window != 0 {
+		value.write("; client_max_window_bits=", config.client_window)?
+	} else if offer {
+		value.extend("; client_max_window_bits")?
+	}
+	headers.add(field, value.text())?
+}
+
+// A client may further limit its own window and discard its own history.
+// The server must explicitly acknowledge requested restrictions on itself.
+@pure
+func confirm(headers Headers, offered Deflate?) Result<Deflate?> {
+	var selected Deflate?
+	for i in usize(0)..headers.len {
+		if !(headers.name(i)?).equal_fold_ascii(field) {
+			continue
+		}
+		if offered == null || selected != null {
+			return_err CommonError.InvalidValue
+		}
+		parsed := Parameters.parse(headers.value(i)?, false)?
+		config := parsed.settings
+		if offered.server_no_context && !config.server_no_context {
+			return_err CommonError.InvalidValue
+		}
+		if offered.server_window != 0 &&
+			(config.server_window == 0 || config.server_window > offered.server_window) {
+			return_err CommonError.InvalidValue
+		}
+		if offered.client_window != 0 {
+			if config.client_window > offered.client_window {
+				return_err CommonError.InvalidValue
+			}
+			if config.client_window == 0 {
+				config.client_window = offered.client_window
+			}
+		}
+		config.client_no_context = config.client_no_context || offered.client_no_context
+		config.threshold = offered.threshold
+		config.level = offered.level
+		selected = config
+	}
+	return selected
+}
+
+@private @pure
+func minimum(local, remote byte) byte => remote == 0 || (local != 0 && local < remote) ? local : remote
+
+// Decline individual offers that cannot be met. Only a client which
+// offered client_max_window_bits can receive that response parameter.
+func negotiate(request Headers, @borrow_mut response Headers, policy Deflate) Result<Deflate?> {
+	policy.validate()?
+	for i in usize(0)..request.len {
+		if !(request.name(i)?).equal_fold_ascii(field) {
+			continue
+		}
+		for offer in (request.value(i)?).split(",") {
+			result := Parameters.parse(offer, true)
+			if result is Result.Err {
+				result.ignore_error()
+				continue
+			}
+			params := result.value
+			if !params.client_bits && policy.client_window != 0 && policy.client_window < 15 {
+				continue
+			}
+			config := policy
+			config.server_window = minimum(policy.server_window, params.settings.server_window)
+			config.client_window = params.client_bits ? minimum(policy.client_window, params.settings.client_window) : byte(0)
+			config.server_no_context = policy.server_no_context || params.settings.server_no_context
+			config.client_no_context = policy.client_no_context || params.settings.client_no_context
+			advertise(response, config, false)?
+			return config
+		}
+	}
+	return null
+}

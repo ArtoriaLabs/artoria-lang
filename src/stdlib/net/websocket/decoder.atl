@@ -1,0 +1,193 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 6455 sections 5.4 and 5.5. A control frame may interrupt a
+// fragmented message. Only the last data fragment closes the message.
+// https://www.rfc-editor.org/rfc/rfc6455#section-5.4
+
+from std.errors import CommonError
+from std.net.websocket.frame import Role, Opcode, Flags, Header, header_size, apply_mask
+from std.net.websocket.message import Message, CloseCode, valid_code
+from std.net.websocket.compression.inflate import Inflation
+from std.net.websocket.settings import Options
+import std.text.utf8
+
+struct Decoder {
+	@private_set var role Role
+	@private var settings Options
+	@private var inflater Inflation
+	@private var content, control bytes
+	@private var head byte[14]
+	@private var used, needed, offset usize
+	@private var frame Header
+	@private var kind, event Opcode
+	@private var compressed, payload, failed bool
+	@private_set var failure CloseCode
+
+	func new(receiver Role, options Options) {
+		this.role = receiver
+		this.needed = 2
+		this.settings = options.normalized()?
+		pending this.inflater = Inflation.create(receiver, this.settings)?
+		pending this.content = bytes.new()?
+		pending this.control = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.control.destroy()
+		this.content.destroy()
+		this.inflater.destroy()
+	}
+
+	@pure
+	func ready() bool => !this.failed && this.event != Opcode.continuation
+
+	@pure
+	func message() Result<@borrow(this) Message> {
+		if !this.ready() {
+			return_err CommonError.InvalidArgument
+		}
+		if this.event.control() {
+			return Message{opcode: this.event, data: this.control.text()}
+		}
+		return Message{opcode: this.event, data: this.content.text()}
+	}
+
+	@private @no_heap
+	func begin() Result {
+		h := Header.parse(this.head.prefix(this.used), this.role, this.settings.max_frame)?
+		this.frame = h
+		this.used = 0
+		this.needed = 2
+		this.offset = 0
+		this.payload = true
+		if h.opcode.control() {
+			this.control.clear()
+			return
+		}
+		if h.opcode == Opcode.continuation {
+			if this.kind == Opcode.continuation {
+				return_err CommonError.InvalidValue
+			}
+		} else {
+			if this.kind != Opcode.continuation {
+				return_err CommonError.InvalidValue
+			}
+			this.kind = h.opcode
+			this.content.clear()
+			this.compressed = h.flags.has(Flags.compressed)
+			if this.compressed {
+				switch @borrow_mut this.inflater {
+					case .Enabled(codec):
+						codec.begin()?
+					case .Disabled:
+						return_err CommonError.InvalidValue
+				}
+			}
+		}
+		if !this.compressed && checked(this.content.len + h.size)? > this.settings.max_message {
+			return_err CommonError.CapacityExceeded
+		}
+	}
+
+	@private
+	func append(@borrow_mut chunk byte[]) Result {
+		if this.frame.masked {
+			apply_mask(chunk, this.frame.key, this.offset)
+		}
+		if this.frame.opcode.control() {
+			this.control.extend(chunk)?
+		} else if this.compressed {
+			switch @borrow_mut this.inflater {
+				case .Enabled(codec):
+					codec.append(chunk, this.content)?
+				case .Disabled:
+					return_err CommonError.InvalidValue
+			}
+		} else {
+			this.content.extend(chunk)?
+		}
+		this.offset = checked(this.offset + chunk.len)?
+	}
+
+	@private
+	func end() Result {
+		this.payload = false
+		if !this.frame.flags.has(Flags.final) {
+			return
+		}
+		if this.frame.opcode.control() {
+			this.event = this.frame.opcode
+			if this.event == Opcode.close && this.control.len >= 2 {
+				code := (this.control.read_le<uint16>(0)?).swap_bytes()
+				if !valid_code(code) {
+					return_err CommonError.InvalidValue
+				}
+				this.failure = CloseCode.invalid_text
+				utf8.validate(this.control.text().drop(2))?
+			}
+			return
+		}
+		if this.compressed {
+			switch @borrow_mut this.inflater {
+				case .Enabled(codec):
+					codec.finish(this.content)?
+				case .Disabled:
+					return_err CommonError.InvalidValue
+			}
+		}
+		if this.kind == Opcode.text {
+			this.failure = CloseCode.invalid_text
+			utf8.validate(this.content.text())?
+		}
+		this.event = this.kind
+		this.kind = Opcode.continuation
+	}
+
+	// Consume up to one complete event. The prefix consumed from a
+	// masked frame is unmasked in place. The remaining bytes are untouched.
+	func feed(@borrow_mut data byte[]) Result<usize> {
+		if this.failed || this.event == Opcode.close {
+			return_err CommonError.InvalidArgument
+		}
+		this.failed = true
+		this.event = Opcode.continuation
+		this.failure = CloseCode.protocol
+		var pos usize
+		for pos < data.len {
+			if !this.payload {
+				if this.used == 0 && data.len - pos >= 2 {
+					this.needed = header_size(data[pos + 1])
+				}
+				for this.used < this.needed && pos < data.len {
+					this.head.set(this.used, data[pos])?
+					this.used += 1
+					pos += 1
+				}
+				if this.used == 2 {
+					this.needed = header_size(this.head[1])
+				}
+				if this.used < this.needed {
+					continue
+				}
+				this.begin()?
+			}
+			if pos < data.len && this.offset < this.frame.size {
+				remaining := this.frame.size - this.offset
+				available := data.len - pos
+				n := remaining < available ? remaining : available
+				this.append(data[pos..pos + n])?
+				pos += n
+			}
+			if this.offset == this.frame.size {
+				this.end()?
+				if this.event != Opcode.continuation {
+					break
+				}
+			}
+		}
+		this.failed = false
+		return pos
+	}
+}

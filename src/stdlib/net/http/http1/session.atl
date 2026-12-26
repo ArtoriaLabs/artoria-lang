@@ -3,6 +3,8 @@
 
 from std.errors import CommonError
 from std.net.http.headers import Headers
+from std.net.http.http1.upgrade import read_head
+from std.net.http.tunnel.channel import Request as TunnelRequest
 from std.net.http.stream import Forwarded
 from std.net.http.protocol import Version
 from std.net.http.reader import Reader
@@ -19,6 +21,7 @@ struct Session<@owned S Duplex> {
 	@private var protocol Version
 	@private var head bytes
 	@private var body_limit, header_limit usize
+	@private var upgraded, sent bool
 
 	func new(transport @owned S, selected Version, deadline Deadline, max_body, max_headers usize) {
 		pending this.stream = move(transport)
@@ -51,6 +54,58 @@ struct Session<@owned S Duplex> {
 	}
 
 	func shutdown(deadline Deadline) Result => this.stream.shutdown(deadline)
+
+	func open_tunnel(deadline Deadline, request TunnelRequest, fields Headers, @borrow_mut response Headers) Result<uint64> {
+		if !this.ready() || this.protocol != Version.http11 {
+			return_err CommonError.Unsupported
+		}
+		if S is Forwarded {
+			if this.stream.proxy_authorization() != null {
+				return_err CommonError.Unsupported
+			}
+		}
+		request.validate()?
+		if fields.get("Upgrade") != null {
+			return_err CommonError.InvalidArgument
+		}
+		this.head.clear()
+		this.head.extend("GET ")?
+		if !request.target.starts_with("/") {
+			this.head.append('/')?
+		}
+		this.head.write(request.target, " HTTP/1.1\r\nHost: ", request.authority, "\r\n")?
+		this.head.write("Upgrade: ", request.protocol, "\r\nConnection: Upgrade\r\n")?
+		this.head.extend(fields.request_text()?)?
+		this.head.extend("\r\n")?
+		this.input.begin(deadline)
+		this.stream.write(this.head.text(), deadline)?
+		if read_head(this.input, this.stream, response, this.header_limit)? != 101 ||
+			!(response.get("Upgrade") ?? "").equal_fold_ascii(request.protocol) {
+			return_err CommonError.InvalidValue
+		}
+		this.upgraded = true
+		return 0
+	}
+
+	func read_tunnel(deadline Deadline, id uint64, @borrow_mut out bytes, limit usize) Result<usize> {
+		if !this.upgraded || id != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		return this.input.read(this.stream, out, limit, deadline)
+	}
+
+	func write_tunnel(deadline Deadline, id uint64, data string, final bool) Result {
+		if !this.upgraded || id != 0 || this.sent {
+			return_err CommonError.InvalidArgument
+		}
+		if data.len != 0 {
+			this.stream.write(data, deadline)?
+		}
+		if final {
+			this.sent = true
+			this.stream.shutdown(deadline)?
+		}
+	}
 
 	func request(deadline Deadline, method Method, authority, target, body string,
 				headers Headers?, close bool) Result<Response> {

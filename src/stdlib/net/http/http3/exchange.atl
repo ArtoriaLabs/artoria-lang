@@ -11,9 +11,14 @@ from std.memory.ownership import swap_storage
 from std.net.http.http3.sections import Sections
 from std.net.http.http3.wire import Header, Kind, Code
 from std.net.http.message import Message, Phase
+from std.net.http.headers import Headers
 from std.net.http.protocol import Version
 from std.net.http.request import Method
 from std.net.http.response import Response
+
+// A tunnel is not a response of known size. Stop consuming QUIC input
+// at this high-water mark to put backpressure on just that stream.
+const tunnel_buffer usize = 65536
 
 enum State: byte {
 	@default reading, blocked, complete, failed
@@ -27,12 +32,14 @@ struct Exchange {
 	@private var kind Kind
 	@private_set var state State
 	@private_set var reason uint64
+	@private_set var paused, eof_read bool
 
 	@no_heap
 	func new(method Method, max_headers, max_body usize) {
 		pending this.response = Response.new()?
 		pending this.block = bytes.new()?
-		this.message = Message{method: method, max_body: max_body, remaining_headers: max_headers}
+		limit := method == Method.connect ? tunnel_buffer : max_body
+		this.message = Message{method: method, max_body: limit, remaining_headers: max_headers}
 		this.response.version = Version.http3
 	}
 
@@ -44,6 +51,42 @@ struct Exchange {
 
 	@pure
 	func done() bool => this.state == State.complete || this.state == State.failed
+
+	@pure
+	func tunnel() bool => this.message.tunnel
+
+	@no_heap
+	func accept_tunnel(@borrow_mut fields Headers) Result<bool> {
+		if this.state == State.failed {
+			return_err CommonError.IO
+		}
+		if this.response.status == 0 {
+			return false
+		}
+		this.response.take_headers(fields)
+		if !this.message.tunnel {
+			return_err CommonError.Unsupported
+		}
+		return true
+	}
+
+	func read_tunnel(@borrow_mut out bytes, limit usize) Result<usize?> {
+		if this.state == State.failed {
+			return_err CommonError.IO
+		}
+		if !this.message.tunnel {
+			return_err CommonError.InvalidArgument
+		}
+		count := this.response.drain(out, limit)?
+		if count != 0 {
+			return count
+		}
+		if !this.done() {
+			return null
+		}
+		this.eof_read = true
+		return 0
+	}
 
 	@no_heap
 	func fail(code uint64) {
@@ -125,6 +168,7 @@ struct Exchange {
 		if this.state == State.blocked && !this.section(id, "", sections, fault)? {
 			return 0
 		}
+		this.paused = false
 		src := input(data)
 		for src.remaining() != 0 {
 			if this.remaining == 0 {
@@ -142,6 +186,16 @@ struct Exchange {
 
 			fault = Code.internal
 			count := this.remaining < uint64(src.remaining()) ? usize.try_from(this.remaining)? : src.remaining()
+			if this.message.tunnel && this.kind == Kind.data && count != 0 {
+				room := checked(tunnel_buffer - this.response.body().len)?
+				if room == 0 {
+					this.paused = true
+					return src.pos
+				}
+				if count > room {
+					count = room
+				}
+			}
 			chunk := src.take(count)?
 			this.remaining = checked(this.remaining - uint64(count))?
 			if this.kind == Kind.data {

@@ -1,0 +1,123 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// An HTTP/1.1 Upgrade changes the entire connection. Extended CONNECT
+// changes one HTTP/2 or HTTP/3 stream, identified by the returned ID.
+// https://www.rfc-editor.org/rfc/rfc8441#section-4
+// https://www.rfc-editor.org/rfc/rfc9220#section-3
+
+from std.errors import CommonError
+from std.generics import Owned
+from std.net.http.headers import Headers, token
+from std.net.http.protocol import Version
+from std.net.http.url import validate_target
+from std.time import Deadline
+
+struct Request {
+	@required @readonly @borrow var protocol, authority, target string
+
+	@pure
+	func validate() Result {
+		if this.protocol.len == 0 || this.authority.len == 0 || this.target.index_byte('#') != null {
+			return_err CommonError.InvalidArgument
+		}
+		for c in this.protocol {
+			if !token(c) {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		for c in this.authority {
+			if c <= 32 || c == 127 || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		validate_target(this.target)?
+	}
+}
+
+interface Channel {
+	func open_tunnel(deadline Deadline, request Request, fields Headers, @borrow_mut response Headers) Result<uint64>
+	func read_tunnel(deadline Deadline, id uint64, @borrow_mut out bytes, limit usize) Result<usize>
+	func write_tunnel(deadline Deadline, id uint64, data string, final bool) Result
+}
+
+interface Provider {
+	@pure
+	func version() Version
+
+	@no_heap
+	func tunnels() @borrow_mut(this) Channel
+
+	func cancel(deadline Deadline, id uint64) Result
+	func shutdown(deadline Deadline) Result
+}
+
+type Carrier = Owned & Provider
+
+// Reborrow a multiplexed channel for one operation, leaving the caller
+// free to service other streams between operations.
+@no_copy
+struct Stream {
+	@required @borrow_mut var channel Channel
+	@required var id uint64
+
+	func read(@borrow_mut out bytes, limit usize, deadline Deadline) Result<usize> =>
+		this.channel.read_tunnel(deadline, this.id, out, limit)
+
+	func write(data string, deadline Deadline) Result =>
+		this.channel.write_tunnel(deadline, this.id, data, false)
+
+	func shutdown(deadline Deadline) Result =>
+		this.channel.write_tunnel(deadline, this.id, "", true)
+}
+
+// An independently dialed tunnel also owns the connection. Gracefully
+// shut down the HTTP session once both directions of the stream end.
+struct Dedicated<@owned C Carrier> {
+	@private var owner C
+	@private var id uint64
+	@private var local_end, peer_end bool
+
+	@no_heap
+	func new(connection @owned C, stream_id uint64) {
+		this.owner = move(connection)
+		this.id = stream_id
+	}
+
+	@no_heap
+	func destroy() => this.owner.destroy()
+
+	@pure
+	func version() Version => this.owner.version()
+
+	func read(@borrow_mut out bytes, limit usize, deadline Deadline) Result<usize> {
+		if this.peer_end || limit == 0 {
+			return 0
+		}
+		count := this.owner.tunnels().read_tunnel(deadline, this.id, out, limit)?
+		if count == 0 {
+			this.peer_end = true
+			if this.local_end && this.version() != Version.http11 {
+				this.owner.shutdown(deadline)?
+			}
+		}
+		return count
+	}
+
+	func write(data string, deadline Deadline) Result {
+		if this.local_end {
+			return_err CommonError.InvalidValue
+		}
+		this.owner.tunnels().write_tunnel(deadline, this.id, data, false)?
+	}
+
+	func shutdown(deadline Deadline) Result {
+		if !this.local_end {
+			this.local_end = true
+			this.owner.tunnels().write_tunnel(deadline, this.id, "", true)?
+			if this.peer_end && this.version() != Version.http11 {
+				this.owner.shutdown(deadline)?
+			}
+		}
+	}
+}

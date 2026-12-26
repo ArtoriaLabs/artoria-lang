@@ -1,0 +1,179 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc6455#section-5.5
+// https://www.rfc-editor.org/rfc/rfc6455#section-7
+
+from std.errors import CommonError
+from std.net.stream import ByteStream, read_some
+from std.net.websocket.decoder import Decoder
+from std.net.websocket.encoder import Encoder
+from std.net.websocket.frame import Opcode, Role
+from std.net.websocket.message import Message, CloseCode, valid_code
+from std.net.websocket.settings import Options
+from std.time import Deadline
+
+@private @no_copy
+struct Output {
+	@required @borrow_mut var wire ByteStream
+	var deadline Deadline
+
+	func write_bytes(chunk byte[]) Result => this.wire.write(chunk.text(), this.deadline)
+}
+
+@private
+func transmit(@borrow_mut encoder Encoder, @borrow_mut wire ByteStream, deadline Deadline,
+			message Message, compress bool = false) Result {
+	output := Output{wire: wire, deadline: deadline}
+	encoder.send(message, output, compress)?
+}
+
+@private
+func send_close(@borrow_mut encoder Encoder, @borrow_mut wire ByteStream, deadline Deadline,
+			code uint16, reason string) Result {
+	if !valid_code(code) {
+		return_err CommonError.InvalidArgument
+	}
+	if reason.len > 123 {
+		return_err CommonError.InvalidArgument
+	}
+	size := reason.len + 2
+	var body byte[125]
+	body.write_le(0, code.swap_bytes())?
+	for (@borrow_mut dst), src in zip_shortest(body[2..], reason.view()) {
+		dst = src
+	}
+	transmit(encoder, wire, deadline, Message{opcode: Opcode.close, data: body[..size].text()})?
+}
+
+// The session borrows the stream only during each operation. A caller
+// that already owns a stream can retain its own transport and deadlines.
+struct Session {
+	@private var encoder Encoder
+	@private var decoder Decoder
+	@private var inbox bytes
+	@private var cursor usize
+	@private var stopped bool
+	@private_set var closed bool
+	@readonly @owned var protocol string
+	@readonly var settings Options
+
+	func new(side Role, options Options, pending_data @owned bytes, selected string = "") {
+		pending this.inbox = move(pending_data)
+		this.settings = options.normalized()?
+		pending this.encoder = Encoder.new(side, this.settings)?
+		pending this.decoder = Decoder.new(side, this.settings)?
+		this.protocol = selected.clone()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.protocol.destroy()
+		this.decoder.destroy()
+		this.encoder.destroy()
+		this.inbox.destroy()
+	}
+
+	@pure
+	func ready() bool => !this.stopped && !this.encoder.closed && !this.closed
+
+	func send(@borrow_mut wire ByteStream, deadline Deadline, message Message, compress bool = true) Result {
+		if !this.ready() {
+			return_err CommonError.InvalidArgument
+		}
+		status := transmit(this.encoder, wire, deadline, message, compress)
+		if status is Result.Err(problem) {
+			this.stopped = this.encoder.failed
+			return_err problem
+		}
+	}
+
+	@private
+	func advance(@borrow_mut wire ByteStream, deadline Deadline) Result {
+		for {
+			if this.cursor == this.inbox.len {
+				this.inbox.clear()
+				this.cursor = 0
+				if read_some(wire, this.inbox, 16384, deadline)? == 0 {
+					return_err CommonError.IO
+				}
+			}
+			if this.cursor > this.inbox.len {
+				return_err CommonError.Bounds
+			}
+			step := this.decoder.feed(this.inbox.view_mut()[this.cursor..])
+			if step is Result.Err(problem) {
+				code := this.decoder.failure
+				if problem is CommonError.CapacityExceeded {
+					code = CloseCode.too_large
+				}
+				if !this.encoder.closed {
+					send_close(this.encoder, wire, deadline, uint16(code), "").ignore_error()
+				}
+				return_err problem
+			}
+			this.cursor = checked(this.cursor + step.value)?
+			if this.decoder.ready() {
+				return
+			}
+		}
+	}
+
+	// Pong automatically, while still exposing control events to a
+	// caller tracking heartbeats. One deadline covers every fragment.
+	func next(@borrow_mut wire ByteStream, deadline Deadline) Result<@borrow(this) Message> {
+		if this.stopped || this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		this.stopped = true
+		this.advance(wire, deadline)?
+		incoming := this.decoder.message()?
+		if incoming.opcode == Opcode.ping {
+			transmit(this.encoder, wire, deadline, Message{opcode: Opcode.pong, data: incoming.data})?
+		} else if incoming.opcode == Opcode.close {
+			if !this.encoder.closed {
+				transmit(this.encoder, wire, deadline, incoming)?
+			}
+			this.closed = true
+			wire.shutdown(deadline)?
+			// RFC 6455 section 7.1.1 assigns transport closure to the
+			// server. Wait for its FIN or TLS close_notify on the client.
+			if this.decoder.role == Role.client {
+				this.inbox.clear()
+				if read_some(wire, this.inbox, 1, deadline)? != 0 {
+					return_err CommonError.InvalidValue
+				}
+			}
+		}
+		this.stopped = false
+		return incoming
+	}
+
+	func receive(@borrow_mut wire ByteStream, deadline Deadline) Result<@borrow(this) Message> {
+		for {
+			event := this.next(wire, deadline)?
+			if event.opcode != Opcode.ping && event.opcode != Opcode.pong {
+				return event
+			}
+		}
+	}
+
+	func close(@borrow_mut wire ByteStream, deadline Deadline,
+			code uint16 = 1000, reason string = "") Result {
+		if this.closed {
+			return
+		}
+		if this.stopped {
+			return_err CommonError.InvalidArgument
+		}
+		if !this.encoder.closed {
+			send_close(this.encoder, wire, deadline, code, reason)?
+		}
+		for {
+			event := this.next(wire, deadline)?
+			if event.opcode == Opcode.close {
+				return
+			}
+		}
+	}
+}

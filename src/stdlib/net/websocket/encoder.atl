@@ -1,0 +1,176 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc6455#section-5.3
+// https://www.rfc-editor.org/rfc/rfc7692#section-7.2.1
+
+import std.compress.deflate
+from std.crypto.random import fill
+from std.errors import CommonError
+from std.io import Writer
+from std.memory.layout import bit_cast
+from std.net.websocket.frame import Header, Role, Opcode, Flags, apply_mask
+from std.net.websocket.message import Message
+from std.net.websocket.settings import Options
+
+@private const prefix usize = 14
+
+// Wire storage has space for the longest header immediately before
+// the payload. For compressed messages retain four bytes until the
+// encoder commits its sync flush, even across different writes.
+@private @no_copy
+struct Fragments {
+	@required @borrow_mut var out Writer
+	@required @borrow_mut var wire byte[]
+	var opcode Opcode
+	var masked, compressed bool
+	var limit, keep, used usize
+
+	@private
+	func emit(size usize, final bool) Result {
+		h := Header{opcode: this.opcode, size: size, masked: this.masked}
+		if final {
+			h.flags |= Flags.final
+		}
+		if this.compressed && this.opcode != Opcode.continuation {
+			h.flags |= Flags.compressed
+		}
+		start := checked(prefix - h.width())?
+		end := checked(prefix + size)?
+		if start > prefix || prefix > end || end > this.wire.len {
+			return_err CommonError.Bounds
+		}
+		if this.masked {
+			var key byte[4]
+			fill(key[..])?
+			h.key = bit_cast<uint32>(key)
+			apply_mask(this.wire[prefix..end], h.key)
+		}
+		h.encode(this.wire[start..prefix])?
+		this.out.write_bytes(this.wire[start..end])?
+		this.opcode = Opcode.continuation
+	}
+
+	func write_bytes(chunk byte[]) Result {
+		var pos usize
+		for pos < chunk.len {
+			if this.used == this.limit {
+				n := checked(this.limit - this.keep)?
+				this.emit(n, false)?
+				if this.keep != 0 {
+					// Four bytes may overlap when the fragment size is tiny.
+					left := this.wire.read_le<uint32>(checked(prefix + n)?)?
+					this.wire.write_le(prefix, left)?
+				}
+				this.used = this.keep
+			}
+			space := checked(this.limit - this.used)?
+			left := chunk.len - pos
+			n := space < left ? space : left
+			if n == 0 || n > left {
+				return_err CommonError.InvalidValue
+			}
+			at := checked(prefix + this.used)?
+			end := checked(at + n)?
+			if end > this.wire.len || at > end {
+				return_err CommonError.Bounds
+			}
+			for (@borrow_mut dst), src in zip_shortest(this.wire[at..end], chunk[pos..pos + n]) {
+				dst = src
+			}
+			this.used += n
+			pos += n
+		}
+	}
+
+	func finish() Result {
+		n := checked(this.used - this.keep)?
+		if this.keep != 0 && this.wire.read_le<uint32>(checked(prefix + n)?)? != 0xffff0000 {
+			return_err CommonError.InvalidValue
+		}
+		this.emit(n, true)?
+	}
+}
+
+@private
+oneof Deflation {
+	Disabled
+	Enabled(@owned deflate.Encoder)
+}
+
+struct Encoder {
+	@private var role Role
+	@private var settings Options
+	@private var deflater Deflation
+	@private var buffer bytes
+	@private_set var failed bool
+	@private_set var closed bool
+
+	@no_heap
+	func new(sender Role, options Options) {
+		this.role = sender
+		this.settings = options.normalized()?
+		pending this.buffer = bytes.new()?
+		if config := this.settings.compression {
+			this.deflater = Deflation.Enabled(deflate.Encoder.new(config.level, config.sender(sender).window_bits)?)
+		} else {
+			this.deflater = Deflation.Disabled
+		}
+	}
+
+	@no_heap
+	func destroy() {
+		this.buffer.destroy()
+		this.deflater.destroy()
+	}
+
+	// Disable compression per message for data which should never share
+	// compression history. This also leaves an existing history unchanged.
+	func send(message Message, @borrow_mut out Writer, compress bool = true) Result {
+		if this.failed || (this.closed && message.opcode != Opcode.pong) || message.opcode == Opcode.continuation {
+			return_err CommonError.InvalidArgument
+		}
+		message.validate()?
+		control := message.opcode.control()
+		if !control && message.data.len > this.settings.max_message {
+			return_err CommonError.CapacityExceeded
+		}
+		var enabled, reset bool
+		if config := this.settings.compression {
+			enabled = compress && !control && message.data.len >= config.threshold
+			reset = config.sender(this.role).reset
+		}
+		keep := enabled ? usize(4) : usize(0)
+		size := this.settings.fragment_size
+		if control || (!enabled && message.data.len < size) {
+			size = message.data.len
+		}
+		limit := checked(size + keep)?
+		required := checked(prefix + limit)?
+		if this.buffer.len < required {
+			this.buffer.resize(required)?
+		}
+		frames := Fragments{
+			out: out, wire: this.buffer.view_mut(), opcode: message.opcode, masked: this.role == Role.client,
+			compressed: enabled, limit: limit, keep: keep,
+		}
+		this.failed = true
+		if enabled {
+			switch @borrow_mut this.deflater {
+				case .Enabled(codec):
+					if reset {
+						codec.reset()
+					}
+					codec.write(message.data.view(), frames)?
+					codec.flush(frames)?
+				case .Disabled:
+					return_err CommonError.InvalidArgument
+			}
+		} else {
+			frames.write_bytes(message.data.view())?
+		}
+		frames.finish()?
+		this.closed = this.closed || message.opcode == Opcode.close
+		this.failed = false
+	}
+}

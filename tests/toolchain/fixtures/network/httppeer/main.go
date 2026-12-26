@@ -25,6 +25,10 @@ func endpoint() http.Handler {
 		w.Header().Set("X-Protocol", r.Proto)
 		w.Header().Set("X-Connection", r.RemoteAddr)
 		switch r.URL.Path {
+		case "/socket":
+			if err := echoWebSocket(w, r); err != nil {
+				panic(err)
+			}
 		case "/first":
 			select {
 			case <-released:

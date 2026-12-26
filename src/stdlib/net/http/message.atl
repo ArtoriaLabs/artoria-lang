@@ -11,25 +11,24 @@ from std.net.http.framing import Framing, status_code
 from std.net.http.headers import Headers
 from std.net.http.request import Method
 from std.net.http.response import Response
-from std.text.ascii import equal_fold, lower
+from std.net.http.tunnel.channel import Request as TunnelRequest
 
-@private @pure
+@pure
 func connection_field(name string) bool =>
 	name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
 	name == "transfer-encoding" || name == "upgrade"
 
-@private
 func append_headers(@borrow_mut out Fields, headers Headers) Result {
 	scoped scratch := bytes.new()?
 	for i in usize(0)..headers.len {
 		scratch.clear()
 		for c in headers.name(i)? {
-			scratch.append(lower(c))?
+			scratch.append(c.lower_ascii())?
 		}
 		name := scratch.text()
 		value := headers.value(i)?
 		if connection_field(name) || name == "host" || name == "content-length" ||
-				(name == "te" && !equal_fold(value, "trailers")) {
+				(name == "te" && !value.equal_fold_ascii("trailers")) {
 			return_err CommonError.InvalidValue
 		}
 		out.add(name, value, headers.sensitive(i)? ? Indexing.never : Indexing.automatic)?
@@ -37,9 +36,21 @@ func append_headers(@borrow_mut out Fields, headers Headers) Result {
 }
 
 func request(@borrow_mut out Fields, method Method, secure bool, authority, target string,
-			size usize, headers Headers?) Result {
+			size usize, headers Headers?, protocol string = "") Result {
+	if method == Method.connect {
+		tunnel := TunnelRequest{protocol: protocol, authority: authority, target: target}
+		tunnel.validate()?
+		if size != 0 {
+			return_err CommonError.InvalidArgument
+		}
+	} else if protocol.len != 0 {
+		return_err CommonError.InvalidArgument
+	}
 	out.clear()
 	out.add(":method", method.text())?
+	if method == Method.connect {
+		out.add(":protocol", protocol)?
+	}
 	out.add(":scheme", secure ? "https" : "http")?
 	out.add(":authority", authority)?
 	if target.starts_with("/") {
@@ -63,7 +74,7 @@ func receive_fields(input Fields, @borrow_mut headers Headers, @borrow_mut frami
 		name := item.name
 		value := item.value
 		for c in name {
-			if c != lower(c) {
+			if c != c.lower_ascii() {
 				return_err CommonError.InvalidValue
 			}
 		}
@@ -87,13 +98,14 @@ struct Message {
 	@private_set var phase Phase
 	@private var framing Framing
 	@private var no_content bool
+	@private_set var tunnel bool
 
 	func section(@borrow_mut response Response, input Fields) Result {
 		if input.size > this.remaining_headers {
 			return_err CommonError.CapacityExceeded
 		}
 		this.remaining_headers -= input.size
-		if this.phase == Phase.trailers {
+		if this.phase == Phase.trailers || this.tunnel {
 			return_err CommonError.InvalidValue
 		}
 		if this.phase == Phase.content {
@@ -109,7 +121,7 @@ struct Message {
 			return_err CommonError.InvalidValue
 		}
 		receive_fields(input, response.headers, this.framing, false)?
-		if (code < 200 || code == 204) && this.framing.known {
+		if (code < 200 || (code == 204 && this.method != Method.connect)) && this.framing.known {
 			return_err CommonError.InvalidValue
 		}
 		if code < 200 {
@@ -117,6 +129,14 @@ struct Message {
 			return
 		}
 		response.status = code
+		if this.method == Method.connect && response.ok() {
+			// Successful CONNECT switches to stream bytes. Content-Length
+			// cannot delimit a tunnel (RFC 9110 section 9.3.6).
+			this.tunnel = true
+			this.framing = Framing{}
+			this.phase = Phase.content
+			return
+		}
 		this.no_content = this.method == Method.head || code == 204 || code == 304
 		if !this.no_content && this.framing.known && this.framing.length > this.max_body {
 			return_err CommonError.CapacityExceeded

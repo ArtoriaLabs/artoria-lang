@@ -31,14 +31,19 @@ struct Packets {
 	@no_heap
 	func destroy() => this.data.destroy()
 
+	func available<S ByteStream>(@borrow_mut socket S, deadline Deadline) Result<bool> {
+		if this.cursor != this.data.len {
+			return true
+		}
+		this.data.clear()
+		this.cursor = 0
+		return read_some(socket, this.data, 32768, deadline)? != 0
+	}
+
 	func next<S ByteStream>(@borrow_mut socket S, deadline Deadline) Result<@borrow_mut(this) byte[]> {
-		if this.cursor == this.data.len {
-			this.data.clear()
-			this.cursor = 0
-			if read_some(socket, this.data, 32768, deadline)? == 0 {
-				// Transport EOF alone cannot authenticate TLS closure.
-				return_err CommonError.IO
-			}
+		if !this.available(socket, deadline)? {
+			// Transport EOF alone cannot authenticate TLS closure.
+			return_err CommonError.IO
 		}
 		start := this.cursor
 		available := checked(this.data.len - start)?
@@ -96,10 +101,26 @@ struct Stream<@owned S Duplex> {
 	@pure
 	func tls_info() Info => this.channel.info
 
-	func shutdown(deadline Deadline) Result {
+	// A write-side close leaves the read side available to the caller.
+	// https://www.rfc-editor.org/rfc/rfc8446#section-6.1
+	func close_write(deadline Deadline) Result {
 		if this.channel.can_close() {
 			this.channel.close(this.output)?
 			this.flush(deadline)?
+		}
+	}
+
+	// Finish the inner session before closing a carrier that may itself
+	// be TLS. Draining the peer alert avoids a reset from unread records.
+	// An application abandoning the exchange can simply drop the stream.
+	func shutdown(deadline Deadline) Result {
+		this.close_write(deadline)?
+		this.available = 0
+		// A peer can drop the transport after a completed exchange.
+		// Only a read, never this write-side shutdown, reports EOF.
+		for this.channel.closing() && this.packets.available(this.socket, deadline)? {
+			@borrow_mut packet := this.packets.next(this.socket, deadline)?
+			_ = this.channel.receive(packet, this.output)?
 		}
 		this.socket.shutdown(deadline)?
 	}
@@ -153,7 +174,7 @@ struct Stream<@owned S Duplex> {
 			if item.kind == Content.application {
 				this.packets.body = checked(this.packets.body + item.prefix_size)?
 				this.available = item.length
-			} else {
+			} else if !this.channel.closing() {
 				this.flush(deadline)?
 			}
 		}

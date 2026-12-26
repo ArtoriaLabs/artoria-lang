@@ -22,6 +22,7 @@ from pathlib import Path
 from certificates import Certificates
 from native import run
 import proxy_loopback
+import websocket_loopback
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "network"
 
@@ -243,6 +244,28 @@ def verify_http3(compiler, work, directory, go, env):
     subprocess.run([peer, "-test.run=^TestATLHTTP3$", "-test.timeout=70s"], timeout=80, check=True,
                    env={**env, "ATL_PEER_ROOT": str(directory), "ATL_PEER_CLIENT": str(client)})
     print("Verified HTTP/3 over QUIC, multiplexing, trailers and recovery from datagram loss")
+    verify_websocket3(compiler, work, directory, go, env, Path(root))
+
+
+def verify_websocket3(compiler, work, directory, go, env, root):
+    # Go's high-level handler doesn't negotiate RFC 9220. Use the same
+    # independent QUIC and QPACK implementations below the handler.
+    name = "vendor/golang.org/x/net/internal/http3"
+    package = root / "src" / name
+    if not (package / "qpack_decode.go").is_file():
+        print("Skipping extended CONNECT peer (Go's vendored HTTP/3 codec unavailable)")
+        return
+    overlay = work / "websocket-overlay.json"
+    source = FIXTURES / "websocketpeer" / "main_test.go"
+    overlay.write_text(json.dumps({"Replace": {str(package / "atl_websocket_test.go"): str(source)}}),
+                       encoding="utf-8")
+    peer = work / ("websocketpeer.exe" if sys.platform == "win32" else "websocketpeer")
+    subprocess.run([go, "test", "-c", "-overlay", overlay, "-o", peer, name],
+                   env=env, timeout=180, check=True)
+    client = build(compiler, work, "websocket3")
+    subprocess.run([peer, "-test.run=^TestATLWebSocket$", "-test.timeout=45s"], timeout=55, check=True,
+                   env={**env, "ATL_PEER_ROOT": str(directory), "ATL_PEER_CLIENT": str(client)})
+    print("Verified WebSocket over HTTP/3 and refusal without extended CONNECT")
 
 
 def verify_protocols(compiler, work, directory):
@@ -263,7 +286,10 @@ def verify_protocols(compiler, work, directory):
         [go, "build", "-o", peer, *sorted((FIXTURES / "httppeer").glob("*.go"))],
         env=env, timeout=180, check=True,
     )
-    run([peer, build(compiler, work, "http2"), build(compiler, work, "protocol"), directory], timeout=60)
+    # Go's HTTP/2 peer advertises RFC 8441 only when explicitly enabled.
+    env["GODEBUG"] = "http2xconnect=1"
+    subprocess.run([peer, build(compiler, work, "http2"), build(compiler, work, "protocol"), directory],
+                   env=env, check=True, timeout=60)
     print("Verified HTTP/2 multiplexing, flow control and an external protocol over TLS")
     verify_http3(compiler, work, directory, go, env)
 
@@ -290,6 +316,7 @@ def verify(compiler, work):
         print("Verified private certificate paths and service identities")
         verify_tls(build(compiler, work, "https"), fixtures)
         proxy_loopback.verify(build(compiler, work, "proxy"), fixtures.directory, serve)
+        websocket_loopback.verify(build(compiler, work, "websocket"), fixtures.directory, serve)
         verify_protocols(compiler, work, fixtures.directory)
 
 

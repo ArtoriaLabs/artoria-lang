@@ -5,7 +5,9 @@
 
 from std.collections.map import Map
 from std.errors import CommonError
+import std.net.http.http2.flow
 from std.net.http.http2.flow import stream_window
+from std.net.http.headers import Headers
 from std.net.http.http2.frame import Code
 from std.net.http.compression.fields import Fields
 from std.net.http.message import Message, Phase
@@ -26,6 +28,7 @@ struct State {
 	var send int32
 	var receive uint32
 	var sent, done, failed bool
+	var peer_end, eof_read bool
 	var reason uint32
 }
 
@@ -53,7 +56,8 @@ struct Streams {
 		this.responses.ensure_capacity(checked(this.responses.len + 1)?)?
 		pending response := Response.new()?
 		response.version = Version.http2
-		message := Message{method: method, max_body: max_body, remaining_headers: max_headers}
+		limit := method == Method.connect ? usize(stream_window) : max_body
+		message := Message{method: method, max_body: limit, remaining_headers: max_headers}
 		this.states.set(id, State{message: message, send: window, receive: stream_window, sent: sent})?
 		this.responses.append_reserved(move(response))?
 		this.active = count
@@ -84,6 +88,66 @@ struct Streams {
 		if !final && state.message.phase == Phase.trailers {
 			return_err CommonError.InvalidValue
 		}
+	}
+
+	// The peer may close its direction first. Retain the send half until
+	// the application has closed it as well as drained the receive queue.
+	func refund(@borrow_mut out bytes, id uint32, index usize) Result {
+		@borrow_mut stream := this.states.values_mut().at_mut(index)?
+		if !stream.peer_end && stream.receive <= flow.stream_window / 2 {
+			buffered := (this.responses.at(index)?).body().len
+			flow.release(out, id, stream.receive, flow.stream_window, buffered)?
+		}
+	}
+
+	@no_heap
+	func accept_tunnel(id uint32, @borrow_mut response Headers) Result<bool> {
+		if index := this.states.find(id)? {
+			state := this.states.values().at(index)?
+			if state.failed {
+				return_err CommonError.IO
+			}
+			@borrow_mut reply := this.responses.at_mut(index)?
+			if reply.status == 0 {
+				return false
+			}
+			reply.take_headers(response)
+			if !state.message.tunnel {
+				return_err CommonError.Unsupported
+			}
+			return true
+		}
+		return_err CommonError.NotFound
+	}
+
+	func read_tunnel(@borrow_mut control_frames bytes, id uint32, @borrow_mut out bytes,
+				maximum usize) Result<usize?> {
+		if index := this.states.find(id)? {
+			state := this.states.values().at(index)?
+			if state.failed {
+				return_err CommonError.IO
+			}
+			if !state.message.tunnel {
+				return_err CommonError.InvalidArgument
+			}
+			n := (this.responses.at_mut(index)?).drain(out, maximum)?
+			if n != 0 {
+				this.refund(control_frames, id, index)?
+				return n
+			}
+			if !state.peer_end {
+				return null
+			}
+			if state.sent {
+				this.complete(index, false)?
+				scoped discard := this.remove(index)?
+			} else {
+				@borrow_mut current := this.states.values_mut().at_mut(index)?
+				current.eof_read = true
+			}
+			return 0
+		}
+		return_err CommonError.NotFound
 	}
 
 	@no_heap

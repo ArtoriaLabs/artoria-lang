@@ -1,0 +1,129 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc8441#section-5.1
+// https://www.rfc-editor.org/rfc/rfc9220#section-3
+
+import std.testing
+import std.net.http.compression.hpack
+import std.net.http.compression.qpack
+import std.net.http.message as http
+from std.errors import CommonError
+from std.net.http import Headers, Method, Response
+from std.net.http.compression.fields import Fields
+from std.net.websocket import Deflate, ExtendedConnect, Options
+from std.net.websocket.handshake.client import Offer
+from std.net.websocket.handshake.fields import check_offers, accept_key
+
+@private
+func exchange(input Fields, @borrow_mut output Fields, quic bool) Result {
+	scoped encoded := bytes.new()?
+	if quic {
+		scoped encoder := qpack.Encoder.new(0, 0)?
+		scoped decoder := qpack.Decoder.new(0)?
+		scoped control := bytes.new()?
+		encoder.encode(0, input, encoded, control)?
+		result := decoder.decode(0, encoded.text(), output, control)?
+		assert(result is qpack.Outcome.Ready)?
+	} else {
+		scoped encoder := hpack.Encoder.new()?
+		scoped decoder := hpack.Decoder.new()?
+		encoder.encode(input, encoded)?
+		decoder.decode(encoded.text(), output)?
+	}
+}
+
+@private
+func extended(quic bool) Result {
+	scoped outgoing := Headers.new()?
+	scoped encoded := Fields.new()?
+	scoped decoded := Fields.new()?
+	offer := Offer{
+		origin: "https://example.org", protocols: "prices, candles",
+		compression: Deflate{server_window: 13, server_no_context: true},
+	}
+	offer.fields(outgoing)?
+	http.request(encoded, Method.connect, true, "example.org", "/feed", 0, outgoing, "websocket")?
+	exchange(encoded, decoded, quic)?
+	scoped opening := ExtendedConnect.new(decoded)?
+	assert(opening.authority == "example.org" && opening.target == "/feed" && opening.secure)?
+	assert(opening.offered("candles")? && !opening.offered("CANDLES")?)?
+
+	options := Options{compression: Deflate{server_window: 12, client_window: 11}}
+	denied := opening.accept(encoded, options)
+	if denied is Result.Success {
+		unexpected := move(denied.value)
+		unexpected.destroy()
+		return_err CommonError.AssertionFailed
+	}
+	refused := denied.error is CommonError.PermissionDenied
+	denied.ignore_error()
+	assert(refused)?
+
+	scoped server := opening.accept(encoded, options, protocol: "candles", origin: offer.origin)?
+	assert(server.protocol == "candles")?
+	scoped reply := Fields.new()?
+	exchange(encoded, reply, quic)?
+	scoped response := Response.new()?
+	message := http.Message{method: Method.connect, max_body: 1024, remaining_headers: 65536}
+	message.section(response, reply)?
+	assert(response.status == 200 && message.tunnel && response.headers.len == 2)?
+	if settings := offer.selected(response.headers)? {
+		assert(settings.server_no_context && settings.server_window == 12 && settings.client_window == 11)?
+	} else {
+		return_err CommonError.AssertionFailed
+	}
+}
+
+@test
+func negotiate_over_hpack_and_qpack() Result {
+	extended(false)?
+	extended(true)?
+}
+
+@test
+func handshake_constraints(@borrow_mut t testing.T) Result {
+	const key = "dGhlIHNhbXBsZSBub25jZQ=="
+	scoped expected := accept_key(key)?
+	assert(expected == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")?
+	check_offers("one, two")?
+	duplicate := check_offers("one, two, one")
+	t.check(duplicate is Result.Err)
+	duplicate.ignore_error()
+	trailing := check_offers("one,")
+	t.check(trailing is Result.Err)
+	trailing.ignore_error()
+	offer := Offer{protocols: "one, two", compression: Deflate{server_window: 12}}
+	scoped fields := Headers.new()?
+	fields.add("Connection", "keep-alive,Upgrade")?
+	fields.add("Upgrade", "websocket")?
+	fields.add("Sec-WebSocket-Accept", expected)?
+	incorrect := offer.verify(fields, "wrong")
+	t.check(incorrect is Result.Err)
+	incorrect.ignore_error()
+	fields.add("Sec-WebSocket-Protocol", "one")?
+	assert(offer.verify(fields, expected)? == null)?
+	fields.add("sec-websocket-protocol", "two")?
+	repeat := offer.verify(fields, expected)
+	t.check(repeat is Result.Err)
+	repeat.ignore_error()
+	fields.clear()
+	fields.add("Sec-WebSocket-Protocol", "unknown")?
+	unknown := offer.selected(fields)
+	t.check(unknown is Result.Err)
+	unknown.ignore_error()
+	fields.clear()
+	fields.add("Sec-WebSocket-Extensions", "permessage-deflate; server_max_window_bits=13")?
+	larger := offer.selected(fields)
+	t.check(larger is Result.Err)
+	larger.ignore_error()
+	fields.clear()
+	fields.add("Sec-WebSocket-Extensions", "permessage-deflate; server_max_window_bits=12")?
+	unsolicited := Offer{}.selected(fields)
+	t.check(unsolicited is Result.Err)
+	unsolicited.ignore_error()
+	fields.add("Sec-WebSocket-Extensions", "permessage-deflate; server_max_window_bits=12")?
+	duplicate_extension := offer.selected(fields)
+	t.check(duplicate_extension is Result.Err)
+	duplicate_extension.ignore_error()
+}

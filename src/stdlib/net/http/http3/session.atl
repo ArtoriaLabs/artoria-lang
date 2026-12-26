@@ -14,6 +14,10 @@ from std.net.http.http3.wire import Kind, Code, begin
 from std.net.http.protocol import Version
 from std.net.http.response import Response
 from std.net.http.transport import Destination, Request
+from std.net.http.tunnel.channel import Request as TunnelRequest
+from std.net.http.http3.exchange import tunnel_buffer
+from std.net.http.request import Method
+from std.net.http.tunnel.channel import Channel
 from std.net.quic import Session as Link, Config, Offer, Direction, defaults
 from std.net.tls.alpn import ProtocolList
 from std.net.tls.protocol import Info
@@ -70,6 +74,9 @@ struct Session<@owned D Endpoint = @owned Udp> {
 		this.link.destroy()
 	}
 
+	@no_heap
+	func tunnels() @borrow_mut(this) Channel => this
+
 	@pure
 	func version() Version => Version.http3
 
@@ -120,6 +127,11 @@ struct Session<@owned D Endpoint = @owned Udp> {
 				}
 			case .Finish(count):
 				this.link.consume(id, count)?
+				if this.connection.tunnel(id)? {
+					// FIN ends only the receive direction of an extended
+					// CONNECT. The response may still be queued for its reader.
+					return
+				}
 				if (this.link.peek(id)?).sent {
 					this.link.retire(id)?
 				} else {
@@ -166,6 +178,95 @@ struct Session<@owned D Endpoint = @owned Udp> {
 				this.link.shutdown(deadline, uint64(code == Code.success ? Code.internal : code)).ignore_error()
 				return_err error
 			case .Success:
+		}
+	}
+
+	func open_tunnel(deadline Deadline, request TunnelRequest, fields Headers, @borrow_mut response Headers) Result<uint64> {
+		for this.ready() && (!this.connection.critical.control.received || !this.link.permits(Direction.bidi)) {
+			this.advance(deadline)?
+		}
+		if !this.ready() {
+			return_err CommonError.IO
+		}
+		this.connection.prepare_tunnel(request, fields)?
+		this.failed = true
+		id := this.link.open(Direction.bidi)?
+		this.scratch.clear()
+		this.connection.open(id, Method.connect, 0, this.scratch)?
+		this.link.write(id, this.scratch.text())?
+		this.flush(deadline)?
+		this.failed = false
+		for {
+			switch this.connection.accept_tunnel(id, response) {
+				case .Success(ready):
+					if ready {
+						return id
+					}
+				case .Err(problem):
+					this.cancel(deadline, id)?
+					return_err problem
+			}
+			this.advance(deadline)?
+		}
+	}
+
+	@private
+	func retire_tunnel(id uint64) Result {
+		if this.connection.eof_read(id)? && (this.link.peek(id)?).sent {
+			this.link.retire(id)?
+			_ = this.connection.cancel(id)?
+		}
+	}
+
+	func read_tunnel(deadline Deadline, id uint64, @borrow_mut out bytes, limit usize) Result<usize> {
+		if this.failed {
+			return_err CommonError.IO
+		}
+		if limit == 0 {
+			return 0
+		}
+		for {
+			if n := this.connection.read_tunnel(id, out, limit)? {
+				if n == 0 {
+					this.retire_tunnel(id)?
+				}
+				return n
+			}
+			if this.connection.paused(id)? {
+				this.failed = true
+				this.stream(id, false)?
+				this.flush(deadline)?
+				this.failed = false
+			} else {
+				this.advance(deadline)?
+			}
+		}
+	}
+
+	func write_tunnel(deadline Deadline, id uint64, data string, final bool) Result {
+		if this.failed || !this.connection.tunnel(id)? {
+			return_err CommonError.InvalidArgument
+		}
+		var pos usize
+		for {
+			part := data.drop(pos).prefix(tunnel_buffer)
+			pos = checked(pos + part.len)?
+			if part.len != 0 {
+				this.scratch.clear()
+				begin(this.scratch, Kind.data, part.len)?
+				this.link.write(id, this.scratch.text())?
+			}
+			this.link.write(id, part, final && pos == data.len)?
+			this.flush(deadline)?
+			for !this.link.flushed(id)? {
+				this.advance(deadline)?
+			}
+			if pos == data.len {
+				if final {
+					this.retire_tunnel(id)?
+				}
+				return
+			}
 		}
 	}
 

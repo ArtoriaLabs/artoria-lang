@@ -1,0 +1,99 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc6455#section-4.1
+
+from std.crypto.random import fill
+from std.encoding.base64 import encode
+from std.errors import CommonError
+from std.net.http.headers import Headers
+from std.net.http.protocol import Version
+from std.net.http.tunnel.channel import Provider, Request
+from std.net.websocket.handshake.compression import advertise, confirm
+from std.net.websocket.handshake.fields import (
+	accept_field, accept_key, check_extra, check_offers, check_protocol, check_upgrade,
+	contains, key_field, protocols_field, unique, version_field
+)
+from std.net.websocket.settings import Deflate
+from std.time import Deadline
+
+func nonce() Result<@owned string> {
+	var seed byte[16]
+	fill(seed[..])?
+	return encode(seed)
+}
+
+struct Selected {
+	var id uint64
+	var compression Deflate?
+}
+
+struct Offer {
+	@readonly @borrow var origin, protocols string
+	var compression Deflate?
+
+	@readonly
+	func fields(@borrow_mut headers Headers, extra Headers? = null) Result {
+		headers.add(version_field, "13")?
+		if this.origin.len != 0 {
+			headers.add("Origin", this.origin)?
+		}
+		if this.protocols.len != 0 {
+			check_offers(this.protocols)?
+			headers.add(protocols_field, this.protocols)?
+		}
+		if config := this.compression {
+			advertise(headers, config, true)?
+		}
+		if custom := extra {
+			check_extra(custom)?
+			headers.extend(custom)?
+		}
+	}
+
+	@pure
+	func selected(response Headers) Result<Deflate?> {
+		if protocol := unique(response, protocols_field)? {
+			check_protocol(protocol)?
+			if !contains(this.protocols, protocol) {
+				return_err CommonError.InvalidValue
+			}
+		}
+		return confirm(response, this.compression)
+	}
+
+	@pure
+	func verify(response Headers, expected string) Result<Deflate?> {
+		check_upgrade(response)?
+		upgrade := unique(response, "Upgrade")? ?? ""
+		accepted := unique(response, accept_field)? ?? ""
+		if !upgrade.equal_fold_ascii("websocket") || expected.len == 0 || accepted != expected {
+			return_err CommonError.InvalidValue
+		}
+		return this.selected(response)
+	}
+
+	// HTTP/1.1 authenticates the upgrade with a nonce. HTTP/2 and
+	// HTTP/3 replace that exchange with the :protocol pseudo-header.
+	// https://www.rfc-editor.org/rfc/rfc8441#section-5
+	@readonly
+	func open(@borrow_mut carrier Provider, deadline Deadline, authority, target string,
+			@borrow_mut outgoing Headers, @borrow_mut response Headers) Result<Selected> {
+		request := Request{protocol: "websocket", authority: authority, target: target}
+		if carrier.version() == Version.http11 {
+			scoped key := nonce()?
+			scoped expected := accept_key(key)?
+			outgoing.add(key_field, key)?
+			id := carrier.tunnels().open_tunnel(deadline, request, outgoing, response)?
+			return Selected{id: id, compression: this.verify(response, expected)?}
+		}
+		id := carrier.tunnels().open_tunnel(deadline, request, outgoing, response)?
+		switch this.selected(response) {
+			case .Success(config):
+				return Selected{id: id, compression: config}
+			case .Err(problem):
+				carrier.cancel(deadline, id).ignore_error()
+				return_err problem
+		}
+	}
+}
