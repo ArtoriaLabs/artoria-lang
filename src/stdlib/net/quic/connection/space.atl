@@ -1,0 +1,218 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Each encryption level has independent packet numbers, ACK ranges,
+// CRYPTO offsets and loss timers. All share the path's congestion
+// window and RTT. RFC 9000 sections 12–13, RFC 9002 section 6.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_send.go#L196-L349
+
+from std.errors import CommonError
+from std.net.quic.protocol import Level, Kind
+from std.net.quic.packet.write import Draft, Prefix
+from std.net.quic.recovery.flight import Flight, Ticket
+from std.net.quic.recovery.path import Path
+from std.net.quic.recovery.rtt import never, after
+from std.net.quic.acknowledgments.tracker import Tracker
+from std.net.quic.acknowledgments.report import Feedback, Span
+from std.net.quic.streams.receive import Receive
+from std.net.quic.streams.mux import Mux, Emission
+from std.net.quic.frames.model import Fragment
+import std.net.quic.frames.write
+import std.net.quic.varint
+
+const mtu usize = 1200
+const crypto_limit uint64 = 1048576
+
+struct Output {
+	var draft Draft
+	var ticket Ticket?
+	var eliciting, padded bool
+}
+
+struct Space {
+	@private var flight Flight
+	@private var ack Tracker
+	@private var incoming Receive
+	@private var outgoing bytes
+	@private var sent_crypto usize
+	@private_set var active bool
+
+	func new(level Level) {
+		pending this.flight = Flight.new(level)?
+		pending this.incoming = Receive.new()?
+		pending this.outgoing = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.outgoing.destroy()
+		this.incoming.destroy()
+		this.flight.destroy()
+	}
+
+	@no_heap
+	func enable() {
+		this.active = true
+	}
+
+	@no_heap
+	func discard(@borrow_mut path Path) Result {
+		this.active = false
+		this.flight.discard(path)?
+		this.incoming.reset()?
+		this.ack = Tracker{}
+		this.outgoing.clear()
+		this.sent_crypto = 0
+	}
+
+	@pure
+	func expected() uint64 => this.ack.expected
+
+	@pure
+	func accepts(number uint64) bool => this.active && this.ack.accepts(number)
+
+	@no_heap
+	func record(number, now, delay uint64, eliciting bool) Result =>
+		this.ack.record(number, now, delay, eliciting)
+
+	func acknowledge(@borrow_mut path Path, now uint64, report Feedback, ranges Span[]) Result =>
+		this.flight.acknowledge(path, now, report, ranges)
+
+	@no_heap
+	func cancel(stream uint64) Result => this.flight.cancel(stream)
+
+	func receive(part Fragment, ended bool) Result {
+		limit := ended ? this.incoming.consumed : after(this.incoming.consumed, crypto_limit)
+		_ = this.incoming.insert(part.offset, part.data, false, limit)?
+	}
+
+	@pure
+	func available() @borrow(this) string => this.incoming.available()
+
+	@pure
+	func has_gap() bool => this.incoming.has_gap()
+
+	@no_heap
+	func consume(count usize) Result => this.incoming.discard(count)
+
+	func send(message string) Result => this.outgoing.extend(message)
+
+	@pure
+	func awaiting() bool => this.sent_crypto < this.outgoing.len
+
+	@pure
+	func pending_data() bool => this.active && (this.awaiting() || this.flight.waiting())
+
+	@pure
+	func acknowledgment() uint64 => this.active && this.ack.needed ? this.ack.deadline : never
+
+	@pure
+	func probe(@borrow path Path) uint64 =>
+		this.active ? this.flight.history.probe_time(path) : never
+
+	@pure
+	func loss() uint64 => this.active ? this.flight.history.loss_time : never
+
+	func expire(@borrow_mut path Path, now uint64) Result => this.flight.expire(path, now)
+
+	@private
+	func crypto(@borrow_mut out bytes, room usize) Result {
+		offset := uint64(this.sent_crypto)
+		header := 1 + varint.size(offset) + varint.size(uint64(room))
+		if room <= header {
+			return
+		}
+		part := this.outgoing.text().drop(this.sent_crypto).prefix(room - header)
+		write.crypto(out, offset, part)?
+		this.sent_crypto = checked(this.sent_crypto + part.len)?
+	}
+
+	// Reserve space for future headers with a longer connection ID or
+	// packet number. All reliable chunks must still fit after a change.
+	@private
+	func fresh(@borrow_mut out bytes, @borrow_mut streams Mux, room usize) Result<Ticket?> {
+		start := out.len
+		var stream uint64?
+		if this.awaiting() {
+			this.crypto(out, room)?
+		} else if this.flight.history.level == Level.application {
+			emitted := streams.emit(out, room)?
+			if emitted is Emission.Empty {
+				return null
+			}
+			stream = emitted.stream_id()
+		}
+		if out.len == start {
+			return null
+		}
+		return this.flight.save(out.text().drop(start), stream)?
+	}
+
+	// A probe is exempt from the congestion limit. Pure ACKs do not
+	// retain bytes or wait for the pacer. PATH_RESPONSE is sent once.
+	func prepare(@borrow_mut out bytes, @borrow prefix Prefix, token string, now, exponent uint64,
+				allowed, probing bool, @borrow_mut streams Mux, response byte[8]?) Result<Output?> {
+		if !this.active {
+			return null
+		}
+		if out.len != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		application := prefix.kind == Kind.application
+		pending_send := this.pending_data() || (application && (streams.waiting() || response != null))
+		if !(probing || this.ack.due(now) || (allowed && pending_send)) {
+			return null
+		}
+		draft := Draft.begin(out, prefix, this.flight.history.next, this.flight.history.acknowledged, mtu, token)?
+		start := out.len
+		var ticket Ticket?
+		responding := response != null && (allowed || probing)
+		if responding {
+			if challenge := response {
+				write.respond(out, challenge)?
+			}
+		} else if allowed || probing {
+			ticket = this.flight.retry(out, probing)?
+		}
+		if ticket == null && this.ack.needed {
+			this.ack.write(out, now, exponent)?
+		}
+		if ticket == null && !responding && (allowed || probing) {
+			room := draft.available(out.len)
+			// The draft already uses the current ID and number widths.
+			slack := checked(prefix.destination.capacity() + 3 - prefix.destination.len)?
+			if room > slack {
+				ticket = this.fresh(out, streams, room - slack)?
+			}
+		}
+		if probing && ticket == null && !responding {
+			out.append(1)?
+		}
+		if start == out.len {
+			out.clear()
+			return null
+		}
+		result := Output{
+			draft: draft, ticket: ticket, eliciting: ticket != null || probing || responding,
+			padded: prefix.kind == Kind.initial || responding,
+		}
+		draft.finish(out, result.padded ? mtu : 0)?
+		return result
+	}
+
+	func sent(@borrow_mut path Path, now uint64, size usize, packet Output, limited bool) Result {
+		amount := packet.eliciting || packet.padded ? uint64(size) : 0
+		this.flight.sent(path, now, amount, packet.eliciting, limited, packet.ticket)?
+	}
+
+	func close(@borrow_mut out bytes, @borrow prefix Prefix, code uint64, transport bool) Result<Draft> {
+		draft := Draft.begin(out, prefix, this.flight.history.next, this.flight.history.acknowledged, mtu)?
+		if transport {
+			write.close(out, code, "", 0)?
+		} else {
+			write.close(out, code, "")?
+		}
+		draft.finish(out, prefix.kind == Kind.initial ? mtu : 0)?
+		return draft
+	}
+}

@@ -1,0 +1,201 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Reliable frame data, RFC 9000 section 13.3 and RFC 9002 section 6.
+// Each transmission gets a new packet number. Probe copies share the
+// same buffer. Never retain protected packets, ACKs or padding.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_loss.go#L14-L87
+
+from std.collections.map import Map
+from std.collections.pool import Pool, Handle
+from std.collections.queue import Queue
+from std.net.quic.acknowledgments.report import Feedback, Span
+from std.net.quic.protocol import Level
+from std.net.quic.recovery.history import History, Delivery, Fate
+from std.net.quic.recovery.path import Path
+from std.errors import CommonError
+
+@private const recycle_limit usize = 32
+
+struct Chunk {
+	var data bytes
+	var copies usize
+	var stream uint64?
+}
+
+type Ticket = Handle<Chunk>
+
+@private
+struct Live {
+	var count usize
+	var cancelled bool
+}
+
+struct Flight {
+	@private var streams Map<uint64, Live>
+	@private_set var history History<Ticket>
+	@private var chunks Pool<Chunk>
+	@private var recycled List<@owned Chunk>
+	@private var lost Queue<Ticket>
+	@private var changes List<Delivery<Ticket>>
+
+	func new(level Level) {
+		pending this.streams = Map<uint64, Live>.new()?
+		pending this.history = History<Ticket>.new(level)?
+		pending this.chunks = Pool<Chunk>.new()?
+		pending this.recycled = List<@owned Chunk>.new()?
+		pending this.lost = Queue<Ticket>.new()?
+		pending this.changes = List<Delivery<Ticket>>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.changes.destroy()
+		this.lost.destroy()
+		this.recycled.destroy()
+		this.chunks.destroy()
+		this.history.destroy()
+		this.streams.destroy()
+	}
+
+	@no_heap
+	func discard(@borrow_mut path Path) Result {
+		this.history.discard(path)?
+		this.changes.clear()
+		this.lost.clear()
+		this.recycled.clear()
+		this.chunks.clear()?
+		this.streams.clear()
+	}
+
+	@private @no_heap
+	func acquire() Result<Chunk> {
+		if this.recycled.len != 0 {
+			return this.recycled.pop()
+		}
+		return Chunk.new()
+	}
+
+	func save(data string, stream uint64? = null) Result<Ticket> {
+		pending chunk := this.acquire()?
+		chunk.data.clear()
+		chunk.data.extend(data)?
+		chunk.copies = 0
+		chunk.stream = stream
+		if number := stream {
+			@borrow_mut state := this.streams.entry(number, Live{})?
+			state.count = checked(state.count + 1)?
+		}
+		return this.chunks.add(move(chunk))
+	}
+
+	// A RESET_STREAM supersedes all outstanding STREAM data. Keep
+	// accounting for each in-flight packet until it is ACKed or lost.
+	@no_heap
+	func cancel(stream uint64) Result {
+		if index := this.streams.find(stream)? {
+			(this.streams.values_mut().at_mut(index)?).cancelled = true
+		}
+	}
+
+	@private @pure
+	func cancelled(id Ticket) Result<bool> {
+		if stream := (this.chunks.get(id)?).stream {
+			return (this.streams.get(stream)?).cancelled
+		}
+		return false
+	}
+
+	@private
+	func release(id Ticket) Result {
+		if stream := (this.chunks.get(id)?).stream {
+			@borrow_mut state := this.streams.get_mut(stream)?
+			state.count = checked(state.count - 1)?
+			if state.count == 0 {
+				_ = this.streams.remove(stream)?
+			}
+		}
+		chunk := this.chunks.take(id)?
+		if this.recycled.len < recycle_limit {
+			this.recycled.append(move(chunk))?
+		} else {
+			chunk.destroy()
+		}
+	}
+
+	func sent(@borrow_mut path Path, now, size uint64, eliciting, limited bool, ticket Ticket? = null) Result {
+		if id := ticket {
+			@borrow_mut chunk := this.chunks.edit(id)?
+			chunk.copies = checked(chunk.copies + 1)?
+		}
+		this.history.sent(path, now, size, eliciting, limited, ticket)?
+	}
+
+	@pure
+	func waiting() bool => this.lost.len != 0
+
+	@pure
+	func retained() usize => this.chunks.len
+
+	// Loss queues a chunk only when the last copy is declared lost.
+	// A PTO may also select a chunk with another copy in flight.
+	func retry(@borrow_mut out bytes, probe bool) Result<Ticket?> {
+		for this.lost.len != 0 {
+			id := this.lost.dequeue()?
+			if this.cancelled(id)? {
+				this.release(id)?
+				continue
+			}
+			@borrow chunk := this.chunks.get(id)?
+			out.extend(chunk.data.view())?
+			return id
+		}
+		if !probe {
+			return null
+		}
+		if id := this.history.oldest() {
+			if this.chunks.contains(id) && !this.cancelled(id)? {
+				@borrow chunk := this.chunks.get(id)?
+				out.extend(chunk.data.view())?
+				return id
+			}
+		}
+		return null
+	}
+
+	@private
+	func apply() Result {
+		for i in usize(0)..this.changes.len {
+			change := this.changes.at(i)?
+			id := change.ticket
+			if !this.chunks.contains(id) {
+				continue
+			}
+			if change.fate == Fate.acknowledged {
+				this.release(id)?
+			} else {
+				@borrow_mut chunk := this.chunks.edit(id)?
+				if chunk.copies == 0 {
+					return_err CommonError.InvalidValue
+				}
+				chunk.copies--
+				if chunk.copies == 0 {
+					this.lost.enqueue(id)?
+				}
+			}
+		}
+		this.changes.clear()
+	}
+
+	func acknowledge(@borrow_mut path Path, now uint64, report Feedback, ranges Span[]) Result {
+		this.history.acknowledge(path, now, report, ranges, this.changes)?
+		this.apply()?
+	}
+
+	func expire(@borrow_mut path Path, now uint64) Result {
+		if now >= this.history.loss_time {
+			this.history.expire(path, now, this.changes)?
+			this.apply()?
+		}
+	}
+}

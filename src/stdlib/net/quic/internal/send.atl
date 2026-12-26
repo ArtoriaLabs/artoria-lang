@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A single paced sender and loss alarm for all packet number spaces.
+// RFC 9002 section 6.2, RFC 9000 sections 10.1, 12 and 14.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/loss.go#L166-L206
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_send.go#L19-L191
+
+from std.errors import CommonError
+from std.math import min
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.protocol import Level, Kind
+from std.net.quic.packet.write import Draft, Prefix
+from std.net.quic.connection.space import mtu
+from std.net.quic.recovery.rtt import never, after
+
+@private
+struct Alarm {
+	var time uint64
+	var level Level
+
+	@no_heap
+	func consider(candidate uint64, space Level) {
+		if candidate < this.time {
+			this.time = candidate
+			this.level = space
+		}
+	}
+}
+
+@private @pure
+func alarm(@borrow engine Engine) Alarm {
+	result := Alarm{time: never}
+	if engine.spaces.loss_time() != never {
+		return result
+	}
+	result.consider(engine.spaces.first.probe(engine.path), Level.initial)
+	result.consider(engine.spaces.handshake.probe(engine.path), Level.handshake)
+	result.consider(engine.spaces.application.probe(engine.path), Level.application)
+	if result.time == never && !engine.path.confirmed {
+		level := engine.spaces.handshake.active ? Level.handshake : Level.initial
+		result.consider(after(engine.last_sent, engine.path.probe_interval(level)), level)
+	}
+	return result
+}
+
+@private @no_heap
+func allowed_at(@borrow_mut engine Engine, now uint64) Result<uint64> {
+	if engine.path.congestion.flight == 0 {
+		return now
+	}
+	if engine.path.congestion.allowance() < mtu {
+		return never
+	}
+	return engine.path.congestion.next_send(now, engine.path.rtt.smoothed)
+}
+
+@no_heap
+func wake(@borrow_mut engine Engine, now uint64) Result<uint64> {
+	time := min(engine.expires(), min(engine.spaces.ack_time(), engine.spaces.loss_time()))
+	time = min(time, alarm(engine).time)
+	if engine.waiting() {
+		time = min(time, allowed_at(engine, now)?)
+	}
+	return time
+}
+
+@private @pure
+func prefix(@borrow engine Engine, level Level) Prefix {
+	kind := switch level {
+		.initial => Kind.initial,
+		.handshake => Kind.handshake,
+		.application => Kind.application,
+	}
+	return Prefix{
+		version: engine.version, destination: engine.ids.destination, source: engine.ids.source,
+		kind: kind, phase: engine.application_keys.phase,
+	}
+}
+
+@private @no_heap
+func seal(@borrow_mut engine Engine, level Level, @borrow_mut out bytes, draft Draft) Result {
+	switch level {
+		case .initial:
+			engine.first_keys.seal(out.view_mut(), draft.offset, draft.number)?
+		case .handshake:
+			engine.handshake_keys.seal(out.view_mut(), draft.offset, draft.number)?
+			engine.discard_first()?
+		case .application:
+			engine.application_keys.seal(out.view_mut(), draft.offset, draft.number)?
+	}
+}
+
+@private
+func prepare(@borrow_mut engine Engine, @borrow_mut out bytes, level Level, now uint64,
+			allowed, probing bool) Result<bool> {
+	var response byte[8]?
+	if level == Level.application {
+		response = engine.response
+		if engine.application_keys.needs_update() {
+			engine.application_keys.initiate(engine.path.confirmed, now)?
+		}
+	}
+	header := prefix(engine, level)
+	token := level == Level.initial ? engine.token.text() : ""
+	@borrow_mut space := engine.spaces.select(level)
+	result := space.prepare(out, header, token, now, engine.ours.ack_exponent,
+							allowed, probing, engine.mux, response)?
+	if result == null {
+		return false
+	}
+	if response != null && result.eliciting {
+		engine.response = null
+	}
+	if probing {
+		engine.path.timeout()
+	}
+	limited := !space.pending_data() && !engine.mux.waiting()
+	space.sent(engine.path, now, out.len, result, limited)?
+	seal(engine, level, out, result.draft)?
+	if result.eliciting {
+		engine.sent(now)
+	}
+	return true
+}
+
+// Emit at most one datagram. The caller must send it before asking
+// for another, or treat the connection as failed.
+func emit(@borrow_mut engine Engine, @borrow_mut out bytes, now uint64) Result<bool> {
+	out.clear()
+	if engine.stage == Stage.closed {
+		return_err CommonError.InvalidValue
+	}
+	if now >= engine.expires() {
+		return_err CommonError.TimedOut
+	}
+	engine.application_keys.expire(now)
+	if now >= engine.spaces.loss_time() {
+		engine.spaces.first.expire(engine.path, now)?
+		engine.spaces.handshake.expire(engine.path, now)?
+		engine.spaces.application.expire(engine.path, now)?
+	}
+	probe := alarm(engine)
+	if probe.time <= now {
+		return prepare(engine, out, probe.level, now, true, true)
+	}
+	allowed := engine.waiting() && allowed_at(engine, now)? <= now
+	if !allowed && engine.spaces.ack_time() > now {
+		return false
+	}
+	if engine.spaces.first.active && prepare(engine, out, Level.initial, now, allowed, false)? {
+		return true
+	}
+	if engine.spaces.handshake.active && prepare(engine, out, Level.handshake, now, allowed, false)? {
+		return true
+	}
+	return engine.spaces.application.active && prepare(engine, out, Level.application, now, allowed, false)?
+}
+
+func close(@borrow_mut engine Engine, @borrow_mut out bytes, code uint64, transport bool = false) Result {
+	out.clear()
+	if engine.stage == Stage.closed {
+		return
+	}
+	level := engine.ready() ? Level.application : (engine.spaces.handshake.active ? Level.handshake : Level.initial)
+	header := prefix(engine, level)
+	draft := engine.spaces.select(level).close(out, header, code, transport || level != Level.application)?
+	seal(engine, level, out, draft)?
+	engine.stage = Stage.closed
+}

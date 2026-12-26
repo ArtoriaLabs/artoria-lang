@@ -1,0 +1,86 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Share one absolute deadline across all packet exchanges. Waiting for
+// a loss timer or a pacing interval never extends that deadline.
+
+from std.errors import CommonError
+from std.net.datagram import Datagram
+from std.net.quic.internal.state import Engine
+from std.net.quic.internal.send import emit, wake
+from std.net.quic.connection.space import mtu
+from std.time import Instant, Deadline, Duration, microsecond
+
+struct Buffers {
+	var start Instant
+	var incoming, outgoing bytes
+
+	func new() {
+		this.start = Instant.now()
+		pending this.incoming = bytes.new()?
+		pending this.outgoing = bytes.new(mtu)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.outgoing.destroy()
+		this.incoming.destroy()
+	}
+
+	@readonly @no_heap
+	func now() uint64 {
+		ns := this.start.elapsed().ns
+		return ns > 0 ? uint64(ns) / uint64(microsecond) : 0
+	}
+}
+
+func flush<D Datagram>(@borrow_mut engine Engine, @borrow_mut socket D,
+			@borrow_mut buffers Buffers, deadline Deadline) Result {
+	for emit(engine, buffers.outgoing, buffers.now())? {
+		if deadline.expired() {
+			return_err CommonError.TimedOut
+		}
+		socket.send_until(buffers.outgoing.text(), deadline)?
+	}
+}
+
+@private @no_heap
+func next_deadline(deadline Deadline, delay uint64) Result<Deadline> {
+	left := deadline.budget()?
+	if left.ns <= 0 || delay >= uint64(left.ns) / uint64(microsecond) {
+		return deadline
+	}
+	interval := int64.try_from(delay)?
+	return Deadline.after(Duration{ns: checked(interval * microsecond)?})
+}
+
+// Return false to run the sender again when the transport timer
+// fires. An empty datagram is still a successful receive.
+func wait<D Datagram>(@borrow_mut engine Engine, @borrow_mut socket D,
+			@borrow_mut buffers Buffers, deadline Deadline) Result<bool> {
+	now := buffers.now()
+	if deadline.expired() || now >= engine.expires() {
+		return_err CommonError.TimedOut
+	}
+	timer := wake(engine, now)?
+	if timer <= now {
+		return false
+	}
+	until := next_deadline(deadline, timer - now)?
+	limit := usize.try_from(engine.ours.udp_size)?
+	buffers.incoming.clear()
+	switch socket.receive_until(buffers.incoming, limit, until) {
+		case .Err(CommonError.TimedOut):
+			if deadline.expired() {
+				return_err CommonError.TimedOut
+			}
+			return false
+		case .Err(error):
+			return_err error
+		case .Success(count):
+			if count > limit || buffers.incoming.len != count {
+				return_err CommonError.IO
+			}
+			return true
+	}
+}

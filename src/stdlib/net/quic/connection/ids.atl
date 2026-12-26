@@ -1,0 +1,179 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Connection IDs on a connected path. RFC 9000 sections 5.1, 7.2,
+// 10.3, 19.15 and 19.16. Keep both active sets explicitly bounded.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_id.go#L374-L523
+
+from std.collections.lists.fixed import FixedList
+from std.crypto.subtle import equal
+import std.crypto.random
+from std.net.quic.frames.command import Command
+from std.net.quic.frames.model import IssuedId
+from std.net.quic.parameters.model import Parameters
+from std.net.quic.packet.wire import Id, identifier
+from std.net.quic.streams.mux import Mux
+from std.net.quic.varint import maximum
+from std.errors import CommonError
+
+const id_size usize = 8
+const peer_limit usize = 8
+
+@private
+struct Local {
+	var sequence uint64
+	var id Id
+}
+
+@private
+struct Remote {
+	var sequence uint64
+	var id Id
+	var token byte[16]?
+}
+
+@private
+func fresh() Result<Id> {
+	var data byte[id_size]
+	random.fill(data.view_mut())?
+	return identifier(data.view().text())
+}
+
+@pure @inline
+func same(@borrow first, second Id) bool => first.view().text() == second.view().text()
+
+struct Identifiers {
+	@private_set var original, source, destination Id
+	@private_set var retried Id?
+	@private_set var bound bool
+	@private var local FixedList<Local, 2>
+	@private var remote FixedList<Remote, peer_limit>
+	@private var next, retired uint64
+
+	static func generate() Result<Identifiers> {
+		out := Identifiers{original: fresh()?, source: fresh()?, next: 1}
+		out.destination = out.original
+		out.local.append(Local{id: out.source})?
+		return out
+	}
+
+	@pure
+	func accepts(id Id) bool {
+		for item in this.local {
+			if same(id, item.id) {
+				return true
+			}
+		}
+		return false
+	}
+
+	@no_heap
+	func retry(id Id) {
+		this.retried = id
+		this.destination = id
+	}
+
+	@no_heap
+	func bind(id Id) {
+		this.destination = id
+		this.bound = true
+	}
+
+	// Offer a spare for a peer that needs a new destination ID.
+	@private
+	func supply(@borrow_mut mux Mux) Result {
+		if this.next > maximum {
+			return_err CommonError.CapacityExceeded
+		}
+		issued := IssuedId{sequence: this.next, id: fresh()?}
+		random.fill(issued.token.view_mut())?
+		mux.queue(Command.Issue(issued))?
+		this.local.append(Local{sequence: issued.sequence, id: issued.id})?
+		this.next = checked(this.next + 1)?
+	}
+
+	func establish(peer Parameters, @borrow_mut mux Mux) Result {
+		this.remote.append(Remote{id: this.destination, token: peer.reset})?
+		if preferred := peer.preferred {
+			this.issue(IssuedId{sequence: 1, id: preferred.connection, token: preferred.reset}, mux)?
+		}
+		this.supply(mux)?
+	}
+
+	func retire(sequence uint64, packet_id Id, @borrow_mut mux Mux) Result {
+		if sequence >= this.next {
+			return_err CommonError.InvalidValue
+		}
+		for i in usize(0)..this.local.len {
+			item := this.local.at(i)?
+			if item.sequence == sequence {
+				if same(packet_id, item.id) {
+					return_err CommonError.InvalidValue
+				}
+				last := this.local.pop()?
+				if i < this.local.len {
+					this.local.set(i, last)?
+				}
+				this.supply(mux)?
+				return
+			}
+		}
+	}
+
+	func issue(value IssuedId, @borrow_mut mux Mux) Result {
+		if this.destination.len == 0 || value.id.len == 0 || value.retire_before > value.sequence {
+			return_err CommonError.InvalidValue
+		}
+		if value.sequence < this.retired {
+			return mux.queue(Command.Retire(value.sequence))
+		}
+		var present bool
+		for current in this.remote {
+			matches := same(current.id, value.id)
+			if current.sequence == value.sequence {
+				if !matches || current.token == null {
+					return_err CommonError.InvalidValue
+				}
+				if token := current.token {
+					if !equal(token, value.token) {
+						return_err CommonError.InvalidValue
+					}
+				}
+				present = true
+			} else if matches {
+				return_err CommonError.InvalidValue
+			}
+		}
+		if value.retire_before > this.retired {
+			this.retired = value.retire_before
+			var i usize
+			for i < this.remote.len {
+				previous := this.remote.at(i)?
+				if previous.sequence < this.retired {
+					mux.queue(Command.Retire(previous.sequence))?
+					last := this.remote.pop()?
+					if i < this.remote.len {
+						this.remote.set(i, last)?
+					}
+				} else {
+					i++
+				}
+			}
+		}
+		if !present {
+			this.remote.append(Remote{sequence: value.sequence, id: value.id, token: value.token})?
+		}
+		this.destination = (this.remote.at(0)?).id
+	}
+
+	// A reset is recognized only after ordinary packet reception fails.
+	@pure
+	func reset(token byte[16]) bool {
+		if current := this.remote.get(0) {
+			if expected := current.token {
+				return equal(expected, token)
+			}
+		}
+		return false
+	}
+}

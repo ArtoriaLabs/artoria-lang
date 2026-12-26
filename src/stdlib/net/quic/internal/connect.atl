@@ -1,0 +1,84 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Negotiate the QUIC version before returning a connected engine.
+// A Retry reuses the initial ClientHello and packet number space.
+// Incompatible version negotiation starts a fresh connection.
+// RFC 9000 section 7, RFC 9368 sections 4 and 5.
+
+from std.crypto.x509.anchors import Anchor
+from std.crypto.x509.trust import TrustStore
+from std.errors import CommonError
+from std.net.datagram import Datagram
+from std.net.quic.config import Config
+from std.net.quic.internal.handshake import consume
+from std.net.quic.internal.io import Buffers, flush, wait
+from std.net.quic.internal.receive import read
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.negotiation import Offer
+from std.net.quic.parameters.encode import client
+from std.net.tls.alpn import ProtocolList
+from std.net.tls.handshake import Handshake
+from std.time import Deadline
+
+@private
+func attempt<D Datagram>(@borrow_mut engine Engine, @borrow_mut socket D, @borrow_mut buffers Buffers,
+			@borrow_mut tls Handshake, deadline Deadline) Result<bool> {
+	engine.spaces.first.send(tls.reply())?
+	for {
+		flush(engine, socket, buffers, deadline)?
+		if engine.ready() && !engine.spaces.handshake.awaiting() {
+			return true
+		}
+		if !wait(engine, socket, buffers, deadline)? {
+			continue
+		}
+		now := buffers.now()
+		var offset usize
+		for offset < buffers.incoming.len {
+			step := read(engine, buffers.incoming[offset..], now, offset == 0)?
+			if engine.stage == Stage.closed {
+				return_err CommonError.IO
+			}
+			switch step.action {
+				case .restart:
+					return false
+				case .retry:
+					engine.spaces.first.send(tls.reply())?
+				case .accepted:
+					consume(engine, tls, step.level)?
+				case .skip:
+			}
+			offset = checked(offset + step.count)?
+		}
+	}
+}
+
+@private
+func establish<D Datagram>(@borrow_mut socket D, @borrow_mut buffers Buffers, host string,
+		trust Anchor[], options Config, protocols ProtocolList, deadline Deadline) Result<Engine> {
+	offer := options.versions ?? Offer.both()
+	for {
+		pending engine := Engine.new(options, offer, buffers.now())?
+		scoped parameters := bytes.new()?
+		client(parameters, options.advertised_limits()?, engine.ids.source, offer)?
+		scoped tls := Handshake.new(host, trust, protocols, options.tls, parameters.text())?
+		if attempt(engine, socket, buffers, tls, deadline)? {
+			return move(engine)
+		}
+		engine.destroy()
+		if offer.restarted {
+			return_err CommonError.InvalidValue
+		}
+		offer.restarted = true
+	}
+}
+
+func connect<D Datagram>(@borrow_mut socket D, @borrow_mut buffers Buffers, host string,
+		trust Anchor[], options Config, protocols ProtocolList, deadline Deadline) Result<Engine> {
+	if trust.len == 0 {
+		scoped roots := TrustStore.system()?
+		return establish(socket, buffers, host, roots, options, protocols, deadline)
+	}
+	return establish(socket, buffers, host, trust, options, protocols, deadline)
+}

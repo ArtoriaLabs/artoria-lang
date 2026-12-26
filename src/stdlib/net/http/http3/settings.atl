@@ -1,0 +1,168 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// SETTINGS and control frames, RFC 9114 section 7.2 and RFC 9204
+// section 5. Unknown settings are ignored after duplicate detection.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/settings.go#L5-L62
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.http3.wire import Code, Kind, Header, Role, begin
+from std.net.quic.parameters.identifiers import Unique
+from std.net.quic.varint import maximum, put, read, size
+
+const capacity usize = 4096
+const blocked_limit usize = 16
+const settings_limit usize = 65536
+
+enum Key: uint64 {
+	table = 1, field_size = 6, blocked = 7, connect = 8, datagrams = 0x33
+}
+
+struct Settings {
+	var table, field_size, blocked uint64
+	var connect, datagrams bool
+
+	@pure
+	static func defaults() Settings => Settings{field_size: maximum}
+
+	static func parse(payload string) Result<Settings> {
+		scoped seen := Unique.new()?
+		src := input(payload)
+		out := Settings.defaults()
+		for src.remaining() != 0 {
+			id := read(src)?
+			value := read(src)?
+			seen.require_new(id)?
+			if id >= 2 && id <= 5 {
+				return_err CommonError.InvalidValue
+			}
+			switch id {
+				case uint64(Key.table):
+					out.table = value
+				case uint64(Key.blocked):
+					out.blocked = value
+				case uint64(Key.field_size):
+					out.field_size = value
+				case uint64(Key.connect), uint64(Key.datagrams):
+					if value > 1 {
+						return_err CommonError.InvalidValue
+					}
+					if id == uint64(Key.connect) {
+						out.connect = value == 1
+					} else {
+						out.datagrams = value == 1
+					}
+				default:
+			}
+		}
+		return out
+	}
+}
+
+func preface(@borrow_mut out bytes, max_headers usize) Result {
+	put(out, uint64(Role.control))?
+	n := 3 + size(capacity) + size(blocked_limit) + size(uint64(max_headers))
+	begin(out, Kind.settings, n)?
+	put(out, uint64(Key.table))?
+	put(out, capacity)?
+	put(out, uint64(Key.field_size))?
+	put(out, uint64(max_headers))?
+	put(out, uint64(Key.blocked))?
+	put(out, blocked_limit)?
+}
+
+struct Control {
+	@private_set var received bool
+	@private_set var settings Settings
+	@private_set var goaway uint64?
+	@private var skipping uint64
+
+	@pure
+	func validate(header Header) Code {
+		if !this.received && header.kind != Kind.settings {
+			return Code.missing_settings
+		}
+		switch header.kind {
+			case .settings:
+				if this.received {
+					return Code.unexpected
+				}
+				return header.size <= settings_limit ? Code.success : Code.excessive_load
+			case .goaway:
+				return header.size <= 8 ? Code.success : Code.frame_error
+			case .cancel_push:
+				// Push is disabled. We never granted a Push ID.
+				return Code.id_error
+			case .extension:
+				return Code.success
+			default:
+				return Code.unexpected
+		}
+	}
+
+	@private @no_heap
+	func shutdown(payload string) Result<Code> {
+		src := input(payload)
+		id := read(src)?
+		src.finish()?
+		if (id & 3) != 0 {
+			return Code.id_error
+		}
+		if previous := this.goaway {
+			if id > previous {
+				return Code.id_error
+			}
+		}
+		this.goaway = id
+		return Code.success
+	}
+
+	// Bound storage for recognized control frames. Drain unknown frames
+	// as data arrives, even if their length exceeds the stream window.
+	func consume(data string, @borrow_mut code Code) Result<usize> {
+		src := input(data)
+		for src.remaining() != 0 {
+			if this.skipping != 0 {
+				if this.skipping >= uint64(src.remaining()) {
+					this.skipping = checked(this.skipping - uint64(src.remaining()))?
+					return data.len
+				}
+				src.advance(usize.try_from(this.skipping)?)?
+				this.skipping = 0
+				continue
+			}
+			start := src.pos
+			header := Header.parse(data.drop(start))?
+			if header == null {
+				break
+			}
+			code = this.validate(header)
+			if code != Code.success {
+				return_err CommonError.InvalidValue
+			}
+			src.advance(header.width)?
+			if header.kind == Kind.extension {
+				this.skipping = header.size
+				continue
+			}
+			if header.size > uint64(src.remaining()) {
+				return start
+			}
+			payload := src.take(usize.try_from(header.size)?)?
+			if header.kind == Kind.settings {
+				code = Code.settings_error
+				this.settings = Settings.parse(payload)?
+				this.received = true
+				code = Code.success
+			} else {
+				code = Code.frame_error
+				code = this.shutdown(payload)?
+				if code != Code.success {
+					return_err CommonError.InvalidValue
+				}
+			}
+		}
+		return src.pos
+	}
+}

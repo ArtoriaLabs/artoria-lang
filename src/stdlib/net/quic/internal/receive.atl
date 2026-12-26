@@ -1,0 +1,154 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Parse only invariant header fields before authenticating a packet.
+// Return after each packet so a coalesced datagram can supply the keys
+// for its own next packet. RFC 9000 sections 12 and 17, RFC 9369 section 4.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_recv.go#L34-L180
+
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.internal.frames import dispatch
+from std.net.quic.protocol import Kind, Level
+from std.net.quic.packet.wire import Envelope, parse
+from std.net.quic.crypto.header import Header
+from std.net.quic.crypto.initial import verify_retry
+from std.net.quic.connection.ids import id_size, same
+from std.net.quic.connection.protection import Pair
+from std.net.quic.connection.space import mtu
+from std.net.quic.recovery.rtt import after
+from std.errors import CommonError
+
+enum Action: byte {
+	@default skip, accepted, retry, restart
+}
+
+struct Step {
+	var count usize
+	var action Action
+	var level Level
+}
+
+@private
+func negotiate(@borrow_mut engine Engine, @borrow header Envelope, data string) Result<Action> {
+	if engine.ids.bound || engine.ids.retried != null {
+		return Action.skip
+	}
+	if header.kind == Kind.versions {
+		if !same(header.source, engine.ids.original) {
+			return Action.skip
+		}
+		switch engine.offer.alternative(header.extra(data)?) {
+			case .Err(CommonError.InvalidValue):
+				return Action.skip
+			case .Err(error):
+				return_err error
+			case .Success(selected):
+				return selected == null ? Action.skip : Action.restart
+		}
+	}
+	if header.version != engine.version || same(header.source, engine.ids.original) ||
+		!verify_retry(header.version, engine.ids.original.view(), data.view())? {
+		return Action.skip
+	}
+	token := header.extra(data)?
+	if token.len == 0 || token.len > mtu - 96 {
+		return Action.skip
+	}
+	engine.ids.retry(header.source)
+	engine.spaces.first.discard(engine.path)?
+	engine.spaces.first.enable()
+	engine.first_keys.start(engine.version, header.source)?
+	engine.token.extend(token)?
+	engine.path.validated()
+	return Action.retry
+}
+
+@private @no_heap
+func decode(@borrow_mut engine Engine, @borrow envelope Envelope, @borrow_mut packet byte[],
+			now uint64) Result<Header?> {
+	offset := envelope.offset
+	if envelope.kind == Kind.application {
+		if !engine.spaces.application.active {
+			return null
+		}
+		return engine.application_keys.open(packet, offset, engine.spaces.application.expected(),
+			after(now, engine.path.three_probes()), engine.integrity)
+	}
+	if engine.ids.bound && !same(engine.ids.destination, envelope.source) {
+		return null
+	}
+	if envelope.kind == Kind.handshake {
+		if !engine.spaces.handshake.active || envelope.version != engine.version {
+			return null
+		}
+		return engine.handshake_keys.open(packet, offset, engine.spaces.handshake.expected(), engine.integrity)
+	}
+	if envelope.kind != Kind.initial || !engine.spaces.first.active || envelope.token_start != envelope.token_end {
+		return null
+	}
+	expected := engine.spaces.first.expected()
+	if envelope.version == engine.version {
+		return engine.first_keys.open(packet, offset, expected, engine.integrity)
+	}
+	// A compatible switch takes effect only after the first server
+	// Initial authenticates. Confirm the selection in transport parameters.
+	if !engine.ids.bound && engine.offer.permits(envelope.version) {
+		var candidate Pair
+		candidate.start(envelope.version, engine.ids.retried ?? engine.ids.original)?
+		if result := candidate.open(packet, offset, expected, engine.integrity)? {
+			engine.first_keys = candidate
+			engine.version = envelope.version
+			return result
+		}
+	}
+	return null
+}
+
+@private @no_heap
+func discard(@borrow_mut engine Engine, data byte[], first bool, count usize) Result<Step> {
+	if first && data.len >= 21 && (data[0] & 0xc0) == 0x40 {
+		token := data.read_le<byte[16]>(data.len - 16)?
+		if engine.ids.reset(token) {
+			engine.stage = Stage.closed
+		}
+	}
+	return Step{count: count}
+}
+
+func read(@borrow_mut engine Engine, @borrow_mut data byte[], now uint64, first bool) Result<Step> {
+	var envelope Envelope
+	switch parse(data.text(), id_size) {
+		case .Err(_):
+			return discard(engine, data, first, data.len)
+		case .Success(value):
+			envelope = value
+	}
+	if envelope.size == 0 || envelope.size > data.len {
+		return_err CommonError.InvalidValue
+	}
+	if !engine.ids.accepts(envelope.destination) {
+		return discard(engine, data, first, envelope.size)
+	}
+	if envelope.kind == Kind.retry || envelope.kind == Kind.versions {
+		action := negotiate(engine, envelope, data.text())?
+		return Step{count: data.len, action: action}
+	}
+	header := decode(engine, envelope, data[..envelope.size], now)?
+	if header == null {
+		return discard(engine, data, first, envelope.size)
+	}
+	packet := data[..envelope.size]
+	if header.reserved() || packet.len < 16 || header.end > packet.len - 16 {
+		return_err CommonError.InvalidValue
+	}
+	level := envelope.kind.level()?
+	if !engine.spaces.select(level).accepts(header.number) {
+		return Step{count: envelope.size}
+	}
+	if !engine.ids.bound {
+		engine.ids.bind(envelope.source)
+	}
+	payload := packet[header.end..packet.len - 16].text()
+	dispatch(engine, level, now, header.number, envelope.destination, payload)?
+	return Step{count: envelope.size, action: Action.accepted, level: level}
+}

@@ -1,0 +1,153 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A connected client over any owned datagram endpoint. Packet I/O,
+// deadlines and multiplexed stream consumption stay explicit.
+
+from std.crypto.x509.anchors import Anchor
+from std.errors import CommonError
+from std.net.datagram import Endpoint
+from std.net.quic.config import Config
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.internal.connect import connect
+from std.net.quic.internal.receive import read
+from std.net.quic.internal.io import Buffers
+import std.net.quic.internal.io
+import std.net.quic.internal.send
+from std.net.quic.parameters.model import Limits
+from std.net.quic.protocol import Version
+from std.net.quic.streams.flow import Direction
+from std.net.tls.alpn import ProtocolList
+from std.net.tls.protocol import Info
+from std.net.udp import Udp
+from std.time import Deadline
+
+struct Incoming {
+	@readonly @required @borrow var data string
+	var fin bool
+	var reset, stopped uint64?
+}
+
+struct Session<@owned D Endpoint = @owned Udp> {
+	@private var socket D
+	@private var buffers Buffers
+	@private var engine Engine
+
+	func new(transport @owned D, host string, trust Anchor[], options Config,
+			protocols ProtocolList, deadline Deadline) {
+		pending this.socket = move(transport)
+		pending this.buffers = Buffers.new()?
+		pending this.engine = connect(this.socket, this.buffers, host, trust, options, protocols, deadline)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.engine.destroy()
+		this.buffers.destroy()
+		this.socket.destroy()
+	}
+
+	@pure
+	func ready() bool => this.engine.ready()
+
+	@pure
+	func version() Version => this.engine.version
+
+	@pure
+	func tls_info() Info => this.engine.info
+
+	@pure
+	func limits() Limits => this.engine.peer
+
+	@pure
+	func close_code() uint64? => this.engine.close_code
+
+	@pure
+	func permits(kind Direction) bool => this.ready() && this.engine.mux.permits(kind)
+
+	func open(kind Direction) Result<uint64> {
+		if !this.ready() {
+			return_err CommonError.IO
+		}
+		return this.engine.mux.open(kind)
+	}
+
+	func write(id uint64, data string, fin bool = false) Result {
+		if !this.ready() {
+			return_err CommonError.IO
+		}
+		return this.engine.mux.append(id, data, fin)
+	}
+
+	func poll() Result<uint64?> => this.engine.mux.poll()
+
+	@pure
+	func peek(id uint64) Result<@borrow(this) Incoming> {
+		@borrow pipe := this.engine.mux.get(id)?
+		return Incoming{
+			data: pipe.input.available(), fin: pipe.input.complete(),
+			reset: pipe.reset_code, stopped: pipe.output.stopped,
+		}
+	}
+
+	func consume(id uint64, count usize) Result => this.engine.mux.consume(id, count)
+
+	func retire(id uint64) Result => this.engine.mux.retire(id)
+
+	func cancel(id, code uint64) Result {
+		this.engine.spaces.application.cancel(id)?
+		this.engine.mux.cancel(id, code)?
+	}
+
+	func flush(deadline Deadline) Result {
+		switch io.flush(this.engine, this.socket, this.buffers, deadline) {
+			case .Err(error):
+				this.fail()
+				return_err error
+			case .Success:
+		}
+	}
+
+	@private @no_heap
+	func fail() {
+		this.engine.stage = Stage.closed
+	}
+
+	// Advance the transport until a datagram arrives. A timer expiry
+	// may send an ACK or probe without waking the application.
+	func step(deadline Deadline) Result {
+		switch this.advance(deadline) {
+			case .Err(error):
+				this.fail()
+				return_err error
+			case .Success:
+		}
+	}
+
+	@private
+	func advance(deadline Deadline) Result {
+		for {
+			this.flush(deadline)?
+			if io.wait(this.engine, this.socket, this.buffers, deadline)? {
+				break
+			}
+		}
+		now := this.buffers.now()
+		var offset usize
+		for offset < this.buffers.incoming.len {
+			status := read(this.engine, this.buffers.incoming[offset..], now, offset == 0)?
+			if !this.ready() {
+				return_err CommonError.IO
+			}
+			offset = checked(offset + status.count)?
+		}
+		this.flush(deadline)?
+	}
+
+	func shutdown(deadline Deadline, code uint64 = 0) Result {
+		if this.ready() {
+			send.close(this.engine, this.buffers.outgoing, code)?
+			this.socket.send_until(this.buffers.outgoing.text(), deadline)?
+		}
+	}
+}

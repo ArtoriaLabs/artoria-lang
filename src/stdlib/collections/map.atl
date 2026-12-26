@@ -6,11 +6,12 @@
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L978-L1011
 
 from std.collections.maps.entries import Entries
-from std.generics import Any, Hashable
-from std.contracts import ensures, requires
+from std.generics import Any, Hashable, Owned
+from std.contracts import always, ensures, requires
 from std.errors import CommonError
 from std.collections.maps.keys import hash_key
 from std.collections.maps.linear import Slot, capacity_of, grow_index, slots_for
+from std.collections.constraints import Duplicable
 from std.collections.maps.storage import Rows, copy_column
 
 // The index stores one-based positions in two dense arrays. Growth only
@@ -108,42 +109,70 @@ struct Map<K Hashable, V Any> {
 		return_err CommonError.NotFound
 	}
 
-	@operator(set) @inline
+	@always(V is Duplicable) @operator(set) @inline
 	func set(key K, value V) Result {
 		_ = this.upsert(key, value, true)?
 	}
 
 	// Only copy the initial value on insertion. Existing entries do not
 	// grow the map, even when the table is exactly at its load limit.
+	@always(V is Duplicable)
 	func entry(key K, initial V) Result<@borrow_mut(this) V> {
 		index := this.upsert(key, initial, false)?
 		return this.rows.values.at_mut(index)
 	}
 
-	// Dense row for a side column. Updates need no free space. Only a
-	// new key at the load limit needs to grow and probe again.
-	func upsert(key K, value V, replace bool = true) Result<usize> {
-		hash := hash_key(key)
+	// Find a writable slot without publishing a key. Growth can relocate
+	// slots, so only retry the search after a successful rehash.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L673-L718
+	@private @inline @ensures(return < this.slots.len)
+	func prepare(key K, hash uint32) Result<usize> {
 		for {
 			if this.slots.len != 0 {
 				slot := this.probe(key, hash)?
-				id := this.slots[slot].id
-				if id != 0 {
-					at := usize(id) - 1
-					if replace {
-						this.rows.replace(at, value)?
-					}
-					return at
-				}
-				index := this.rows.keys.len
-				if likely(index < this.capacity()) {
-					this.rows.append(key, value)?
-					this.slots[slot] = Slot{hash: hash, id: uint32.wrap(index + 1)}
-					return index
+				if this.slots[slot].id != 0 || likely(this.rows.keys.len < this.capacity()) {
+					return slot
 				}
 			}
 			this.reserve(this.rows.keys.len + 1)?
 		}
+	}
+
+	// Dense row for a side column. Updates need no free space.
+	@always(V is Duplicable)
+	func upsert(key K, value V, replace bool = true) Result<usize> {
+		hash := hash_key(key)
+		slot := this.prepare(key, hash)?
+		id := this.slots[slot].id
+		if id != 0 {
+			at := usize(id) - 1
+			if replace {
+				this.rows.replace(at, value)?
+			}
+			return at
+		}
+		index := this.rows.keys.len
+		next := uint32.try_from(index + 1)?
+		this.rows.append(key, value)?
+		this.slots[slot] = Slot{hash: hash, id: next}
+		return index
+	}
+
+	// Transfer a unique value without a clone or a retain. As with
+	// List.append, failure consumes the argument and leaves no new row.
+	// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/std/src/collections/hash/map.rs#L1304-L1334
+	@always(V is Owned) @requires_mutable(V) @retains(this, value)
+	func set_owned(key K, value @owned V) Result {
+		pending item := move(value)
+		hash := hash_key(key)
+		slot := this.prepare(key, hash)?
+		id := this.slots[slot].id
+		if id != 0 {
+			return this.rows.values.set(usize(id) - 1, move(item))
+		}
+		next := uint32.try_from(this.rows.keys.len + 1)?
+		this.rows.append_owned(key, move(item))?
+		this.slots[slot] = Slot{hash: hash, id: next}
 	}
 
 	// Shift a probe backward only when its search would cross the hole.
@@ -227,7 +256,7 @@ struct Map<K Hashable, V Any> {
 	// Copy the index once, without rehashing. After large deletions
 	// rebuild from the live rows so a tiny clone stays small.
 	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/runtime/maps/map.go#L978-L1011
-	@readonly
+	@always(V is Duplicable) @readonly
 	func clone() Result<Map<K, V>> {
 		pending result := Map<K, V>.new()?
 		if this.slots.len > slots_for(0, this.len)? {

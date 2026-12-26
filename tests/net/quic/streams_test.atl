@@ -1,0 +1,116 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Independently exercise both directions of a QUIC connection.
+// RFC 9000 sections 2.1, 3 and 4.
+
+from std.net.quic.streams.mux import Mux, Emission
+from std.net.quic.streams.flow import Direction
+from std.net.quic.parameters.model import Limits
+from std.net.quic.frames.model import Frame, Credit, Fragment, Reset, Stop
+from std.net.quic.frames.kind import Kind
+from std.net.quic.frames.read import frame
+from std.net.quic.acknowledgments.report import Span
+from std.net.quic.protocol import Level
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+
+@private @pure
+func limits() Limits => Limits{data: 6, streams_bidi: 2, streams_uni: 2, bidi_local: 4, bidi_remote: 3, uni: 6}
+
+@private
+func expect(@borrow_mut mux Mux, id, offset uint64, data string, fin bool) Result {
+	scoped out := bytes.new()?
+	assert(mux.emit(out, 1200)? is Emission.Stream)?
+	scoped spans := List<Span>.new()?
+	source := input(out.text())
+	item := frame(source, Level.application, spans)?
+	if item is Frame.Stream(part) {
+		assert(source.remaining() == 0 && part.stream == id && part.offset == offset)?
+		assert(part.data == data && part.fin == fin)?
+	} else {
+		return_err CommonError.AssertionFailed
+	}
+}
+
+@test
+func stream_and_connection_credit() Result {
+	scoped mux := Mux.new(limits(), limits())?
+	a := mux.open(Direction.bidi)?
+	b := mux.open(Direction.bidi)?
+	assert(a == 0 && b == 4 && !mux.permits(Direction.bidi))?
+	mux.append(a, "hello", true)?
+	mux.append(b, "world", true)?
+	expect(mux, a, 0, "hel", false)?
+	expect(mux, b, 0, "wor", false)?
+	assert(!mux.waiting())?
+	id := mux.open(Direction.uni)?
+	mux.append(id, "", true)?
+	expect(mux, 2, 0, "", true)?
+	mux.retire(id)?
+	mux.credit(Credit{kind: Kind.max_stream_data, stream: b, limit: 10})?
+	mux.credit(Credit{kind: Kind.max_stream_data, stream: a, limit: 5})?
+	assert(!mux.waiting())?
+	mux.credit(Credit{kind: Kind.max_data, limit: 10})?
+	mux.credit(Credit{kind: Kind.max_data, limit: 7})?
+	expect(mux, b, 3, "ld", true)?
+	expect(mux, a, 3, "lo", true)?
+	mux.credit(Credit{kind: Kind.max_streams_bidi, limit: 3})?
+	assert(mux.open(Direction.bidi)? == 8)?
+}
+
+@test
+func receive_retire_and_reuse() Result {
+	scoped mux := Mux.new(limits(), limits())?
+	mux.receive(Fragment{stream: 7, offset: 3, data: "def", fin: true})?
+	assert(mux.poll()? == null)?
+	status := mux.receive(Fragment{stream: 3, data: "q"})
+	if status is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	status.ignore_error()
+	mux.receive(Fragment{stream: 7, data: "ab"})?
+	mux.receive(Fragment{stream: 7, offset: 1, data: "bc"})?
+	assert((mux.poll()? ?? 0) == 7 && mux.poll()? == null)?
+	assert((mux.get(7)?).input.available() == "abcdef")?
+	mux.consume(7, 6)?
+	mux.retire(7)?
+	mux.receive(Fragment{stream: 7, data: "abc"})?
+	mux.receive(Fragment{stream: 11, data: "next", fin: true})?
+	assert((mux.poll()? ?? 0) == 11 && (mux.get(11)?).input.complete())?
+	scoped out := bytes.new()?
+	assert(mux.emit(out, 1200)? is Emission.Control)?
+	assert(mux.emit(out, 1200)? is Emission.Control && !mux.waiting())?
+	scoped spans := List<Span>.new()?
+	source := input(out.text())
+	for i in 0..2 {
+		kind := i == 0 ? Kind.max_data : Kind.max_streams_uni
+		item := frame(source, Level.application, spans)?
+		if item is Frame.Flow(value) {
+			assert(value.kind == kind && value.limit == (kind == Kind.max_data ? 12 : 3))?
+		} else {
+			return_err CommonError.AssertionFailed
+		}
+	}
+}
+
+@test
+func cancellation_and_reset() Result {
+	scoped mux := Mux.new(limits(), limits())?
+	id := mux.open(Direction.bidi)?
+	mux.append(id, "pending", true)?
+	mux.receive(Fragment{stream: id, data: "abc"})?
+	mux.stop(Stop{stream: id, code: 7})?
+	assert(((mux.get(id)?).output.stopped ?? 0) == 7)?
+	mux.cancel(id, 8)?
+	mux.receive(Fragment{stream: id, offset: 3, data: "d"})?
+	mux.reset(Reset{stream: id, final_size: 4, code: 8})?
+	mux.reset(Reset{stream: id, final_size: 4, code: 8})?
+	assert(mux.poll()? == null)?
+	second := mux.open(Direction.bidi)?
+	mux.receive(Fragment{stream: second, data: "a"})?
+	mux.consume(second, 1)?
+	mux.reset(Reset{stream: second, final_size: 4, code: 42})?
+	assert((mux.poll()? ?? 0) == second && ((mux.get(second)?).reset_code ?? 0) == 42)?
+	mux.cancel(second, 42)?
+}

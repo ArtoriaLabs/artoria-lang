@@ -1,0 +1,312 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Per-connection QUIC streams, RFC 9000 sections 2–4. Maintain a
+// ready queue for each direction. Do not rescan idle streams when
+// the connection limit changes.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_streams.go#L145-L215
+
+from std.collections.queue import Queue
+from std.net.quic.frames.command import Command, Finish
+from std.net.quic.frames.kind import Kind
+from std.net.quic.frames.model import Credit, Fragment, Reset, Stop
+from std.net.quic.parameters.model import Limits
+from std.net.quic.streams.flow import Direction, Window, readable, writable
+from std.net.quic.streams.registry import Registry
+from std.net.quic.streams.table import Activity, Pipe, Table
+from std.errors import CommonError
+from std.math import min
+
+@private
+func release(@borrow_mut window Window, @borrow_mut controls Queue<Command>, count uint64) Result {
+	if window.release(count)? {
+		controls.enqueue(Command.Grant(Credit{kind: Kind.max_data, limit: window.limit}))?
+	}
+}
+
+oneof Emission {
+	Empty
+	Control
+	Stream(uint64)
+
+	@pure
+	func stream_id() uint64? {
+		if this is Emission.Stream(id) {
+			return id
+		}
+		return null
+	}
+}
+
+struct Mux {
+	@private var registry Registry
+	@private var configured bool
+	@private var streams Table
+	@private var controls Queue<Command>
+	@private var window Window
+	@private var received, sent, send_limit uint64
+
+	func new(ours Limits, peer Limits? = null) {
+		pending this.streams = Table.new()?
+		pending this.controls = Queue<Command>.new()?
+		this.window = Window.initial(ours.data)
+		if remote := peer {
+			this.registry = Registry.initial(ours, remote)
+			this.send_limit = remote.data
+			this.configured = true
+		}
+	}
+
+	@no_heap
+	func configure(ours, peer Limits) Result {
+		if this.configured || this.streams.len != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		this.configured = true
+		this.registry = Registry.initial(ours, peer)
+		this.send_limit = peer.data
+	}
+
+	@no_heap
+	func destroy() {
+		this.controls.destroy()
+		this.streams.destroy()
+	}
+
+	@pure
+	func permits(kind Direction) bool => this.registry.permits(kind)
+
+	func open(kind Direction) Result<uint64> => this.registry.open(this.streams, kind)
+
+	@pure
+	func get(id uint64) Result<@borrow(this) Pipe> => this.streams.get(id)
+
+	func poll() Result<uint64?> {
+		for id := this.streams.poll(Activity.readable)? {
+			if !(this.get(id)?).cancelled {
+				return id
+			}
+		}
+		return null
+	}
+
+	func queue(command Command) Result => this.controls.enqueue(command)
+
+	@private
+	func accept(id uint64) Result<bool> => this.registry.accept(this.streams, id, this.controls)
+
+	func append(id uint64, data string, fin bool = false) Result {
+		if !writable(id) {
+			return_err CommonError.InvalidArgument
+		}
+		@borrow_mut pipe := this.streams.edit(id)?
+		pipe.output.append(data, fin)?
+		if fin && pipe.output.empty() {
+			pipe.output.finish_empty()?
+			this.controls.enqueue(Command.End(Finish{id: id, offset: pipe.output.offset}))?
+		} else if pipe.output.ready() {
+			this.streams.schedule(id, Activity.writable)?
+		}
+	}
+
+	func credit(value Credit) Result {
+		switch value.kind {
+			case .max_data:
+				if value.limit > this.send_limit {
+					this.send_limit = value.limit
+				}
+			case .max_stream_data:
+				if !writable(value.stream) {
+					return_err CommonError.InvalidValue
+				}
+				if this.accept(value.stream)? {
+					@borrow_mut pipe := this.streams.edit(value.stream)?
+					pipe.output.grant(value.limit)
+					if pipe.output.ready() {
+						this.streams.schedule(value.stream, Activity.writable)?
+					}
+				}
+			case .max_streams_bidi:
+				this.registry.permit(Direction.bidi, value.limit)?
+			case .max_streams_uni:
+				this.registry.permit(Direction.uni, value.limit)?
+			case .stream_data_blocked:
+				if !readable(value.stream) {
+					return_err CommonError.InvalidValue
+				}
+				_ = this.accept(value.stream)?
+			case .data_blocked, .streams_blocked_bidi, .streams_blocked_uni:
+				return
+			default:
+				return_err CommonError.InvalidValue
+		}
+	}
+
+	// Cap the stream's usable extent before allocating a sparse buffer.
+	@private @pure
+	func bound(pipe Pipe) Result<uint64> {
+		free := checked(this.window.limit - this.received)?
+		return min(pipe.window.limit, checked(pipe.input.highest + free)?)
+	}
+
+	func receive(part Fragment) Result {
+		id := part.stream
+		if !readable(id) {
+			return_err CommonError.InvalidValue
+		}
+		if !this.accept(id)? {
+			return
+		}
+		limit := this.bound(this.streams.get(id)?)?
+		@borrow_mut pipe := this.streams.edit(id)?
+		if pipe.cancelled || pipe.reset_code != null {
+			end := checked(part.offset + uint64(part.data.len))?
+			added := pipe.input.account(end, part.fin, limit)?
+			this.received = checked(this.received + added)?
+			release(this.window, this.controls, added)?
+			if pipe.cancelled && part.fin {
+				this.retire(id)?
+			}
+		} else {
+			this.insert(part, limit)?
+		}
+	}
+
+	@private
+	func insert(part Fragment, limit uint64) Result {
+		id := part.stream
+		@borrow_mut pipe := this.streams.edit(id)?
+		before := pipe.input.available().len
+		complete := pipe.input.complete()
+		extra := pipe.input.insert(part.offset, part.data, part.fin, limit)?
+		this.received = checked(this.received + extra)?
+		if before != pipe.input.available().len || (!complete && pipe.input.complete()) {
+			this.streams.schedule(id, Activity.readable)?
+		}
+	}
+
+	func consume(id uint64, count usize) Result {
+		@borrow_mut pipe := this.streams.edit(id)?
+		if pipe.cancelled || pipe.reset_code != null {
+			return_err CommonError.InvalidArgument
+		}
+		pipe.input.discard(count)?
+		if pipe.window.release(uint64(count))? && pipe.input.final_size == null {
+			this.controls.enqueue(Command.Grant(Credit{
+				kind: Kind.max_stream_data, stream: id, limit: pipe.window.limit,
+			}))?
+		}
+		release(this.window, this.controls, uint64(count))?
+	}
+
+	func reset(value Reset) Result {
+		id := value.stream
+		if !readable(id) {
+			return_err CommonError.InvalidValue
+		}
+		if !this.accept(id)? {
+			return
+		}
+		limit := this.bound(this.streams.get(id)?)?
+		@borrow_mut pipe := this.streams.edit(id)?
+		extra := pipe.input.account(value.final_size, true, limit)?
+		this.received = checked(this.received + extra)?
+		if pipe.reset_code == null {
+			pipe.reset_code = value.code
+			count := pipe.cancelled ? extra : checked(value.final_size - pipe.input.consumed)?
+			release(this.window, this.controls, count)?
+			if pipe.cancelled {
+				this.retire(id)?
+			} else {
+				this.streams.schedule(id, Activity.readable)?
+			}
+		}
+	}
+
+	@private
+	func abort(id, code uint64) Result {
+		@borrow_mut pipe := this.streams.edit(id)?
+		if pipe.output.stopped == null {
+			pipe.output.stop(code)
+			this.controls.enqueue(Command.ResetStream(Reset{
+				stream: id, code: code, final_size: pipe.output.offset,
+			}))?
+		}
+	}
+
+	func stop(value Stop) Result {
+		if !writable(value.stream) {
+			return_err CommonError.InvalidValue
+		}
+		if this.accept(value.stream)? {
+			this.abort(value.stream, value.code)?
+		}
+	}
+
+	func cancel(id, code uint64) Result {
+		if writable(id) && !(this.get(id)?).output.ended {
+			this.abort(id, code)?
+		}
+		if readable(id) {
+			@borrow_mut pipe := this.streams.edit(id)?
+			if !pipe.cancelled && pipe.reset_code == null {
+				pipe.cancelled = true
+				if pipe.input.final_size == null {
+					this.controls.enqueue(Command.StopSending(Stop{stream: id, code: code}))?
+				}
+				release(this.window, this.controls, checked(pipe.input.highest - pipe.input.consumed)?)?
+				if pipe.input.final_size == null {
+					return
+				}
+			} else if pipe.cancelled {
+				return
+			}
+		}
+		this.retire(id)?
+	}
+
+	func retire(id uint64) Result {
+		@borrow pipe := this.get(id)?
+		if (writable(id) && !pipe.output.ended) ||
+			(readable(id) && !pipe.input.finished() && pipe.reset_code == null &&
+				!(pipe.cancelled && pipe.input.final_size != null)) {
+			return_err CommonError.Busy
+		}
+		this.streams.remove(id)?
+		this.registry.retire(id, this.controls)?
+	}
+
+	@pure
+	func waiting() bool => this.controls.len != 0 || (this.sent < this.send_limit && this.streams.waiting())
+
+	// Send one control or one turn of stream data. Even a full-width
+	// NEW_CONNECTION_ID occupies at most 54 bytes.
+	func emit(@borrow_mut out bytes, space usize) Result<Emission> {
+		if space < 64 {
+			return Emission.Empty
+		}
+		if this.controls.len != 0 {
+			command := this.controls.dequeue()?
+			command.encode(out)?
+			if command is Command.End(value) {
+				return Emission.Stream(value.id)
+			}
+			return Emission.Control
+		}
+		if this.sent >= this.send_limit {
+			return Emission.Empty
+		}
+		free := this.send_limit - this.sent
+		for id := this.streams.poll(Activity.writable)? {
+			@borrow_mut pipe := this.streams.edit(id)?
+			if count := pipe.output.emit(out, id, space, free)? {
+				this.sent = checked(this.sent + uint64(count))?
+				if pipe.output.ready() {
+					this.streams.schedule(id, Activity.writable)?
+				}
+				return Emission.Stream(id)
+			}
+		}
+		return Emission.Empty
+	}
+}

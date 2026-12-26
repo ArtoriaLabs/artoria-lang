@@ -1,0 +1,81 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Feed only contiguous CRYPTO bytes to TLS. Encryption-level changes
+// occur between packets, including inside one coalesced datagram.
+// RFC 9001 sections 4.1–4.4.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/tls.go
+
+from std.errors import CommonError
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.connection.space import Space
+from std.net.quic.parameters.decode import decode
+from std.net.quic.protocol import Level
+from std.net.tls.handshake import Handshake
+from std.net.tls.protocol import Event
+
+@private
+func advance(@borrow_mut space Space, @borrow_mut tls Handshake) Result<Event> {
+	message := space.available()
+	if message.len == 0 {
+		return Event.more
+	}
+	count := message.len
+	result := tls.receive(message)?
+	space.consume(count)?
+	if result != Event.more && result != Event.retry && space.has_gap() {
+		return_err CommonError.InvalidValue
+	}
+	return result
+}
+
+@private
+func establish(@borrow_mut engine Engine, tls Handshake) Result {
+	peer := decode(tls.peer_parameters())?
+	peer.validate_server(engine.offer, engine.version, engine.ids.original, engine.ids.destination,
+		engine.ids.retried)?
+	engine.info = tls.info()
+	if engine.info.protocol().len == 0 {
+		return_err CommonError.InvalidValue
+	}
+	engine.peer = peer.limits
+	engine.mux.configure(engine.ours, peer.limits)?
+	engine.ids.establish(peer, engine.mux)?
+	if engine.idle == 0 || (peer.limits.idle_ms != 0 && peer.limits.idle_ms < engine.idle) {
+		engine.idle = peer.limits.idle_ms
+	}
+	engine.path.max_ack_delay = checked(peer.limits.ack_delay_ms * 1000)?
+	engine.path.ack_exponent = peer.limits.ack_exponent
+	keys := tls.traffic()
+	engine.application_keys.install(engine.version, engine.info.suite, keys.client, keys.server)?
+	// Client Finished still uses the Handshake keys.
+	engine.spaces.handshake.send(tls.reply())?
+	engine.spaces.application.enable()
+	engine.stage = Stage.connected
+}
+
+func consume(@borrow_mut engine Engine, @borrow_mut tls Handshake, level Level) Result {
+	if engine.stage == Stage.initial && level == Level.initial {
+		switch advance(engine.spaces.first, tls)? {
+			case .more:
+				return
+			case .retry:
+				return engine.spaces.first.send(tls.reply())
+			case .handshake_keys:
+				engine.handshake_keys.install(engine.version, tls.info().suite, tls.traffic())?
+				engine.spaces.handshake.enable()
+				engine.stage = Stage.handshake
+			default:
+				return_err CommonError.InvalidValue
+		}
+	} else if engine.stage == Stage.handshake && level == Level.handshake {
+		switch advance(engine.spaces.handshake, tls)? {
+			case .more:
+				return
+			case .established:
+				return establish(engine, tls)
+			default:
+				return_err CommonError.InvalidValue
+		}
+	}
+}

@@ -1,0 +1,94 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Validate each frame after packet authentication. The ACK report
+// borrows the packet's scratch list only until its synchronous use.
+// RFC 9000 sections 12.4, 13 and 19, RFC 9221 sections 3–5.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_recv.go#L89-L180
+
+from std.errors import CommonError
+from std.encoding.binary.reader import input
+from std.net.quic.internal.state import Engine, Stage
+from std.net.quic.protocol import Level
+from std.net.quic.packet.wire import Id
+from std.net.quic.frames.model import Frame
+from std.net.quic.frames.read import frame
+from std.net.quic.recovery.rtt import after
+from std.net.quic.connection.tickets import consume_tickets
+
+@private const datagram_backlog usize = 64
+
+@private
+func apply(@borrow_mut engine Engine, level Level, now uint64, destination Id,
+		item Frame, encoded_size usize) Result {
+	switch item {
+		case .Padding:
+			return
+		case .Ping:
+			return
+		case .Token(_):
+			return
+		case .Response(_):
+			return
+		case .Ack(report):
+			engine.spaces.select(level).acknowledge(engine.path, now, report, engine.ranges.view())?
+			if level == Level.application {
+				engine.application_keys.acknowledge(report.largest, after(now, engine.path.three_probes()))
+			}
+		case .Crypto(value):
+			ended := level == Level.initial ? engine.stage != Stage.initial :
+				(level == Level.handshake && engine.stage != Stage.handshake)
+			engine.spaces.select(level).receive(value, ended)?
+			if level == Level.application {
+				consume_tickets(engine.spaces.application)?
+			}
+		case .Stream(value):
+			engine.mux.receive(value)?
+		case .Flow(value):
+			engine.mux.credit(value)?
+		case .ResetStream(value):
+			engine.mux.reset(value)?
+		case .StopSending(value):
+			engine.spaces.application.cancel(value.stream)?
+			engine.mux.stop(value)?
+		case .NewId(value):
+			engine.ids.issue(value, engine.mux)?
+		case .RetireId(sequence):
+			engine.ids.retire(sequence, destination, engine.mux)?
+		case .Challenge(value):
+			engine.response = value
+		case .HandshakeDone:
+			engine.confirm()?
+		case .Closed(value):
+			engine.close_code = value.code
+			engine.close_application = value.application
+			engine.stage = Stage.closed
+		case .Datagram(data):
+			if uint64(encoded_size) > engine.ours.datagram_size {
+				return_err CommonError.InvalidValue
+			}
+			if engine.datagrams.len < datagram_backlog {
+				engine.datagrams.enqueue(data.clone()?)?
+			}
+	}
+}
+
+func dispatch(@borrow_mut engine Engine, level Level, now, number uint64, destination Id, payload string) Result {
+	if payload.len == 0 {
+		return_err CommonError.InvalidValue
+	}
+	src := input(payload)
+	var eliciting bool
+	for src.remaining() != 0 {
+		start := src.pos
+		item := frame(src, level, engine.ranges)?
+		eliciting = eliciting || item.eliciting()
+		apply(engine, level, now, destination, item, checked(src.pos - start)?)?
+		if engine.stage == Stage.closed {
+			return
+		}
+	}
+	delay := level == Level.application ? checked(engine.ours.ack_delay_ms * 1000)? : 0
+	engine.spaces.select(level).record(number, now, delay, eliciting)?
+	engine.received(now)
+}

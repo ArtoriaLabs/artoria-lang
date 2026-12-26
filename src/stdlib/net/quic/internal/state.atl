@@ -1,0 +1,163 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Transport state shared by the packet reader, writer and handshake.
+// All timestamps below are monotonic microseconds.
+
+from std.collections.queue import Queue
+from std.errors import CommonError
+from std.math import min, max
+from std.net.quic.config import Config
+from std.net.quic.protocol import Level, Version
+from std.net.quic.parameters.model import Limits
+from std.net.quic.negotiation import Offer
+from std.net.quic.connection.ids import Identifiers
+from std.net.quic.connection.protection import Pair
+from std.net.quic.connection.space import Space, mtu
+from std.net.quic.crypto.update import Application, Integrity
+from std.net.quic.recovery.path import Path
+from std.net.quic.recovery.rtt import after, never
+from std.net.quic.acknowledgments.report import Span
+from std.net.quic.streams.mux import Mux
+from std.net.tls.protocol import Info
+
+enum Stage: byte {
+	@default initial, handshake, connected, closed
+}
+
+struct Spaces {
+	var first, handshake, application Space
+
+	func new() {
+		pending this.first = Space.new(Level.initial)?
+		pending this.handshake = Space.new(Level.handshake)?
+		pending this.application = Space.new(Level.application)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.application.destroy()
+		this.handshake.destroy()
+		this.first.destroy()
+	}
+
+	@no_heap
+	func select(level Level) @borrow_mut(this) Space => switch level {
+		.initial => this.first,
+		.handshake => this.handshake,
+		.application => this.application,
+	}
+
+	@pure
+	func pending_data() bool =>
+		this.first.pending_data() || this.handshake.pending_data() || this.application.pending_data()
+
+	@pure
+	func ack_time() uint64 =>
+		min(this.first.acknowledgment(), min(this.handshake.acknowledgment(), this.application.acknowledgment()))
+
+	@pure
+	func loss_time() uint64 =>
+		min(this.first.loss(), min(this.handshake.loss(), this.application.loss()))
+}
+
+struct Engine {
+	var stage Stage
+	var path Path
+	var offer Offer
+	var version Version
+	var ids Identifiers
+	var first_keys, handshake_keys Pair
+	var application_keys Application
+	var integrity Integrity
+	var spaces Spaces
+	var token bytes
+	var ranges List<Span>
+	var datagrams Queue<@owned string>
+	var mux Mux
+	var ours, peer Limits
+	var info Info
+	var response byte[8]?
+	var idle, last_active, last_sent uint64
+	var sent_since_receive bool
+	var close_code uint64?
+	var close_application bool
+
+	func new(options Config, offer_in Offer, now uint64) {
+		this.ours = options.policy()?
+		this.offer = offer_in
+		this.version = offer_in.first()
+		if !offer_in.permits(this.version) {
+			return_err CommonError.InvalidArgument
+		}
+		this.ids = Identifiers.generate()?
+		this.first_keys.start(this.version, this.ids.original)?
+		this.path = Path.initial(uint16(mtu))?
+		this.last_active = now
+		this.last_sent = now
+		this.idle = this.ours.idle_ms
+		pending this.spaces = Spaces.new()?
+		this.spaces.first.enable()
+		pending this.token = bytes.new()?
+		pending this.datagrams = Queue<@owned string>.new()?
+		pending this.ranges = List<Span>.new()?
+		pending this.mux = Mux.new(this.ours)?
+	}
+
+	@no_heap
+	func destroy() {
+		this.mux.destroy()
+		this.ranges.destroy()
+		this.datagrams.destroy()
+		this.token.destroy()
+		this.spaces.destroy()
+	}
+
+	@pure
+	func ready() bool => this.stage == Stage.connected
+
+	@pure
+	func waiting() bool => this.spaces.pending_data() || this.mux.waiting() || this.response != null
+
+	@pure
+	func expires() uint64 {
+		if this.idle == 0 || this.idle > never / 1000 {
+			return never
+		}
+		return after(this.last_active, max(this.idle * 1000, this.path.three_probes()))
+	}
+
+	@no_heap
+	func received(now uint64) {
+		this.last_active = now
+		this.sent_since_receive = false
+	}
+
+	@no_heap
+	func sent(now uint64) {
+		this.last_sent = now
+		if !this.sent_since_receive {
+			this.last_active = now
+			this.sent_since_receive = true
+		}
+	}
+
+	@no_heap
+	func discard_first() Result {
+		if this.spaces.first.active {
+			this.first_keys = Pair{}
+			this.spaces.first.discard(this.path)?
+			this.token.clear()
+		}
+	}
+
+	@no_heap
+	func confirm() Result {
+		if !this.path.confirmed {
+			this.path.confirmed = true
+			this.path.validated()
+			this.handshake_keys = Pair{}
+			this.spaces.handshake.discard(this.path)?
+		}
+	}
+}
