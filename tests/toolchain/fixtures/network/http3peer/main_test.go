@@ -7,17 +7,104 @@
 package http_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+// One association, pinned to this test's loopback server. Returning
+// only the TCP port makes the client discover the UDP port on the wire.
+func relayATLHTTP3(t *testing.T, address string) string {
+	t.Helper()
+	origin := netip.MustParseAddrPort(address)
+	if !origin.Addr().Is4() || !origin.Addr().IsLoopback() {
+		t.Fatal("expected IPv4 loopback server")
+	}
+
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{
+		IP: net.IPv4(127, 0, 0, 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		listener.Close()
+	})
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{
+		IP: net.IPv4(127, 0, 0, 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		udp.Close()
+		listener.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		wire, err := listener.AcceptTCP()
+		if err != nil {
+			return
+		}
+
+		defer wire.Close()
+		wire.SetDeadline(time.Now().Add(10 * time.Second))
+		greeting := make([]byte, 3)
+		if _, err := io.ReadFull(wire, greeting); err != nil ||
+			!bytes.Equal(greeting, []byte{5, 1, 0}) {
+			t.Error("bad SOCKS5 greeting")
+			return
+		}
+		wire.Write([]byte{5, 0})
+		request := make([]byte, 10)
+		if _, err := io.ReadFull(wire, request); err != nil ||
+			!bytes.Equal(request, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}) {
+			t.Error("bad UDP ASSOCIATE request")
+			return
+		}
+
+		bound := []byte{5, 0, 0, 1, 127, 0, 0, 1}
+		wire.Write(
+			binary.BigEndian.AppendUint16(bound, udp.LocalAddr().(*net.UDPAddr).AddrPort().Port()),
+		)
+
+		header := binary.BigEndian.AppendUint16([]byte{0, 0, 0, 1, 127, 0, 0, 1}, origin.Port())
+		data := make([]byte, 65535+len(header))
+		var client netip.AddrPort
+		for {
+			n, from, err := udp.ReadFromUDPAddrPort(data[len(header):])
+			if err != nil {
+				return
+			}
+
+			chunk := data[:len(header)+n]
+			if from == origin && client.IsValid() {
+				copy(chunk, header)
+				udp.WriteToUDPAddrPort(chunk, client)
+			} else if (!client.IsValid() || from == client) &&
+				bytes.HasPrefix(chunk[len(header):], header) {
+				client = from
+				udp.WriteToUDPAddrPort(chunk[2*len(header):], origin)
+			}
+		}
+	}()
+	return fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+}
 
 func TestATLHTTP3(t *testing.T) {
 	root := os.Getenv("ATL_PEER_ROOT")
@@ -103,6 +190,7 @@ func TestATLHTTP3(t *testing.T) {
 			os.Getenv("ATL_PEER_CLIENT"),
 			filepath.Join(root, "root.pem"),
 			origin,
+			relayATLHTTP3(t, endpoint.LocalAddr().String()),
 		)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr

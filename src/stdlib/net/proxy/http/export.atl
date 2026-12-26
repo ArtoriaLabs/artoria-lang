@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// HTTP absolute-form and CONNECT serve different uses. TLS to the proxy
+// has its own identity and trust roots, independent of the origin.
+// https://www.rfc-editor.org/rfc/rfc9112#section-3.2.2
+// https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/transport.go#L1377-L1495
+
+from std.crypto.x509.anchors import Anchor
+from std.encoding.base64 import append_encoded
+from std.errors import CommonError
+from std.net.dial import Direct
+from std.net.http.headers import Headers, valid_value
+from std.net.http.http1.upgrade import receive
+from std.net.http.protocol import Versions
+from std.net.http.stream import HttpStream, connect as open_stream
+from std.net.http.transport import Destination
+from std.net.proxy.config import Credentials, validate
+from std.net.proxy.http.tunnel import Tunnel
+from std.net.stream import ByteStream
+from std.net.tls.protocol import Config
+from std.time import Deadline
+
+struct Http {
+	type Stream = Tunnel
+
+	@required @readonly @borrow var host string
+	@required var port uint16
+	var secure, tunnel_only bool
+	var tls Config
+	@readonly @borrow var trust Anchor[]
+	@readonly var credentials Credentials
+	@readonly @borrow var authorization string
+	var max_headers usize
+
+	@private @readonly
+	func open(deadline Deadline) Result<HttpStream> {
+		target := Destination{
+			host: this.host, port: this.port, secure: this.secure, trust: this.trust,
+			tls: this.tls, versions: Versions.http11,
+		}
+		return open_stream(Direct{}, target, deadline)
+	}
+
+	@private @readonly
+	func authenticate(@borrow_mut out bytes) Result {
+		if this.credentials.supplied() {
+			if this.authorization.len != 0 || this.credentials.username.contains(":") {
+				return_err CommonError.InvalidArgument
+			}
+			scoped data := bytes.new()?
+			data.extend(this.credentials.username)?
+			data.append(':')?
+			data.extend(this.credentials.password)?
+			out.extend("Basic ")?
+			return append_encoded(out, data.view())
+		}
+		if !valid_value(this.authorization) {
+			return_err CommonError.InvalidArgument
+		}
+		out.extend(this.authorization)?
+	}
+
+	@readonly
+	func forward_http(target_host string, target_port uint16, deadline Deadline) Result<Stream> {
+		if this.tunnel_only {
+			return this.connect(target_host, target_port, deadline)
+		}
+		validate(target_host, target_port)?
+		pending header := bytes.new()?
+		this.authenticate(header)?
+		pending wire := this.open(deadline)?
+		return Tunnel.new(move(wire), move(header), true)
+	}
+
+	// The caller may supply a connection made by another dialer. Bytes
+	// following the successful response are appended to initial.
+	@readonly
+	func establish(@borrow_mut wire ByteStream, target_host string, target_port uint16, deadline Deadline,
+					@borrow_mut initial bytes) Result {
+		validate(target_host, target_port)?
+		scoped authority := target_host.contains(":") ? f"[{target_host}]:{target_port}"? : f"{target_host}:{target_port}"?
+		scoped request := bytes.new()?
+		request.extend("CONNECT ")?
+		request.extend(authority)?
+		request.extend(" HTTP/1.1\r\nHost: ")?
+		request.extend(authority)?
+		if this.authorization.len != 0 || this.credentials.supplied() {
+			request.extend("\r\nProxy-Authorization: ")?
+			this.authenticate(request)?
+		}
+		request.extend("\r\n\r\n")?
+		wire.write(request.text(), deadline)?
+		scoped fields := Headers.new()?
+		limit := this.max_headers == 0 ? usize(65536) : this.max_headers
+		status := receive(wire, fields, initial, deadline, limit)?
+		if status == 407 || status == 403 {
+			return_err CommonError.PermissionDenied
+		}
+		if status < 200 || status >= 300 {
+			return_err CommonError.IO
+		}
+	}
+
+	@readonly
+	func connect(target_host string, target_port uint16, deadline Deadline) Result<Stream> {
+		pending wire := this.open(deadline)?
+		pending initial := bytes.new()?
+		this.establish(wire, target_host, target_port, deadline, initial)?
+		return Tunnel.new(move(wire), move(initial), false)
+	}
+}

@@ -1,0 +1,104 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.archive.zip.format import Method
+from std.archive.zip.write.headers import Header, Member, finish as finish_directory
+from std.archive.zip.write.source import Producer, Buffer, Stream, Store, Counter, Compressor
+from std.compress import Transform, Level
+import std.compress.deflate
+import std.compress.zstd
+from std.errors import CommonError
+from std.io import Writer as Destination, Reader
+
+// Keep only central directory records in memory. A failed write leaves
+// a partial archive, so a subsequent finish cannot silently approve it.
+@no_copy
+struct Writer {
+	@private @borrow_mut var sink Destination
+	@private var directory bytes
+	@private var position uint64
+	@private var closed, wide bool
+	@private_set var count uint64
+
+	@no_heap @depends(destination)
+	func new(@borrow_mut destination Destination) {
+		this.sink = destination
+		this.directory = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() => this.directory.destroy()
+
+	func add(name string, data byte[], method Method = Method.deflate, level Level = Level.balanced) Result =>
+		this.add_file(Header{name: name}, data, method, level)
+
+	func add_file(header Header, data byte[], method Method = Method.deflate, level Level = Level.balanced) Result {
+		input := Buffer{data: data}
+		this.produce(header, input, method, level, uint64(data.len))?
+	}
+
+	func add_from(header Header, @borrow_mut source Reader, method Method = Method.deflate,
+			level Level = Level.balanced, size uint64? = null) Result {
+		input := Stream{input: source}
+		this.produce(header, input, method, level, size)?
+	}
+
+	func produce(header Header, @borrow_mut source Producer, method Method = Method.deflate,
+			level Level = Level.balanced, size uint64? = null) Result {
+		if method == Method.store {
+			var store Store
+			return this.add_with(header, source, uint16(method), store, size)
+		}
+		if method == Method.deflate {
+			scoped encoder := deflate.Encoder.new(level)?
+			return this.add_with(header, source, uint16(method), encoder, size)
+		}
+		scoped encoder := zstd.Encoder.new(level, size)?
+		return this.add_with(header, source, uint16(method), encoder, size)
+	}
+
+	// Method numbers are open. A caller supplying a compressor can reuse
+	// its workspace for multiple entries by resetting it between calls.
+	func add_with(header Header, @borrow_mut source Producer, code uint16, @borrow_mut encoder Transform,
+			size uint64? = null) Result {
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		header.validate()?
+		folder := header.name.ends_with("/")
+		if folder && (code != uint16(Method.store) || (size ?? 0) != 0) {
+			return_err CommonError.InvalidArgument
+		}
+		this.closed = true
+		file := Member{position: this.position, method: code, wide: (size ?? 0x80000000) >= 0x80000000}
+		prefix := file.begin(header, this.sink)?
+		{
+			counter := Counter{destination: this.sink}
+			{
+				stream := Compressor{encoder: encoder, destination: counter, expected: size}
+				source.send(stream)?
+				stream.finish()?
+				file.size = stream.size
+				file.checksum = stream.checksum
+			}
+			file.packed = counter.size
+		}
+		if folder && (file.size != 0 || file.packed != 0) {
+			return_err CommonError.InvalidValue
+		}
+		suffix := file.end(this.sink)?
+		file.record(header, this.directory)?
+		this.position = checked(this.position + uint64(prefix) + file.packed + uint64(suffix))?
+		this.count = checked(this.count + 1)?
+		this.wide = this.wide || file.wide
+		this.closed = false
+	}
+
+	func finish(comment string = "") Result {
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		this.closed = true
+		finish_directory(this.sink, this.directory.view(), this.count, this.position, this.wide, comment)?
+	}
+}

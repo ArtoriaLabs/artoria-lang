@@ -1,0 +1,98 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.errors import CommonError
+from std.fs.path import Path
+from std.net.http import Client, TrustStore, Versions
+from std.net.proxy import Credentials, Http, Socks5, Resolution
+from std.net.stream import read_exact
+from std.time import Deadline, Duration, second
+import std.os.arguments as os
+
+@no_heap
+func budget() Deadline => Deadline.after(Duration{ns: 5 * second})
+
+func tunnels(proxy Http) Result {
+	scoped input := proxy.connect("::1", 1234, budget())?
+	scoped data := bytes.new()?
+	read_exact(input, data, 5, budget())?
+	assert(data.text() == "hello")?
+	input.write("ok", budget())?
+	denied := proxy.connect("denied.invalid", 80, budget())
+	if denied is Result.Success {
+		wire := move(denied.value)
+		wire.destroy()
+		return_err CommonError.AssertionFailed
+	}
+	blocked := denied.error is CommonError.PermissionDenied
+	denied.ignore_error()
+	assert(blocked)?
+}
+
+func socks(proxy Socks5) Result {
+	scoped v6 := proxy.connect("2001:db8::1", 1234, budget())?
+	scoped data := bytes.new()?
+	read_exact(v6, data, 5, budget())?
+	assert(data.text() == "hello")?
+	v6.write("ok", budget())?
+
+	direct := Socks5{host: proxy.host, port: proxy.port, resolution: Resolution.local}
+	scoped v4 := direct.connect("localhost", 1234, budget())?
+	data.clear()
+	read_exact(v4, data, 5, budget())?
+	assert(data.text() == "hello")?
+	v4.write("ok", budget())?
+
+	scoped relay := proxy.associate("stream.invalid", 9443, budget())?
+	relay.send_until("a\x00b", budget())?
+	data.clear()
+	assert(relay.receive_until(data, 3, budget())? == 3 && data.text() == "a\x00b")?
+	relay.send_until("", budget())?
+	assert(relay.receive_until(data, 8, budget())? == 0 && data.len == 3)?
+}
+
+func run() Result<void, Error> {
+	scoped file := Path.argument(0)?
+	scoped pem := file.read_text()?
+	scoped roots := TrustStore.from_pem(pem)?
+	auth := Credentials{username: "user", password: "pass"}
+	clear := Http{host: "127.0.0.1", port: uint16.parse(os.arg(1)?)?, credentials: auth}
+	secure := Http{
+		host: "localhost", port: uint16.parse(os.arg(2)?)?, secure: true, trust: roots, credentials: auth,
+	}
+	other := Socks5{host: "127.0.0.1", port: uint16.parse(os.arg(3)?)?, credentials: auth}
+	tunnels(clear).return_err("CONNECT switch")
+	socks(other).return_err("SOCKS5 stream and datagram")
+
+	client := Client{trust: roots}
+	const target = "http://origin.invalid:8050/start?x=1"
+	const identity = "https://localhost:8443/identity"
+	scoped a := client.via(clear).get(target).return_err("forward HTTP")
+	scoped b := client.via(secure).get(target).return_err("forward HTTPS")
+	scoped c := client.via(other).get(target).return_err("SOCKS5 HTTP")
+	assert(a.body() == "absolute" && b.body() == "absolute" && c.body() == "origin")?
+	scoped d := client.via(clear).get(identity).return_err("CONNECT with TLS")
+	scoped e := client.via(secure).get(identity).return_err("TLS inside TLS")
+	scoped f := client.via(other).get(identity).return_err("SOCKS5 with TLS")
+	assert(d.body() == "private" && e.body() == "private" && f.body() == "private")?
+	disabled := Client{versions: Versions.http3}.via(clear).get(identity)
+	if disabled is Result.Success {
+		response := move(disabled.value)
+		response.destroy()
+		return_err Error.literal("TCP route unexpectedly sent HTTP/3")
+	}
+	unsupported := disabled.error is CommonError.Unsupported
+	disabled.ignore_error()
+	assert(unsupported)?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}

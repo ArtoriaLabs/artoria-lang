@@ -21,6 +21,7 @@ from pathlib import Path
 
 from certificates import Certificates
 from native import run
+import proxy_loopback
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "network"
 
@@ -288,6 +289,7 @@ def verify(compiler, work):
         run([build(compiler, work, "certificates"), fixtures.directory])
         print("Verified private certificate paths and service identities")
         verify_tls(build(compiler, work, "https"), fixtures)
+        proxy_loopback.verify(build(compiler, work, "proxy"), fixtures.directory, serve)
         verify_protocols(compiler, work, fixtures.directory)
 
 

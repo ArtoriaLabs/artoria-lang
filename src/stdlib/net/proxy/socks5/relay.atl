@@ -1,0 +1,94 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc1928#section-7
+// A UDP association lives only as long as its TCP control connection.
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.proxy.socks5.address import Address, Kind
+from std.net.stream import TcpStream
+from std.net.udp import Udp
+from std.text.ascii import equal_fold
+from std.time import Deadline
+
+@private
+func open(proxy string, bound Address, deadline Deadline) Result<Udp> {
+	if bound.kind() == Kind.domain {
+		return Udp.new(bound.domain(), bound.port, deadline.budget()?)
+	}
+	if bound.ip.unspecified() {
+		return Udp.new(proxy, bound.port, deadline.budget()?)
+	}
+	scoped host := f"{bound.ip}"?
+	return Udp.new(host, bound.port, deadline.budget()?)
+}
+
+struct Relay {
+	@private var control TcpStream
+	@private var udp Udp
+	@private var peer Address
+	@private var header, packet bytes
+
+	func new(connection @owned TcpStream, proxy string, bound, target Address, deadline Deadline) {
+		pending this.control = move(connection)
+		this.peer = target
+		pending this.udp = open(proxy, bound, deadline)?
+		pending this.header = bytes.new(22)?
+		this.header.extend(byte[3]{0, 0, 0})?
+		target.append_to(this.header)?
+		pending this.packet = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.packet.destroy()
+		this.header.destroy()
+		this.udp.destroy()
+		this.control.destroy()
+	}
+
+	func send_until(data string, deadline Deadline) Result {
+		if checked(data.len + this.header.len)? > 65535 {
+			return_err CommonError.Bounds
+		}
+		this.packet.clear()
+		this.packet.extend(this.header.view())?
+		this.packet.extend(data)?
+		this.udp.send_until(this.packet.text(), deadline)?
+	}
+
+	@private @pure
+	func accepts(source Address) bool {
+		if source.port != this.peer.port {
+			return false
+		}
+		if this.peer.kind() == Kind.domain {
+			// The proxy can return its resolved address or the original name.
+			return source.kind() != Kind.domain || equal_fold(this.peer.domain(), source.domain())
+		}
+		return source.kind() == this.peer.kind() && this.peer.ip.view().text() == source.ip.view().text()
+	}
+
+	func receive_until(@borrow_mut buffer bytes, limit usize, deadline Deadline) Result<usize> {
+		for {
+			this.packet.clear()
+			n := this.udp.receive_until(this.packet, 65535, deadline)?
+			// Without fragment reassembly RFC 1928 requires discarding
+			// nonzero FRAG. The absolute deadline applies across discards.
+			if n < 4 || this.packet.at(0)? != 0 || this.packet.at(1)? != 0 || this.packet.at(2)? != 0 {
+				continue
+			}
+			src := input(this.packet.text().drop(3))
+			origin := Address.take(src)?
+			if !this.accepts(origin) {
+				continue
+			}
+			if src.remaining() > limit {
+				return_err CommonError.CapacityExceeded
+			}
+			buffer.extend(src.data.drop(src.pos))?
+			return src.remaining()
+		}
+	}
+}

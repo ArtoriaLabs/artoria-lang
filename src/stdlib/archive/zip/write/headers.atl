@@ -1,0 +1,165 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Write sizes at the end of each member, so the destination need never
+// seek. Unknown bounds reserve 64-bit size fields before the first byte.
+// https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT#section-4.3
+
+from std.archive.zip.format import (
+	Flags, Method, local_header, descriptor, directory_header, directory_end,
+	wide_end, wide_locator, long_max, short_max, relative,
+)
+from std.errors import CommonError
+from std.io import Writer
+import std.text.utf8
+
+struct Header {
+	@required @readonly @borrow var name string
+	@readonly @borrow var comment string
+	// DOS date and time. Default to 1980-01-01, including on bare metal.
+	var modified uint32 = 0x00210000
+	var unix_mode uint16
+
+	@pure
+	func validate() Result {
+		if !relative(this.name) || this.name.len > short_max || this.comment.len > short_max ||
+			!utf8.valid(this.name) || !utf8.valid(this.comment) {
+			return_err CommonError.InvalidArgument
+		}
+	}
+}
+
+struct Member {
+	var position, size, packed uint64
+	var method uint16
+	var checksum uint32
+	var wide bool
+
+	@private @pure
+	func version() uint16 {
+		if this.method == uint16(Method.zstd) {
+			return 63
+		}
+		return this.wide || this.position >= long_max ? uint16(45) : uint16(20)
+	}
+
+	@readonly
+	func begin(header Header, @borrow_mut out Writer) Result<usize> {
+		var raw byte[50]
+		raw.write_le(0, local_header)?
+		raw.write_le(4, this.version())?
+		raw.write_le(6, uint16(Flags.utf8 | Flags.sizes_follow))?
+		raw.write_le(8, this.method)?
+		raw.write_le(10, header.modified)?
+		raw.write_le(26, uint16.try_from(header.name.len)?)?
+		if this.wide {
+			raw.write_le(18, long_max)?
+			raw.write_le(22, long_max)?
+			raw.write_le(28, uint16(20))?
+			raw.write_le(30, uint16(1))?
+			raw.write_le(32, uint16(16))?
+		}
+		out.write_bytes(raw[..30])?
+		out.write_bytes(header.name.view())?
+		if this.wide {
+			out.write_bytes(raw[30..])?
+		}
+		return checked(header.name.len + (this.wide ? usize(50) : usize(30)))
+	}
+
+	@readonly
+	func end(@borrow_mut out Writer) Result<usize> {
+		var raw byte[24]
+		raw.write_le(0, descriptor)?
+		raw.write_le(4, this.checksum)?
+		if this.wide {
+			raw.write_le(8, this.packed)?
+			raw.write_le(16, this.size)?
+			out.write_bytes(raw)?
+			return 24
+		}
+		if this.packed >= long_max || this.size >= long_max {
+			return_err CommonError.CapacityExceeded
+		}
+		raw.write_le(8, uint32.try_from(this.packed)?)?
+		raw.write_le(12, uint32.try_from(this.size)?)?
+		out.write_bytes(raw[..16])?
+		return 16
+	}
+
+	func record(header Header, @borrow_mut directory bytes) Result {
+		var raw byte[46]
+		raw.write_le(0, directory_header)?
+		raw.write_le(4, uint16(0x033f))?
+		raw.write_le(6, this.version())?
+		raw.write_le(8, uint16(Flags.utf8 | Flags.sizes_follow))?
+		raw.write_le(10, this.method)?
+		raw.write_le(12, header.modified)?
+		raw.write_le(16, this.checksum)?
+		raw.write_le(20, this.wide ? long_max : uint32.try_from(this.packed)?)?
+		raw.write_le(24, this.wide ? long_max : uint32.try_from(this.size)?)?
+		raw.write_le(28, uint16.try_from(header.name.len)?)?
+		raw.write_le(32, uint16.try_from(header.comment.len)?)?
+		folder := header.name.ends_with("/")
+		mode := header.unix_mode != 0 ? header.unix_mode : folder ? uint16(0x41ed) : uint16(0x81a4)
+		raw.write_le(38, (uint32(mode) << 16) | (folder ? uint32(16) : uint32(0)))?
+		far := this.position >= long_max
+		raw.write_le(42, far ? long_max : uint32.try_from(this.position)?)?
+
+		// ZIP64 lists only the fields that use a sentinel, in wire order.
+		var extra byte[28]
+		var count usize
+		if this.wide || far {
+			count = this.wide ? usize(20) : usize(4)
+			if this.wide {
+				extra.write_le(4, this.size)?
+				extra.write_le(12, this.packed)?
+			}
+			if far {
+				extra.write_le(count, this.position)?
+				count = checked(count + 8)?
+			}
+			raw.write_le(30, uint16.try_from(count)?)?
+			extra.write_le(0, uint16(1))?
+			extra.write_le(2, uint16.try_from(checked(count - 4)?)?)?
+		}
+		directory.extend(raw)?
+		directory.append_text(header.name)?
+		directory.extend(extra.prefix(count))?
+		directory.append_text(header.comment)?
+	}
+}
+
+func finish(@borrow_mut out Writer, directory byte[], count, offset uint64, zip64 bool, comment string) Result {
+	if comment.len > short_max {
+		return_err CommonError.InvalidArgument
+	}
+	out.write_bytes(directory)?
+	wide := zip64 || count >= short_max || offset >= long_max || directory.len >= long_max
+	if wide {
+		var record byte[76]
+		record.write_le(0, wide_end)?
+		record.write_le(4, uint64(44))?
+		record.write_le(12, uint16(0x033f))?
+		record.write_le(14, uint16(45))?
+		record.write_le(24, count)?
+		record.write_le(32, count)?
+		record.write_le(40, uint64(directory.len))?
+		record.write_le(48, offset)?
+		record.write_le(56, wide_locator)?
+		record.write_le(64, checked(offset + uint64(directory.len))?)?
+		record.write_le(72, uint32(1))?
+		out.write_bytes(record)?
+	}
+	var tail byte[22]
+	tail.write_le(0, directory_end)?
+	tail.write_le(8, wide ? short_max : uint16.try_from(count)?)?
+	tail.write_le(10, wide ? short_max : uint16.try_from(count)?)?
+	tail.write_le(12, wide ? long_max : uint32.try_from(directory.len)?)?
+	tail.write_le(16, wide ? long_max : uint32.try_from(offset)?)?
+	tail.write_le(20, uint16.try_from(comment.len)?)?
+	out.write_bytes(tail)?
+	if comment.len != 0 {
+		out.write_bytes(comment.view())?
+	}
+}

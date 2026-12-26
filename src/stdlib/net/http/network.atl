@@ -9,17 +9,15 @@ from std.net.http.http3.session import Session as Session3
 from std.net.http.protocol import Version, Versions
 from std.net.http.http3.settings import Qpack
 from std.net.http.transport import Destination, Request
-from std.net.http.stream import Stream
+from std.net.http.stream import HttpStream, connect
 from std.net.http.response import Response
-from std.net.stream import Duplex, TcpStream
-from std.net.tls.stream import TcpTls
-from std.net.tls.alpn import ProtocolList
+from std.net.stream import Duplex
+from std.net.dial import Dialer, DatagramDialer, Direct
 from std.net.tls.protocol import Info, Version as TlsVersion
 from std.net.quic import Offer
-from std.net.udp import Udp
 from std.time import Deadline, Duration, second
 
-@private type TcpChannel = StreamConnection<@owned Stream>
+@private type TcpChannel = StreamConnection<@owned HttpStream>
 
 struct Network {
 	type Connection = NetworkConnection
@@ -28,7 +26,7 @@ struct Network {
 
 	@private @readonly
 	func datagram(destination Destination, deadline Deadline) Result<Connection> {
-		socket := Udp.new(destination.host, destination.port, deadline.budget()?)?
+		socket := Direct{}.associate(destination.host, destination.port, deadline)?
 		return Connection.Quic(Session3.new(move(socket), destination, deadline, this.quic_versions, this.qpack)?)
 	}
 
@@ -57,25 +55,43 @@ struct Network {
 		if !tcp {
 			return_err CommonError.Unsupported
 		}
-		return Connection.Tcp(open_stream(destination, allowed, deadline)?)
+		return Connection.Tcp(Via<Direct>{dialer: Direct{}}.open(destination, deadline)?)
 	}
 }
 
-@private
-func open_stream(destination Destination, allowed Versions, deadline Deadline) Result<TcpChannel> {
-	if !destination.secure {
-		selected := allowed.stream(false, "")?
-		socket := TcpStream.new(destination.host, destination.port, deadline)?
-		return TcpChannel.start(Stream.Clear(move(socket)), selected, destination, deadline)
-	}
+// Explicit routes never fall back to a direct socket. Only the stream
+// owner varies. Parsing, policies and the proxy handshakes stay shared.
+struct Via<D Dialer> {
+	type Connection = StreamConnection<@owned HttpStream<@owned D.Stream>>
+	@readonly @required var dialer D
 
-	scoped protocols := ProtocolList.new()?
-	allowed.offer(protocols)?
-	socket := TcpStream.new(destination.host, destination.port, deadline)?
-	pending tls := TcpTls.new(move(socket), destination.host, destination.trust,
-							destination.tls, protocols, deadline)?
-	selected := allowed.stream(true, tls.tls_info().protocol())?
-	return TcpChannel.start(Stream.Secure(move(tls)), selected, destination, deadline)
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		allowed := destination.versions.enabled()
+		if !allowed.has_any(Versions.http10 | Versions.http11 | Versions.http2) {
+			return_err CommonError.Unsupported
+		}
+		pending socket := connect(this.dialer, destination, deadline, allow_forward: true)?
+		selected := allowed.stream(destination.secure, socket.tls_info().protocol())?
+		return Connection.start(move(socket), selected, destination, deadline)
+	}
+}
+
+struct Datagrams<D DatagramDialer> {
+	type Connection = Session3<@owned D.Socket>
+	@readonly @required var dialer D
+	var quic_versions Offer?
+	var qpack Qpack?
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		if !destination.secure || !destination.versions.enabled().has(Versions.http3) ||
+			!destination.tls.supports(TlsVersion.tls13) {
+			return_err CommonError.Unsupported
+		}
+		socket := this.dialer.associate(destination.host, destination.port, deadline)?
+		return Connection.new(move(socket), destination, deadline, this.quic_versions, this.qpack)
+	}
 }
 
 oneof NetworkConnection {

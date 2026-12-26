@@ -1,0 +1,130 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 6455 sections 5.2-5.5. Parse at most 14 bytes before deciding
+// whether the payload is admissible. No allocation depends on the header.
+// https://www.rfc-editor.org/rfc/rfc6455#section-5.2
+
+from std.encoding.binary.reader import input
+from std.encoding.endian import append_be, append_le
+from std.errors import CommonError
+from std.memory.layout import bit_cast
+
+enum Role: byte {
+	@default client, server
+}
+
+enum Opcode: byte {
+	@default continuation = 0, text = 1, binary = 2, close = 8, ping = 9, pong = 10
+
+	@pure
+	func control() bool => byte(this) >= 8
+}
+
+bitflags Flags: byte {
+	none = 0, compressed = 64, final = 128
+}
+
+@pure
+func header_size(second byte) usize {
+	width := switch second & 127 {
+		126 => usize(2),
+		127 => usize(8),
+		_ => usize(0),
+	}
+	return (second >= 128 ? usize(6) : usize(2)) + width
+}
+
+struct Header {
+	var opcode Opcode
+	var flags Flags
+	var size usize
+	var key uint32
+	var masked bool
+
+	@private @pure
+	func validate() Result {
+		if this.opcode.control() {
+			if this.flags != Flags.final || this.size > 125 || (this.opcode == Opcode.close && this.size == 1) {
+				return_err CommonError.InvalidValue
+			}
+		} else if this.opcode == Opcode.continuation && this.flags.has(Flags.compressed) {
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@pure
+	static func parse(data byte[], receiver Role, limit usize) Result<Header> {
+		src := input(data.text())
+		first := src.read_byte()?
+		second := src.read_byte()?
+		h := Header{
+			opcode: Opcode.new(first & 15)?, flags: Flags.new(first & 0xf0)?, masked: second >= 128,
+		}
+		if h.masked != (receiver == Role.server) {
+			return_err CommonError.InvalidValue
+		}
+		code := second & 127
+		length := uint64(code)
+		if code == 126 {
+			length = uint64(src.read_be<uint16>()?)
+			if length < 126 {
+				return_err CommonError.InvalidValue
+			}
+		} else if code == 127 {
+			length = src.read_be<uint64>()?
+			if length <= 65535 || length >> 63 != 0 {
+				return_err CommonError.InvalidValue
+			}
+		}
+		if length > limit {
+			return_err CommonError.CapacityExceeded
+		}
+		h.size = usize.try_from(length)?
+		if h.masked {
+			h.key = src.read_le<uint32>()?
+		}
+		src.finish()?
+		h.validate()?
+		return h
+	}
+
+	@readonly
+	func append_to(@borrow_mut out bytes) Result {
+		this.validate()?
+		if uint64(this.size) > 0x7fffffffffffffff {
+			return_err CommonError.InvalidArgument
+		}
+		count := this.size
+		out.append(byte(this.flags) | byte(this.opcode))?
+		flag := this.masked ? byte(128) : byte(0)
+		if count < 126 {
+			out.append(flag | byte(count))?
+		} else if count <= 65535 {
+			out.append(flag | 126)?
+			append_be(out, uint16(count))?
+		} else {
+			out.append(flag | 127)?
+			append_be(out, uint64(this.size))?
+		}
+		if this.masked {
+			append_le(out, this.key)?
+		}
+	}
+}
+
+// Rotate once per input fragment. Full iterations XOR 32-byte groups,
+// with the same loop also handling the last incomplete group.
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Net.WebSockets/src/System/Net/WebSockets/ManagedWebSocket.cs#L1524-L1583
+@no_heap
+func apply_mask(@borrow_mut data byte[], key uint32, offset usize = 0) {
+	k := key.rotate_right((offset & 3) * 8)
+	pattern := bit_cast<byte[32]>(uint32[8]{k, k, k, k, k, k, k, k})
+	var pos usize
+	for pos < data.len {
+		for (@borrow_mut dst), src in zip_shortest(data[pos..], pattern) {
+			dst ^= src
+		}
+		pos += 32
+	}
+}

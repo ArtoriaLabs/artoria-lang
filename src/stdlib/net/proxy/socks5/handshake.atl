@@ -1,0 +1,96 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc1928#section-3
+// https://www.rfc-editor.org/rfc/rfc1929#section-2
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/socks_bundle.go#L56-L148
+
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.proxy.config import Credentials
+from std.net.proxy.socks5.address import Address, Kind
+from std.net.stream import ByteStream, read_exact
+from std.time import Deadline
+
+enum Command: byte {
+	@default connect = 1, bind = 2, associate = 3
+}
+
+enum Authentication: byte {
+	@default none = 0, password = 2
+}
+
+enum Reply: byte {
+	@default success, failure, denied, network, host, refused, expired, command, address
+}
+
+// Only offer a method the caller chose. In particular a credentialed
+// connection never silently falls back to anonymous access.
+func authenticate(@borrow_mut stream ByteStream, credentials Credentials, deadline Deadline) Result {
+	login := credentials.supplied()
+	if login && (credentials.username.len == 0 || credentials.username.len > 255 ||
+			credentials.password.len == 0 || credentials.password.len > 255) {
+		return_err CommonError.InvalidArgument
+	}
+	method := login ? Authentication.password : Authentication.none
+	hello := byte[3]{5, 1, byte(method)}
+	stream.write(hello.view().text(), deadline)?
+	scoped data := bytes.new(2)?
+	read_exact(stream, data, 2, deadline)?
+	if data.at(0)? != 5 {
+		return_err CommonError.InvalidValue
+	}
+	if data.at(1)? != byte(method) {
+		return_err CommonError.PermissionDenied
+	}
+	if login {
+		data.clear()
+		data.append(1)?
+		data.append(byte.try_from(credentials.username.len)?)?
+		data.extend(credentials.username)?
+		data.append(byte.try_from(credentials.password.len)?)?
+		data.extend(credentials.password)?
+		stream.write(data.text(), deadline)?
+		data.clear()
+		read_exact(stream, data, 2, deadline)?
+		if data.at(0)? != 1 || data.at(1)? != 0 {
+			return_err CommonError.PermissionDenied
+		}
+	}
+}
+
+func request(@borrow_mut stream ByteStream, command Command, address Address, deadline Deadline) Result<Address> {
+	scoped data := bytes.new(22)?
+	data.extend(byte[3]{5, byte(command), 0})?
+	address.append_to(data)?
+	stream.write(data.text(), deadline)?
+	return read_reply(stream, deadline)
+}
+
+// BIND has two replies. Read just the current reply, even when other
+// protocol data is already waiting on the stream.
+func read_reply(@borrow_mut stream ByteStream, deadline Deadline) Result<Address> {
+	scoped data := bytes.new(22)?
+	read_exact(stream, data, 4, deadline)?
+	if data.at(0)? != 5 || data.at(2)? != 0 {
+		return_err CommonError.InvalidValue
+	}
+	status := Reply.new(data.at(1)?)?
+	if status != Reply.success {
+		return_err switch status {
+			.denied => CommonError.PermissionDenied,
+			.expired => CommonError.TimedOut,
+			(.address, .command) => CommonError.Unsupported,
+			_ => CommonError.IO,
+		}
+	}
+	form := Kind.new(data.at(3)?)?
+	count := form == Kind.ipv4 ? usize(4) : usize(16)
+	if form == Kind.domain {
+		read_exact(stream, data, 1, deadline)?
+		count = usize(data.at(4)?)
+	}
+	read_exact(stream, data, checked(count + 2)?, deadline)?
+	src := input(data.text().drop(3))
+	return Address.take(src)
+}

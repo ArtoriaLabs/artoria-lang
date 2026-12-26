@@ -4,9 +4,11 @@
 """Exchange compressed streams in both directions with independent implementations."""
 
 import gzip
+import io
 import random
 import sys
 import tempfile
+import zipfile
 import zlib
 from pathlib import Path
 
@@ -93,12 +95,59 @@ def verify_zstd(program, folder):
     print("Verified Zstandard frames, checksums, raw and trained dictionaries")
 
 
+class Pipe(io.BytesIO):
+    def seek(self, *args):
+        raise io.UnsupportedOperation("stream has no seek")
+
+
+def verify_zip(program, folder):
+    source = folder / "incoming.zip"
+    result = folder / "outgoing.zip"
+    rng = random.Random(539)
+    entries = [
+        ("data/", zipfile.ZIP_STORED, b""),
+        ("data/café.txt", zipfile.ZIP_DEFLATED, b"atl" * 110003),
+        ("random.bin", zipfile.ZIP_STORED, rng.randbytes(75001)),
+    ]
+    for stream in (False, True):
+        for wide in (False, True):
+            items = list(entries)
+            if stream:
+                items.append(("file.stream", zipfile.ZIP_DEFLATED, b"\0\xff" * 32770))
+                if hasattr(zipfile, "ZIP_ZSTANDARD"):
+                    items.append(("next.stream", zipfile.ZIP_ZSTANDARD, rng.randbytes(4000) * 100))
+            raw = Pipe() if stream else io.BytesIO()
+            with zipfile.ZipFile(raw, "w") as archive:
+                archive.comment = b"archive comment"
+                for name, method, data in items:
+                    info = zipfile.ZipInfo(name, (2022, 4, 7, 17, 18, 22))
+                    info.compress_type = method
+                    info.comment = b"entry " + name.encode()
+                    with archive.open(info, "w", force_zip64=wide) as entry:
+                        entry.write(data)
+            source.write_bytes((b"before archive" if wide else b"") + raw.getvalue())
+            result.unlink(missing_ok=True)
+            run([program, source, result], timeout=30)
+            with zipfile.ZipFile(result) as check:
+                if check.comment != archive.comment or check.namelist() != archive.namelist():
+                    raise ValueError("ZIP directory mismatch")
+                for actual, expected, (_, _, data) in zip(check.infolist(), archive.infolist(), items):
+                    if check.read(actual) != data or actual.comment != expected.comment:
+                        raise ValueError(f"ZIP content mismatch for {actual.filename}")
+                    if actual.compress_type != expected.compress_type or actual.date_time != expected.date_time:
+                        raise ValueError(f"ZIP metadata mismatch for {actual.filename}")
+    print("Verified ZIP and ZIP64, streamed descriptors, prefixed archives and Unicode names")
+
+
 def verify(compiler, work):
     program = work / ("codec.exe" if sys.platform == "win32" else "codec")
     run([compiler, "build", "-O2", "-verify-ir", "-o", program, FIXTURES / "codec.atl"])
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         verify_deflate(program, Path(tmp))
         verify_zstd(program, Path(tmp))
+        archive = program.with_name("archive" + program.suffix)
+        run([compiler, "build", "-O2", "-verify-ir", "-o", archive, FIXTURES / "archive.atl"])
+        verify_zip(archive, Path(tmp))
 
 
 if __name__ == "__main__":
