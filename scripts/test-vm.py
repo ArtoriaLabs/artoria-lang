@@ -54,7 +54,7 @@ def package(stream, build, compiler, targets):
                 path = source.relative_to(ROOT)
                 if any(part.startswith(".") for part in path.parts):
                     continue
-                if source.suffix in {".atl", ".mod", ".py", ".proto", ".txt", ".s"} and source.is_file():
+                if source.suffix in {".atl", ".mod", ".py", ".proto", ".txt", ".s", ".go"} and source.is_file():
                     tar.add(source, str(path))
         for target in targets:
             sdk = build / target

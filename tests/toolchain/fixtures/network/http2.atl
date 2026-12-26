@@ -1,0 +1,70 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+import std.os.arguments as os
+from std.fs.path import Path
+from std.net.http import Client, Headers, Method, TrustStore, Version, Versions
+from std.net.tls import Config, Version as TLS
+
+func multiplex(client Client, origin string) Result<void, Error> {
+	pending session := client.open(origin).return_err("opening an HTTP/2 session")
+	assert(session.version() == Version.http2)?
+	first := session.submit(Method.get, "/first").return_err("submitting the blocked stream")
+	second := session.submit(Method.get, "/second").return_err("submitting a concurrent stream")
+	scoped later := session.receive(second).return_err("receiving the second stream")
+	scoped earlier := session.receive(first).return_err("receiving the first stream")
+	assert(later.body() == "second" && earlier.body() == "first")?
+	assert(later.version == Version.http2 && (earlier.headers.get("x-protocol") ?? "") == "HTTP/2.0")?
+	assert((later.headers.get("x-connection") ?? "") == (earlier.headers.get("x-connection") ?? "missing"))?
+	scoped headers := Headers.new()?
+	headers.add("X-Source", "ATL")?
+	headers.add("Authorization", "test", sensitive: true)?
+	scoped data := "hello\x00\xff".repeat(720001)?
+	scoped echo := session.post("/echo?full=true#client", data, headers).return_err("large HTTP/2 exchange")
+	assert(echo.body() == data && (echo.trailers.get("x-finished") ?? "") == "yes")?
+	scoped empty := session.get("/empty").return_err("reusing the connection")
+	assert(empty.status == 204 && empty.body().len == 0 && session.ready())?
+	move(session).close().return_err("closing the HTTP/2 session")
+}
+
+func run() Result<void, Error> {
+	scoped file := Path.argument(0)?
+	scoped pem := file.read_text()?
+	scoped roots := TrustStore.from_pem(pem)?
+	clear := os.arg(1)?
+	secure := os.arg(2)?
+	legacy := os.arg(3)?
+	client := Client{trust: roots}
+	scoped default_response := client.get(secure).return_err("HTTP/1.1 by default")
+	assert(default_response.version == Version.http11 && default_response.body() == "HTTP/1.1")?
+	client.versions = Versions.http10
+	scoped old := client.get(clear).return_err("HTTP/1.0 request")
+	assert(old.body() == "HTTP/1.0")?
+	client.versions = Versions.http2
+	multiplex(client, clear).return_err("cleartext HTTP/2")
+	failure := client.get(legacy)
+	if failure is Result.Success {
+		response := move(failure.value)
+		response.destroy()
+		return_err Error.literal("accepted HTTP/1.1 despite HTTP/2-only policy")
+	}
+	failure.ignore_error()
+	client.versions = Versions.http2 | Versions.http11
+	scoped fallback := client.get(legacy).return_err("negotiating HTTP/1.1")
+	assert(fallback.version == Version.http11)?
+	client.tls = Config{maximum: TLS.tls12}
+	multiplex(client, secure).return_err("HTTP/2 over TLS 1.2")
+	client.tls = Config{minimum: TLS.tls13}
+	multiplex(client, secure).return_err("HTTP/2 over TLS 1.3")
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}

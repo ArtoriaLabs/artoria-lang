@@ -1,0 +1,103 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9113 section 6.5. Apply repeated settings in wire order.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http2/transport.go#L2507-L2577
+
+import std.net.http.http2.frame
+import std.net.http.http2.flow
+from std.encoding.endian import append_be
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.compression.hpack import Encoder
+from std.net.http.http2.frame import Kind, Flags
+from std.net.http.http2.streams import State
+
+enum Setting: uint16 {
+	table_size = 1, enable_push, concurrent_streams, initial_window, frame_size, header_list_size,
+	enable_connect = 8, no_priorities = 9
+}
+
+func write(@borrow_mut out bytes, setting Setting, value uint32) Result {
+	append_be(out, uint16(setting))?
+	append_be(out, value)?
+}
+
+func preface(@borrow_mut out bytes, max_headers usize) Result {
+	out.extend("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")?
+	frame.begin(out, Kind.settings, Flags.none, 0, 18)?
+	write(out, Setting.enable_push, 0)?
+	write(out, Setting.initial_window, flow.stream_window)?
+	limit := max_headers < 0xffffffff ? uint32(max_headers) : uint32(0xffffffff)
+	write(out, Setting.header_list_size, limit)?
+	frame.write_window(out, 0, flow.connection_window - uint32(flow.initial_window))?
+}
+
+struct Peer {
+	var frame_size usize
+	var max_headers, max_streams uint32
+	var initial_window int32
+	var extended_connect bool
+	var no_priorities bool
+	var received bool
+
+	@pure
+	static func defaults() Peer => Peer{frame_size: frame.default_frame_size, max_headers: 0xffffffff,
+		max_streams: 0xffffffff, initial_window: flow.initial_window}
+
+	@no_heap
+	func apply(payload string, @borrow_mut encoder Encoder, @borrow_mut streams State[]) Result {
+		src := input(payload)
+		for src.remaining() != 0 {
+			key := src.read_be<uint16>()?
+			value := src.read_be<uint32>()?
+			if key == 0 || key == 7 || key > uint16(Setting.no_priorities) {
+				continue
+			}
+			switch Setting.new(key)? {
+				case .table_size:
+					// A peer may allow a larger table. Keep our encoder's
+					// memory bounded independently of its allowance.
+					encoder.set_capacity(value < 4096 ? usize(value) : usize(4096))?
+				case .enable_push:
+					if value != 0 {
+						return_err CommonError.InvalidValue
+					}
+				case .concurrent_streams:
+					this.max_streams = value
+				case .initial_window:
+					if value > frame.max_id {
+						return_err CommonError.InvalidValue
+					}
+					window := int32(value)
+					delta := checked(window - this.initial_window)?
+					if delta != 0 {
+						for @borrow_mut stream in streams {
+							if !stream.done && !stream.sent {
+								stream.send = checked(stream.send + delta)?
+							}
+						}
+						this.initial_window = window
+					}
+				case .frame_size:
+					if usize(value) < frame.default_frame_size || usize(value) > frame.max_frame_size {
+						return_err CommonError.InvalidValue
+					}
+					this.frame_size = usize(value)
+				case .header_list_size:
+					this.max_headers = value
+				case .enable_connect:
+					if value > 1 || (this.extended_connect && value == 0) {
+						return_err CommonError.InvalidValue
+					}
+					this.extended_connect = value == 1
+				case .no_priorities:
+					if value > 1 || (this.received && (value == 1) != this.no_priorities) {
+						return_err CommonError.InvalidValue
+					}
+					this.no_priorities = value == 1
+			}
+		}
+		this.received = true
+	}
+}

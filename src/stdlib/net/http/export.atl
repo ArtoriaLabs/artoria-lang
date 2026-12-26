@@ -5,10 +5,11 @@ from std.errors import CommonError
 from std.net.http.headers export Headers
 from std.net.http.request export Method
 from std.net.http.response export Response
-from std.net.http.request import request_head, write_head
-from std.net.http.response import receive
+from std.net.http.protocol export Version, Versions
+from std.net.http.http1.session import Session as Session1
+from std.net.http.http2.session import Session as Session2
+from std.net.http.transport import Transport
 from std.net.http.url import Url, validate_target
-from std.net.http.reader import Reader
 from std.net.http.stream import Stream
 from std.net.tls.protocol import Config as TlsConfig, Info as TlsInfo
 from std.crypto.x509.anchors import Anchor
@@ -27,6 +28,7 @@ struct Client {
 	// A nonempty private bundle replaces system trust for HTTPS.
 	@readonly @borrow var trust Anchor[]
 	var tls TlsConfig
+	var versions Versions
 	var timeout Duration
 	var max_body, max_headers usize
 
@@ -61,13 +63,14 @@ struct Client {
 		limits := this.settings()?
 		deadline := Deadline.after(limits.timeout)
 		parsed := Url.parse(url)?
-		scoped head := request_head(method, url, parsed, body.len, headers)?
-		scoped stream := Stream.new(parsed.host(url), parsed.port, parsed.secure, this.trust, this.tls, deadline)?
-		scoped input := Reader.new(deadline)?
-		response := exchange(stream, input, limits, deadline, method, head.text(), body)?
+		if headers != null {
+			headers.validate_request()?
+		}
+		scoped transport := connect(this, url, parsed, limits, deadline)?
+		response := transport.request(deadline, method, parsed.authority(url), parsed.target(url), body, headers, true)?
 		// The peer may already be gone. A shutdown failure must not turn a
 		// complete response into a failed request that callers might retry.
-		stream.shutdown(deadline).ignore_error()
+		transport.shutdown(deadline).ignore_error()
 		return move(response)
 	}
 
@@ -76,24 +79,20 @@ struct Client {
 }
 
 @private
-func exchange(@borrow_mut stream Stream, @borrow_mut input Reader, limits Limits, deadline Deadline,
-				method Method, header, body string) Result<Response> {
-	input.begin(deadline)
-	stream.write(header, deadline)?
-	if body.len != 0 {
-		stream.write(body, deadline)?
+func connect(client Client, text string, url Url, limits Limits, deadline Deadline) Result<Transport> {
+	stream := Stream.new(url.host(text), url.port, url.secure, client.trust, client.tls, deadline, client.versions)?
+	if stream.version == Version.http2 {
+		return Transport.Http2(Session2.new(move(stream), url.secure, deadline, limits.max_body, limits.max_headers)?)
 	}
-	return receive(input, stream, method, limits.max_body, limits.max_headers)
+	return Transport.Http1(Session1.new(move(stream), deadline, limits.max_body, limits.max_headers)?)
 }
 
-// One origin and one in-flight request per connection. Independent workers
-// can each own a session while sharing the same immutable client policy.
+// One origin per session. submit and receive multiplex independent
+// requests over transports supporting concurrent streams.
 struct Session {
 	@private var limits Limits
 	@private @owned var authority string
-	@private var stream Stream
-	@private var input Reader
-	@private var head bytes
+	@private var transport Transport
 
 	func new(origin string, client Client) {
 		this.limits = client.settings()?
@@ -104,31 +103,30 @@ struct Session {
 			return_err CommonError.InvalidArgument
 		}
 		pending this.authority = parsed.authority(origin).clone()?
-		pending this.head = bytes.new(256)?
-		pending this.input = Reader.new(deadline)?
-		pending this.stream = Stream.new(parsed.host(origin), parsed.port, parsed.secure, client.trust, client.tls, deadline)?
+		pending this.transport = connect(client, origin, parsed, this.limits, deadline)?
 	}
 
 	@no_heap
 	func destroy() {
-		this.stream.destroy()
-		this.input.destroy()
-		this.head.destroy()
+		this.transport.destroy()
 		this.authority.destroy()
 	}
 
 	@pure
-	func tls_info() TlsInfo => this.stream.tls_info()
+	func version() Version => this.transport.version()
 
 	@pure
-	func ready() bool => this.input.ready()
+	func tls_info() TlsInfo => this.transport.tls_info()
+
+	@pure
+	func ready() bool => this.transport.ready()
 
 	// Finish the conversation and report any shutdown error. Destroying
 	// an abandoned session just releases its resources.
 	@owned(this)
 	func close() Result {
 		defer this.destroy()
-		return this.stream.shutdown(Deadline.after(this.limits.timeout))
+		return this.transport.shutdown(Deadline.after(this.limits.timeout))
 	}
 
 	func get(path string, headers Headers? = null) Result<Response> =>
@@ -138,13 +136,19 @@ struct Session {
 		this.request(Method.post, path, body, headers)
 
 	func request(method Method, path string, body string = "", headers Headers? = null) Result<Response> {
-		if !this.input.ready() {
-			return_err CommonError.InvalidValue
-		}
 		deadline := Deadline.after(this.limits.timeout)
 		target := path.prefix(path.index_byte('#') ?? path.len)
 		validate_target(target)?
-		write_head(this.head, method, this.authority, target, body.len, headers, false)?
-		return exchange(this.stream, this.input, this.limits, deadline, method, this.head.text(), body)
+		return this.transport.request(deadline, method, this.authority, target, body, headers, false)
 	}
+
+	func submit(method Method, path string, body string = "", headers Headers? = null) Result<uint64> {
+		deadline := Deadline.after(this.limits.timeout)
+		target := path.prefix(path.index_byte('#') ?? path.len)
+		validate_target(target)?
+		return this.transport.submit(deadline, method, this.authority, target, body, headers)
+	}
+
+	func receive(id uint64) Result<Response> =>
+		this.transport.receive(Deadline.after(this.limits.timeout), id)
 }

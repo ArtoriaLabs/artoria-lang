@@ -45,6 +45,17 @@ for that client. Keep the store alive while using the client. Reuse
 HTTP is plaintext. HTTPS verifies the certificate path and service identity
 before sending a request. It never falls back to HTTP.
 
+`Client{}` uses HTTP/1.1. Import `Versions` from `std.net.http` to choose
+`Client{versions: Versions.http2 | Versions.http11}` for ALPN negotiation.
+`Versions.http2` alone requires HTTP/2 over TLS or uses prior knowledge
+on plaintext connections. `Versions.http10` requests HTTP/1.0.
+Inspect `session.version()` or `response.version` for the selected protocol.
+The client never replays a request to change versions.
+
+On HTTP/2, `id := session.submit(Method.get, "/prices")?` starts a stream.
+Submit other requests before calling `session.receive(id)?` in any order.
+`headers.add("X-Token", token, sensitive: true)?` prevents indexing its value.
+
 A response owns its headers, trailers and body. Use `client.open(origin)?`
 to reuse a connection, check `session.ready()` before another request,
 and use `move(session).close()?` to send the TLS shutdown alert and observe

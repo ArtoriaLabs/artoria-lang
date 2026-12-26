@@ -106,6 +106,11 @@ func failed(state DownloadState) bool {
 - `is` and ordinary `switch value` inspect the active variant. Plain bindings
   follow value semantics. Owned payloads bind as readonly borrows. Preserve
   lifetime dependencies and reject replacement while a borrow is live.
+- `case .Log(@borrow_mut data)` lends one payload in place. Use
+  `switch @borrow_mut state` to lend all writable bindings. An explicit
+  `@borrow` requests readonly access. Shared fields and strings stay readonly.
+  These borrows last through the matching branch. The subject must have
+  stable storage and cannot be moved or replaced during the borrow.
 - A string switch borrows its subject. Give a new owner a scope first,
   e.g. `scoped copy := name.clone()?`, then `switch copy { ... }`.
 - `switch move(value)` consumes the union. Each arm takes responsibility for

@@ -1,0 +1,358 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Client-side HTTP/2 framing. A connection owns HPACK state and stream
+// ordering, independently of how the caller reads or writes bytes.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http2/transport.go#L1808-L1936
+
+import std.net.http.http2.frame
+import std.net.http.http2.flow
+import std.net.http.http2.settings
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.compression.fields import Fields
+from std.net.http.compression.hpack import Decoder, Encoder
+from std.net.http.http2.frame import Code, Flags, Header, Kind
+from std.net.http.http2.streams import Streams, StreamError
+from std.net.http.request import Method
+from std.net.http.response import Response
+
+@private
+struct Block {
+	var id, promised uint32
+	var final bool
+}
+
+struct Connection {
+	@private var peer settings.Peer
+	@private var decoder Decoder
+	@private var encoder Encoder
+	@private var streams Streams
+	@private var fields Fields
+	@private var fragments bytes
+	@private var block Block
+	@private var limit, body_limit usize
+	@private var sent_id, promised_id, last_id, receive_window uint32
+	@private var send_window int32
+	@private var started, acknowledged, draining, closed, failed bool
+	@private_set var error_code Code
+
+	func new(max_headers usize = 65536, max_body usize = 16777216) {
+		pending this.decoder = Decoder.new()?
+		pending this.encoder = Encoder.new()?
+		pending this.streams = Streams.new()?
+		pending this.fields = Fields.new(max_headers)?
+		pending this.fragments = bytes.new()?
+		this.peer = settings.Peer.defaults()
+		this.last_id = frame.max_id
+		this.receive_window = flow.connection_window
+		this.send_window = flow.initial_window
+		this.limit = max_headers
+		this.body_limit = max_body
+	}
+
+	@no_heap
+	func destroy() {
+		this.fragments.destroy()
+		this.fields.destroy()
+		this.streams.destroy()
+		this.encoder.destroy()
+		this.decoder.destroy()
+	}
+
+	@pure
+	func ready() bool =>
+		!this.closed && !this.draining && !this.failed && this.sent_id < frame.max_id
+
+	@pure
+	func available() bool =>
+		this.ready() && this.streams.active < usize(this.peer.max_streams)
+
+	@pure
+	func active() usize => this.streams.active
+
+	@pure
+	func last_error() StreamError? => this.streams.last_error
+
+	@pure
+	func finished(id uint32) Result<bool> => this.streams.finished(id)
+
+	@no_heap
+	func take(id uint32) Result<Response> => this.streams.take(id)
+
+	func preface(@borrow_mut out bytes) Result {
+		if !this.ready() || this.started {
+			return_err CommonError.InvalidValue
+		}
+		settings.preface(out, this.limit)?
+		this.started = true
+	}
+
+	// The complete HEADERS/CONTINUATION sequence must be sent together.
+	// No other stream is allowed to interrupt it.
+	func open(@borrow_mut out bytes, method Method, fields_in Fields, end_stream bool) Result<uint32> {
+		if !this.available() {
+			return_err CommonError.Busy
+		}
+		if fields_in.size > usize(this.peer.max_headers) || fields_in.size > this.limit {
+			return_err CommonError.CapacityExceeded
+		}
+		if !this.started {
+			this.preface(out)?
+		}
+		id := this.sent_id == 0 ? uint32(1) : checked(this.sent_id + 2)?
+		this.failed = true
+		scoped encoded := bytes.new()?
+		this.encoder.encode(fields_in, encoded)?
+		frame.write_headers(out, id, encoded.text(), end_stream, this.peer.frame_size)?
+		this.streams.add(id, method, this.peer.initial_window, end_stream, this.body_limit, this.limit)?
+		this.sent_id = id
+		this.failed = false
+		return id
+	}
+
+	// Send at most one DATA frame. A zero count with nonempty input means
+	// the caller must first deliver more frames, possibly for other streams.
+	func send(@borrow_mut out bytes, id uint32, data string, final bool = true) Result<usize> {
+		if this.failed || this.closed {
+			return_err CommonError.InvalidValue
+		}
+		@borrow_mut stream := this.streams.states.get_mut(id)?
+		if stream.sent || stream.done {
+			return_err CommonError.InvalidValue
+		}
+		credit := this.send_window < stream.send ? this.send_window : stream.send
+		var n usize
+		if data.len != 0 {
+			if credit <= 0 {
+				return 0
+			}
+			n = data.len < usize(credit) ? data.len : usize(credit)
+			if n > this.peer.frame_size {
+				n = this.peer.frame_size
+			}
+		}
+		last := final && n == data.len
+		frame.write(out, Kind.data, last ? Flags.end_stream : Flags.none, id, data.prefix(n))?
+		amount := int32.try_from(n)?
+		this.send_window = checked(this.send_window - amount)?
+		stream.send = checked(stream.send - amount)?
+		stream.sent = last
+		return n
+	}
+
+	func cancel(@borrow_mut out bytes, id uint32) Result {
+		index := this.streams.states.find(id)?
+		if index == null {
+			return_err CommonError.NotFound
+		}
+		if !this.finished(id)? {
+			frame.write_reset(out, id, Code.cancel)?
+			this.streams.complete(index, true, uint32(Code.cancel))?
+		}
+	}
+
+	func shutdown(@borrow_mut out bytes) Result {
+		if this.started && !this.closed {
+			frame.write_goaway(out, this.promised_id, this.error_code)?
+		}
+		this.closed = true
+	}
+
+	@private @pure
+	func known(id uint32) bool =>
+		(id & 1) != 0 ? id <= this.sent_id : id != 0 && id <= this.promised_id
+
+	@private @no_heap
+	func goaway(payload string) Result {
+		src := input(payload)
+		last := src.read_be<uint32>()? & frame.max_id
+		_ = src.read_be<uint32>()?
+		if last > this.last_id || (last != 0 && (last & 1) == 0) {
+			return_err CommonError.InvalidValue
+		}
+		this.draining = true
+		this.last_id = last
+		for i in usize(0)..this.streams.states.len {
+			if this.streams.states.keys().at(i)? > last {
+				this.streams.complete(i, true, uint32(Code.refused))?
+			}
+		}
+	}
+
+	@private @no_heap
+	func control(h Header, payload string) Result {
+		src := input(payload)
+		value := src.read_be<uint32>()?
+		if h.id == 0 {
+			return flow.update(this.send_window, value & frame.max_id)
+		}
+		if !this.known(h.id) {
+			return_err CommonError.InvalidValue
+		}
+		if index := this.streams.states.find(h.id)? {
+			if h.kind == Kind.reset {
+				return this.streams.complete(index, true, value)
+			}
+			@borrow_mut stream := this.streams.states.values_mut().at_mut(index)?
+			if !stream.done && !stream.sent {
+				flow.update(stream.send, value & frame.max_id)?
+			}
+		}
+	}
+
+	@private
+	func settings_frame(@borrow_mut out bytes, h Header, payload string) Result {
+		if h.flags.has(Flags.ack) {
+			if !this.peer.received || this.acknowledged {
+				return_err CommonError.InvalidValue
+			}
+			this.acknowledged = true
+			return
+		}
+		this.peer.apply(payload, this.encoder, this.streams.states.values_mut())?
+		frame.begin(out, Kind.settings, Flags.ack, 0, 0)?
+	}
+
+	@private
+	func end_response(@borrow_mut out bytes, id uint32, index usize) Result {
+		state := this.streams.states.values().at(index)?
+		state.message.finish(this.streams.responses.at(index)?)?
+		if !state.sent {
+			// The final response won the race with our upload.
+			frame.write_reset(out, id, Code.success)?
+		}
+		this.streams.complete(index, false)?
+	}
+
+	@private
+	func data_frame(@borrow_mut out bytes, h Header, payload string) Result {
+		if !this.known(h.id) {
+			return_err CommonError.InvalidValue
+		}
+		this.error_code = Code.flow_control
+		flow.receive(out, 0, this.receive_window, flow.connection_window, h.size)?
+		final := h.flags.has(Flags.end_stream)
+		if index := this.streams.states.find(h.id)? {
+			@borrow_mut stream := this.streams.states.values_mut().at_mut(index)?
+			if !stream.done {
+				flow.receive(out, h.id, stream.receive, flow.stream_window, h.size, final)?
+				this.error_code = Code.protocol
+				this.streams.content(index, payload)?
+				if final {
+					this.end_response(out, h.id, index)?
+				}
+			}
+		}
+	}
+
+	@private
+	func fields_ready(@borrow_mut out bytes) Result {
+		current := this.block
+		this.block = Block{}
+		this.error_code = Code.protocol
+		// Even discarded blocks advance HPACK. Cancel a racing promise
+		// only after its entire field section has been consumed.
+		if current.promised != 0 {
+			return frame.write_reset(out, current.promised, Code.cancel)
+		}
+		if index := this.streams.states.find(current.id)? {
+			if !this.streams.finished(current.id)? {
+				this.streams.section(index, this.fields, current.final)?
+				if current.final {
+					this.end_response(out, current.id, index)?
+				}
+			}
+		}
+	}
+
+	@private
+	func fragment(@borrow_mut out bytes, h Header, payload string) Result {
+		if h.kind != Kind.continuation {
+			if !this.known(h.id) {
+				return_err CommonError.InvalidValue
+			}
+			this.block = Block{id: h.id, final: h.flags.has(Flags.end_stream)}
+			this.fragments.clear()
+		}
+		if h.kind == Kind.push_promise {
+			if this.acknowledged || (h.id & 1) == 0 {
+				return_err CommonError.InvalidValue
+			}
+			src := input(payload)
+			promised := src.read_be<uint32>()? & frame.max_id
+			if (promised & 1) != 0 || promised <= this.promised_id {
+				return_err CommonError.InvalidValue
+			}
+			this.promised_id = promised
+			this.block.promised = promised
+		}
+		part := h.kind == Kind.push_promise ? payload.drop(4) : payload
+		last := h.flags.has(Flags.end_headers)
+		if last && this.fragments.len == 0 {
+			this.error_code = Code.compression
+			this.decoder.decode(part, this.fields)?
+			return this.fields_ready(out)
+		}
+		// Limit encoded fragments as well as expanded fields. A partial
+		// HEADERS sequence must never accumulate unbounded input.
+		if this.fragments.len > this.limit || part.len > this.limit - this.fragments.len {
+			return_err CommonError.CapacityExceeded
+		}
+		this.fragments.extend(part)?
+		if last {
+			// The decoder needs the bytes until it has copied the fields.
+			this.error_code = Code.compression
+			this.decoder.decode(this.fragments.text(), this.fields)?
+			this.fragments.clear()
+			this.fields_ready(out)?
+		}
+	}
+
+	@private
+	func dispatch(@borrow_mut out bytes, h Header, payload string) Result {
+		if this.block.id != 0 {
+			if h.kind != Kind.continuation || h.id != this.block.id {
+				return_err CommonError.InvalidValue
+			}
+		} else if h.kind == Kind.continuation || (!this.peer.received && h.kind != Kind.settings) {
+			return_err CommonError.InvalidValue
+		}
+		switch h.kind {
+			case .data:
+				this.data_frame(out, h, h.content(payload)?)?
+			case .headers, .continuation, .push_promise:
+				this.fragment(out, h, h.content(payload)?)?
+			case .settings:
+				this.settings_frame(out, h, payload)?
+			case .reset, .window_update:
+				this.control(h, payload)?
+			case .goaway:
+				this.goaway(payload)?
+			case .ping:
+				if !h.flags.has(Flags.ack) {
+					frame.write(out, Kind.ping, Flags.ack, 0, payload)?
+				}
+			case .priority, .extension:
+				return
+		}
+	}
+
+	// Process one complete frame and append any required control frames.
+	// A connection error retires the context, preventing accidental reuse.
+	func receive(@borrow_mut out bytes, h Header, payload string) Result {
+		if this.failed || this.closed || !this.started {
+			return_err CommonError.InvalidValue
+		}
+		this.failed = true
+		this.error_code = Code.frame_size
+		if h.size > frame.default_frame_size || payload.len != h.size {
+			return_err CommonError.InvalidValue
+		}
+		h.validate()?
+		this.error_code = Code.protocol
+		this.dispatch(out, h, payload)?
+		this.error_code = Code.success
+		this.failed = false
+	}
+}

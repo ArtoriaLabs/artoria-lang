@@ -11,6 +11,8 @@ from compiler.ir.values.machine import branch_nonzero, branch_zero, compare_word
 from compiler.ir.values.values import error_payload, flag, snapshot, success_value
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.flow import bind
+from compiler.frontend.analysis.loans import writable
+from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.analysis.state import result_path
 from compiler.lower.value.expressions import eval
 from compiler.lower.value.unions import tag
@@ -20,7 +22,7 @@ from compiler.frontend.types.model import Info, Model, Form, Mode
 from compiler.lower.flow.type_tests import test_owner
 
 enum Use {
-	@default inspect, guard, arm, take
+	@default inspect, guard, arm, exclusive, take
 }
 
 func test_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, Error> {
@@ -34,12 +36,13 @@ func test_value(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<Value, E
 }
 
 @private
-func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, fail int64, use Use) Result<void, Error> {
+func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, fail int64, use Use,
+				field int64 = 0) Result<void, Error> {
 	arg := m.tree.node(id)
 	if arg.op == Op.member || arg.op == Op.call {
 		return pattern(m, c, value, id, fail, use)
 	}
-	if arg.op != Op.name {
+	if !arg.op.captures_name() {
 		return_err m.tree.error_at(arg.token, "expected a binding, _ or a nested variant")
 	}
 	if m.tree.text(arg.token) == "_" {
@@ -50,6 +53,12 @@ func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, 
 	}
 	if use == Use.inspect {
 		return_err m.tree.error_at(arg.token, "payload bindings require an if branch or switch arm")
+	}
+	// The match lends storage, including plain scalar payloads. An immutable
+	// field or a shared parent never grants a mutable child binding.
+	// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_hir_typeck/src/pat.rs#L199-L214
+	if use == Use.exclusive || arg.op == Op.payload_binding {
+		return lend(m, c, subject, value, arg, use, field)
 	}
 	var local Value
 	if !value.no_copy && value.mode == Mode.plain && (m.typ(value.typ).plain() || value.form == Form.text) {
@@ -69,6 +78,38 @@ func capture(@borrow_mut m Model, @borrow_mut c Code, subject, value Value, id, 
 	local.receiver = false
 	local.unbound = false
 	bind(m, c.flow, arg.token, local)?
+}
+
+@private
+func lend(m Model, @borrow_mut c Code, subject, value Value, arg Node, use Use, field int64) Result<void, Error> {
+	if use == Use.take || subject.temporary || subject.transient || subject.unbound || subject.origin().id == 0 {
+		return_err m.tree.issue(arg.token, Reason.temporary_view, "a borrowed payload needs a stable match subject")
+	}
+	mode := m.tree.node(arg.attrs).modifier
+	shared := value.mode == Mode.read || value.immutable || value.form == Form.text
+	if mode == Modifier.borrow_mut && shared {
+		return_err m.tree.issue(arg.token, Reason.needs_write, "cannot mutably borrow a readonly payload")
+	}
+	write := !shared && mode != Modifier.borrow
+	local := value
+	local.derive(subject)
+	// Only fields of the same active variant are disjoint. A borrow of
+	// the tag or a replacement of the whole variant overlaps every field.
+	// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_borrowck/src/places_conflict.rs#L335-L363
+	if field != 0 {
+		local.source = local.source.element(m, subject, field)
+	}
+	if write {
+		if subject.mode == Mode.read || subject.readonly || subject.immutable {
+			return_err m.tree.issue(arg.token, Reason.needs_write, "cannot mutably borrow a readonly match subject")
+		}
+		writable(m, c.flow, local)?
+	}
+	local.receiver = false
+	local.unbound = false
+	local.mode = write ? Mode.write : Mode.read
+	local.readonly = !write
+	bind(m, c.flow, arg.token, local, through_scope: true)?
 }
 
 // A loop has no arm in which to handle another payload. An explicit
@@ -158,10 +199,11 @@ func pattern(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fail in
 		value := shape(m, subject.part(spec.offset, 0), spec.typ)
 		value.mode = spec.mode
 		value.immutable = subject.immutable || spec.immutable
+		value.readonly = subject.readonly || subject.mode == Mode.read
 		if value.mode != Mode.plain && !(use == Use.take && value.mode == Mode.owner) {
 			value.source = subject.origin()
 		}
-		capture(m, c, subject, value, arg, fail, use)?
+		capture(m, c, subject, value, arg, fail, use, field)?
 		field = m.tree.node(field).next
 		arg = m.tree.node(arg).next
 	}
@@ -194,7 +236,7 @@ func match_result(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fa
 	if fail != 0 && !known {
 		// An irrefutable payload consumes this whole variant. A nested
 		// pattern can still fall through and test the same tag again.
-		complete := !called || m.tree.node(m.tree.node(id).right).op == Op.name
+		complete := !called || m.tree.node(m.tree.node(id).right).op.captures_name()
 		if complete && use == Use.take && c.can_outline() && c.separate_exits(subject) && c.exits.constructor_status == 0 {
 			error := c.take_exits()?
 			if failed {
@@ -211,7 +253,7 @@ func match_result(@borrow_mut m Model, @borrow_mut c Code, subject Value, id, fa
 			branch_nonzero(c, flag(m, subject), fail)
 		}
 	}
-	if use == Use.arm {
+	if use == Use.arm || use == Use.exclusive {
 		result_path(m, c.flow, subject.local, failed, true)?
 	} else if use == Use.take && !failed {
 		c.flow.relations.confirm(subject.promise)?

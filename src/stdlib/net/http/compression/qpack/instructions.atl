@@ -1,0 +1,121 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9204 sections 4.3 and 4.4. QUIC can split an instruction at any
+// byte. Scan its bounded prefixes first and decode each string only once.
+// https://github.com/ngtcp2/nghttp3/blob/9f2c6106d253655de74b3ac5283e5be36100c90a/lib/nghttp3_qpack.c
+
+import std.net.http.compression.huffman
+import std.net.http.compression.wire
+from std.encoding.binary.reader import Input
+from std.errors import CommonError
+
+enum Action: byte {
+	@default incomplete, resize, duplicate, insert_reference, insert_literal,
+	acknowledge, cancel, increment
+}
+
+struct Literal {
+	var start, end usize
+	var compressed bool
+
+	@readonly
+	func append(@borrow_mut out bytes, source string, limit usize) Result {
+		text := source.slice(this.start, this.end)?
+		if this.compressed {
+			return huffman.decode(out, text, limit)
+		}
+		if out.len > limit || text.len > limit - out.len {
+			return_err CommonError.CapacityExceeded
+		}
+		out.extend(text)?
+	}
+}
+
+struct Instruction {
+	var action Action
+	var fixed bool
+	var number uint64
+	var name, value Literal
+}
+
+@private @no_heap
+func scan(@borrow_mut src Input, tag byte, width wire.LengthBits, limit usize) Result<Literal?> {
+	n := wire.partial(src, tag, wire.Prefix(byte(width)))?
+	if n == null {
+		return null
+	}
+	size := usize.try_from(n)?
+	compressed := (tag & (byte(1) << uint8(width))) != 0
+	// The longest Huffman code is 30 bits. Reject impossible lengths
+	// before buffering the rest of a peer's declared string.
+	if compressed ? (size > 0 && (size - 1) / 4 >= limit) : size > limit {
+		return_err CommonError.CapacityExceeded
+	}
+	if size > src.remaining() {
+		return null
+	}
+	start := src.pos
+	src.advance(size)?
+	return Literal{start: start, end: src.pos, compressed: compressed}
+}
+
+@no_heap
+func encoder(@borrow_mut src Input, capacity usize) Result<Instruction> {
+	first := src.read_byte()?
+	var item Instruction
+	if first < 0x40 {
+		if index := wire.partial(src, first, 5)? {
+			item.action = first < 0x20 ? Action.duplicate : Action.resize
+			item.number = index
+		}
+		return item
+	}
+	if capacity < 32 {
+		return_err CommonError.InvalidValue
+	}
+	limit := capacity - 32
+	if (first & 0x80) != 0 {
+		index := wire.partial(src, first, 6)?
+		if index == null {
+			return Instruction{}
+		}
+		item.action = Action.insert_reference
+		item.fixed = (first & 0x40) != 0
+		item.number = index
+	} else {
+		name := scan(src, first, 5, limit)?
+		if name == null {
+			return Instruction{}
+		}
+		item.action = Action.insert_literal
+		item.name = name
+	}
+	if src.remaining() == 0 {
+		return Instruction{}
+	}
+	tag := src.read_byte()?
+	value := scan(src, tag, 7, limit)?
+	if value == null {
+		return Instruction{}
+	}
+	item.value = value
+	return item
+}
+
+@no_heap
+func decoder(@borrow_mut src Input) Result<Instruction> {
+	first := src.read_byte()?
+	var width wire.Prefix = 6
+	var action Action
+	if first >= 0x80 {
+		action = Action.acknowledge
+		width = 7
+	} else {
+		action = first >= 0x40 ? Action.cancel : Action.increment
+	}
+	if number := wire.partial(src, first, width)? {
+		return Instruction{action: action, number: number}
+	}
+	return Instruction{}
+}

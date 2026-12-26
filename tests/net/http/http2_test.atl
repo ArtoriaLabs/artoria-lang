@@ -1,0 +1,146 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Stream interleaving, flow control and resumption cases inspired by
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http2/transport_test.go
+
+import std.net.http.http2.frame
+import std.net.http.message
+from std.encoding.binary.reader import input
+from std.errors import CommonError
+from std.net.http.compression.fields import Fields
+from std.net.http.http2.connection import Connection
+from std.net.http.http2.frame import Header, Kind, Flags, Code
+from std.net.http.protocol import Version, Versions
+from std.net.http.request import Method
+
+@private
+func deliver(@borrow_mut conn Connection, @borrow_mut out bytes, id uint32,
+			kind Kind, flags Flags, block string = "") Result {
+	h := Header{kind: kind, flags: flags, id: id, size: block.len}
+	conn.receive(out, h, block)?
+}
+
+@test
+func version_selection_and_frames() Result {
+	assert(Versions.automatic.stream(true, "")? == Version.http11)?
+	assert(Versions.http2.stream(false, "")? == Version.http2)?
+	policy := Versions.http2 | Versions.http11
+	assert(policy.stream(true, "h2")? == Version.http2)?
+	assert(policy.stream(true, "http/1.1")? == Version.http11)?
+	missing := Versions.http2.stream(true, "")
+	if missing is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	missing.ignore_error()
+	scoped data := bytes.new()?
+	for i in usize(0)..33000 {
+		data.append(byte(i % 251))?
+	}
+	scoped wire := bytes.new()?
+	frame.write_headers(wire, 5, data.text(), true, 16384)?
+	src := input(wire.text())
+	var pos usize
+	for src.remaining() > 0 {
+		h := Header.parse(src.take(9)?, 16384)?
+		assert(h.id == 5 && h.flags.has(Flags.end_stream) == (pos == 0))?
+		assert(h.kind == (pos == 0 ? Kind.headers : Kind.continuation))?
+		assert(src.take(h.size)? == data.text().drop(pos).prefix(h.size))?
+		assert(h.flags.has(Flags.end_headers) == (src.remaining() == 0))?
+		pos = checked(pos + h.size)?
+	}
+	assert(pos == data.len)?
+}
+
+@test
+func multiplexed_responses() Result {
+	scoped conn := Connection.new()?
+	scoped out := bytes.new()?
+	scoped fields := Fields.new()?
+	message.request(fields, Method.get, true, "example.org", "/", 0, null)?
+	first := conn.open(out, Method.get, fields, true)?
+	second := conn.open(out, Method.get, fields, true)?
+	assert(first == 1 && second == 3 && conn.active() == 2)?
+	assert(out.text().starts_with("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))?
+	out.clear()
+	deliver(conn, out, 0, Kind.settings, Flags.none)?
+	deliver(conn, out, 0, Kind.settings, Flags.ack)?
+	deliver(conn, out, 0, Kind.ping, Flags.none, "12345678")?
+	assert(out.text() == "\x00\x00\x00\x04\x01\x00\x00\x00\x00\x00\x00\x08\x06\x01\x00\x00\x00\x0012345678")?
+	// Informational response, then a padded, split field section.
+	deliver(conn, out, first, Kind.headers, Flags.end_headers, "\x08\x03103")?
+	deliver(conn, out, first, Kind.headers, Flags.padded, "\x01\x88\x40\x01x\x01\x00")?
+	deliver(conn, out, first, Kind.continuation, Flags.end_headers, "y")?
+	// Stream 3 uses the dynamic entry just inserted by stream 1.
+	deliver(conn, out, second, Kind.headers, Flags.end_stream | Flags.end_headers, "\x88\xbe")?
+	assert(conn.finished(second)? && !conn.finished(first)?)?
+	scoped later := conn.take(second)?
+	assert(later.status == 200 && later.version == Version.http2 && (later.headers.get("x") ?? "") == "y")?
+	deliver(conn, out, first, Kind.data, Flags.padded, "\x02body\x00\x00")?
+	deliver(conn, out, first, Kind.headers, Flags.end_stream | Flags.end_headers, "\x00\x04done\x03yes")?
+	scoped earlier := conn.take(first)?
+	assert(earlier.body() == "body" && (earlier.trailers.get("done") ?? "") == "yes" && conn.active() == 0)?
+}
+
+@test
+func upload_credit_and_early_response() Result {
+	scoped conn := Connection.new()?
+	scoped out := bytes.new()?
+	scoped fields := Fields.new()?
+	message.request(fields, Method.post, false, "local", "/", 6, null)?
+	id := conn.open(out, Method.post, fields, false)?
+	assert(conn.send(out, id, "abc", false)? == 3)?
+	deliver(conn, out, 0, Kind.settings, Flags.none, "\x00\x04\x00\x00\x00\x01")?
+	assert(conn.send(out, id, "def")? == 0)?
+	deliver(conn, out, id, Kind.window_update, Flags.none, "\x00\x00\x00\x04")?
+	assert(conn.send(out, id, "def")? == 2)?
+	out.clear()
+	deliver(conn, out, id, Kind.headers, Flags.end_stream | Flags.end_headers, "\x08\x03413")?
+	scoped response := conn.take(id)?
+	assert(response.status == 413 && out.len == 13)?
+	assert((Header.parse(out.text().prefix(9), 16384)?).kind == Kind.reset)?
+}
+
+@test
+func goaway_keeps_accepted_streams() Result {
+	scoped conn := Connection.new()?
+	scoped out := bytes.new()?
+	scoped fields := Fields.new()?
+	message.request(fields, Method.get, true, "example.org", "/", 0, null)?
+	first := conn.open(out, Method.get, fields, true)?
+	second := conn.open(out, Method.get, fields, true)?
+	deliver(conn, out, 0, Kind.settings, Flags.none)?
+	deliver(conn, out, 0, Kind.goaway, Flags.none, "\x00\x00\x00\x01\x00\x00\x00\x00")?
+	assert(!conn.ready() && conn.finished(second)? && !conn.finished(first)?)?
+	refused := conn.take(second)
+	if refused is Result.Success {
+		refused.value.destroy()
+		return_err CommonError.AssertionFailed
+	}
+	refused.ignore_error()
+	if reason := conn.last_error() {
+		assert(reason.id == second && reason.code == uint32(Code.refused))?
+	} else {
+		return_err CommonError.AssertionFailed
+	}
+	deliver(conn, out, first, Kind.headers, Flags.end_stream | Flags.end_headers, "\x89")?
+	scoped response := conn.take(first)?
+	assert(response.status == 204)?
+}
+
+@test
+func interrupted_continuation() Result {
+	scoped conn := Connection.new()?
+	scoped out := bytes.new()?
+	scoped fields := Fields.new()?
+	message.request(fields, Method.get, true, "example.org", "/", 0, null)?
+	id := conn.open(out, Method.get, fields, true)?
+	deliver(conn, out, 0, Kind.settings, Flags.none)?
+	deliver(conn, out, id, Kind.headers, Flags.none, "\x88")?
+	status := deliver(conn, out, 0, Kind.ping, Flags.none, "12345678")
+	if status is Result.Success {
+		return_err CommonError.AssertionFailed
+	}
+	status.ignore_error()
+	assert(!conn.ready() && conn.error_code == Code.protocol)?
+}

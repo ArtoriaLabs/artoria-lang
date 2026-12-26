@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9113 sections 4 and 6.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http2/frame.go
+
+from std.encoding.binary.reader import input
+from std.encoding.endian import append_be
+from std.errors import CommonError
+
+const (
+	default_frame_size usize = 16384
+	max_frame_size usize = 16777215
+	max_id uint32 = 0x7fffffff
+)
+
+enum Kind: byte {
+	@default data = 0, headers, priority, reset, settings, push_promise, ping, goaway,
+	window_update, continuation, extension = 255
+}
+
+bitflags Flags: byte {
+	none = 0, end_stream = 1, end_headers = 4, padded = 8, priority = 32
+	ack = end_stream
+}
+
+enum Code: uint32 {
+	@default success = 0, protocol, internal_error, flow_control, settings_timeout,
+	stream_closed, frame_size, refused, cancel, compression, connect, calm,
+	inadequate_security, http11_required
+}
+
+struct Header {
+	var kind Kind
+	var flags Flags
+	var id uint32
+	var size usize
+
+	@pure
+	static func parse(data string, limit usize) Result<Header> {
+		src := input(data)
+		size := src.read_size_be(3)?
+		if size > limit {
+			return_err CommonError.CapacityExceeded
+		}
+		code := src.read_byte()?
+		kind := code <= byte(Kind.continuation) ? Kind.new(code)? : Kind.extension
+		// Ignore the reserved stream bit and all undefined flags.
+		flags := Flags.new(src.read_byte()? & 0x2d)?
+		id := src.read_be<uint32>()? & max_id
+		src.finish()?
+		h := Header{kind: kind, flags: flags, id: id, size: size}
+		h.validate()?
+		return h
+	}
+
+	@pure
+	func validate() Result {
+		switch this.kind {
+			case .data, .headers, .continuation:
+				if this.id == 0 {
+					return_err CommonError.InvalidValue
+				}
+			case .priority:
+				if this.id == 0 || this.size != 5 {
+					return_err CommonError.InvalidValue
+				}
+			case .reset:
+				if this.id == 0 || this.size != 4 {
+					return_err CommonError.InvalidValue
+				}
+			case .settings:
+				if this.id != 0 || this.size % 6 != 0 || (this.flags.has(Flags.ack) && this.size != 0) {
+					return_err CommonError.InvalidValue
+				}
+			case .push_promise:
+				if this.id == 0 || this.size < 4 {
+					return_err CommonError.InvalidValue
+				}
+			case .ping:
+				if this.id != 0 || this.size != 8 {
+					return_err CommonError.InvalidValue
+				}
+			case .goaway:
+				if this.id != 0 || this.size < 8 {
+					return_err CommonError.InvalidValue
+				}
+			case .window_update:
+				if this.size != 4 {
+					return_err CommonError.InvalidValue
+				}
+			case .extension:
+				return
+		}
+	}
+
+	// DATA flow control counts the complete payload including padding.
+	// Only the content span is delivered to the message or HPACK decoder.
+	@pure
+	func content(payload string) Result<@borrow(payload) string> {
+		if payload.len != this.size {
+			return_err CommonError.InvalidValue
+		}
+		if this.kind != Kind.data && this.kind != Kind.headers && this.kind != Kind.push_promise {
+			return payload
+		}
+		src := input(payload)
+		padding := this.flags.has(Flags.padded) ? usize(src.read_byte()?) : usize(0)
+		if this.kind == Kind.headers && this.flags.has(Flags.priority) {
+			src.advance(5)?
+		}
+		available := src.remaining()
+		if padding > available {
+			return_err CommonError.InvalidValue
+		}
+		return src.take(available - padding)
+	}
+}
+
+func begin(@borrow_mut out bytes, kind Kind, flags Flags, id uint32, size usize) Result {
+	if size > max_frame_size || id > max_id {
+		return_err CommonError.InvalidArgument
+	}
+	append_be(out, (uint32(size) << 8) | uint32(kind))?
+	out.append(byte(flags))?
+	append_be(out, id)?
+}
+
+func write(@borrow_mut out bytes, kind Kind, flags Flags, id uint32, payload string) Result {
+	begin(out, kind, flags, id, payload.len)?
+	out.extend(payload)?
+}
+
+func write_reset(@borrow_mut out bytes, id uint32, reason Code) Result {
+	begin(out, Kind.reset, Flags.none, id, 4)?
+	append_be(out, uint32(reason))?
+}
+
+func write_goaway(@borrow_mut out bytes, last uint32, reason Code) Result {
+	begin(out, Kind.goaway, Flags.none, 0, 8)?
+	append_be(out, last)?
+	append_be(out, uint32(reason))?
+}
+
+func write_window(@borrow_mut out bytes, id, amount uint32) Result {
+	if amount == 0 || amount > max_id {
+		return_err CommonError.InvalidArgument
+	}
+	begin(out, Kind.window_update, Flags.none, id, 4)?
+	append_be(out, amount)?
+}
+
+func write_headers(@borrow_mut out bytes, id uint32, block string, end_stream bool, limit usize) Result {
+	if limit < default_frame_size || limit > max_frame_size {
+		return_err CommonError.InvalidArgument
+	}
+	kind := Kind.headers
+	flags := end_stream ? Flags.end_stream : Flags.none
+	var pos usize
+	for {
+		part := block.drop(pos)
+		if part.len <= limit {
+			return write(out, kind, flags | Flags.end_headers, id, part)
+		}
+		write(out, kind, flags, id, part.prefix(limit))?
+		pos = checked(pos + limit)?
+		kind = Kind.continuation
+		flags = Flags.none
+	}
+}

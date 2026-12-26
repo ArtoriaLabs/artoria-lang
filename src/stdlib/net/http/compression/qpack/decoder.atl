@@ -1,0 +1,192 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9204 sections 2.2, 4.3 and 4.5.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http3/qpack_decode.go
+// https://github.com/ngtcp2/nghttp3/blob/9f2c6106d253655de74b3ac5283e5be36100c90a/lib/nghttp3_qpack.c
+
+import std.net.http.compression.qpack.dictionary
+import std.net.http.compression.qpack.instructions
+import std.net.http.compression.qpack.prefix
+import std.net.http.compression.wire
+from std.encoding.binary.reader import Input, input
+from std.errors import CommonError
+from std.net.http.compression.fields import Fields, Indexing, Table
+from std.net.http.compression.qpack.instructions import Action, Instruction
+from std.net.http.compression.qpack.prefix import Prefix
+
+oneof Outcome {
+	Ready
+	Blocked(uint64)
+}
+
+struct Decoder {
+	@private var table Table
+	@private var scratch bytes
+	@private var maximum usize
+	@private var informed uint64
+
+	@no_heap
+	func new(max_capacity usize) {
+		if uint64(max_capacity) > prefix.maximum {
+			return_err CommonError.InvalidArgument
+		}
+		pending this.table = Table.new(0)?
+		pending this.scratch = bytes.new()?
+		this.maximum = max_capacity
+	}
+
+	@no_heap
+	func destroy() {
+		this.scratch.destroy()
+		this.table.destroy()
+	}
+
+	@pure
+	func inserted() uint64 => this.table.inserted
+
+	@pure
+	func size() usize => this.table.size()
+
+	@private
+	func apply(item Instruction, data string) Result {
+		if item.action == Action.resize {
+			if item.number > uint64(this.maximum) {
+				return_err CommonError.InvalidValue
+			}
+			return this.table.resize(usize.try_from(item.number)?)
+		}
+		capacity := this.table.capacity()
+		if capacity < 32 || this.table.inserted >= prefix.maximum {
+			return_err CommonError.InvalidValue
+		}
+		limit := capacity - 32
+		this.scratch.clear()
+		var middle usize
+		if item.action == Action.insert_literal {
+			item.name.append(this.scratch, data, limit)?
+			middle = this.scratch.len
+		} else {
+			row := usize.try_from(item.number)?
+			entry := item.fixed ? dictionary.field(row)? : this.table.relative(row)?
+			if entry.name.len > limit {
+				return_err CommonError.InvalidValue
+			}
+			this.scratch.extend(entry.name)?
+			middle = this.scratch.len
+			if item.action == Action.duplicate {
+				this.scratch.extend(entry.value)?
+			}
+		}
+		if item.action != Action.duplicate {
+			item.value.append(this.scratch, data, limit)?
+		}
+		text := this.scratch.text()
+		if text.len > limit {
+			return_err CommonError.InvalidValue
+		}
+		this.table.insert(text.prefix(middle), text.drop(middle))?
+	}
+
+	// Return the consumed prefix. An incomplete instruction stays in
+	// the caller's stream buffer and never changes the table.
+	func consume(data string) Result<usize> {
+		src := input(data)
+		for src.remaining() != 0 {
+			start := src.pos
+			item := instructions.encoder(src, this.table.capacity())?
+			if item.action == Action.incomplete {
+				return start
+			}
+			this.apply(item, data)?
+		}
+		return src.pos
+	}
+
+	// Coalesce increments with any section acknowledgments already sent.
+	func flush(@borrow_mut feedback bytes) Result {
+		if this.informed < this.table.inserted {
+			wire.put(feedback, 0, 6, this.table.inserted - this.informed)?
+			this.informed = this.table.inserted
+		}
+	}
+
+	@readonly
+	func cancel(stream uint64, @borrow_mut feedback bytes) Result {
+		if this.maximum != 0 {
+			wire.put(feedback, 0x40, 6, stream)?
+		}
+	}
+
+	@private
+	func line(@borrow_mut src Input, section Prefix, @borrow_mut output Fields, @borrow_mut greatest uint64) Result {
+		tag := src.read_byte()?
+		indexed := tag >= 0x80 || (tag & 0xf0) == 0x10
+		post := tag < 0x20
+		literal := (tag & 0xe0) == 0x20
+		budget := output.available()
+		if budget < 32 {
+			return_err CommonError.CapacityExceeded
+		}
+		limit := budget - 32
+		this.scratch.clear()
+		var never bool
+		if literal {
+			never = (tag & 0x10) != 0
+			wire.read_literal(src, tag, 3, this.scratch, limit)?
+		} else {
+			var width wire.Prefix = 4
+			if indexed && !post {
+				width = 6
+			} else if !indexed && post {
+				width = 3
+			}
+			never = post ? (tag & 8) != 0 : (tag & 0x20) != 0
+			fixed := !post && (indexed ? (tag & 0x40) != 0 : (tag & 0x10) != 0)
+			index := wire.integer(src, tag, width)?
+			if !fixed {
+				index = section.absolute(index, post)?
+				if index >= greatest {
+					greatest = checked(index + 1)?
+				}
+			}
+			entry := fixed ? dictionary.field(usize.try_from(index)?)? : this.table.absolute(index)?
+			if indexed {
+				return output.add(entry.name, entry.value)
+			}
+			if entry.name.len > limit {
+				return_err CommonError.CapacityExceeded
+			}
+			this.scratch.extend(entry.name)?
+		}
+		middle := this.scratch.len
+		wire.read_string(src, this.scratch, limit)?
+		text := this.scratch.text()
+		output.add(text.prefix(middle), text.drop(middle), never ? Indexing.never : Indexing.without)?
+	}
+
+	// A blocked section is retained by the stream until inserted() reaches
+	// its required count. The output remains untouched during that wait.
+	func decode(stream uint64, block string, @borrow_mut output Fields, @borrow_mut feedback bytes) Result<Outcome> {
+		src := input(block)
+		section := prefix.read(src, this.table.inserted, uint64(this.maximum))?
+		if section.required > this.table.inserted {
+			return Outcome.Blocked(section.required)
+		}
+		output.clear()
+		var greatest uint64
+		for src.remaining() != 0 {
+			this.line(src, section, output, greatest)?
+		}
+		if greatest != section.required {
+			return_err CommonError.InvalidValue
+		}
+		if greatest != 0 {
+			wire.put(feedback, 0x80, 7, stream)?
+			if this.informed < greatest {
+				this.informed = greatest
+			}
+		}
+		return Outcome.Ready
+	}
+}

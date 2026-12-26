@@ -1,0 +1,133 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 7541 sections 4 and 6.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/http2/hpack/hpack.go#L287-L434
+
+import std.net.http.compression.hpack.dictionary
+import std.net.http.compression.wire
+from std.encoding.binary.reader import Input
+from std.errors import CommonError
+from std.net.http.compression.fields import Field, Fields, Indexing, Table
+
+struct Decoder {
+	@private var table Table
+	@private var maximum, minimum usize
+	@private var failed bool
+
+	@no_heap
+	func new() {
+		pending this.table = Table.new(4096)?
+		this.maximum = 4096
+		this.minimum = 4096
+	}
+
+	@no_heap
+	func destroy() {
+		this.table.destroy()
+	}
+
+	@pure
+	func size() usize => this.table.size()
+
+	// Apply local SETTINGS when acknowledged. A decrease must appear
+	// on the wire even if the limit increases before the next block.
+	@no_heap
+	func set_limit(limit usize) {
+		this.maximum = limit
+		if limit < this.minimum {
+			this.minimum = limit
+		}
+	}
+
+	@private @pure
+	func lookup(index usize) Result<@borrow(this) Field> {
+		if index < 62 {
+			return dictionary.field(index)
+		}
+		return this.table.relative(index - 62)
+	}
+
+	@private @no_heap
+	func updates(@borrow_mut input Input) Result {
+		var count usize
+		for input.remaining() != 0 && (input.peek() & 0xe0) == 0x20 {
+			size := usize.try_from(wire.number(input, 5)?)?
+			if size > this.maximum || count >= 2 || (count == 1 && size < this.table.capacity()) {
+				return_err CommonError.InvalidValue
+			}
+			if this.minimum < this.table.capacity() && size > this.minimum {
+				return_err CommonError.InvalidValue
+			}
+			this.table.resize(size)?
+			this.minimum = this.maximum
+			count++
+		}
+		if this.table.capacity() > this.minimum {
+			return_err CommonError.InvalidValue
+		}
+		this.minimum = this.maximum
+	}
+
+	// A literal may reference the very entry it evicts. Copy the name
+	// before any change to the table and cap decoding by the field budget.
+	@private
+	func read_field(@borrow_mut input Input, @borrow_mut scratch bytes, @borrow_mut output Fields) Result {
+		tag := input.read_byte()?
+		if (tag & 0x80) != 0 {
+			index := usize.try_from(wire.integer(input, tag, 7)?)?
+			entry := this.lookup(index)?
+			return output.add(entry.name, entry.value)
+		}
+		if (tag & 0xe0) == 0x20 {
+			return_err CommonError.InvalidValue
+		}
+		mode := (tag & 0x40) != 0 ? Indexing.incremental :
+			(tag & 0x10) != 0 ? Indexing.never : Indexing.without
+		var width wire.Prefix = 4
+		if mode == Indexing.incremental {
+			width = 6
+		}
+		key := usize.try_from(wire.integer(input, tag, width)?)?
+		available := output.available()
+		if available < 32 {
+			return_err CommonError.CapacityExceeded
+		}
+		limit := available - 32
+		scratch.clear()
+		if key == 0 {
+			wire.read_string(input, scratch, limit)?
+		} else {
+			entry := this.lookup(key)?
+			if entry.name.len > limit {
+				return_err CommonError.CapacityExceeded
+			}
+			scratch.extend(entry.name)?
+		}
+		middle := scratch.len
+		wire.read_string(input, scratch, limit)?
+		text := scratch.text()
+		name := text.prefix(middle)
+		value := text.drop(middle)
+		output.add(name, value, mode)?
+		if mode == Indexing.incremental {
+			this.table.insert(name, value)?
+		}
+	}
+
+	// A decoding error invalidates the compression context for the connection.
+	func decode(block string, @borrow_mut output Fields) Result {
+		if this.failed {
+			return_err CommonError.InvalidValue
+		}
+		this.failed = true
+		output.clear()
+		input := Input{data: block}
+		this.updates(input)?
+		scoped scratch := bytes.new()?
+		for input.remaining() != 0 {
+			this.read_field(input, scratch, output)?
+		}
+		this.failed = false
+	}
+}

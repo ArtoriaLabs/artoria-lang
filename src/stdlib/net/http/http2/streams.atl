@@ -1,0 +1,115 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9113 section 5.1 and section 8.7.
+
+from std.collections.map import Map
+from std.errors import CommonError
+from std.net.http.http2.flow import stream_window
+from std.net.http.http2.frame import Code
+from std.net.http.compression.fields import Fields
+from std.net.http.message import Message, Phase
+from std.net.http.protocol import Version
+from std.net.http.request import Method
+from std.net.http.response import Response
+from std.text.format import ReprWriter
+
+struct StreamError {
+	var id, code uint32
+
+	@readonly
+	func repr(@borrow_mut out ReprWriter) Result => out.write("HTTP/2 stream ", this.id, " reset with code ", this.code)
+}
+
+struct State {
+	@required var message Message
+	var send int32
+	var receive uint32
+	var sent, done, failed bool
+	var reason uint32
+}
+
+// Keep stream metadata dense. The response column uses the same
+// swap-removal order, so receiving stream 9 before stream 1 is O(1).
+struct Streams {
+	var states Map<uint32, State>
+	var responses List<@owned Response>
+	var active usize
+	@private_set var last_error StreamError?
+
+	func new() {
+		pending this.states = Map<uint32, State>.new()?
+		pending this.responses = List<@owned Response>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.responses.destroy()
+		this.states.destroy()
+	}
+
+	func add(id uint32, method Method, window int32, sent bool, max_body, max_headers usize) Result {
+		count := checked(this.active + 1)?
+		this.responses.ensure_capacity(checked(this.responses.len + 1)?)?
+		pending response := Response.new()?
+		response.version = Version.http2
+		message := Message{method: method, max_body: max_body, remaining_headers: max_headers}
+		this.states.set(id, State{message: message, send: window, receive: stream_window, sent: sent})?
+		this.responses.append_reserved(move(response))?
+		this.active = count
+	}
+
+	@no_heap
+	func complete(index usize, failed bool, code uint32 = 0) Result {
+		@borrow_mut state := this.states.values_mut().at_mut(index)?
+		if !state.done {
+			this.active = checked(this.active - 1)?
+			state.done = true
+			state.failed = failed
+			state.reason = code
+		}
+	}
+
+	@pure
+	func finished(id uint32) Result<bool> => (this.states.get(id)?).done
+
+	func content(index usize, payload string) Result {
+		@borrow state := this.states.values().at(index)?
+		state.message.data(this.responses.at_mut(index)?, payload)?
+	}
+
+	func section(index usize, fields Fields, final bool) Result {
+		@borrow_mut state := this.states.values_mut().at_mut(index)?
+		state.message.section(this.responses.at_mut(index)?, fields)?
+		if !final && state.message.phase == Phase.trailers {
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap
+	func take(id uint32) Result<Response> {
+		index := this.states.find(id)?
+		if index == null {
+			return_err CommonError.NotFound
+		}
+		state := this.states.values().at(index)?
+		if !state.done {
+			return_err CommonError.Busy
+		}
+		this.states.remove_at(index)?
+		response := this.responses.swap_remove(index)?
+		this.last_error = null
+		if state.failed {
+			response.destroy()
+			this.last_error = StreamError{id: id, code: state.reason}
+			if state.reason == uint32(Code.cancel) {
+				return_err CommonError.Cancelled
+			}
+			if state.reason == uint32(Code.refused) {
+				return_err CommonError.Busy
+			}
+			return_err CommonError.IO
+		}
+		return move(response)
+	}
+}

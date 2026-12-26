@@ -1,0 +1,148 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// HTTP/2 and HTTP/3 share field and content semantics (RFC 9113 section 8,
+// RFC 9114 section 4). Compression state belongs to the connection.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/internal/http2/transport.go#L1896-L2167
+
+from std.errors import CommonError
+from std.net.http.compression.fields import Fields, Indexing
+from std.net.http.framing import Framing, status_code
+from std.net.http.headers import Headers
+from std.net.http.request import Method
+from std.net.http.response import Response
+from std.text.ascii import equal_fold, lower
+
+@private @pure
+func connection_field(name string) bool =>
+	name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
+	name == "transfer-encoding" || name == "upgrade"
+
+@private
+func append_headers(@borrow_mut out Fields, headers Headers) Result {
+	scoped scratch := bytes.new()?
+	for i in usize(0)..headers.len {
+		scratch.clear()
+		for c in headers.name(i)? {
+			scratch.append(lower(c))?
+		}
+		name := scratch.text()
+		value := headers.value(i)?
+		if connection_field(name) || name == "host" || name == "content-length" ||
+				(name == "te" && !equal_fold(value, "trailers")) {
+			return_err CommonError.InvalidValue
+		}
+		out.add(name, value, headers.sensitive(i)? ? Indexing.never : Indexing.automatic)?
+	}
+}
+
+func request(@borrow_mut out Fields, method Method, secure bool, authority, target string,
+			size usize, headers Headers?) Result {
+	out.clear()
+	out.add(":method", method.text())?
+	out.add(":scheme", secure ? "https" : "http")?
+	out.add(":authority", authority)?
+	if target.starts_with("/") {
+		out.add(":path", target)?
+	} else {
+		out.add(":path", f"/{target}"?)?
+	}
+	if size != 0 || method == Method.post || method == Method.put || method == Method.patch {
+		out.add("content-length", f"{size}"?)?
+	}
+	if headers != null {
+		append_headers(out, headers)?
+	}
+}
+
+@private
+func receive_fields(input Fields, @borrow_mut headers Headers, @borrow_mut framing Framing, trailer bool) Result {
+	start := trailer ? usize(0) : usize(1)
+	for i in start..input.len {
+		item := input.at(i)?
+		name := item.name
+		value := item.value
+		for c in name {
+			if c != lower(c) {
+				return_err CommonError.InvalidValue
+			}
+		}
+		// Headers.add checks token syntax (including a misplaced ':') and
+		// control bytes. On binary transports whitespace must not be trimmed.
+		if connection_field(name) || name == "te" || value.trim_space().len != value.len {
+			return_err CommonError.InvalidValue
+		}
+		framing.field(name, value, trailer)?
+		headers.add(name, value, item.indexing == Indexing.never)?
+	}
+}
+
+enum Phase: byte {
+	@default initial, content, trailers
+}
+
+struct Message {
+	@required var method Method
+	@required var max_body, remaining_headers usize
+	@private_set var phase Phase
+	@private var framing Framing
+	@private var no_content bool
+
+	func section(@borrow_mut response Response, input Fields) Result {
+		if input.size > this.remaining_headers {
+			return_err CommonError.CapacityExceeded
+		}
+		this.remaining_headers -= input.size
+		if this.phase == Phase.trailers {
+			return_err CommonError.InvalidValue
+		}
+		if this.phase == Phase.content {
+			this.phase = Phase.trailers
+			return receive_fields(input, response.trailers, this.framing, true)
+		}
+		first := input.at(0)?
+		if first.name != ":status" {
+			return_err CommonError.InvalidValue
+		}
+		code := status_code(first.value)?
+		if code == 101 {
+			return_err CommonError.InvalidValue
+		}
+		receive_fields(input, response.headers, this.framing, false)?
+		if (code < 200 || code == 204) && this.framing.known {
+			return_err CommonError.InvalidValue
+		}
+		if code < 200 {
+			response.headers.clear()
+			return
+		}
+		response.status = code
+		this.no_content = this.method == Method.head || code == 204 || code == 304
+		if !this.no_content && this.framing.known && this.framing.length > this.max_body {
+			return_err CommonError.CapacityExceeded
+		}
+		this.phase = Phase.content
+	}
+
+	@readonly
+	func data(@borrow_mut response Response, payload string) Result {
+		if this.phase != Phase.content || (this.no_content && payload.len != 0) {
+			return_err CommonError.InvalidValue
+		}
+		if this.framing.known {
+			consumed := response.body().len
+			if consumed > this.framing.length || payload.len > this.framing.length - consumed {
+				return_err CommonError.InvalidValue
+			}
+		}
+		response.append_body(payload, this.max_body)?
+	}
+
+	@pure
+	func finish(response Response) Result {
+		if this.phase == Phase.initial ||
+				(!this.no_content && this.framing.known && this.framing.length != response.body().len) {
+			return_err CommonError.InvalidValue
+		}
+	}
+}

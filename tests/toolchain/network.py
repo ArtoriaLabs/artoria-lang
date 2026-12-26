@@ -5,9 +5,13 @@
 
 import contextlib
 import http.server
+import os
+import re
+import shutil
 import socket
 import socketserver
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -216,6 +220,28 @@ def verify_tls(client, fixtures):
         print("Verified", version.name, leaf, groups[group], suite if code else "server preference")
 
 
+def verify_http2(compiler, work, directory):
+    # Use the host's net/http as an independent peer when available.
+    # The frame, HPACK and connection tests themselves need only ATL.
+    go = shutil.which("go")
+    if not go or os.environ.get("ATL_DARLING") == "1":
+        print("Skipping HTTP/2 loopback peer (needs native Go 1.24+)")
+        return
+    env = {**os.environ, "GOTOOLCHAIN": "local"}
+    version = subprocess.check_output([go, "env", "GOVERSION"], env=env, timeout=10, text=True)
+    parsed = re.search(r"go(\d+)\.(\d+)", version)
+    if not parsed or tuple(map(int, parsed.groups())) < (1, 24):
+        print("Skipping HTTP/2 loopback peer (needs Go 1.24+)")
+        return
+    peer = work / ("http2peer.exe" if sys.platform == "win32" else "http2peer")
+    subprocess.run(
+        [go, "build", "-o", peer, FIXTURES / "http2peer" / "main.go"],
+        env=env, timeout=180, check=True,
+    )
+    run([peer, build(compiler, work, "http2"), directory], timeout=60)
+    print("Verified HTTP/2 multiplexing, flow control and protocol selection")
+
+
 def verify(compiler, work):
     client = build(compiler, work, "transport")
     addresses = ["127.0.0.1"]
@@ -237,6 +263,7 @@ def verify(compiler, work):
         run([build(compiler, work, "certificates"), fixtures.directory])
         print("Verified private certificate paths and service identities")
         verify_tls(build(compiler, work, "https"), fixtures)
+        verify_http2(compiler, work, fixtures.directory)
 
 
 if __name__ == "__main__":
