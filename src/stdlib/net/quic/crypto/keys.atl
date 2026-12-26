@@ -1,0 +1,94 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9001 sections 5.1–5.4 and 6. The packet number in the nonce is
+// always the full number, even when only a single byte is transmitted.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/packet_protection.go#L42-L164
+
+from std.net.quic.protocol import Version
+from std.net.quic.crypto.header import Header, HeaderKey
+from std.net.quic.varint import maximum
+from std.net.tls.aead import Cipher
+from std.net.tls.protocol import Suite, Version as TlsVersion
+from std.net.tls.v13.schedule import expand_label
+from std.errors import CommonError
+
+struct PayloadKey {
+	@private var cipher Cipher
+	@private var iv byte[12]
+
+	@no_heap
+	func install(version Version, suite Suite, secret byte[]) Result {
+		if suite.version() != TlsVersion.tls13 || secret.len != suite.prf().size() {
+			return_err CommonError.InvalidArgument
+		}
+		var key byte[32]
+		size := suite.key_size()
+		expand_label(secret, version.key_label(), "", key[..size])?
+		expand_label(secret, version.iv_label(), "", this.iv.view_mut())?
+		this.cipher = Cipher.keyed(suite.cipher(), key[..size])?
+	}
+
+	@private @pure
+	func nonce(number uint64) Result<byte[12]> {
+		if number > maximum {
+			return_err CommonError.InvalidArgument
+		}
+		value := this.iv
+		value.write_le(4, this.iv.read_le<uint64>(4)? ^ number.swap_bytes())?
+		return value
+	}
+
+	@no_heap @readonly
+	func seal(@borrow_mut packet byte[], end usize, number uint64) Result {
+		if packet.len < 16 || end > packet.len - 16 {
+			return_err CommonError.InvalidArgument
+		}
+		tail := packet.len - 16
+		iv_bytes := this.nonce(number)?
+		tag := this.cipher.seal(iv_bytes, packet[..end], packet[end..tail])?
+		packet.write_le(tail, tag)?
+	}
+
+	@no_heap @readonly
+	func open(@borrow_mut packet byte[], header Header) Result {
+		if packet.len < 16 || header.end > packet.len - 16 {
+			return_err CommonError.InvalidValue
+		}
+		tail := packet.len - 16
+		iv_bytes := this.nonce(header.number)?
+		this.cipher.open(iv_bytes, packet[..header.end], packet[header.end..tail], packet[tail..+16])?
+	}
+}
+
+struct Keys {
+	var header HeaderKey
+	var payload PayloadKey
+
+	@no_heap
+	func install(version Version, suite Suite, secret byte[]) Result {
+		this.payload.install(version, suite, secret)?
+		var key byte[32]
+		size := suite.key_size()
+		expand_label(secret, version.header_label(), "", key[..size])?
+		this.header = HeaderKey.keyed(suite.cipher(), key[..size])?
+	}
+
+	// The caller reserves the last 16 bytes for the authentication tag.
+	@no_heap @readonly
+	func seal(@borrow_mut packet byte[], offset usize, number uint64) Result {
+		if offset == 0 || offset > packet.len || packet.len - offset < 20 {
+			return_err CommonError.InvalidArgument
+		}
+		count := usize(packet[0] & 3) + 1
+		this.payload.seal(packet, offset + count, number)?
+		_ = this.header.apply(packet, offset, false)?
+	}
+
+	@no_heap @readonly
+	func open(@borrow_mut packet byte[], offset usize, expected uint64) Result<Header> {
+		result := this.header.remove(packet, offset, expected)?
+		this.payload.open(packet, result)?
+		return result
+	}
+}

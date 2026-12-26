@@ -1,0 +1,97 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// QUIC header protection per RFC 9001 sections 5.4 and 5.5.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/packet_protection.go#L42-L164
+
+from std.crypto.aes import Aes128, Aes256
+from std.crypto.chacha20poly1305.stream import keystream
+from std.memory.layout import bit_cast
+from std.net.tls.protocol import Ciphers
+from std.net.quic.numbers import decode
+from std.errors import CommonError
+
+struct Header {
+	var number uint64
+	var end usize
+	var first byte
+
+	@pure
+	func phase() bool => (this.first & 0x84) == 4
+
+	// Check these bits only on authenticated packets.
+	@pure
+	func reserved() bool => (this.first & ((this.first & 128) == 0 ? 0x18 : 0x0c)) != 0
+}
+
+// Header protection is independent of packet key updates. Only the
+// first five output bytes are needed, even with the longest packet number.
+oneof HeaderKey {
+	@default Inactive
+	Short(Aes128)
+	Wide(Aes256)
+	ChaCha(byte[32])
+
+	@pure
+	static func keyed(algorithm Ciphers, key byte[]) Result<HeaderKey> {
+		if algorithm == Ciphers.aes128_gcm && key.len == 16 {
+			return HeaderKey.Short(Aes128.keyed(key[0..+16]))
+		}
+		if key.len == 32 {
+			if algorithm == Ciphers.aes256_gcm {
+				return HeaderKey.Wide(Aes256.keyed(key[0..+32]))
+			}
+			if algorithm == Ciphers.chacha20_poly1305 {
+				return HeaderKey.ChaCha(key[0..+32])
+			}
+		}
+		return_err CommonError.InvalidArgument
+	}
+
+	@private @no_heap @readonly
+	func mask(@borrow sample byte[16]) Result<byte[16]> {
+		switch this {
+			case .Short(key):
+				return key.encrypt(sample)
+			case .Wide(key):
+				return key.encrypt(sample)
+			case .ChaCha(key):
+				count := bit_cast<uint32>(sample[0..+4])
+				stream := keystream(key, sample[4..+12], count)
+				return stream[0..+16]
+			case .Inactive:
+				return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap @readonly
+	func apply(@borrow_mut packet byte[], offset usize, receiving bool) Result<usize> {
+		if offset == 0 || offset >= packet.len {
+			return_err CommonError.InvalidValue
+		}
+		@borrow rest := packet[offset..]
+		if rest.len < 20 {
+			return_err CommonError.InvalidValue
+		}
+		pad := this.mask(rest[4..+16])?
+		original := packet[0]
+		changed := original ^ (pad[0] & ((original & 128) == 0 ? 0x1f : 0x0f))
+		count := usize((receiving ? changed : original) & 3) + 1
+		packet[0] = changed
+		@borrow_mut suffix := packet[offset..]
+		for (@borrow_mut c), mask_byte in zip_shortest(suffix, pad[1..count + 1]) {
+			c ^= mask_byte
+		}
+		return checked(offset + count)?
+	}
+
+	@no_heap @readonly
+	func remove(@borrow_mut packet byte[], offset usize, expected uint64) Result<Header> {
+		end := this.apply(packet, offset, true)?
+		if offset == 0 || offset > end || end > packet.len {
+			return_err CommonError.InvalidValue
+		}
+		number := decode(expected, packet[offset..end])?
+		return Header{number: number, end: end, first: packet[0]}
+	}
+}

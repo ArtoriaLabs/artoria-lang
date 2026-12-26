@@ -1,0 +1,259 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9002 sections 6–7. Each packet number indexes a single entry.
+// Advancing the head retires acknowledged prefixes in amortized O(1).
+// https://www.rfc-editor.org/rfc/rfc9002#appendix-A
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/loss.go#L276-L465
+
+from std.generics import Plain, Copyable
+from std.net.quic.recovery.path import Path
+from std.net.quic.recovery.rtt import after, never
+from std.net.quic.recovery.congestion import Batch
+from std.net.quic.protocol import Level
+from std.net.quic.varint import maximum
+from std.net.quic.acknowledgments.report import Feedback, Span
+from std.errors import CommonError
+
+@private type Token = Plain & Copyable
+
+enum Fate: byte {
+	acknowledged, lost
+}
+
+struct Delivery<T Token> {
+	var ticket T
+	var fate Fate
+}
+
+@private
+struct Sent<T Token> {
+	var ticket T?
+	var time, generation, size uint64
+	var eliciting, limited, retired bool
+}
+
+// Track a run only if it began after the first RTT measurement.
+@private
+struct CongestionRun {
+	var next, first uint64
+	var active bool
+
+	@no_heap
+	func extend(number, sent uint64, begin, duration uint64) Result<bool> {
+		if !this.active || this.next != number || this.first < begin {
+			this.first = sent
+			this.active = sent >= begin
+		}
+		this.next = checked(number + 1)?
+		return this.active && sent > this.first && sent - this.first >= duration
+	}
+}
+
+struct History<T Token> {
+	@private var packets List<Sent<T>>
+	@private var head usize
+	@private var origin, last_eliciting uint64
+	@private var run CongestionRun
+	@private_set var level Level
+	@private_set var next, acknowledged, loss_time uint64
+	@private_set var outstanding usize
+
+	func new(space Level) {
+		pending this.packets = List<Sent<T>>.new()?
+		this.level = space
+		this.loss_time = never
+	}
+
+	@no_heap
+	func destroy() => this.packets.destroy()
+
+	// Padding counts against the congestion window. ACK-only packets do
+	// not, but retain their timestamps while an RTT sample is possible.
+	func sent(@borrow_mut path Path, now, size uint64, eliciting bool, limited bool, ticket T? = null) Result {
+		if this.next > maximum || (eliciting && size == 0) || (!eliciting && ticket != null) {
+			return_err CommonError.InvalidValue
+		}
+		if this.outstanding == 0 && this.packets.len == 0 {
+			this.origin = this.next
+			if size == 0 {
+				this.next++
+				return
+			}
+		}
+		if size != 0 {
+			path.congestion.sent(size, now, path.rtt.smoothed)?
+		}
+		this.packets.append(Sent<T>{
+			time: now, generation: path.congestion.generation, size: size,
+			eliciting: eliciting, limited: limited, ticket: ticket,
+		})?
+		if eliciting {
+			this.last_eliciting = now
+			this.outstanding = checked(this.outstanding + 1)?
+		}
+		this.next = checked(this.next + 1)?
+	}
+
+	@pure
+	func probe_time(@borrow path Path) uint64 {
+		if this.outstanding == 0 || (this.level == Level.application && !path.confirmed) {
+			return never
+		}
+		return after(this.last_eliciting, path.probe_interval(this.level))
+	}
+
+	@pure
+	func oldest() T? {
+		for i in this.head..this.packets.len {
+			@borrow packet := this.packets[i]
+			if !packet.retired && packet.ticket != null {
+				return packet.ticket
+			}
+		}
+		return null
+	}
+
+	// A retry or a level transition retires the whole space, without
+	// treating discarded packets as congestion or reusing their numbers.
+	@no_heap
+	func discard(@borrow_mut path Path) Result {
+		for i in this.head..this.packets.len {
+			@borrow packet := this.packets[i]
+			if !packet.retired {
+				path.congestion.remove(packet.size)?
+			}
+		}
+		this.packets.clear()
+		this.head = 0
+		this.outstanding = 0
+		this.loss_time = never
+		this.run = CongestionRun{}
+	}
+
+	@private @no_heap
+	func compact() Result {
+		if this.head == this.packets.len {
+			this.packets.clear()
+			this.head = 0
+		} else if this.head >= 64 && this.head >= this.packets.len / 2 {
+			this.packets.remove_range(0, this.head)?
+			this.origin = checked(this.origin + uint64(this.head))?
+			this.head = 0
+		}
+	}
+
+	@private
+	func detect(@borrow_mut path Path, now uint64, @borrow_mut batch Batch,
+				@borrow_mut changes List<Delivery<T>>) Result {
+		this.loss_time = never
+		delay := path.rtt.loss_delay()
+		for this.head < this.packets.len {
+			packet := this.packets[this.head]
+			if !packet.retired {
+				number := checked(this.origin + uint64(this.head))?
+				if number >= this.acknowledged {
+					break
+				}
+				expires := after(packet.time, delay)
+				// acknowledged is one past the largest acknowledged number.
+				if this.acknowledged - number <= 3 && expires > now {
+					this.loss_time = expires
+					break
+				}
+				if item := packet.ticket {
+					changes.append(Delivery<T>{ticket: item, fate: Fate.lost})?
+				}
+				if packet.eliciting {
+					this.outstanding = checked(this.outstanding - 1)?
+					if path.rtt.measured && this.run.extend(number, packet.time, path.rtt.first_sample, path.three_probes())? {
+						batch.persistent = true
+					}
+				}
+				if packet.size != 0 {
+					path.congestion.remove(packet.size)?
+					if packet.generation == path.congestion.generation {
+						batch.loss = true
+					}
+				}
+			}
+			this.head = checked(this.head + 1)?
+		}
+		this.compact()?
+	}
+
+	func expire(@borrow_mut path Path, now uint64, @borrow_mut changes List<Delivery<T>>) Result {
+		if now >= this.loss_time {
+			var batch Batch
+			this.detect(path, now, batch, changes)?
+			path.complete(batch)?
+		}
+	}
+
+	// Feedback arrives in descending disjoint ranges. Clamp to retained
+	// history before visiting entries. An ACK for a large obsolete range
+	// costs one comparison regardless of the number of packets it covers.
+	func acknowledge(@borrow_mut path Path, now uint64, report Feedback, ranges Span[],
+				@borrow_mut changes List<Delivery<T>>) Result {
+		if report.largest >= this.next || ranges.len == 0 || ranges[0].high != report.largest {
+			return_err CommonError.InvalidValue
+		}
+		var batch Batch
+		var elicited bool
+		var sample uint64?
+		oldest_number := checked(this.origin + uint64(this.head))?
+		for span in ranges {
+			if span.high < oldest_number || this.packets.len == 0 {
+				break
+			}
+			if span.high > report.largest || span.low > span.high || span.high < this.origin {
+				return_err CommonError.InvalidValue
+			}
+			first := this.head
+			if span.low > oldest_number && span.low >= this.origin {
+				first = usize.try_from(span.low - this.origin)?
+			}
+			last := usize.try_from(span.high - this.origin)?
+			stop := checked(last + 1)?
+			if stop > this.packets.len {
+				return_err CommonError.InvalidValue
+			}
+			for i in first..stop {
+				@borrow_mut packet := this.packets[i]
+				if packet.retired {
+					continue
+				}
+				packet.retired = true
+				if span.high == report.largest && i == last {
+					sample = packet.time
+				}
+				if item := packet.ticket {
+					changes.append(Delivery<T>{ticket: item, fate: Fate.acknowledged})?
+				}
+				if packet.eliciting {
+					elicited = true
+					this.outstanding = checked(this.outstanding - 1)?
+				}
+				if packet.size != 0 {
+					if !packet.limited && packet.generation == path.congestion.generation {
+						batch.acknowledged = checked(batch.acknowledged + packet.size)?
+					}
+					path.congestion.remove(packet.size)?
+				}
+			}
+		}
+		if report.largest >= this.acknowledged {
+			this.acknowledged = checked(report.largest + 1)?
+		}
+		if elicited {
+			if sent_at := sample {
+				path.sample(this.level, now, sent_at, report.delay_us(path.ack_exponent)?)?
+			}
+			if this.level != Level.initial || path.confirmed {
+				path.validated()
+			}
+		}
+		this.detect(path, now, batch, changes)?
+		path.complete(batch)?
+	}
+}

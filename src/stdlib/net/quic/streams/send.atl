@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Buffered stream output. New data consumes flow credit once. Loss
+// recovery owns the transmitted bytes until acknowledgment.
+
+from std.net.quic.frames.write import stream
+from std.net.quic.varint import size, maximum
+from std.errors import CommonError
+from std.math import min
+
+struct Send {
+	@private var storage bytes
+	@private var head usize
+	@private_set var limit, offset uint64
+	@private_set var ending, ended bool
+	@private_set var stopped uint64?
+
+	@no_heap
+	func new() {
+		pending this.storage = bytes.new()?
+	}
+
+	@no_heap
+	func destroy() => this.storage.destroy()
+
+	@no_heap
+	func reset(initial_limit uint64) {
+		this.storage.clear()
+		this.head = 0
+		this.limit = initial_limit
+		this.offset = 0
+		this.ending = false
+		this.ended = false
+		this.stopped = null
+	}
+
+	@no_heap
+	func grant(new_limit uint64) {
+		if new_limit > this.limit {
+			this.limit = new_limit
+		}
+	}
+
+	@no_heap
+	func stop(code uint64) {
+		this.stopped = code
+		this.ending = true
+		this.ended = true
+		this.storage.clear()
+		this.head = 0
+	}
+
+	func append(data string, fin bool) Result {
+		if this.ending {
+			return_err CommonError.InvalidValue
+		}
+		waiting := checked(this.storage.len - this.head + data.len)?
+		if this.offset > maximum || uint64(waiting) > maximum - this.offset {
+			return_err CommonError.CapacityExceeded
+		}
+		this.storage.extend(data)?
+		this.ending = fin
+	}
+
+	@pure
+	func ready() bool => !this.ended && (this.head < this.storage.len ? this.offset < this.limit : this.ending)
+
+	@pure
+	func empty() bool => this.storage.len == this.head
+
+	@no_heap
+	func finish_empty() Result {
+		if !this.ending || this.ended || !this.empty() {
+			return_err CommonError.InvalidValue
+		}
+		this.ended = true
+	}
+
+	@pure
+	func needs_credit() bool => this.head < this.storage.len && this.offset == this.limit
+
+	// Return null if neither payload nor FIN fits. A FIN at the current
+	// offset is legal even if both available flow credits are zero.
+	func emit(@borrow_mut out bytes, id uint64, space usize, connection_credit uint64) Result<usize?> {
+		header := 1 + size(id) + size(uint64(space)) + (this.offset == 0 ? usize(0) : size(this.offset))
+		if space < header || this.offset > this.limit || this.head > this.storage.len || this.ended {
+			return null
+		}
+		waiting := this.storage.len - this.head
+		room := min(waiting, space - header)
+		allowed := min(connection_credit, this.limit - this.offset)
+		count := allowed < uint64(room) ? usize.try_from(allowed)? : room
+		fin := this.ending && count == waiting
+		if count == 0 && !fin {
+			return null
+		}
+		stream(out, id, this.offset, this.storage.text().drop(this.head).prefix(count), fin)?
+		this.ended = fin
+		this.offset = checked(this.offset + uint64(count))?
+		if count == waiting {
+			this.storage.clear()
+			this.head = 0
+		} else {
+			this.head = checked(this.head + count)?
+			if this.head >= 4096 && this.head >= this.storage.len / 2 {
+				this.storage.remove_range(0, this.head)?
+				this.head = 0
+			}
+		}
+		return count
+	}
+}

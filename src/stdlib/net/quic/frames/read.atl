@@ -1,0 +1,115 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// QUIC frames (RFC 9000 `19, RFC 9221 `4).
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/packet_parser.go#L237-L520
+
+from std.net.quic.frames.kind import Kind, StreamFlags, next
+from std.net.quic.frames.model import Frame, Fragment, Reset, Stop, Credit, IssuedId, Close
+from std.net.quic.packet.wire import identifier
+from std.net.quic.parameters.model import stream_limit
+from std.net.quic.protocol import Level
+from std.net.quic.acknowledgments.report import Span, parse
+from std.net.quic.varint import read, take, maximum
+from std.encoding.binary.reader import Input
+from std.errors import CommonError
+
+@private @no_heap
+func contents(@borrow_mut src Input, flags StreamFlags) Result<@borrow(src.data) string> {
+	if flags.has(StreamFlags.length) {
+		return take(src)
+	}
+	return src.take(src.remaining())
+}
+
+@private @no_heap
+func fragment(@borrow_mut src Input, flags StreamFlags, crypto bool) Result<@borrow(src.data) Fragment> {
+	var id, offset uint64
+	if !crypto {
+		id = read(src)?
+	}
+	if flags.has(StreamFlags.offset) {
+		offset = read(src)?
+	}
+	data := contents(src, flags)?
+	if offset > maximum || uint64(data.len) > maximum - offset {
+		return_err CommonError.InvalidValue
+	}
+	return Fragment{stream: id, offset: offset, fin: flags.has(StreamFlags.fin), data: data}
+}
+
+@private @no_heap
+func credit(@borrow_mut src Input, kind Kind) Result<Credit> {
+	var id uint64
+	if kind == Kind.max_stream_data || kind == Kind.stream_data_blocked {
+		id = read(src)?
+	}
+	value := read(src)?
+	switch kind {
+		case .max_streams_bidi, .max_streams_uni, .streams_blocked_bidi, .streams_blocked_uni:
+			if value > stream_limit {
+				return_err CommonError.InvalidValue
+			}
+		default:
+	}
+	return Credit{kind: kind, stream: id, limit: value}
+}
+
+@private @no_heap
+func connection_id(@borrow_mut src Input) Result<IssuedId> {
+	sequence := read(src)?
+	prior := read(src)?
+	id := identifier(src.take_prefixed_be(1)?)?
+	if prior > sequence || id.len == 0 {
+		return_err CommonError.InvalidValue
+	}
+	return IssuedId{sequence: sequence, retire_before: prior, id: id, token: src.read_le<byte[16]>()?}
+}
+
+func frame(@borrow_mut src Input, level Level, @borrow_mut ranges List<Span>) Result<@borrow(src.data) Frame> {
+	header := next(src, level)?
+	switch header.kind {
+		case .padding:
+			for src.accept(0) {
+			}
+			return Frame.Padding
+		case .ping:
+			return Frame.Ping
+		case .ack, .ack_ecn:
+			return Frame.Ack(parse(src, header.kind == Kind.ack_ecn, ranges)?)
+		case .reset_stream:
+			return Frame.ResetStream(Reset{stream: read(src)?, code: read(src)?, final_size: read(src)?})
+		case .stop_sending:
+			return Frame.StopSending(Stop{stream: read(src)?, code: read(src)?})
+		case .crypto:
+			return Frame.Crypto(fragment(src, StreamFlags.offset | StreamFlags.length, true)?)
+		case .new_token:
+			data := take(src)?
+			if data.len == 0 {
+				return_err CommonError.InvalidValue
+			}
+			return Frame.Token(data)
+		case .stream:
+			return Frame.Stream(fragment(src, header.flags, false)?)
+		case .max_data, .max_stream_data, .max_streams_bidi, .max_streams_uni,
+				.data_blocked, .stream_data_blocked, .streams_blocked_bidi, .streams_blocked_uni:
+			return Frame.Flow(credit(src, header.kind)?)
+		case .new_id:
+			return Frame.NewId(connection_id(src)?)
+		case .retire_id:
+			return Frame.RetireId(read(src)?)
+		case .path_challenge:
+			return Frame.Challenge(src.read_le<byte[8]>()?)
+		case .path_response:
+			return Frame.Response(src.read_le<byte[8]>()?)
+		case .transport_close, .application_close:
+			code := read(src)?
+			application := header.kind == Kind.application_close
+			trigger := application ? uint64(0) : read(src)?
+			return Frame.Closed(Close{application: application, code: code, frame_type: trigger, reason: take(src)?})
+		case .handshake_done:
+			return Frame.HandshakeDone
+		case .datagram:
+			return Frame.Datagram(contents(src, header.flags)?)
+	}
+}

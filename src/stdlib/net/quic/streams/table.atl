@@ -1,0 +1,162 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Dense stream buffers and ID-based queues. Swap removal leaves every
+// live queued ID valid, even when the underlying list moves.
+
+from std.collections.map import Map
+from std.collections.queue import Queue
+from std.net.quic.streams.receive import Receive
+from std.net.quic.streams.send import Send
+from std.net.quic.streams.flow import Window
+from std.errors import CommonError
+
+struct Pipe {
+	var input Receive
+	var output Send
+	var window Window
+	var reset_code uint64?
+	var cancelled bool
+
+	func new() {
+		pending this.input = Receive.new()?
+		pending this.output = Send.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.output.destroy()
+		this.input.destroy()
+	}
+
+	@no_heap
+	func reset(receiving, sending uint64) Result {
+		this.input.reset()?
+		this.output.reset(sending)
+		this.reset_code = null
+		this.cancelled = false
+		this.window = Window.initial(receiving)
+	}
+}
+
+bitflags Activity: byte {
+	none = 0, readable, writable
+}
+
+struct Table {
+	@private var states Map<uint64, Activity>
+	@private var pipes, spare List<@owned Pipe>
+	@private var reads, writes Queue<uint64>
+
+	func new() {
+		pending this.states = Map<uint64, Activity>.new()?
+		pending this.pipes = List<@owned Pipe>.new()?
+		pending this.spare = List<@owned Pipe>.new(1)?
+		pending this.reads = Queue<uint64>.new()?
+		pending this.writes = Queue<uint64>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.writes.destroy()
+		this.reads.destroy()
+		this.spare.destroy()
+		this.pipes.destroy()
+		this.states.destroy()
+	}
+
+	@operator(len) @pure
+	func len() usize => this.pipes.len
+
+	@pure
+	func contains(id uint64) Result<bool> => this.states.find(id)? != null
+
+	@private
+	func acquire() Result<Pipe> {
+		if this.spare.len != 0 {
+			return this.spare.pop()
+		}
+		return Pipe.new()
+	}
+
+	func add(id, receiving, sending uint64) Result {
+		this.pipes.ensure_capacity(checked(this.pipes.len + 1)?)?
+		pending item := this.acquire()?
+		item.reset(receiving, sending)?
+		if this.states.upsert(id, Activity.none, false)? != this.pipes.len {
+			return_err CommonError.InvalidArgument
+		}
+		this.pipes.append_reserved(move(item))?
+	}
+
+	@pure
+	func get(id uint64) Result<@borrow(this) Pipe> {
+		index := this.states.find(id)?
+		if index == null {
+			return_err CommonError.NotFound
+		}
+		return this.pipes.at(index)
+	}
+
+	@no_heap
+	func edit(id uint64) Result<@borrow_mut(this) Pipe> {
+		index := this.states.find(id)?
+		if index == null {
+			return_err CommonError.NotFound
+		}
+		return this.pipes.at_mut(index)
+	}
+
+	@no_heap
+	func remove(id uint64) Result {
+		index := this.states.find(id)?
+		if index == null {
+			return_err CommonError.NotFound
+		}
+		this.states.remove_at(index)?
+		item := this.pipes.swap_remove(index)?
+		if this.spare.len == 0 {
+			this.spare.append_reserved(move(item))?
+		} else {
+			item.destroy()
+		}
+	}
+
+	func schedule(id uint64, kind Activity) Result {
+		@borrow_mut state := this.states.get_mut(id)?
+		if state.has(kind) {
+			return
+		}
+		if kind == Activity.readable {
+			this.reads.enqueue(id)?
+		} else {
+			this.writes.enqueue(id)?
+		}
+		state |= kind
+	}
+
+	@pure
+	func waiting() bool => this.writes.len != 0
+
+	func poll(kind Activity) Result<uint64?> {
+		for {
+			var id uint64
+			if kind == Activity.readable {
+				if this.reads.len == 0 {
+					return null
+				}
+				id = this.reads.dequeue()?
+			} else {
+				if this.writes.len == 0 {
+					return null
+				}
+				id = this.writes.dequeue()?
+			}
+			if index := this.states.find(id)? {
+				@borrow_mut state := this.states.values_mut().at_mut(index)?
+				state = state.without(kind)
+				return id
+			}
+		}
+	}
+}

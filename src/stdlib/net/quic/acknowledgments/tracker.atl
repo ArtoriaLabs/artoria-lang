@@ -1,0 +1,151 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9000 sections 13.2 and 19.3. Store only recent distinct ranges.
+// https://www.rfc-editor.org/rfc/rfc9000#section-13.2.3
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/acks.go#L40-L171
+
+from std.net.quic.acknowledgments.report import Span
+from std.net.quic.varint import put, maximum
+from std.errors import CommonError
+from std.contracts import always, ensures
+
+// Even with eight-byte gaps and lengths this leaves room for payload
+// in a minimum-size datagram. The usual case touches only the last span.
+@private const capacity usize = 32
+
+@always(count <= capacity)
+struct Tracker {
+	@private var spans Span[capacity]
+	@private var count usize
+	@private var floor, largest_time uint64
+	@private_set var expected uint64
+	@private_set var needed bool
+	@private_set var deadline uint64
+
+	@ensures(return <= capacity)
+	@private @pure
+	func position(number uint64) usize {
+		cursor := this.count
+		for cursor > 0 {
+			cursor--
+			if number >= this.spans[cursor].low {
+				return cursor + 1
+			}
+		}
+		return 0
+	}
+
+	@pure
+	func accepts(number uint64) bool {
+		if number < this.floor || number > maximum {
+			return false
+		}
+		pos := this.position(number)
+		if pos > 0 {
+			return number > this.spans[pos - 1].high
+		}
+		return this.count < capacity || number + 1 == this.spans[0].low
+	}
+
+	@private @no_heap
+	func forget(index usize) Result {
+		if index >= this.count {
+			return_err CommonError.Bounds
+		}
+		for i in index + 1..this.count {
+			this.spans[i - 1] = this.spans[i]
+		}
+		this.count--
+	}
+
+	@private @no_heap
+	func include(number uint64) Result {
+		if number > maximum {
+			return_err CommonError.InvalidArgument
+		}
+		pos := this.position(number)
+		right := pos < this.count && number + 1 == this.spans[pos].low
+		if pos > 0 && number > 0 && this.spans[pos - 1].high == number - 1 {
+			if right && pos < this.count {
+				this.spans[pos - 1].high = this.spans[pos].high
+				this.forget(pos)?
+			} else {
+				this.spans[pos - 1].high = number
+			}
+			return
+		}
+		if right && pos < this.count {
+			this.spans[pos].low = number
+			return
+		}
+		if this.count == capacity {
+			if pos == 0 {
+				return_err CommonError.InvalidValue
+			}
+			this.floor = checked(this.spans[0].high + 1)?
+			this.forget(0)?
+			pos--
+		}
+		if pos > this.count || this.count >= capacity {
+			return_err CommonError.Bounds
+		}
+		cursor := this.count
+		for cursor > pos {
+			this.spans[cursor] = this.spans[cursor - 1]
+			cursor--
+		}
+		this.spans[pos] = Span{low: number, high: number}
+		this.count++
+	}
+
+	// A zero delay requests immediate feedback for Initial and Handshake.
+	@no_heap
+	func record(number, now, delay uint64, eliciting bool) Result {
+		if !this.accepts(number) || number > maximum {
+			return_err CommonError.InvalidArgument
+		}
+		this.include(number)?
+		if eliciting {
+			if this.needed || number != this.expected {
+				this.deadline = now
+			} else {
+				this.deadline = checked(now + delay)?
+			}
+			this.needed = true
+		}
+		if number >= this.expected {
+			this.largest_time = now
+			this.expected = number + 1
+		}
+	}
+
+	@pure
+	func due(now uint64) bool => this.needed && now >= this.deadline
+
+	func write(@borrow_mut out bytes, now, exponent uint64) Result {
+		if !this.needed || this.count == 0 || this.expected == 0 || exponent > 20 || now < this.largest_time {
+			return_err CommonError.InvalidArgument
+		}
+		largest := this.expected - 1
+		delay := (now - this.largest_time) >> uint32(exponent)
+		additional := this.count - 1
+		out.append(2)?
+		put(out, largest)?
+		put(out, delay)?
+		put(out, uint64(additional))?
+		cursor := this.count
+		var previous uint64
+		for cursor > 0 {
+			cursor--
+			span := this.spans[cursor]
+			if previous != 0 {
+				gap := checked(previous - span.high - 2)?
+				put(out, gap)?
+			}
+			put(out, checked(span.high - span.low)?)?
+			previous = span.low
+		}
+		this.needed = false
+	}
+}

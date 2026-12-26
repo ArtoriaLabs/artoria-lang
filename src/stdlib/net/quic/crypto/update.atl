@@ -1,0 +1,191 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9001 sections 6.1–6.6. Keep header keys across updates. Prepare
+// the next read key once, outside unauthenticated packet processing.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/packet_protection.go#L284-L468
+
+from std.net.quic.protocol import Version
+from std.net.quic.varint import maximum
+from std.net.quic.crypto.header import Header
+from std.net.quic.crypto.keys import Keys, PayloadKey
+from std.net.tls.protocol import Suite
+from std.net.tls.transcript import Digest
+from std.net.tls.v13.schedule import derive
+from std.errors import CommonError
+
+// Count failed authentication attempts across spaces and updates.
+struct Integrity {
+	@private var failures uint64
+
+	@no_heap
+	func failed(algorithm Suite) Result {
+		limit := algorithm == Suite.chacha20 ? uint64(1) << 36 : uint64(1) << 52
+		if this.failures >= limit - 1 {
+			return_err CommonError.CapacityExceeded
+		}
+		this.failures++
+	}
+}
+
+@no_copy
+struct Application {
+	@private var version Version
+	@private var suite Suite
+	@private var read_keys, write_keys Keys
+	@private var previous, next PayloadKey
+	@private var write_secret, next_secret Digest
+	@private var read_phase, have_previous bool
+	@private_set var phase bool
+	@private var first_read, read_bound, previous_bound uint64
+	@private var first_written, written, next_number uint64
+	@private var acknowledged bool
+	@private var keep_until, update_after uint64
+
+	@no_heap
+	func install(protocol Version, algorithm Suite, outbound, inbound byte[]) Result {
+		if this.suite != Suite.none {
+			return_err CommonError.InvalidValue
+		}
+		this.write_keys.install(protocol, algorithm, outbound)?
+		this.read_keys.install(protocol, algorithm, inbound)?
+		this.write_secret = Digest.from_bytes(outbound)?
+		this.version = protocol
+		this.suite = algorithm
+		this.first_read = maximum + 1
+		this.prepare(inbound)?
+	}
+
+	@private @no_heap
+	func prepare(secret byte[]) Result {
+		this.next_secret = derive(secret, this.version.update_label(), "")?
+		this.next.install(this.version, this.suite, this.next_secret)?
+	}
+
+	@private @no_heap
+	func advance_send() Result {
+		this.write_secret = derive(this.write_secret, this.version.update_label(), "")?
+		this.write_keys.payload.install(this.version, this.suite, this.write_secret)?
+		this.first_written = this.next_number
+		this.written = 0
+		this.phase = !this.phase
+		this.acknowledged = false
+	}
+
+	@pure
+	func needs_update() bool => this.suite != Suite.chacha20 && this.written >= (uint64(1) << 22)
+
+	@no_heap
+	func initiate(confirmed bool, now uint64) Result {
+		if !confirmed || !this.acknowledged || this.read_phase != this.phase || now < this.update_after {
+			return_err CommonError.InvalidValue
+		}
+		this.advance_send()?
+	}
+
+	// hold_until is the current time plus three probe timeouts.
+	@no_heap
+	func acknowledge(number, hold_until uint64) {
+		if !this.acknowledged && this.first_written <= number && number < this.next_number {
+			this.acknowledged = true
+			this.update_after = hold_until
+		}
+	}
+
+	@no_heap
+	func expire(now uint64) {
+		if this.have_previous && now >= this.keep_until {
+			this.previous = PayloadKey{}
+			this.have_previous = false
+		}
+	}
+
+	@no_heap
+	func seal(@borrow_mut packet byte[], offset usize, number uint64) Result {
+		if number < this.next_number || number > maximum || packet.len == 0 ||
+			((packet[0] & 4) != 0) != this.phase {
+			return_err CommonError.InvalidArgument
+		}
+		if this.suite != Suite.chacha20 && this.written >= (uint64(1) << 23) {
+			return_err CommonError.CapacityExceeded
+		}
+		this.write_keys.seal(packet, offset, number)?
+		this.next_number = number + 1
+		this.written = checked(this.written + 1)?
+	}
+
+	@private @no_heap
+	func advance_receive(hold_until uint64) Result {
+		this.previous = this.read_keys.payload
+		this.have_previous = true
+		this.keep_until = hold_until
+		this.previous_bound = this.read_bound
+		this.read_keys.payload = this.next
+		this.read_phase = !this.read_phase
+		if this.read_phase != this.phase {
+			this.advance_send()?
+		}
+		material := this.next_secret
+		this.prepare(material)?
+	}
+
+	@private @readonly @no_heap
+	func authenticate(@borrow_mut packet byte[], header Header, different, earlier bool) Result {
+		if earlier {
+			return this.previous.open(packet, header)
+		}
+		if different {
+			return this.next.open(packet, header)
+		}
+		return this.read_keys.payload.open(packet, header)
+	}
+
+	// Exactly one payload authentication attempt per packet. Invalid
+	// datagrams are discarded. Authenticated ordering errors are fatal.
+	@no_heap
+	func open(@borrow_mut packet byte[], offset usize, expected, hold_until uint64,
+			@borrow_mut integrity Integrity) Result<Header?> {
+		var header Header
+		switch this.read_keys.header.remove(packet, offset, expected) {
+			case .Err(_):
+				return null
+			case .Success(decoded):
+				header = decoded
+		}
+		different := header.phase() != this.read_phase
+		earlier := different && this.have_previous && header.number < this.read_bound
+		switch this.authenticate(packet, header, different, earlier) {
+			case .Err(_):
+				integrity.failed(this.suite)?
+				return null
+			case .Success:
+		}
+		if earlier {
+			if header.number >= this.first_read {
+				return_err CommonError.InvalidValue
+			}
+			if header.number >= this.previous_bound {
+				this.previous_bound = checked(header.number + 1)?
+			}
+			return header
+		}
+		if different {
+			if header.number < this.read_bound {
+				return_err CommonError.InvalidValue
+			}
+			this.advance_receive(hold_until)?
+			this.first_read = header.number
+		} else {
+			if header.number < this.previous_bound {
+				return_err CommonError.InvalidValue
+			}
+			if header.number < this.first_read {
+				this.first_read = header.number
+			}
+		}
+		if header.number >= this.read_bound {
+			this.read_bound = checked(header.number + 1)?
+		}
+		return header
+	}
+}

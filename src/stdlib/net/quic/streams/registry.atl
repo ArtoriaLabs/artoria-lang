@@ -1,0 +1,110 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9000 ``2.1, 3 and 4.6. Start with a bounded number of implicit
+// streams, replenishing credit as the application retires them.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/stream_limits.go#L73-L134
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/conn_streams.go#L145-L215
+
+from std.collections.queue import Queue
+from std.net.quic.frames.command import Command
+from std.net.quic.frames.kind import Kind
+from std.net.quic.frames.model import Credit
+from std.net.quic.parameters.model import Limits, stream_limit
+from std.net.quic.streams.flow import Counts, Direction, direction, local, credit
+from std.net.quic.streams.table import Table
+from std.errors import CommonError
+from std.math import min
+
+@private const implicit_limit uint64 = 256
+
+@pure
+func advertised(requested Limits) Limits {
+	requested.streams_bidi = min(requested.streams_bidi, implicit_limit)
+	requested.streams_uni = min(requested.streams_uni, implicit_limit)
+	return requested
+}
+
+struct Registry {
+	@private var receiving, sending Limits
+	@private var issued, opened, retired Counts
+	@private var authorized, granted Counts
+
+	@pure
+	static func initial(ours, peer Limits) Registry => Registry{
+		receiving: ours, sending: peer,
+		authorized: Counts.from_limits(peer), granted: Counts.from_limits(advertised(ours)),
+	}
+
+	@pure
+	func permits(kind Direction) bool => this.issued.get(kind) < this.authorized.get(kind)
+
+	@no_heap
+	func permit(kind Direction, limit uint64) Result {
+		if limit > stream_limit {
+			return_err CommonError.InvalidValue
+		}
+		if limit > this.authorized.get(kind) {
+			this.authorized.set(kind, limit)
+		}
+	}
+
+	@private @readonly
+	func add(@borrow_mut streams Table, id uint64) Result =>
+		streams.add(id, credit(this.receiving, id, false), credit(this.sending, id, true))
+
+	func open(@borrow_mut streams Table, kind Direction) Result<uint64> {
+		id := this.issued.open(kind, this.authorized.get(kind), false)?
+		this.add(streams, id)?
+		return id
+	}
+
+	@private
+	func replenish(kind Direction, @borrow_mut controls Queue<Command>) Result {
+		requested := Counts.from_limits(this.receiving).get(kind)
+		limit := checked(requested + this.retired.get(kind))?
+		count := this.opened.get(kind)
+		next := min(stream_limit, min(limit, checked(count + implicit_limit)?))
+		current := this.granted.get(kind)
+		if next > current {
+			code := kind == Direction.uni ? Kind.max_streams_uni : Kind.max_streams_bidi
+			controls.enqueue(Command.Grant(Credit{kind: code, limit: next}))?
+			this.granted.set(kind, next)
+		}
+	}
+
+	// Return false for late frames of an already retired stream. A peer
+	// cannot create a stream that should have been opened locally.
+	func accept(@borrow_mut streams Table, id uint64, @borrow_mut controls Queue<Command>) Result<bool> {
+		kind := direction(id)
+		number := id >> 2
+		if local(id) {
+			if number >= this.issued.get(kind) {
+				return_err CommonError.InvalidValue
+			}
+			return streams.contains(id)
+		}
+		maximum := this.granted.get(kind)
+		if number >= maximum {
+			return_err CommonError.InvalidValue
+		}
+		if number < this.opened.get(kind) {
+			return streams.contains(id)
+		}
+		for this.opened.get(kind) <= number {
+			next := this.opened.open(kind, maximum, true)?
+			this.add(streams, next)?
+		}
+		this.replenish(kind, controls)?
+		return true
+	}
+
+	func retire(id uint64, @borrow_mut controls Queue<Command>) Result {
+		if !local(id) {
+			kind := direction(id)
+			count := this.retired.get(kind)
+			this.retired.set(kind, checked(count + 1)?)
+			this.replenish(kind, controls)?
+		}
+	}
+}

@@ -1,0 +1,100 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// RFC 9000 sections 12.2, 16, 17 and RFC 9001 section 5.4.2.
+// Reserve the length field before writing frames so they never move.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/packet_writer.go
+
+from std.math import max
+from std.net.quic.protocol import Kind, Version
+from std.net.quic.packet.wire import Id
+from std.encoding.endian import append_be
+from std.errors import CommonError
+import std.net.quic.numbers
+import std.net.quic.varint
+
+// The length in a long header includes the number and tag, but not
+// the length field itself. Short headers consume the datagram tail.
+struct Draft {
+	@private_set var start, offset, limit usize
+	@private_set var number uint64
+	@private var length_width usize
+
+	@pure
+	func available(position usize) usize {
+		if position > this.limit {
+			return 0
+		}
+		left := this.limit - position
+		return left < 16 ? 0 : left - 16
+	}
+
+	// Append padding and space for the tag. Keys are applied separately
+	// because application packets can change key phase on this boundary.
+	func finish(@borrow_mut out bytes, minimum usize = 0) Result {
+		if this.offset >= out.len || this.offset < this.length_width {
+			return_err CommonError.InvalidArgument
+		}
+		total := max(checked(out.len + 16)?, max(minimum, checked(this.offset + 20)?))
+		if total > this.limit || total <= this.offset {
+			return_err CommonError.CapacityExceeded
+		}
+		count := total - this.offset
+		index := this.offset - this.length_width
+		if this.length_width == 2 {
+			if count >= 16384 {
+				return_err CommonError.CapacityExceeded
+			}
+			out.view_mut().write_le(index, (uint16(count) | 0x4000).swap_bytes())?
+		} else if this.length_width == 4 {
+			out.view_mut().write_le(index, (uint32.try_from(count)? | 0x80000000).swap_bytes())?
+		}
+		out.resize(total)?
+	}
+
+	static func begin(@borrow_mut out bytes, @borrow prefix Prefix,
+			ordinal, acked uint64, datagram_limit usize, token string = "") Result<Draft> {
+		if prefix.kind == Kind.retry || datagram_limit > 65535 || (token.len != 0 && prefix.kind != Kind.initial) {
+			return_err CommonError.InvalidArgument
+		}
+		first := prefix.version.prefix(prefix.kind)?
+		count := numbers.width(ordinal, acked)?
+		if count < 1 || count > 4 {
+			return_err CommonError.InvalidArgument
+		}
+		draft := Draft{start: out.len, number: ordinal, limit: datagram_limit}
+		if prefix.kind == Kind.application {
+			out.append(first | (prefix.phase ? 4 : 0) | byte(count - 1))?
+			out.extend(prefix.destination.view())?
+		} else {
+			out.append(first | byte(count - 1))?
+			append_be(out, uint32(prefix.version))?
+			out.append(byte(prefix.destination.len))?
+			out.extend(prefix.destination.view())?
+			out.append(byte(prefix.source.len))?
+			out.extend(prefix.source.view())?
+			if prefix.kind == Kind.initial {
+				varint.prefixed(out, token)?
+			}
+			draft.length_width = datagram_limit < 16384 ? 2 : 4
+			out.resize(checked(out.len + draft.length_width)?)?
+		}
+		draft.offset = out.len
+		for i in usize(0)..count {
+			shift := uint32((count - 1 - i) * 8)
+			out.append(byte.wrap(ordinal >> shift))?
+		}
+		if draft.available(out.len) == 0 {
+			return_err CommonError.CapacityExceeded
+		}
+		return draft
+	}
+
+}
+
+struct Prefix {
+	var version Version
+	var kind Kind
+	var destination, source Id
+	var phase bool
+}

@@ -1,0 +1,199 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Reassemble bounded QUIC STREAM and CRYPTO data (RFC 9000 ``2, 4,
+// 7.5). Like Go, optimize for the next contiguous chunk. Track holes
+// with a lazy bitmap so sparse fragments never require shifting a
+// growing range list.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/vendor/golang.org/x/net/quic/crypto_stream.go#L24-L64
+
+from std.collections.bitset import BitSet
+from std.errors import CommonError
+from std.net.quic.varint import maximum
+from std.math import min
+
+struct Receive {
+	@private var storage bytes
+	@private var marked BitSet
+	@private var head, ready usize
+	@private_set var consumed, highest uint64
+	@private_set var final_size uint64?
+
+	func new(initial_capacity usize = 0) {
+		pending this.storage = bytes.new(initial_capacity)?
+		pending this.marked = BitSet.new()?
+	}
+
+	// Reuse an allocation only after retiring the previous stream.
+	@no_heap
+	func reset() Result {
+		this.storage.clear()
+		this.marked.discard_prefix(this.marked.limit)?
+		this.head = 0
+		this.ready = 0
+		this.consumed = 0
+		this.highest = 0
+		this.final_size = null
+	}
+
+	@no_heap
+	func destroy() {
+		this.marked.destroy()
+		this.storage.destroy()
+	}
+
+	@pure
+	func available() @borrow(this) string => this.storage.text().prefix(this.ready).drop(this.head)
+
+	@pure
+	func has_gap() bool => this.ready < this.storage.len
+
+	@pure
+	func complete() bool {
+		if total := this.final_size {
+			return total == this.highest && this.consumed <= total &&
+				uint64(this.available().len) == total - this.consumed
+		}
+		return false
+	}
+
+	@pure
+	func finished() bool {
+		if total := this.final_size {
+			return this.consumed == total
+		}
+		return false
+	}
+
+	// Account for zero-length FINs and RESET_STREAM, including holes
+	// that have consumed flow credit even when no bytes are buffered.
+	@no_heap
+	func account(end uint64, fin bool, limit uint64) Result<uint64> {
+		if end > maximum || end > limit || (fin && end < this.highest) {
+			return_err CommonError.InvalidValue
+		}
+		if total := this.final_size {
+			if end > total || (fin && end != total) {
+				return_err CommonError.InvalidValue
+			}
+		} else if fin {
+			this.final_size = end
+		}
+		if end <= this.highest {
+			return 0
+		}
+		extra := end - this.highest
+		this.highest = end
+		return extra
+	}
+
+	// Never let retransmitted bytes change already buffered contents.
+	@private @pure
+	func compare(first, last usize, payload string) Result {
+		cursor := first
+		for cursor < last {
+			if start := this.marked.next_set(cursor) {
+				if start >= last {
+					return
+				}
+				end := min(last, this.marked.next_clear(start) ?? this.marked.limit)
+				if start < first || end <= start || end > this.storage.len {
+					return_err CommonError.InvalidValue
+				}
+				if this.storage[start..end].text() != payload.slice(start - first, end - first)? {
+					return_err CommonError.InvalidValue
+				}
+				cursor = end
+			} else {
+				return
+			}
+		}
+	}
+
+	@private
+	func sparse(first usize, payload string) Result {
+		last := checked(first + payload.len)?
+		if this.marked.limit != 0 {
+			this.compare(first, last, payload)?
+		}
+		if last > this.storage.len {
+			this.storage.resize(last)?
+			this.marked.resize(last)?
+		}
+		if first > last || last > this.storage.len {
+			return_err CommonError.Bounds
+		}
+		for (@borrow_mut dst), c in zip_equal(this.storage[first..last], payload)? {
+			dst = c
+		}
+		this.marked.set_range(first, last)?
+		if first == this.ready {
+			this.ready = this.marked.next_clear(last) ?? this.storage.len
+			if this.ready == this.storage.len {
+				this.marked.resize(0)?
+			}
+		}
+	}
+
+	func insert(position uint64, data string, fin bool, limit uint64) Result<uint64> {
+		end := checked(position + uint64(data.len))?
+		extra := this.account(end, fin, limit)?
+		if end <= this.consumed || data.len == 0 {
+			return extra
+		}
+		first := this.head
+		skip := usize(0)
+		if position < this.consumed {
+			skip = usize.try_from(this.consumed - position)?
+		} else {
+			gap := usize.try_from(position - this.consumed)?
+			first = checked(first + gap)?
+		}
+		if first < this.ready {
+			part := data.drop(skip)
+			count := min(this.ready - first, part.len)
+			if this.storage.text().drop(first).prefix(count) != part.prefix(count) {
+				return_err CommonError.InvalidValue
+			}
+			if count == part.len {
+				return extra
+			}
+			skip = checked(skip + count)?
+			first = this.ready
+		}
+		payload := data.drop(skip)
+		if first == this.ready && !this.has_gap() {
+			this.storage.extend(payload)?
+			this.ready = this.storage.len
+		} else {
+			this.sparse(first, payload)?
+		}
+		return extra
+	}
+
+	// Compact only when at least half the buffer has been consumed.
+	// Each byte of a long-lived stream pays for at most one move per
+	// consumed prefix, including its share of the coverage bitmap.
+	@no_heap
+	func discard(count usize) Result {
+		if this.head > this.ready || count > this.ready - this.head || this.ready > this.storage.len {
+			return_err CommonError.Bounds
+		}
+		next := this.head + count
+		this.consumed = checked(this.consumed + uint64(count))?
+		if next == this.storage.len {
+			this.storage.clear()
+			this.head = 0
+			this.ready = 0
+		} else if next >= 4096 && next >= this.storage.len - next {
+			this.storage.remove_range(0, next)?
+			if this.marked.limit != 0 {
+				this.marked.discard_prefix(next)?
+			}
+			this.ready -= next
+			this.head = 0
+		} else {
+			this.head = next
+		}
+	}
+}

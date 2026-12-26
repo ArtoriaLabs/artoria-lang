@@ -12,6 +12,11 @@ explicit mechanisms for persistent references. Check functions against contracts
   use value copies. Explicit `@borrow` can avoid copying a large plain value;
   `@borrow_mut` requests exclusive mutable access and `@owned` receives ownership.
   Defaults follow type categories, not size-based optimization guesses.
+- A call can borrow disjoint ranges of the same array or slice, including
+  writable ones. For example, after `cut <= data.len` the call
+  `process(data[..cut], data[cut..])` needs no copy or runtime overlap check.
+  The compiler compares the endpoints as evaluated for each argument.
+  Two independent views can have different origins even at the same index.
 - Local `:=` preserves modes and dependencies already declared by its initializer;
   repeating the attribute is optional. Explicit annotations can document/check the
   mode but cannot silently change ownership. Resource-free copies/static literals
