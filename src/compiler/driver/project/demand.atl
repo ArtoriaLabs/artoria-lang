@@ -23,15 +23,30 @@ struct Candidate {
 	var referenced, eager bool
 }
 
+// Regular SDK methods can share a name with primitive static methods.
+// A non-numeric receiver is a real candidate, distinct from no candidate.
+@private
+bitflags Receiver: uint8 {
+	none = 0
+	ordinary, integers, floating
+
+	@pure @inline
+	func features() Feature {
+		var result Feature
+		if this.has(Receiver.integers) {
+			result |= Feature.integers
+		}
+		if this.has(Receiver.floating) {
+			result |= Feature.floating
+		}
+		return result
+	}
+}
+
 @private
 struct Reference {
 	var first usize
-	var features, families, selected, published Feature
-	var used bool
-
-	@pure @inline
-	func active(owner Feature) bool =>
-		this.used && (this.families == Feature.none || owner == Feature.none || this.selected.has(owner))
+	var families, selected, published, statics Receiver
 }
 
 @private
@@ -39,16 +54,17 @@ struct Dependency {
 	var members MemberSpan
 	var next usize
 	var decl int64
-	var owner Feature
+	var features Feature
+	var owner Receiver
 	var signature bool
 }
 
 @private @pure
-func family_of(s Syntax, root int64) Feature {
+func family_of(s Syntax, root int64) Receiver {
 	if root == s.integer_scope {
-		return Feature.integers
+		return Receiver.integers
 	}
-	return root == s.float_scope ? Feature.floating : Feature.none
+	return root == s.float_scope ? Receiver.floating : Receiver.ordinary
 }
 
 // Keep only names with SDK dependencies. Adding a new group of definitions
@@ -89,10 +105,10 @@ struct Demand {
 		child := s.node(decl).left
 		for child != 0 {
 			item := s.node(child)
-			if item.op == Op.associated || (item.op == Op.function && s.has(item.attrs, Modifier.static_decl)) {
-				this.request(s.text(item.token), Feature.none, 0, families: family, published: family)?
-			} else if item.op == Op.function {
-				this.request(s.text(item.token), family, 0, published: family)?
+			if item.op == Op.associated || item.op == Op.function {
+				fixed := item.op == Op.associated || s.has(item.attrs, Modifier.static_decl)
+				owner := family == Feature.floating ? Receiver.floating : Receiver.integers
+				this.request(s.text(item.token), Feature.none, 0, owner, published: true, fixed: fixed)?
 			}
 			child = item.next
 		}
@@ -108,41 +124,34 @@ struct Demand {
 	}
 
 	@private
-	func request(name string, features Feature, decl int64, owner Feature = Feature.none,
-				signature bool = false, families Feature = Feature.none,
-				body MemberSpan? = null, published Feature = Feature.none) Result {
+	func request(name string, features Feature, decl int64, owner Receiver,
+				signature bool = false, body MemberSpan? = null, published bool = false, fixed bool = false) Result {
 		members := body ?? MemberSpan{}
 		id := this.names.intern(name, Reference{})?
 		ref := this.names.value(id)?
 		// A contract can require the header without ever calling the
 		// method. Only the imports used by that header are needed here.
-		if signature && ref.published.has_any(owner) {
-			return this.enable(decl, members)
-		}
-		if ref.active(owner) && published == Feature.none {
+		if !published && (ref.selected.has(owner) || (signature && ref.published.has(owner))) {
 			this.added |= features
 			return this.enable(decl, members)
 		}
-		ref.published |= published
-		if ref.first == 0 && ref.features == Feature.none && ref.families == Feature.none {
+		if !ref.families.has(owner) {
+			// Replay references only when a new receiver becomes possible.
 			this.cursor = 0
 			this.candidates |= name_bit(name)
-			unchecked(this.unresolved++)
-		} else if ref.families != Feature.none && !ref.families.has(owner | families) {
-			// A concrete method can share a name with a static method
-			// in another contract without appearing in its own contract.
-			// Replay earlier references for the newly known receiver.
-			this.cursor = 0
 			if ref.selected.has(ref.families) {
-				unchecked(this.unresolved++)
+				checked(this.unresolved++)?
 			}
 			ref.families |= owner
 		}
-		ref.features |= features
-		ref.families |= families
-		if decl != 0 || members.first != members.end {
+		if published {
+			ref.published |= owner
+			if fixed {
+				ref.statics |= owner
+			}
+		} else {
 			this.uses.append(Dependency{
-				next: ref.first, decl: decl, owner: owner, signature: signature, members: members,
+				next: ref.first, decl: decl, owner: owner, features: features, signature: signature, members: members,
 			})?
 			ref.first = this.uses.len
 		}
@@ -152,32 +161,40 @@ struct Demand {
 	@private
 	func activate(@borrow_mut s Syntax, id usize, member Node) Result<void, Error> {
 		ref := this.names.value(id)?
-		before := ref
-		if ref.families != Feature.none {
-			family := this.receivers.family(s, member)? & ref.families
-			if ref.selected.has(family) {
-				return
-			}
-			ref.selected |= family
-			this.added |= family
-		} else if ref.used {
+		needed := ref.families.without(ref.selected)
+		if needed == Receiver.none {
 			return
 		}
-		ref.used = true
-		this.added |= ref.features
+		if needed.has_any(ref.statics) {
+			// A primitive name or alias selects a static receiver. An
+			// unresolved generic projection may select either primitive.
+			family := this.receivers.family(s, member)?
+			if !family.has(Feature.integers) {
+				needed = needed.without(ref.statics & Receiver.integers)
+			}
+			if !family.has(Feature.floating) {
+				needed = needed.without(ref.statics & Receiver.floating)
+			}
+			if needed == Receiver.none {
+				return
+			}
+		}
+		ref.selected |= needed
+		this.added |= needed.features()
 		// Shared spellings such as Integer.parse and Float.parse select
 		// independent imports. Each edge is visited at most once per family.
 		cursor := ref.first
 		for cursor != 0 {
 			edge := this.uses.at(cursor - 1)?
-			if ref.active(edge.owner) && !before.active(edge.owner) {
+			if needed.has(edge.owner) {
+				this.added |= edge.features
 				this.enable(edge.decl, edge.members)?
 			}
 			cursor = edge.next
 		}
 		this.names.set(id, ref)?
 		if ref.selected.has(ref.families) {
-			unchecked(this.unresolved--)
+			checked(this.unresolved--)?
 		}
 	}
 
@@ -190,7 +207,8 @@ struct Demand {
 			this.enable(0, MemberSpan{first: this.covered, end: span.first})?
 			this.covered = span.end
 			if span.first != span.end || !s.features.has(method.features) {
-				this.request(s.text(method.token), method.features, 0, body: span)?
+				owner := family_of(s, s.unit(s.file_of(method.token)).root)
+				this.request(s.text(method.token), method.features, 0, owner, body: span)?
 			}
 		}
 		this.methods = s.methods.len
@@ -309,7 +327,7 @@ struct Demand {
 	}
 
 	@pure
-	func dormant_method(s Syntax, item Node, owner Feature, needs_body bool) Result<bool> {
+	func dormant_method(s Syntax, item Node, owner Receiver, needs_body bool) Result<bool> {
 		index := this.names.find(s.text(item.token))?
 		if index == 0 {
 			return false
@@ -321,7 +339,7 @@ struct Demand {
 		// Generic bodies are verified even before their first concrete call.
 		// An unused template must stay dormant along with its dependencies.
 		if needs_body || s.node(item.left).op == Op.type_param {
-			return !ref.active(owner)
+			return !ref.selected.has(owner)
 		}
 		cursor := ref.first
 		for cursor != 0 {
@@ -356,7 +374,7 @@ func deferrable(s Syntax, imports StringTable<Candidate>, id int64, decl Node) R
 // consider a method if the parser recorded it, so a top-level function
 // with the same name can never have its imports pruned.
 @private @no_heap
-func finish(@borrow_mut s Syntax, demand Demand, root int64, owner Feature,
+func finish(@borrow_mut s Syntax, demand Demand, root int64, owner Receiver,
 			@borrow_mut cursor usize, end usize) Result {
 	record := s.node(root)
 	var previous int64

@@ -209,23 +209,71 @@ func enabled() int32 {
         raise AssertionError("Provider availability did not follow the selected implementation")
 
 
+def module_visibility(compiler, root):
+    app = root / "consumer"
+    lib = root / "provider"
+    cache = root / "visibility-cache"
+    out = root / "visibility.exe"
+    write(app / "atl.mod", "module consumer\nrequire ../provider\n")
+    write(lib / "atl.mod", "module provider\n")
+    declarations = """@internal(module) @pure
+func bias() int32 => 7
+
+struct Sample {
+	@internal(module) var units int32
+
+	@internal(module) @pure
+	func read() int32 => this.units
+}
+"""
+    write(lib / "storage.atl", declarations)
+    write(lib / "api.atl", """from provider.storage export Sample, bias
+
+@pure
+func value() int32 => Sample{units: bias()}.read()
+""")
+    public = "from provider.api import value\n\n@pure\nfunc main() int32 => value()\n"
+    write(app / "main.atl", public)
+    build(compiler, app, cache, out, hit=False)
+
+    def reject_access():
+        try:
+            build(compiler, app, cache, out)
+        except AssertionError as error:
+            if "E3207" not in str(error):
+                raise
+        else:
+            raise AssertionError("An internal declaration crossed its visibility boundary")
+
+    for symbol, expression in (("Sample", "Sample{}.read()"), ("Sample", "Sample{}.units"), ("bias", "bias()")):
+        write(app / "main.atl", f"from provider.api import {symbol}\n\n@pure\nfunc main() int32 => {expression}\n")
+        reject_access()
+
+    write(app / "main.atl", public)
+    write(lib / "storage.atl", declarations.replace("@internal(module) var", "@internal var"))
+    reject_access()
+    write(lib / "storage.atl", declarations)
+    if build(compiler, app, cache, out) != reference(compiler, app, root, ()):
+        raise AssertionError("Cached module access differs from a clean compilation")
+
+
 def pooled_literals(compiler, root):
     app = root / "octets"
     cache = root / "octet-cache"
     out = root / "octets.exe"
     write(app / "atl.mod", "module octets\nrequire ../stdlib\n")
     write(app / "payload.atl", r"""@pure
-func matches(data byte[]) bool => data == b"\xff\x00a"
+func matches(data byte[], title string) bool => data == b"\xff\x00a" && title == "a\xC2\xA2"
 """)
     # Adding a literal in the driver changes the pool index assigned
     # to an unchanged imported syntax tree.
     for i, prefix in enumerate(("", 'const prefix = b"header"\n', 'const prefix = b"other"\n')):
         write(app / "main.atl", "from octets.payload import matches\n\n" + prefix + r"""@pure
-func main() int32 => matches(b"\x00") ? 1 : 0
+func main() int32 => matches(b"\xff\x00a", "a\u00A2") ? 0 : 1
 """)
         actual = build(compiler, app, cache, out, hit=False, parsed=1 if i else None)
         if actual != reference(compiler, app, root, ()):
-            raise AssertionError("A reused byte literal referred to another file's pool entry")
+            raise AssertionError("A reused literal referred to another file's pool entry")
 
 
 def sdk_methods(compiler, root):
@@ -347,6 +395,26 @@ func main() int32 {{
 """)
         if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
             raise AssertionError("Cached static receiver resolution differs from a fresh build")
+    floats.write_bytes(original)
+    build(compiler, app, cache, out, hit=True)
+
+    # A nonnumeric SDK method may have the same name as a numeric
+    # contract. Follow its private calls without selecting either parser.
+    write(floats, "unused floating point parser\\n")
+    write(app / "main.atl", """from std.net.ip import Ip
+
+@pure
+func main() int32 {
+	address := Ip.parse("::1")
+	if address is Result.Err {
+		address.ignore_error()
+		return 1
+	}
+	return address.value.v6 ? 0 : 1
+}
+""")
+    if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+        raise AssertionError("An ordinary SDK receiver lost its transitive imports")
     floats.write_bytes(original)
     build(compiler, app, cache, out, hit=True)
 
@@ -669,6 +737,7 @@ def verify(compiler, work):
             windows_replacement(compiler, root)
         erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
+        module_visibility(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
         pooled_literals(compiler, root)
         sdk_methods(compiler, root)

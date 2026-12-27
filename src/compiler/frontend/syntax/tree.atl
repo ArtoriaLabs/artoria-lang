@@ -7,11 +7,15 @@ from compiler.target.platform import System
 from compiler.frontend.syntax.diagnostics import Reason, Span, report
 from compiler.frontend.syntax.intrinsics import Intrinsic
 from compiler.frontend.syntax.lexer import Kind, Token
-from compiler.frontend.syntax.octets import Octets
+from compiler.frontend.syntax.literal_pool import LiteralPool
 from compiler.frontend.syntax.preprocess.files import Preprocessor, FileScan
 from compiler.frontend.syntax.scope import import_member
 from compiler.frontend.syntax.predeclared import Modifier, output_name
 from std.generics import Plain
+
+enum InternalScope {
+	@default absent, file, module
+}
 
 // A zero index means no node. Siblings are linked by index so growing the
 // arena cannot invalidate links. Token indices point into the source buffer.
@@ -125,7 +129,7 @@ class Syntax {
 	var source_data bytes
 	var tokens List<Token>
 	var qualified bytes
-	var octets Octets
+	var literals LiteralPool
 	var modules int64
 	var in_unsafe, has_paths bool
 	var nodes List<Node>
@@ -183,7 +187,7 @@ class Syntax {
 		pending this.source_data = bytes.new()?
 		pending this.tokens = List<Token>.new()?
 		pending this.qualified = bytes.new()?
-		pending this.octets = Octets.new()?
+		pending this.literals = LiteralPool.new()?
 		pending this.nodes = List<Node>.new()?
 		pending this.files = List<Unit>.new()?
 		pending this.pages = List<FilePage>.new()?
@@ -209,7 +213,7 @@ class Syntax {
 		this.pages.destroy()
 		this.files.destroy()
 		this.nodes.destroy()
-		this.octets.destroy()
+		this.literals.destroy()
 		this.qualified.destroy()
 		this.tokens.destroy()
 		this.source_data.destroy()
@@ -367,6 +371,27 @@ class Syntax {
 	}
 
 	@pure
+	func internal_scope(attrs int64) InternalScope {
+		id := this.attr(attrs, Modifier.internal)
+		if id == 0 {
+			return InternalScope.absent
+		}
+		return this.node(id).left == 0 ? InternalScope.file : InternalScope.module
+	}
+
+	// Use the resolved module identity, including for aliases and re-exports.
+	// The module name and path spelling alone do not grant access.
+	@pure
+	func internal_access(@borrow decl Node, file int64) bool {
+		scope := this.internal_scope(decl.attrs)
+		if scope == InternalScope.absent {
+			return false
+		}
+		origin := this.file_of(decl.token)
+		return origin == file || (scope == InternalScope.module && this.unit(origin).owner == this.unit(file).owner)
+	}
+
+	@pure
 	func external_symbol(token, provider int64) @borrow(this) string {
 		alias := this.node(provider).next
 		if alias != 0 {
@@ -442,17 +467,24 @@ class Syntax {
 		return ""
 	}
 
-	// Unescaped text is already in the source arena. A fragment lies
-	// inside a formatted literal and has no delimiters of its own.
+	// Text from the lexer is already UTF-8. Escaped fragments were
+	// validated separately so no escape can straddle an interpolation.
 	@pure @inline
-	func literal_span(@borrow token Token) @borrow(this) string {
-		if token.kind == Kind.fragment {
-			return this.span(token.start, token.end)
+	func literal_text(index int64) Result<@borrow(this) string> {
+		t := this.token(index)
+		if t.escaped {
+			return this.literals.escaped(index)
 		}
-		if token.start >= token.end {
+		if t.kind == Kind.fragment {
+			return this.span(t.start, t.end)
+		}
+		if t.start >= t.end {
 			return ""
 		}
-		return this.span(token.start + 1, token.end - 1)
+		if t.qualified {
+			return spelling_at(this.qualified, t.start + 1, t.end - 1)
+		}
+		return this.span(t.start + 1, t.end - 1)
 	}
 
 	@pure
@@ -649,12 +681,20 @@ class Syntax {
 	}
 
 	// A syntax snapshot stores the token, never a process-local pool ID.
-	func intern_bytes(token int64) Result<int64, Error> {
+	func intern_literal(token int64, kind Kind) Result<int64, Error> {
 		t := this.token(token)
-		if t.qualified {
-			return this.octets.add(spelling_at(this.qualified, t.start, t.end))
+		if kind != Kind.byte_lit && (!t.escaped || (kind != Kind.string_lit && kind != Kind.fragment)) {
+			return 0
 		}
-		return this.octets.add(spelling_at(this.source_data, t.start, t.end))
+		spelling := t.qualified ? spelling_at(this.qualified, t.start, t.end) : spelling_at(this.source_data, t.start, t.end)
+		result := this.literals.add(token, kind, spelling)
+		if result is Result.Err {
+			message := f"{result.error}"
+			result.ignore_error()
+			scoped detail := message?
+			return_err this.issue(token, Reason.invalid_literal, detail)
+		}
+		return result.value
 	}
 
 	func add(node Node) Result<int64, Error> {
@@ -704,7 +744,9 @@ class Syntax {
 						this.features |= Feature.text
 					} else if kind == Kind.byte_lit {
 						this.features |= Feature.sequences
-						item.third = this.intern_bytes(node.token)?
+					}
+					if kind == Kind.byte_lit || kind == Kind.string_lit || kind == Kind.fragment {
+						item.third = this.intern_literal(node.token, kind)?
 					}
 				} else {
 					this.features |= named_feature(this.text(node.token))
