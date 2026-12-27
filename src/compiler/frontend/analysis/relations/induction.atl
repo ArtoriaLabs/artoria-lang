@@ -151,9 +151,13 @@ struct Induction {
 	// A counted loop runs once per ordinal in 0..end. Require a stable
 	// endpoint so the loop's captured limit keeps its meaning on exit.
 	@no_heap
-	func count(m Model, locals Local[], fn int64, @borrow limit Value, truncated bool) {
-		this.active.truncated = truncated
-		this.active.steps = range_of(limit.bounds, m.typ(limit.typ)).hi
+	func count(m Model, locals Local[], fn int64, @borrow limit Value, truncated bool, lower uint64) {
+		// At most max(0, stop - lower) iterations. Even a counter
+		// incremented on every path need not reach a nonzero-based stop.
+		top := range_of(limit.bounds, m.typ(limit.typ)).hi
+		this.active.lower = lower
+		this.active.truncated = truncated || lower != 0
+		this.active.steps = top > lower ? top - lower : uint64(0)
 		if limit.typ != m.index_type {
 			return
 		}
@@ -253,18 +257,52 @@ struct Induction {
 		}
 	}
 
-	// Before the first increase, the number of accepted elements
-	// cannot exceed the number already visited. Validate the bound
-	// against the maximum step on all back edges, including an earlier
-	// continue. Never equate a filtered count to the ordinal.
-	@private
-	func position(m Model, @borrow_mut facts Relations, locals Local[], @borrow x, y Value, site int64) Result<bool> {
-		if x.local <= 0 || x.indirect || x.offset != 0 || x.origin().id != x.local {
+	// After k completed iterations a filtered counter is at most k.
+	// Within the next iteration it can still be below the stop after
+	// advancing, provided the start leaves enough room for that growth.
+	@private @pure
+	func fits_step(locals Local[], location Place, typ int64) bool {
+		id := int64(location.binding)
+		if id <= 0 || id > locals.len || location.indirect || location.offset != 0 || location.root.id != id {
 			return false
 		}
-		@borrow local := locals.at(x.local - 1)?
-		if local.progress.loop != this.active.serial || !local.progress.counting || local.progress.growth != 0 ||
-				local.value.slot != x.slot || local.value.typ != x.typ || local.field != 0 {
+		@borrow local := locals[id - 1]
+		return local.progress.loop == this.active.serial && local.progress.counting &&
+			uint64(local.progress.growth) <= this.active.lower && local.value.slot == location.slot &&
+			local.value.typ == typ && local.field == 0 && !local.dead
+	}
+
+	// An earlier argument may have been captured by value. Only
+	// follow live order edges. Reassigning the source severs the edge
+	// to the old definition, even if the slot itself is reused.
+	@private @readonly
+	func counter_bound(facts Relations, locals Local[], @borrow x Value) Result<Place?> {
+		if x.slot == 0 {
+			return null
+		}
+		location := place(x)
+		if location.slot > 0 && this.fits_step(locals, location, x.typ) {
+			return location
+		}
+		if facts.head == 0 {
+			return null
+		}
+		scoped queue := Worklist.new()?
+		facts.neighbors(queue, location, x.typ, reverse: false, strict: false)?
+		for !queue.empty() {
+			item := queue.next()?
+			if item.slot > 0 && this.fits_step(locals, item, x.typ) {
+				return item
+			}
+			facts.neighbors(queue, item, x.typ, reverse: false, strict: false)?
+		}
+		return null
+	}
+
+	@private
+	func position(m Model, @borrow_mut facts Relations, locals Local[], @borrow x, y Value, site int64) Result<bool> {
+		candidate := this.counter_bound(facts, locals, x)?
+		if candidate == null {
 			return false
 		}
 		end := this.active.end.location(m, x.typ)
@@ -272,7 +310,7 @@ struct Induction {
 			return false
 		}
 		facts.require(x, end, Operator.less)?
-		this.obligations.append(Obligation{value: place(x), typ: x.typ, site: site, growth: 1})?
+		this.obligations.append(Obligation{value: candidate, typ: x.typ, site: site, growth: 1})?
 		return true
 	}
 
@@ -530,15 +568,15 @@ struct Induction {
 			if early || obligation.discarded {
 				continue
 			}
-			if obligation.growth != 0 {
+			if obligation.growth != 0 || obligation.ordinal != 0 {
 				end := this.active.end.location(m, m.index_type)
 				op := obligation.exact ? Operator.equal : Operator.less_equal
-				facts.require(obligation.value.location(m, obligation.typ), end, op)?
-			} else if obligation.ordinal != 0 {
-				end := this.active.end.location(m, m.index_type)
-				op := obligation.exact ? Operator.equal : Operator.less_equal
+				// A zero-trip loop with stop == 0 only proves <=.
+				if this.active.lower != 0 && facts.ordered(m, integer_constant(m, m.index_type, 0), end, strict: true)? {
+					op = Operator.less
+				}
 				facts.require(obligation.value.location(m, m.index_type), end, op)?
-				if !obligation.ceiling.same(this.active.end) {
+				if obligation.ordinal != 0 && !obligation.ceiling.same(this.active.end) {
 					facts.require(end, obligation.ceiling.location(m, m.index_type), Operator.less_equal)?
 				}
 			} else if this.active.guarded {

@@ -392,6 +392,17 @@ columns. Like `add`, it consumes the owner even on error. It reports
   `AsciiString.take_while(data, valid)` borrows the longest matching prefix.
   Its `@pure` predicate receives an `AsciiChar`. A non-ASCII byte ends the
   scan before the predicate runs.
+- `chars.view_as<byte>()` borrows the underlying representation of an
+  `AsciiChar` slice or fixed array without a scan. This works for distinct
+  integers and their exact underlying types. The view is read-only.
+- `FixedString<N>` stores exactly N UTF-8 bytes inline. `FixedAsciiString<N>`
+  stores N ASCII characters. Both come from `std.text`. Use a typed literal
+  (`const tag FixedAsciiString<4> = "HTTP"`) or `.parse(text)?` for input.
+  A user type can declare a pure static `@operator(literal)` taking a string
+  and returning the type. Its contracts also apply to literals.
+- `StringBuffer<CAP>` and `AsciiBuffer<CAP>` keep a variable-length prefix
+  inline. `.text()` lends it. An append exceeding capacity returns
+  `CapacityExceeded` without writing a partial value.
 - `.clone()` explicitly copies text into independent owned storage and returns
   `Result<@owned string>`. No implicit cloning, allocation, or reference counting when
   assigning/passing a view.

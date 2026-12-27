@@ -1,0 +1,156 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Field projection and immutable constant storage informed by rustc's interpreter.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_const_eval/src/interpret/step.rs#L328-L365
+
+from compiler.frontend.analysis.constants import scalar_constant
+from compiler.frontend.evaluation.arithmetic import adapt
+from compiler.frontend.evaluation.context import Evaluation, Scalar, Scope
+from compiler.frontend.evaluation.expressions import expression
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.tree import Op, Node
+from compiler.frontend.types.model import Model, Form
+from compiler.frontend.types.representations import Cast
+from compiler.frontend.types.resolve import bare_type, resolve_type
+
+// A record contains the target bytes of its fields. Never serialize the
+// evaluator's pool index into a field or expose padding from a host object.
+@private
+func store(m Model, @borrow_mut output byte[], value Scalar, site int64) Result<void, Error> {
+	if m.constant_block(value.typ) {
+		data := m.static_blocks.key(usize(value.bits))?
+		for (@borrow_mut dest), src in zip_equal(output, data)? {
+			dest = src
+		}
+		return
+	}
+	if !m.constant_word(value.typ) {
+		return_err m.tree.issue(site, Reason.compile_time, "expected a self-contained constant field")
+	}
+	bits := value.bits
+	for @borrow_mut dest in output {
+		dest = byte.wrap(bits)
+		bits = bits >> 8
+	}
+}
+
+@private
+func intern(@borrow_mut m Model, typ int64, data byte[]) Result<Scalar, Error> =>
+	Scalar{typ: typ, bits: m.static_blocks.intern(data, 0)?}
+
+func aggregate(@borrow_mut m Model, @borrow_mut session Evaluation, scope Scope, n Node,
+			depth int32, active bool) Result<Scalar, Error> {
+	owner := m.tree.node(n.left)
+	typ := owner.op == Op.name ? bare_type(m, owner.token)? : resolve_type(m, n.left)?
+	t := m.typ(typ)
+	if !m.constant_block(typ) || t.opaque {
+		return_err m.tree.issue(n.token, Reason.compile_time, "expected a plain record or fixed array")
+	}
+	if !active {
+		return Scalar{typ: typ}
+	}
+	count := t.form == Form.array ? t.count : t.field_count
+	if n.third > count || (n.third < count && (t.custom_default || t.needs_value)) {
+		return_err m.tree.issue(n.token, Reason.compile_time, "provide every required field in a constant initializer")
+	}
+	size := usize.try_from(t.size)?
+	scoped output := bytes.new(size)?
+	output.resize(size)?
+	item := n.right
+	var offset int64
+	for item != 0 {
+		arg := m.tree.node(item)
+		field := t.elem
+		if t.form == Form.record {
+			member := m.field(typ, m.tree.text(arg.token))
+			if m.node(member).op != Op.field {
+				return_err m.tree.issue(arg.token, Reason.compile_time, "expected a record field")
+			}
+			info := m.info(member)
+			field = info.typ
+			offset = info.offset
+		}
+		input := expression(m, session, scope, arg.left, field, depth, true)?
+		value := adapt(m, input, field, scope.ordinary)
+		if value.typ != field {
+			return_err m.tree.issue(arg.token, Reason.compile_time, "constant does not match the field type")
+		}
+		last := checked(offset + m.typ(field).size)?
+		if offset < 0 || last < offset || usize(last) > output.len {
+			return_err m.tree.issue(arg.token, Reason.compile_time, "field falls outside the constant layout")
+		}
+		store(m, output[usize(offset)..usize(last)], value, arg.token)?
+		offset = last
+		item = arg.next
+	}
+	return intern(m, typ, output)
+}
+
+func project_field(@borrow_mut m Model, source Scalar, member int64, active bool) Result<Scalar, Error> {
+	info := m.info(member)
+	if !active {
+		return Scalar{typ: info.typ}
+	}
+	first := info.offset
+	last := checked(first + m.typ(info.typ).size)?
+	if m.constant_block(info.typ) {
+		if first == 0 && last == m.typ(source.typ).size {
+			return Scalar{typ: info.typ, bits: source.bits}
+		}
+		scoped field := bytes.copy_of((m.static_blocks.key(usize(source.bits))?).slice(first, last)?)?
+		return intern(m, info.typ, field)
+	}
+	if !m.constant_word(info.typ) {
+		return_err m.tree.issue(m.node(member).token, Reason.compile_time, "expected a self-contained constant field")
+	}
+	return load_field(m, source.bits, first, info.typ)?
+}
+
+@pure
+func load_field(m Model, key uint64, first, typ int64) Result<Scalar> {
+	last := checked(first + m.typ(typ).size)?
+	data := (m.static_blocks.key(usize(key))?).slice(first, last)?
+	var bits uint64
+	for index in usize(0)..data.len {
+		bits = (bits << 8) | uint64(data[data.len - 1 - index])
+	}
+	return Scalar{typ: typ, bits: uint64.wrap(scalar_constant(m, typ, bits).bits)}
+}
+
+// A bit cast copies target bytes. The pool key itself is never a
+// numeric value, even if a whole array happens to fit in one register.
+func reinterpret(@borrow_mut m Model, cast Cast, input Scalar, active bool) Result<Scalar, Error> {
+	if !active {
+		return Scalar{typ: cast.destination}
+	}
+	if m.constant_block(input.typ) {
+		if m.constant_block(cast.destination) {
+			return Scalar{typ: cast.destination, bits: input.bits}
+		}
+		return load_field(m, input.bits, 0, cast.destination)?
+	}
+	var storage byte[8]
+	width := m.typ(input.typ).size
+	if width < 0 || width > storage.len {
+		return_err m.tree.issue(cast.token, Reason.compile_time, "expected a scalar or numeric array")
+	}
+	store(m, storage[..usize(width)], input, cast.token)?
+	return intern(m, cast.destination, storage[..usize(width)])
+}
+
+func array_element(m Model, input, index Scalar, site int64, active bool) Result<Scalar, Error> {
+	t := m.typ(input.typ)
+	if !m.constant_word(t.elem) || !m.typ(index.typ).numeric() {
+		return_err m.tree.issue(site, Reason.compile_time, "expected an integer index into a scalar array")
+	}
+	if !active {
+		return Scalar{typ: t.elem}
+	}
+	if index.bits >= uint64.wrap(t.count) {
+		return_err m.tree.issue(site, Reason.compile_time, "constant array index is out of bounds")
+	}
+	i := int64.try_from(index.bits)?
+	offset := checked(i * m.typ(t.elem).size)?
+	return load_field(m, input.bits, offset, t.elem)?
+}

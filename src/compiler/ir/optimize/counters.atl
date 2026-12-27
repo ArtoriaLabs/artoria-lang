@@ -1,0 +1,90 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Addition of a comparison result in place of a conditional update.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/ifcvt.cc#L2165-L2245
+
+from compiler.ir.steps import Args, Cond, Operation, Step
+from compiler.ir.lanes import Lane
+from compiler.ir.graph import Control
+
+// Only borrow the extra lane if its next use is a full definition.
+// Stop at the first control transfer or unknown implicit operand.
+@private @pure
+func available(steps Step[]) bool {
+	for @borrow step in steps {
+		if step.src == Lane.arg0 || step.index == Lane.arg0 {
+			return false
+		}
+		switch step.op {
+			case .read, .read_signed, .reference, .parameter:
+				if step.dst == Lane.arg0 {
+					return true
+				}
+			case .copy:
+				if step.dst == Lane.arg0 {
+					return step.width >= 4 && (step.args == Args.immediate || step.args == Args.pair || step.args == Args.load)
+				}
+			case .label, .omit, .location, .inc, .dec, .write, .add, .sub, .sign_extend, .zero_extend:
+				if step.dst == Lane.arg0 {
+					return false
+				}
+			default:
+				return false
+		}
+	}
+	return false
+}
+
+@private @pure
+func operation(@borrow update Step) Operation {
+	if update.dst != Lane.result || update.cc != Cond.none {
+		return Operation.omit
+	}
+	if update.args == Args.single {
+		if update.op == Operation.inc {
+			return Operation.add
+		}
+		if update.op == Operation.dec {
+			return Operation.sub
+		}
+	}
+	if update.args == Args.immediate && update.value == 1 && (update.op == Operation.add || update.op == Operation.sub) {
+		return update.op
+	}
+	return Operation.omit
+}
+
+// The fallthrough must be a complete, independent read/modify/write of
+// the same unexposed local. A label at its entry would admit other paths.
+// The caller has proved the old boolean result and flags dead at the join.
+@no_heap
+func convert_update(@borrow_mut steps List<Step>, cfg Control, id, at, width int64, skip Cond) Result<bool> {
+	head := cfg.graph.blocks.at(id)?
+	if checked(head.limit - head.edges)? != 2 {
+		return false
+	}
+	target := cfg.graph.edges.at(head.edges)?
+	next := cfg.graph.edges.at(checked(head.edges + 1)?)?
+	body := cfg.graph.blocks.at(next)?
+	join := cfg.graph.blocks.at(target)?
+	if body.first != head.end || body.end != join.first || checked(body.end - body.first)? != 3 {
+		return false
+	}
+	input := steps.at(body.first)?
+	middle := checked(body.first + 1)?
+	update := steps.at(middle)?
+	store := steps.at(checked(middle + 1)?)?
+	op := operation(update)
+	if op == Operation.omit || (input.op != Operation.read && input.op != Operation.read_signed) ||
+			store.op != Operation.write || input.args != Args.local || store.args != Args.local ||
+			input.dst != Lane.result || store.dst != Lane.result || input.target != store.target ||
+			input.value != 0 || store.value != 0 || input.width != width || store.width != width ||
+			update.width < width || !available(steps.slice(join.first, join.end)?) {
+		return false
+	}
+	steps.set(checked(at - 1)?, Step{op: Operation.set_if, cc: skip.inverse(), dst: Lane.arg0})?
+	steps.set(at, Step{op: Operation.zero_extend, dst: Lane.arg0, src: Lane.arg0, width: 1})?
+	steps.set(middle, Step{op: op, dst: Lane.result, src: Lane.arg0, width: update.width})?
+	return true
+}

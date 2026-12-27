@@ -1,0 +1,110 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Constant actuals and propagation through call chains.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/ipa-cp.cc#L23-L109
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/FunctionSpecialization.cpp
+
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Form, Mode, Model
+from compiler.ir.code import Code
+from compiler.ir.inline.templates import BoundBody, Callbacks
+
+// The dependency range belongs to this body. A specialized inline
+// wrapper can call a different set of symbols than its generic template.
+func reserve_body(@borrow_mut m Model, fn, expansion int64) Result<int64> {
+	symbol := m.details.allocate()?
+	info := m.info(fn)
+	info.origin = m.original(fn)
+	info.live = false
+	info.expanded = false
+	info.analysis = 0
+	info.inline_candidate = false
+	info.expansion = expansion
+	m.details.set(symbol, info)?
+	m.functions.append(symbol)?
+	return symbol
+}
+
+// A clone keeps the original ABI and type bindings. The body is queued
+// like any other dependency, so recursive calls find the same symbol
+// without recursively walking the call graph during specialization.
+@private
+func version(@borrow_mut m Model, @borrow_mut c Code, fn int64, targets Callbacks) Result<int64> {
+	first := c.templates.bound.find(fn)?
+	var head int64
+	if first != null {
+		head = (c.templates.bound.values().at(first)?).next
+	}
+	id := head
+	var copies usize
+	for id != 0 && copies < 4 {
+		body := c.templates.bound.get(id)?
+		if body.targets.same(targets) {
+			return id
+		}
+		id = body.next
+		copies++
+	}
+	// A shared helper with many callback combinations still has its
+	// normal indirect version. Bound both work and emitted code per body.
+	decl := m.node(fn)
+	nodes := checked(decl.third - m.tree.node(decl.third).right)?
+	if copies >= 4 || nodes > c.level.inline_budget() >> uint64(copies) {
+		return fn
+	}
+	symbol := reserve_body(m, fn, 0)?
+	c.templates.bound.set(fn, BoundBody{next: symbol})?
+	c.templates.bound.set(symbol, BoundBody{source: fn, next: head, targets: targets})?
+	return symbol
+}
+
+func fixed_target(@borrow_mut m Model, @borrow_mut c Code, fn, start int64) Result<int64> {
+	// Bail out before looking up the signature on ordinary calls.
+	first := usize.try_from(start)?
+	var known bool
+	for i in first..c.args.len {
+		if c.args[i].callback != 0 {
+			known = true
+			break
+		}
+	}
+	if !known {
+		return fn
+	}
+	decl := m.node(fn)
+	info := m.info(fn)
+	if decl.op != Op.function || decl.third == 0 || info.foreign || info.provided || info.slot != 0 ||
+			m.tree.has(decl.attrs, Modifier.exported) || m.tree.has(decl.attrs, Modifier.cold) ||
+			(info.origin == fn && !info.pure && !m.tree.has(decl.attrs, Modifier.no_heap)) {
+		return fn
+	}
+	var selected Callbacks
+	var index usize
+	ret := m.typ(info.typ)
+	if ret.returns_buffer() && !ret.returns_address(info.mode) {
+		index++
+	}
+	if info.receiver != 0 && !m.tree.has(decl.attrs, Modifier.static_decl) {
+		index++
+	}
+	known = false
+	param := m.first_param(fn)
+	for param != 0 && index < selected.targets.len {
+		@borrow actual := c.args.at(checked(first + index)?)?
+		if actual.form == Form.callable && actual.callback != 0 && m.tree.has(m.tree.node(param).attrs, Modifier.readonly) {
+			input := m.param_info(fn, param)
+			if input.mode == Mode.plain && input.typ == actual.typ {
+				selected.targets[index] = actual.callback
+				known = true
+			}
+		}
+		param = m.tree.node(param).next
+		index++
+	}
+	if !known {
+		return fn
+	}
+	return version(m, c, fn, selected)
+}
