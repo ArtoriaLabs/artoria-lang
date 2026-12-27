@@ -11,6 +11,7 @@ from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Model, Mode, Form
 from compiler.frontend.types.contracts import Input, Source
 from compiler.ir.code import Code
+from compiler.lower.value.restrictions import proven
 from compiler.ir.values.collections import length_place
 from compiler.ir.values.values import payload
 
@@ -70,7 +71,7 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 		if operand.source != Source.returned {
 			result = project(m, operand, result)?
 		}
-		if context == Context.success && result.slot != 0 {
+		if context == Context.success && result.slot != 0 && result.form.numeric() {
 			result.bounds = c.flow.relations.bounds(m, result)?
 		}
 		return result
@@ -129,7 +130,7 @@ func value_of(m Model, @borrow_mut c Code, @borrow operand Input, typ int64, @bo
 	if result.may_alias_global() && (context == Context.deferred || context == Context.constructing) {
 		result.slot = 0
 	}
-	if context != Context.promise {
+	if context != Context.promise && result.form.numeric() {
 		result.bounds = c.flow.relations.refined(m, result)
 	}
 	return result
@@ -153,7 +154,9 @@ func captured(m Model, @borrow_mut c Code, checks uint32, slot int64, @borrow so
 		id = rule.previous
 		position := unchecked(slot + 1)
 		capture(m, c, rule.left, position, source, saved)?
-		capture(m, c, rule.right, position, source, saved)?
+		if rule.predicate == 0 || rule.extra_type != 0 {
+			capture(m, c, rule.right, position, source, saved)?
+		}
 		if rule.additive {
 			capture(m, c, rule.addend, position, source, saved)?
 		}
@@ -182,14 +185,16 @@ func save_inputs(m Model, @borrow_mut c Code, guarantees uint32) Result<void, Er
 		@borrow rule := m.clauses.at(id - 1)?
 		id = rule.previous
 		save_input(m, c, rule.left)?
-		save_input(m, c, rule.right)?
+		if rule.predicate == 0 || rule.extra_type != 0 {
+			save_input(m, c, rule.right)?
+		}
 		if rule.additive {
 			save_input(m, c, rule.addend)?
 		}
 	}
 }
 
-func verify_exit(m Model, @borrow_mut c Code, site int64, @borrow returned Value) Result<void, Error> {
+func verify_exit(@borrow_mut m Model, @borrow_mut c Code, site int64, @borrow returned Value) Result<void, Error> {
 	// An outstanding destructor or defer can still access a global
 	// through a different name before the caller observes success.
 	if c.cleanup.active.len != 0 || c.temps.len != 0 {
@@ -236,6 +241,14 @@ func promises(m Model, @borrow_mut c Code, id uint32, @borrow receiver, returned
 		}
 		op := rule.op
 		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, Context.promise, delayed)?
+		if rule.predicate != 0 {
+			var extra Value
+			if rule.extra_type != 0 {
+				extra = value_of(m, c, rule.right, rule.extra_type, receiver, returned, first, Context.promise, delayed)?
+			}
+			head = c.flow.relations.remember_predicate(int64(rule.predicate), left, extra, head)?
+			continue
+		}
 		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, Context.promise, delayed)?
 		if rule.additive {
 			addend := value_of(m, c, rule.addend, rule.typ, receiver, returned, first, Context.promise, delayed)?
@@ -255,12 +268,12 @@ func promises(m Model, @borrow_mut c Code, id uint32, @borrow receiver, returned
 
 // No test or branch is emitted. The same declaration binds call arguments
 // at the use site and introduces their proven relation at function entry.
-func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returned Value,
+func conditions(@borrow_mut m Model, @borrow_mut c Code, fn int64, @borrow receiver, returned Value,
 		first, site int64, context Context) Result<void, Error> {
 	info := m.info(fn)
 	id := context == Context.success ? info.guarantees : info.conditions
 	for id != 0 {
-		@borrow rule := m.clauses.at(id - 1)?
+		rule := m.clauses.at(id - 1)?
 		id = rule.previous
 		if rule.cpu != 0 {
 			if context == Context.entry {
@@ -282,6 +295,19 @@ func conditions(m Model, @borrow_mut c Code, fn int64, @borrow receiver, returne
 		test := m.tree.node(rule.clause)
 		op := rule.op
 		left := value_of(m, c, rule.left, rule.typ, receiver, returned, first, context)?
+		if rule.predicate != 0 {
+			var extra Value
+			if rule.extra_type != 0 {
+				extra = value_of(m, c, rule.right, rule.extra_type, receiver, returned, first, context)?
+			}
+			if context == Context.entry {
+				c.flow.relations.require_predicate(rule.predicate, left, extra, rule.maintained ? test.token : 0)?
+			} else if !proven(m, c, rule.predicate, left, extra, site)? {
+				name := m.tree.text(m.node(int64(rule.predicate)).token)
+				return_err m.tree.issue(site, Reason.invariant, f"cannot prove predicate {name}"?, test.token)
+			}
+			continue
+		}
 		right := value_of(m, c, rule.right, rule.typ, receiver, returned, first, context)?
 		if rule.additive {
 			addend := value_of(m, c, rule.addend, rule.typ, receiver, returned, first, context)?
