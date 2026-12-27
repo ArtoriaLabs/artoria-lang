@@ -226,10 +226,10 @@ func reset_positions(@borrow_mut positions Position[]) {
 
 ### Generic sources and cursors
 
-Import `Iterable` for a source and `KeyValueIterable` for pairs from
-`std.iter`. These are compile-time constraints. Arrays, slices, strings
-(bytes), lists, maps (values) and user-defined sources use their native
-loops. An index alone cannot satisfy a map constraint.
+Import `Iterable<T>` from `std.iter` to require one binding. Maps yield
+values and strings yield Unicode scalars. `KeyValueIterable<K, V>` also
+requires the first binding. A map supplies its key. A sequence supplies
+a `usize` position, so a string satisfies `KeyValueIterable<usize, Rune>`.
 
 ```atl
 from std.iter import Iterable
@@ -250,7 +250,9 @@ method. `for item in source` and `for item in source.cursor()` both
 request one item per test. A named cursor resumes at its current position.
 `break` leaves the next item untouched. In `for i, item in cursor` the
 `usize` ordinal starts at zero for each loop and advances on `continue`.
-Maps still yield a key and a value.
+Put `@iter_index(offset)` on the cursor struct to supply a position instead.
+ATL calls its `@pure func offset() usize` immediately before each `next()`,
+including the final test, only when the loop requests an index.
 
 `Step<T>.Item(@borrow T)` copies plain values. For a view, declare
 `func next() @borrow(this) Step<string>`. The step and its extracted string
@@ -365,12 +367,22 @@ columns. Like `add`, it consumes the owner even on error. It reports
 
 ## Strings
 
-- Use one `string` type rather than separate owning-string and string-view types.
-  Literals reference static storage and require no cleanup. Dynamically owned
-  strings use `@owned`, explicit destruction, and normal move rules.
-- Borrowed strings reference existing storage; the analyzer ties their validity
-  to its owner. Substrings are borrowed views without copying. Reject returning
-  a view into storage destroyed on function exit.
+- `string` holds valid UTF-8. A literal has static storage. `@owned string`
+  uses normal move and cleanup rules. Substrings borrow the original storage.
+- `b"\xffA"` is a `byte[2]`. `string.from_utf8(data)?` validates and borrows
+  bytes. `move(buffer).take_string()?` validates and transfers storage.
+  `move(text).take_bytes()` transfers it back. Use `StringBuilder` from
+  `std.text` to build valid text incrementally.
+- `text.len` counts bytes. `for offset, rune in text` yields a byte offset
+  and a `Rune` with `point` and `width`. In `"A計🌊"` the offsets are 0, 1
+  and 4. Use `text.view()[i]` or `for b in text.view()` for individual bytes.
+- `text[start..end]` requires ordered, in-bounds offsets and proof of
+  `text.is_boundary(start)` and `text.is_boundary(end)`. For dynamic offsets
+  use `.slice(start, end)?` or `.get_slice(start, end)`. `prefix` and `drop`
+  omit a partial scalar at the cut.
+- Import `AsciiString` from `std.text` for ASCII-only input. Literals are
+  checked at compile time. `AsciiString.parse(input)?` checks dynamic text
+  and borrows the same bytes. Each position is a byte and a scalar boundary.
 - `.clone()` explicitly copies text into independent owned storage and returns
   `Result<@owned string>`. No implicit cloning, allocation, or reference counting when
   assigning/passing a view.
@@ -381,10 +393,10 @@ columns. Like `add`, it consumes the owner even on error. It reports
   All three return `null` on a miss. An empty result is still a match.
 - `count_byte(b)` counts matching bytes. `count(text)` counts
   non-overlapping matches. The empty string matches before the first
-  scalar and after each scalar, including individual invalid bytes.
+  scalar and after each scalar.
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
-  `.split("")` yields UTF-8 scalars, passing through invalid bytes individually.
+  `.split("")` yields one substring per scalar.
   Each returns an `Iterator<string>`. A loop consumes it. Loop over
   `parts.cursor()` to leave the original position intact.
 - On a cursor, `parts[i]` and `parts.get(i)` scan from the current position

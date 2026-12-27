@@ -1,0 +1,169 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.model import Mode, Model
+
+// A condition on one element is independent of the order, length and
+// neighbors of the sequence. Do not admit names bound outside the loop,
+// including the index. Purity alone does not imply this property.
+@private @pure
+func local_test(m Model, id, element int64) bool {
+	node := m.tree.node(id)
+	switch node.op {
+		case Op.name:
+			return m.tree.text(node.token) == m.tree.text(element)
+		case Op.literal:
+			kind := m.tree.token(node.token).kind
+			return kind == Kind.character || kind == Kind.integer
+		case Op.prefix:
+			return local_test(m, node.left, element)
+		case Op.binary:
+			return local_test(m, node.left, element) && local_test(m, node.right, element)
+		case Op.call:
+			method := m.tree.node(node.left)
+			return method.op == Op.member && node.right == 0 && local_test(m, method.left, element)
+	}
+	return false
+}
+
+@private @pure
+func returns(m Model, statement Node, answer string) bool {
+	expr := m.tree.node(statement.left)
+	return statement.op == Op.returned && statement.next == 0 && expr.op == Op.name &&
+		m.tree.text(expr.token) == answer
+}
+
+@private @pure
+func all_bytes(m Model, source Node, input string) bool {
+	field := source
+	if source.op == Op.call && source.right == 0 {
+		field = m.tree.node(source.left)
+	}
+	owner := m.tree.node(field.left)
+	if field.op != Op.member || owner.op != Op.name || m.tree.text(owner.token) != input {
+		return false
+	}
+	member := m.field(m.text, m.tree.text(field.token))
+	info := m.info(member)
+	if source.op == Op.call {
+		return member == m.typ(m.text).view && info.view_pair == 1
+	}
+	return info.receiver == m.text && m.node(member).op == Op.field && info.offset == 0 && m.constant_bytes(info.typ)
+}
+
+// Recognize a universal check on the actual backing storage. A failed
+// check must exit immediately and exhausting the loop must accept, even
+// when the source is empty.
+@private @pure
+func universal(m Model, loop Node) bool {
+	if loop.op != Op.loop || loop.third == 0 || !returns(m, m.tree.node(loop.next), "true") {
+		return false
+	}
+	element := m.tree.node(loop.third)
+	test := m.tree.node(m.tree.node(loop.right).left)
+	return element.third == 0 && test.op == Op.conditional && test.next == 0 && test.third == 0 &&
+		returns(m, m.tree.node(m.tree.node(test.right).left), "false") && local_test(m, test.left, element.token)
+}
+
+// A textual predicate can delegate to a byte predicate. The source and
+// the sole argument must be the same complete, readonly descriptor.
+func element_test(@borrow_mut m Model, id int64, method bool) Result<uint32> {
+	fn := m.node(id)
+	owner := method ? "this" : m.tree.text(m.tree.node(fn.left).token)
+	stmt := m.tree.node(m.tree.node(fn.third).left)
+	if stmt.op == Op.loop {
+		if universal(m, stmt) && all_bytes(m, m.tree.node(stmt.left), owner) {
+			return uint32.try_from(id)
+		}
+		return 0
+	}
+	if stmt.op != Op.returned || stmt.next != 0 {
+		return 0
+	}
+	call := m.tree.node(stmt.left)
+	name := m.tree.node(call.left)
+	arg := m.tree.node(call.right)
+	if call.op != Op.call || name.op != Op.name || arg.next != 0 || !all_bytes(m, arg, owner) {
+		return 0
+	}
+	target := resolve_type_name(m.tree, name.token)
+	decl := m.node(target)
+	info := m.info(target)
+	if decl.op != Op.function || info.receiver != 0 || !info.pure || info.typ != m.boolean ||
+		info.mode != Mode.plain || info.foreign || info.provided || info.unavailable || info.requires_unsafe ||
+		info.conditions != 0 || info.guarantees != 0 || info.repetition != 0 {
+		return 0
+	}
+	param := m.tree.node(decl.left)
+	spec := m.info(decl.left)
+	if param.next != 0 || spec.mode != Mode.read || !m.constant_bytes(spec.typ) {
+		return 0
+	}
+	loop := m.tree.node(m.tree.node(decl.third).left)
+	source := m.tree.node(loop.left)
+	if !universal(m, loop) || source.op != Op.name || m.tree.text(source.token) != m.tree.text(param.token) {
+		return 0
+	}
+	info.predicate = true
+	info.element_test = uint32.try_from(target)?
+	test := m.tree.node(m.tree.node(loop.right).left)
+	check := rejection(m, test.left, m.tree.node(loop.third).token)
+	if check != 0 {
+		one := m.info(check)
+		one.all_elements = info.element_test
+		m.details.set(check, one)?
+	}
+	m.details.set(target, info)?
+	return info.element_test
+}
+
+// Resolve the operation on the element, not its spelling. Only a
+// parameterless, pure boolean test can discharge an "all" predicate.
+@private @pure
+func rejection(m Model, id, token int64) int64 {
+	negation := m.tree.node(id)
+	if negation.op != Op.prefix || m.tree.token(negation.token).operator != Operator.negate {
+		return 0
+	}
+	call := m.tree.node(negation.left)
+	method := m.tree.node(call.left)
+	value := m.tree.node(method.left)
+	if call.op != Op.call || call.right != 0 || method.op != Op.member || value.op != Op.name ||
+		m.tree.text(value.token) != m.tree.text(token) {
+		return 0
+	}
+	fn := m.field(m.u8, m.tree.text(method.token))
+	info := m.info(fn)
+	if !info.pure || info.typ != m.boolean || info.receiver != m.u8 || m.node(fn).left != 0 ||
+		info.conditions != 0 || info.slot != 0 || info.unavailable || info.requires_unsafe {
+		return 0
+	}
+	return fn
+}
+
+// At iteration i, all elements before i have passed the first test.
+// If the loop finishes normally, the entire input passed. Require the
+// rejection to leave the function and the rest of the loop to be empty.
+@pure
+func checked_prefix(m Model, loop, item Node) uint32 {
+	test := m.tree.node(m.tree.node(loop.right).left)
+	if test.op != Op.conditional || test.next != 0 || test.third != 0 {
+		return 0
+	}
+	exit := m.tree.node(m.tree.node(test.right).left)
+	if exit.op != Op.returned || exit.next != 0 {
+		return 0
+	}
+	id := test.left
+	condition := m.tree.node(id)
+	for condition.op == Op.binary && m.tree.token(condition.token).operator == Operator.logical_or {
+		id = condition.left
+		condition = m.tree.node(id)
+	}
+	fn := rejection(m, id, item.token)
+	return m.info(fn).all_elements
+}
