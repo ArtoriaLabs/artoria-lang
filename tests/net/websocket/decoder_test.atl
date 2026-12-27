@@ -5,68 +5,95 @@
 // RFC 7692 section 7.2.3, split at every possible byte boundary.
 
 from std.errors import CommonError
-from std.net.websocket.decoder import Decoder
-from std.net.websocket.frame import Role, Opcode
+from std.net.websocket.decoder import Decoder, Decoded
+from std.net.websocket.frame import Role
 from std.net.websocket.settings import Options, Deflate
-from std.net.websocket.message import CloseCode
+from std.net.websocket.message import CloseCode, Message
+
+@private @pure
+func complete(step Decoded, count usize) Result<@borrow(step) Message> {
+	if step.consumed != count {
+		return_err CommonError.AssertionFailed
+	}
+	if event := step.message {
+		return event
+	}
+	return_err CommonError.AssertionFailed
+}
 
 @private
-func single(@borrow_mut decoder Decoder, wire string, width usize, expected string) Result {
-	scoped buffer := bytes.copy_of(wire.view())?
+func single(@borrow_mut decoder Decoder, wire byte[], width usize, expected string) Result {
+	scoped buffer := bytes.copy_of(wire)?
 	@borrow_mut data := buffer.view_mut()
 	var pos usize
 	for pos < data.len {
 		left := data.len - pos
 		n := width < left ? width : left
-		assert(decoder.feed(data[pos..pos + n])? == n)?
+		part := decoder.feed(data[pos..pos + n])?
+		assert(part.consumed == n)?
 		pos += n
-		assert(decoder.ready() == (pos == data.len))?
+		if message := part.message {
+			assert(pos == data.len)?
+			assert(switch message {
+				.Text(text) => text == expected,
+				_ => false,
+			})?
+		} else {
+			assert(pos < data.len)?
+		}
 	}
-	message := decoder.message()?
-	assert(message.opcode == Opcode.text && message.data == expected)?
 }
 
 @test
 func split_read() Result {
-	const masked = "\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"
+	const masked = b"\x81\x85\x37\xfa\x21\x3d\x7f\x9f\x4d\x51\x58"
 	for width in usize(1)..masked.len + 1 {
 		scoped server := Decoder.new(Role.server, Options{})?
 		single(server, masked, width, "Hello")?
 	}
 	scoped client := Decoder.new(Role.client, Options{})?
-	scoped wire := bytes.copy_of("\x01\x02a\xe2\x89\x01!\x80\x02\x82\xac\x88\x04\x03\xe8ok".view())?
+	scoped wire := bytes.copy_of(b"\x01\x02a\xe2\x89\x01!\x80\x02\x82\xac\x88\x04\x03\xe8ok".view())?
 	@borrow_mut data := wire.view_mut()
-	assert(client.feed(data)? == 7)?
 	{
-		ping := client.message()?
-		assert(ping.opcode == Opcode.ping && ping.data == "!")?
+		first := client.feed(data)?
+		ping := complete(first, 7)?
+		assert(switch ping {
+			.Ping(payload) => payload == b"!",
+			_ => false,
+		})?
 	}
 	if data.len != 17 {
 		return_err CommonError.AssertionFailed
 	}
-	assert(client.feed(data[7..])? == 4)?
 	{
-		text := client.message()?
-		assert(text.opcode == Opcode.text && text.data == "a€")?
+		second := client.feed(data[7..])?
+		event := complete(second, 4)?
+		assert(switch event {
+			.Text(value) => value == "a€",
+			_ => false,
+		})?
 	}
-	assert(client.feed(data[11..])? == 6)?
-	closing := client.message()?
-	assert(closing.opcode == Opcode.close && (closing.close_code() ?? 0) == 1000 && closing.reason() == "ok")?
+	final := client.feed(data[11..])?
+	closing := complete(final, 6)?
+	assert(switch closing {
+		.Close(info) => (info.code ?? 0) == 1000 && info.reason == "ok",
+		_ => false,
+	})?
 }
 
 @test
 func compression_boundaries() Result {
-	const first = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"
-	const again = "\xc1\x05\xf2\x00\x11\x00\x00"
-	const final_bit = "\xc1\x08\xf3\x48\xcd\xc9\xc9\x07\x00\x00"
+	const first = b"\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00"
+	const again = b"\xc1\x05\xf2\x00\x11\x00\x00"
+	const final_bit = b"\xc1\x08\xf3\x48\xcd\xc9\xc9\x07\x00\x00"
 	options := Options{compression: Deflate{}, max_message: 5, max_frame: 32}
 	for width in usize(1)..final_bit.len + 1 {
 		scoped stream := Decoder.new(Role.client, options)?
 		single(stream, first, width, "Hello")?
-		single(stream, "\x81\x03raw", width, "raw")?
+		single(stream, b"\x81\x03raw", width, "raw")?
 		single(stream, again, width, "Hello")?
 		single(stream, final_bit, width, "Hello")?
-		single(stream, "\xc1\x01\x00", width, "")?
+		single(stream, b"\xc1\x01\x00", width, "")?
 	}
 	options.max_message = 4
 	scoped limited := Decoder.new(Role.client, options)?
@@ -74,20 +101,20 @@ func compression_boundaries() Result {
 	read := limited.feed(data.view_mut())
 	over := read is Result.Err(CommonError.CapacityExceeded)
 	read.ignore_error()
-	assert(over && !limited.ready())?
+	assert(over)?
 }
 
 @test
 func invalid_sequences() Result {
-	const bad = "\x09\x00|\x83\x00|\x81\x80\x00\x00\x00\x00|\xf1\x00|\x88\x01\x00|\x88\x02\x03\xee|\x80\x00|\x01\x01x\x82\x00|\x81\x7e\x00\x40|\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x00|\x81\x02\xc0\xaf|\xc1\x02\x78\x00"
+	const bad = b"\x09\x00|\x83\x00|\x81\x80\x00\x00\x00\x00|\xf1\x00|\x88\x01\x00|\x88\x02\x03\xee|\x80\x00|\x01\x01x\x82\x00|\x81\x7e\x00\x40|\x82\x7f\x80\x00\x00\x00\x00\x00\x00\x00|\x81\x02\xc0\xaf|\xc1\x02\x78\x00"
 	for wire in bad.split("|") {
 		scoped decoder := Decoder.new(Role.client, Options{})?
-		scoped data := bytes.copy_of(wire.view())?
+		scoped data := bytes.copy_of(wire)?
 		outcome := decoder.feed(data.view_mut())
 		failed := outcome is Result.Err
 		outcome.ignore_error()
-		assert(failed && !decoder.ready())?
-		if wire.ends_with("\xc0\xaf") {
+		assert(failed)?
+		if wire.ends_with(b"\xc0\xaf") {
 			assert(decoder.failure == CloseCode.invalid_text)?
 		}
 	}
