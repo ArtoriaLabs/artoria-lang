@@ -209,6 +209,25 @@ func enabled() int32 {
         raise AssertionError("Provider availability did not follow the selected implementation")
 
 
+def pooled_literals(compiler, root):
+    app = root / "octets"
+    cache = root / "octet-cache"
+    out = root / "octets.exe"
+    write(app / "atl.mod", "module octets\nrequire ../stdlib\n")
+    write(app / "payload.atl", r"""@pure
+func matches(data byte[]) bool => data == b"\xff\x00a"
+""")
+    # Adding a literal in the driver changes the pool index assigned
+    # to an unchanged imported syntax tree.
+    for i, prefix in enumerate(("", 'const prefix = b"header"\n', 'const prefix = b"other"\n')):
+        write(app / "main.atl", "from octets.payload import matches\n\n" + prefix + r"""@pure
+func main() int32 => matches(b"\x00") ? 1 : 0
+""")
+        actual = build(compiler, app, cache, out, hit=False, parsed=1 if i else None)
+        if actual != reference(compiler, app, root, ()):
+            raise AssertionError("A reused byte literal referred to another file's pool entry")
+
+
 def sdk_methods(compiler, root):
     app = root / "words"
     cache = root / "method-cache"
@@ -651,6 +670,7 @@ def verify(compiler, work):
         erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
+        pooled_literals(compiler, root)
         sdk_methods(compiler, root)
         sdk_receivers(compiler, root)
         sdk_alias(compiler, root)
