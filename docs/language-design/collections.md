@@ -87,6 +87,9 @@ the current allocation.
 - A list holds plain values (`List<int32>`) or owners (`List<@owned string>`).
   It destroys owned elements before releasing storage. Use a slice to borrow
   existing elements. `bytes` is an alias for `List<byte>`.
+- `ViewList<string>` or `ViewList<byte[]>` from `std.collections` stores
+  readonly views. The list owns the index. Each source stays borrowed through
+  growth and moves until `clear()` or destruction. `view()` exposes a slice.
 - `.insert(i, x)` accepts indices through `.len`. Both insertion and replacement
   (`.set(i, x)`) consume owned inputs even on failure. `.remove(i)` shifts later
   elements left. `.swap_remove(i)` fills the gap with the last element in constant
@@ -403,15 +406,16 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
   between ASCII whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields one substring per scalar.
-  Each returns an `Iterator<string>`. A loop consumes it. Loop over
+  The element type follows the input (`string` or `AsciiString`).
+  A loop consumes the cursor. Loop over
   `parts.cursor()` to leave the original position intact.
 - On a cursor, `parts[i]` and `parts.get(i)` scan from the current position
   and return `null` for a missing part. `parts.at(i)?` reports `Bounds`.
   Lookups, `count()`, printing, and `join(separator)?` leave the cursor in place.
-- For repeated indexing, `to_array()?` builds and owns an index of
-  byte ranges. Its `StringArray` borrows the text. Use `.get(i)` or `.at(i)?`
-  for dynamic indices and `[i]` for a proven index. Both cursors and arrays
-  can `.clone()?` into a `List<@owned string>` independent of the input.
+- For repeated indexing, `to_array()?` builds a `StringArray<T>` of borrowed
+  views. Each lookup takes constant time. Use `.get(i)` or `.at(i)?` for
+  dynamic indices and `[i]` for a proven index. On either a cursor or an
+  array, `.clone()?` produces an independent `List<@owned T>`.
 
 ```atl
 parts := "red,,blue".split(",")

@@ -40,6 +40,10 @@ attached to handles and access tokens. No global registration is needed.
 - `@depends(source, symbols)` on a constructor or factory permits the
   returned owner to retain those borrows. Persistent borrowed fields are
   readonly. `@borrow(left, right)` on a return lists its possible origins.
+- `struct Table<@borrow T BorrowDescriptor>` stores readonly descriptors.
+  Use `Table<string>` with no ownership marker. The storage can outlive a
+  copied descriptor, but never its source. An owning table with this parameter
+  cannot satisfy `SelfContained` or `Transferable`.
 - `@retains(destination, input)` declares a mutating helper that can store
   an input in a parameter or `this`. Its caller must keep the sources alive.
 - `@releases(this)` or `@releases(parameter)` promises that a mutating void
