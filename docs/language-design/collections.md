@@ -367,7 +367,8 @@ columns. Like `add`, it consumes the owner even on error. It reports
 
 ## Strings
 
-- `string` holds valid UTF-8. A literal has static storage. `@owned string`
+- `string` is the global alias for `String` from `std.text`. Both hold
+  valid UTF-8. A literal has static storage. `@owned string`
   uses normal move and cleanup rules. Substrings borrow the original storage.
 - `b"\xffA"` is a `byte[2]`. `string.from_utf8(data)?` validates and borrows
   bytes. `move(buffer).take_string()?` validates and transfers storage.
