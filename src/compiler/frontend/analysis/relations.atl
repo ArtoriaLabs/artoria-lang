@@ -1075,16 +1075,16 @@ struct Relations {
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L2978-L2986
 	func reduced(m Model, @borrow result, source Value, strict bool = false) Result {
 		if source.slot != 0 {
-			this.upper(m, result, source)?
+			this.copy_limits(m, result, source, reduced: true)?
 			this.require(result, source, strict ? Operator.less : Operator.less_equal, derived: true)?
 		}
 	}
 
-	// A value no greater than its source inherits the source's
-	// strict upper bound. Keep it in the normal relation
-	// chain so that writes to either endpoint invalidate it.
+	// Keep one direct strict limit on either side of a copied value.
+	// Looking only at incident edges avoids a transitive search per
+	// binding. A reduction may inherit the ceiling, never the floor.
 	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/ConstraintElimination.cpp#L1753-L1759
-	func upper(m Model, @borrow target, source Value) Result {
+	func copy_limits(m Model, @borrow target, source Value, reduced bool = false) Result {
 		if this.head == 0 || source.slot == 0 || target.slot == 0 || target.typ != source.typ ||
 			target.origin().field < 0 || source.origin().field < 0 {
 			return
@@ -1095,17 +1095,41 @@ struct Relations {
 			return
 		}
 		links := this.links.incident(this.head, from_place)
-		for links.at != 0 {
-			fact := this.entries.at(unchecked(links.at - 1))?
+		var lower, upper bool
+		for links.at > 0 {
+			fact := this.entries.at(links.at - 1)?
 			links.advance(fact)
-			if fact.gate == 0 && fact.op == Operator.less && fact.a.same(from_place) &&
-				fact.b.slot != 0 && fact.applies(m, source.typ) && !fact.b.overlaps(target) {
-				this.entries.append(Comparison{
-					a: dest, b: fact.b, typ: target.typ, previous: this.head, op: Operator.less,
-					derived: true, same_order: fact.same_order && target.bounds.nonnegative_in_both(target.size),
-				})?
-				return this.restore(this.entries.len)
+			if fact.op != Operator.less || !fact.relation() || !fact.applies(m, source.typ) {
+				continue
 			}
+			ceiling := fact.a.same(from_place)
+			other := ceiling ? fact.b : fact.a
+			if other.slot == 0 || other.overlaps(target) {
+				continue
+			}
+			if ceiling {
+				if upper {
+					continue
+				}
+				upper = true
+			} else {
+				if reduced || lower || !fact.b.same(from_place) {
+					continue
+				}
+				lower = true
+			}
+			this.entries.append(Comparison{
+				a: ceiling ? dest : other, b: ceiling ? other : dest,
+				typ: target.typ, previous: this.head, op: Operator.less, derived: true,
+				same_order: fact.same_order && target.bounds.nonnegative_in_both(target.size),
+			})?
+			this.restore(this.entries.len)?
+			if upper && (lower || reduced) {
+				return
+			}
+		}
+		if upper {
+			return
 		}
 		// The temporary in target = base + k is about to expire.
 		// Preserve a direct ceiling when its known gap covers k.
@@ -1183,12 +1207,18 @@ struct Relations {
 			same_order: result.bounds.nonnegative_in_both(result.size) && x.bounds.nonnegative_in_both(x.size),
 		}
 		this.entries.append(step)?
-		// Compose a freshly computed distance with its predecessor
-		// before the temporary expires. Look at just its defining edge.
-		if !up && this.head != 0 {
-			parent := this.entries.at(unchecked(this.head - 1))?
-			if parent.derived && parent.op == Operator.less_equal && parent.a.same(p) && parent.applies(m, x.typ) {
-				step.b = parent.b
+		// A temporary may disappear at the end of this expression.
+		// Compose with its defining inequality in either direction:
+		// a <= x implies a < x + k, and x <= b implies x - k < b.
+		if this.head > 0 {
+			parent := this.entries.at(this.head - 1)?
+			if parent.derived && parent.op == Operator.less_equal && parent.relation() &&
+				parent.applies(m, x.typ) && (up ? parent.b.same(p) : parent.a.same(p)) {
+				if up {
+					step.a = parent.a
+				} else {
+					step.b = parent.b
+				}
 				step.exact = false
 				step.same_order = step.same_order && parent.same_order
 				step.previous = this.entries.len
