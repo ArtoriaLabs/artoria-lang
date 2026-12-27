@@ -3,12 +3,15 @@
 
 from std.memory.ownership import swap_storage
 from compiler.ir.code import Code
+from compiler.ir.inline.templates import Callbacks, Template, Variant
+from compiler.ir.policy import Level
+from compiler.ir.inline.cost import template_limit
 from compiler.ir.inline.inline import can_expand, capture, expand
 from compiler.frontend.analysis.bindings import Value
 from compiler.lower.frozen.specialize import search_input
 from compiler.lower.frozen.guards import fuse_index
 from compiler.lower.functions import function
-from compiler.frontend.types.model import Model
+from compiler.frontend.types.model import Form, Model
 
 // Prepare callees bottom-up on demand. Charge for the syntax of each
 // active body so a chain of tiny wrappers can reach its leaf. The floor
@@ -33,7 +36,14 @@ func prepare_inline(@borrow_mut m Model, @borrow_mut c Code, fn int64) Result<vo
 	if c.inline_work >= 64 || (c.collecting && before.nested_rejected) {
 		return
 	}
+	_ = collect(m, c, fn, Callbacks{}, false)?
+}
+
+@private
+func collect(@borrow_mut m Model, @borrow_mut c Code, fn int64, targets Callbacks, specialized bool) Result<int64, Error> {
+	before := m.info(fn)
 	pending body := c.inline_context()?
+	body.callbacks = targets
 	body.collecting = true
 	body.level = c.level
 	body.optimizing = c.optimizing
@@ -45,6 +55,7 @@ func prepare_inline(@borrow_mut m Model, @borrow_mut c Code, fn int64) Result<vo
 	// template is being prepared. A direct recursive edge stays a call.
 	active_info := before
 	active_info.inline_candidate = false
+	active_info.expansion = 0
 	m.details.set(fn, active_info)?
 	swap_storage(c.templates, body.templates)
 	outer := m.context()
@@ -55,7 +66,7 @@ func prepare_inline(@borrow_mut m Model, @borrow_mut c Code, fn int64) Result<vo
 	info := m.info(fn)
 	// The body recorded its edges relative to its own temporary list.
 	// Preserve any standalone emission and its indices in the live graph.
-	if before.live {
+	if before.live || specialized {
 		info = before
 	} else {
 		info.calls = 0
@@ -77,6 +88,12 @@ func prepare_inline(@borrow_mut m Model, @borrow_mut c Code, fn int64) Result<vo
 		info.expansion = capture(c, body, info.inline_site, missing)?
 		c.recycle(move(body))?
 	}
+	if specialized {
+		// Lifetimes, effects and the general template still describe the
+		// declaration. Only this expansion uses the chosen addresses.
+		m.details.set(fn, before)?
+		return info.expansion
+	}
 	if info.expansion == 0 {
 		// Keep the effects and call edges of any already emitted body.
 		// A direct call site can still use a template that needs its
@@ -89,15 +106,72 @@ func prepare_inline(@borrow_mut m Model, @borrow_mut c Code, fn int64) Result<vo
 			before.inline_candidate = false
 		}
 		m.details.set(fn, before)?
-		return
+		return 0
 	}
 	m.details.set(fn, info)?
+	return info.expansion
 }
 
-func inline_call(@borrow_mut m Model, @borrow_mut c Code, expansion, start int64, @borrow dst Value) Result<bool, Error> {
+// A constant function argument can expose more inlining inside a loop.
+// Charge each distinct vector of targets once, including rejected clones.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/FunctionSpecialization.cpp#L1058-L1088
+@private
+func specialize(@borrow_mut m Model, @borrow_mut c Code, fn, expansion, start int64,
+		@borrow item Template) Result<int64, Error> {
+	if item.inputs.first == 0 || c.level == Level.size || c.inline_work >= 64 || c.flow.fn == fn {
+		return 0
+	}
+	var selected Callbacks
+	var known bool
+	for i in int64(0)..item.parameters {
+		if (item.inputs.uses.at(i)?).by_value() {
+			@borrow arg := c.args.at(checked(start + i)?)?
+			if arg.form == Form.callable && arg.callback != 0 {
+				selected.targets.set(i, arg.callback)?
+				known = true
+			}
+		}
+	}
+	if !known {
+		return 0
+	}
+	// Bound the work per declaration as well as the depth of recursion.
+	// The list is private to this template, independent of program size.
+	id := item.variants
+	remaining := c.level.inline_budget()
+	for id != 0 {
+		@borrow variant := c.templates.variants.at(id - 1)?
+		if variant.callbacks.same(selected) {
+			return variant.expansion
+		}
+		id = variant.previous
+		if remaining >= template_limit {
+			remaining -= template_limit
+		}
+	}
+	if remaining < template_limit {
+		return 0
+	}
+	result := collect(m, c, fn, selected, true)?
+	c.templates.variants.append(Variant{callbacks: selected, previous: item.variants, expansion: result})?
+	head := uint32.try_from(c.templates.variants.len)?
+	(c.templates.items.at_mut(checked(expansion - 1)?)?).variants = head
+	return result
+}
+
+func inline_call(@borrow_mut m Model, @borrow_mut c Code, fn, expansion, start int64, @borrow dst Value) Result<bool, Error> {
 	item := c.templates.items.at(unchecked(expansion - 1))?
 	if !can_expand(c, item, dst) {
 		return false
+	}
+	if item.indirect {
+		variant := specialize(m, c, fn, expansion, start, item)?
+		if variant > 0 {
+			candidate := c.templates.items.at(variant - 1)?
+			if can_expand(c, candidate, dst) {
+				item = candidate
+			}
+		}
 	}
 	// Reserve the method's labels before emitting any producer which
 	// may branch directly to a label inside the expansion.

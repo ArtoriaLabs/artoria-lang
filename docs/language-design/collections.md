@@ -380,9 +380,14 @@ columns. Like `add`, it consumes the owner even on error. It reports
   `text.is_boundary(start)` and `text.is_boundary(end)`. For dynamic offsets
   use `.slice(start, end)?` or `.get_slice(start, end)`. `prefix` and `drop`
   omit a partial scalar at the cut.
-- Import `AsciiString` from `std.text` for ASCII-only input. Literals are
-  checked at compile time. `AsciiString.parse(input)?` checks dynamic text
-  and borrows the same bytes. Each position is a byte and a scalar boundary.
+- Import `AsciiString` and `AsciiChar` from `std.text` for ASCII. Literals
+  are checked at compile time. `AsciiString.parse(text)?` and
+  `AsciiString.from_bytes(data)?` validate and borrow the input.
+  Indexing and iteration yield `AsciiChar`, a `uint8` restricted to 0..127.
+  Use `AsciiChar.parse(b)?` for an unknown byte and `byte(c)` to widen.
+  `AsciiString.take_while(data, valid)` borrows the longest matching prefix.
+  Its `@pure` predicate receives an `AsciiChar`. A non-ASCII byte ends the
+  scan before the predicate runs.
 - `.clone()` explicitly copies text into independent owned storage and returns
   `Result<@owned string>`. No implicit cloning, allocation, or reference counting when
   assigning/passing a view.

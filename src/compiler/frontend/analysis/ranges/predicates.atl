@@ -1,0 +1,111 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Infer necessary ranges for each outcome of a pure predicate. Like
+// LLVM's allowed comparison regions, these can overestimate the set.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/ConstantRange.cpp#L110-L158
+
+from compiler.frontend.analysis.ranges import Interval, limits
+from compiler.frontend.syntax.lexer import Kind
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.integers import integer_bits
+from compiler.frontend.types.model import Form, Info, Mode, Model
+
+struct Outcomes {
+	var accepted, rejected Interval
+
+	@pure
+	func any_known() bool => this.accepted.known || this.rejected.known
+}
+
+// Fold the boolean tree once. Keep one interval per outcome rather
+// than enumerating paths through nested conjunctions and disjunctions.
+func infer(m Model, id, typ int64, subject string) Result<Outcomes> {
+	n := m.tree.node(id)
+	op := m.tree.token(n.token).operator
+	if n.op == Op.prefix && op == Operator.negate {
+		inner := infer(m, n.left, typ, subject)?
+		return Outcomes{accepted: inner.rejected, rejected: inner.accepted}
+	}
+	if n.op != Op.binary {
+		return Outcomes{}
+	}
+	t := m.typ(typ)
+	signed := t.form == Form.signed_number
+	if op == Operator.logical_and || op == Operator.logical_or {
+		a := infer(m, n.left, typ, subject)?
+		b := infer(m, n.right, typ, subject)?
+		if op == Operator.logical_and {
+			return Outcomes{
+				accepted: a.accepted.intersect(b.accepted, signed),
+				rejected: a.rejected.union(b.rejected, signed),
+			}
+		}
+		return Outcomes{
+			accepted: a.accepted.union(b.accepted, signed),
+			rejected: a.rejected.intersect(b.rejected, signed),
+		}
+	}
+	if !op.comparison() {
+		return Outcomes{}
+	}
+	name := m.tree.node(n.left)
+	value := m.tree.node(n.right)
+	if value.op == Op.name {
+		name = value
+		value = m.tree.node(n.left)
+		op = op.swapped()
+	}
+	if name.op != Op.name || m.tree.text(name.token) != subject {
+		return Outcomes{}
+	}
+	negative := value.op == Op.prefix && m.tree.token(value.token).operator == Operator.sub
+	if negative {
+		value = m.tree.node(value.left)
+	}
+	kind := m.tree.token(value.token).kind
+	if value.op != Op.literal || (kind != Kind.integer && kind != Kind.character) {
+		return Outcomes{}
+	}
+	number := integer_bits(m.tree, value.token, t, negative)
+	if number is Result.Err {
+		// Check literal validity in the body, with its actual type context.
+		number.ignore_error()
+		return Outcomes{}
+	}
+	domain := limits(t)
+	return Outcomes{
+		accepted: domain.narrow(number.value, signed, op),
+		rejected: domain.narrow(number.value, signed, op.inverse()),
+	}
+}
+
+func summarize_condition(@borrow_mut m Model, fn, expr int64, @borrow_mut info Info) Result<void, Error> {
+	decl := m.tree.node(fn)
+	first := m.first_param(fn)
+	typ := info.receiver
+	var token int64
+	if typ == 0 {
+		param := m.tree.node(first)
+		spec := m.local_info(first)
+		if first == 0 || param.next != 0 || spec.mode != Mode.plain {
+			return
+		}
+		typ = spec.typ
+		token = param.token
+	} else if first != 0 || m.tree.has(decl.attrs, Modifier.static_decl) {
+		return
+	}
+	t := m.typ(typ)
+	if !t.numeric() || t.parameter || t.flags {
+		return
+	}
+	bounds := infer(m, expr, typ, token == 0 ? "this" : m.tree.text(token))?
+	if bounds.any_known() {
+		m.outcomes.append(bounds)?
+		info.narrowing = uint32.try_from(m.outcomes.len)?
+		m.has_predicates = true
+	}
+}

@@ -897,7 +897,9 @@ struct Relations {
 			(argument.typ != 0 && argument.slot == 0 && !argument.immediate) {
 			return previous
 		}
-		this.has_validations = true
+		if input.form == Form.text || input.form.slice_view() {
+			this.has_validations = true
+		}
 		this.entries.append(Comparison{
 			kind: FactKind.predicate, predicate: uint32.try_from(fn)?, previous: int64(previous), guard: uint32.try_from(guard)?,
 			typ: input.typ, a: place(input), b: place(argument),
@@ -943,12 +945,15 @@ struct Relations {
 			} else if fact.kind != FactKind.predicate {
 				continue
 			}
-			if fact.gate != 0 || fact.typ != source.typ || !fact.a.same(input) ||
-				m.info(int64(fact.predicate)).element_test == 0 {
+			if fact.gate != 0 || fact.typ != source.typ || !fact.a.same(input) {
+				continue
+			}
+			validator := m.info(int64(fact.predicate)).element_test
+			if validator == 0 {
 				continue
 			}
 			this.entries.append(Comparison{
-				kind: FactKind.predicate, predicate: fact.predicate, typ: view.typ, previous: head, a: output,
+				kind: FactKind.predicate, predicate: validator, typ: view.typ, previous: head, a: output,
 			})?
 			head = this.entries.len
 		}
@@ -958,6 +963,9 @@ struct Relations {
 	}
 
 	func require_predicate(fn uint32, @borrow input, argument Value, guard int64) Result {
+		if guard == 0 && this.has_validations && this.validated(fn, input, argument)? {
+			return
+		}
 		before := uint32.try_from(this.head)?
 		id := this.remember_predicate(int64(fn), input, argument, before, guard)?
 		if id == before {
@@ -969,7 +977,7 @@ struct Relations {
 		}
 	}
 
-	func accept_predicate(id uint32, shared_stale bool) Result {
+	func accept_predicate(m Model, id uint32, yes, shared_stale bool) Result {
 		if id == 0 {
 			return
 		}
@@ -977,9 +985,58 @@ struct Relations {
 		if fact.kind != FactKind.predicate || (shared_stale && (fact.a.shared || fact.b.shared)) {
 			return
 		}
-		fact.previous = this.head
-		this.entries.append(fact)?
-		this.restore(this.entries.len)?
+		info := m.info(int64(fact.predicate))
+		if info.narrowing != 0 && fact.a.slot != 0 {
+			@borrow rule := m.outcomes.at(info.narrowing - 1)?
+			bounds := yes ? rule.accepted : rule.rejected
+			if bounds.known {
+				value := fact.a.location(m, fact.typ)
+				domain := numeric_limits(m.typ(fact.typ))
+				if bounds.lo != domain.lo {
+					this.require(value, integer_constant(m, fact.typ, bounds.lo), Operator.greater_equal)?
+				}
+				if bounds.hi != domain.hi {
+					this.require(value, integer_constant(m, fact.typ, bounds.hi), Operator.less_equal)?
+				}
+				if bounds.nonzero && bounds.lo == domain.lo && bounds.hi == domain.hi {
+					this.require(value, integer_constant(m, fact.typ, 0), Operator.unequal)?
+				}
+			}
+		}
+		if yes && info.predicate {
+			fact.previous = this.head
+			this.entries.append(fact)?
+			this.restore(this.entries.len)?
+		}
+	}
+
+	// Only a universal predicate on the unchanged source describes an
+	// arbitrary element. A validated prefix may end before this index.
+	@pure
+	func element_bounds(m Model, @borrow source Value, typ int64) Result<Interval> {
+		var result Interval
+		if !this.has_validations || typ != m.u8 || source.slot == 0 || source.origin().field < 0 {
+			return result
+		}
+		input := place(source)
+		links := this.links.incident(this.head, input)
+		for links.at > 0 {
+			@borrow fact := this.entries.at(links.at - 1)?
+			links.advance(fact)
+			if fact.kind != FactKind.predicate || fact.gate != 0 || fact.typ != source.typ || !fact.a.same(input) {
+				continue
+			}
+			validator := m.info(int64(fact.predicate)).element_test
+			if validator == 0 {
+				continue
+			}
+			narrowing := m.info(int64(validator)).element_rule
+			if narrowing != 0 {
+				@borrow rule := m.outcomes.at(narrowing - 1)?
+				result = result.intersect(rule.accepted, false)
+			}
+		}
+		return result
 	}
 
 	@private @pure
@@ -1449,7 +1506,20 @@ struct Relations {
 
 	// Keep the length of a half-open slice tied to the operands as
 	// evaluated. This is an equality only, never a storage projection.
-	func range_length(@borrow saved, start, stop Value, prefix bool) Result {
+	func range_length(m Model, @borrow saved, start, end Value, prefix bool) Result {
+		stop := end
+		// A temporary descriptor can expire with the expression. Its
+		// live projection has the same length until the source changes.
+		if this.has_projections && end.local == 0 && end.slot > 0 {
+			id := this.projection(place(end), end.typ)?
+			if id != 0 {
+				@borrow projection := this.entries.at(id - 1)?
+				if projection.source_type == end.typ {
+					stop = projection.b.location(m, end.typ)
+					stop.bounds = end.bounds
+				}
+			}
+		}
 		if saved.typ != stop.typ || !identifiable(stop) || !identifiable(saved) {
 			return
 		}
@@ -1520,7 +1590,10 @@ struct Relations {
 
 	func require_sum(@borrow a, b, bound Value, op Operator, derived bool = false) Result {
 		if identifiable(a) && identifiable(b) && identifiable(bound) {
-			record_sum(this.entries, this.links, this.head, a.typ, place(a), place(b), place(bound), op, 0, derived)?
+			// Only a comparison of the values just evaluated can retain
+			// the bound's leading zeros. Staged effects may replace it.
+			zeros := derived ? known_zeros(bound) : byte(0)
+			record_sum(this.entries, this.links, this.head, a.typ, place(a), place(b), place(bound), op, 0, derived, zeros)?
 			this.has_sums = true
 			this.restore(this.entries.len)?
 		}
