@@ -1,0 +1,116 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#representation_of_sql_indices
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L4319-L4423
+
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.tree import Op, Flags
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+
+func auto_name(table string, sequence usize) Result<@owned string> => f"sqlite_autoindex_{table}_{sequence}"
+
+struct Part {
+	var slot, expr usize
+}
+
+struct IndexSpec {
+	var parts List<Part>
+	var keys List<Key>
+	var unique bool
+	var prefix, filter usize
+
+	@private
+	func add(part Part, rule Collation, flags Flags) Result {
+		this.keys.append(Key{index: this.parts.len, rule: rule, flags: flags})?
+		this.parts.append(part)?
+	}
+
+	@private
+	func implicit(name string, table Table) Result {
+		data := name.view()
+		first := data.len
+		for first > 0 && first <= data.len && data[first - 1].is_ascii_digit() {
+			first--
+		}
+		if first == 0 || first > data.len || data[first - 1] != '_' {
+			return_err CommonError.InvalidValue
+		}
+		sequence := usize.parse(name.drop(first))?
+		for constraint in table.constraints {
+			if constraint.sequence == sequence && sequence != 0 {
+				this.unique = true
+				for key in table.key_parts(constraint)? {
+					this.add(Part{slot: key.index}, key.rule, key.flags)?
+				}
+				return
+			}
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@private
+	func declared(@borrow_mut frame Frame, plan Plan, layout Layout) Result {
+		def := plan.statement.definition
+		this.unique = def.unique
+		this.filter = def.filter
+		next := def.columns
+		for next != 0 {
+			order := plan.tree.node(next)
+			bind(frame, plan.tree, order.left, layout)?
+			part := plan.tree.node(order.left)
+			slot := part.op == Op.collate ? part.left : order.left
+			input := frame.get(slot)
+			var term Part
+			if input.source == Input.column {
+				term.slot = input.offset
+			} else {
+				term.expr = slot
+			}
+			this.add(term, frame.property(order.left).collation, order.flags)?
+			next = order.next
+		}
+		bind(frame, plan.tree, this.filter, layout)?
+		if frame.aggregates.len != 0 || frame.windows.len != 0 || this.keys.len == 0 {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	@private @pure
+	func includes(key Key) Result<bool> {
+		for i, part in this.parts {
+			if part.expr == 0 && part.slot == key.index && (this.keys.at(i)?).rule == key.rule {
+				return true
+			}
+		}
+		return false
+	}
+
+	// The final key identifies the indexed row. WITHOUT ROWID tables use
+	// the missing primary-key fields instead of a hidden integer.
+	func describe(@borrow_mut frame Frame, catalog Catalog, entry Entry, table Table, layout Layout) Result {
+		if entry.plan == 0 {
+			this.implicit(catalog.text(entry.name)?, table)?
+		} else {
+			@borrow plan := catalog.definition(entry)?
+			this.declared(frame, plan, layout)?
+		}
+		this.prefix = this.parts.len
+		if table.without_rowid {
+			for key in table.primary_key()? {
+				if !this.includes(key)? {
+					this.add(Part{slot: key.index}, key.rule, key.flags)?
+				}
+			}
+		} else {
+			this.add(Part{slot: table.fields.len}, Collation.binary, Flags.none)?
+		}
+	}
+}

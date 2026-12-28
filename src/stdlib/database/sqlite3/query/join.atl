@@ -1,0 +1,226 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_select.html#fromclause
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L493-L567
+
+from std.collections.bitset import BitSet
+from std.collections.map import Map
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op, Relation, Join
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.compare import test
+from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.evaluate import accepts
+from std.database.sqlite3.vm.resolve import bind
+
+@private struct Pair {
+	var left, right usize
+}
+
+func extend(@borrow_mut layout Layout, source Layout) Result {
+	offset := layout.origins.len
+	for origin in source.origins {
+		_ = layout.source(origin)?
+	}
+	for i, field in source.columns {
+		info := field
+		if info.origin != 0 {
+			info.origin = checked(info.origin + offset)?
+		}
+		layout.add(source.labels.at(i)?, info)?
+	}
+}
+
+@private
+func using_columns(tree Tree, target Relation, left, right Layout, @borrow_mut keys List<Pair>) Result {
+	if target.natural {
+		for i, col in right.columns {
+			if !col.rowid && !col.hidden && !col.merged {
+				if other := left.lookup(right.labels.at(i)?)? {
+					keys.append(Pair{left: other, right: i})?
+				}
+			}
+		}
+	}
+	id := target.using_columns
+	for id != 0 {
+		part := tree.node(id)
+		name := tree.text(part.token)
+		keys.append(Pair{left: left.index(name)?, right: right.index(name)?})?
+		id = part.next
+	}
+}
+
+@private
+func same(@borrow_mut frame Frame, keys Pair[], left, right Layout, a, b Cell[]) Result<bool> {
+	for key in keys {
+		x := left.columns.at(key.left)?
+		y := right.columns.at(key.right)?
+		match := test(frame.data, K.equal, a.at(key.left)?, b.at(key.right)?, x.property, y.property)?
+		if match.bits == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// An equality between two integer columns can probe a chained index.
+// Keep the residual ON predicate, and use nested loops for other kinds.
+@private @pure
+func probe_key(tree Tree, id usize, frame Frame, width usize) Result<Pair?> {
+	item := tree.node(id)
+	if item.op != Op.binary {
+		return null
+	}
+	op := tree.source.at(item.token)
+	if op == K.and_kw {
+		if found := probe_key(tree, item.left, frame, width)? {
+			return found
+		}
+		return probe_key(tree, item.right, frame, width)
+	}
+	if op != K.equal {
+		return null
+	}
+	a := frame.get(item.left)
+	b := frame.get(item.right)
+	if a.source != Input.column || b.source != Input.column {
+		return null
+	}
+	if a.offset < width && b.offset >= width {
+		return Pair{left: a.offset, right: b.offset - width}
+	}
+	if b.offset < width && a.offset >= width {
+		return Pair{left: b.offset, right: a.offset - width}
+	}
+	return null
+}
+
+@private @pure
+func integer_keys(source Batch, slot usize) Result<bool> {
+	for i in usize(0)..source.count {
+		cell := (source.row(i)?).at(slot)?
+		if !cell.is_null() && cell.kind != Kind.integer {
+			return false
+		}
+	}
+	return true
+}
+
+@private struct Matches {
+	var heads Map<int64, usize>
+	var links List<usize>
+	var slot usize
+	var indexed bool
+
+	func prepare(pair Pair, left, right Batch) Result {
+		if !integer_keys(left, pair.left)? || !integer_keys(right, pair.right)? {
+			return
+		}
+		this.slot = pair.left
+		this.indexed = true
+		this.heads.reserve(right.count)?
+		this.links.resize(right.count)?
+		// Prepend in reverse order so equal keys preserve scan order.
+		for i in usize(0)..right.count {
+			pos := right.count - 1 - i
+			key := (right.row(pos)?).at(pair.right)?
+			if !key.is_null() {
+				old := this.lookup(key)?
+				this.links.set(pos, old)?
+				this.heads.set(key.bits, pos + 1)?
+			}
+		}
+	}
+
+	@pure
+	func lookup(key Cell) Result<usize> {
+		if !key.is_null() {
+			if index := this.heads.find(key.bits)? {
+				return this.heads.values().at(index)
+			}
+		}
+		return 0
+	}
+}
+
+@private
+func append(@borrow_mut output Batch, a, b Cell[]) Result {
+	output.values.extend(a)?
+	output.values.extend(b)?
+	output.count = checked(output.count + 1)?
+}
+
+func combine(@borrow_mut frame Frame, tree Tree, target Relation,
+	left, right Batch, @borrow_mut output Batch) Result {
+	extend(output.layout, left.layout)?
+	extend(output.layout, right.layout)?
+	width := left.layout.len()
+	scoped keys := List<Pair>.new()?
+	using_columns(tree, target, left.layout, right.layout, keys)?
+	for key in keys {
+		@borrow_mut column := output.layout.columns.at_mut(checked(width + key.right)?)?
+		column.merged = true
+	}
+	bind(frame, tree, target.condition, output.layout)?
+	scoped matches := Matches.new()?
+	if keys.len != 0 {
+		matches.prepare(keys[0], left, right)?
+	} else if pair := probe_key(tree, target.condition, frame, width)? {
+		matches.prepare(pair, left, right)?
+	}
+	preserve := target.join == Join.right || target.join == Join.full
+	scoped included := BitSet.new(preserve ? right.count : usize(0))?
+	scoped row := List<Cell>.new(output.layout.len())?
+	scoped blank := List<Cell>.new()?
+	blank.resize(output.layout.len())?
+	for i in usize(0)..left.count {
+		a := left.row(i)?
+		var found bool
+		var next usize
+		if matches.indexed {
+			next = matches.lookup(a.at(matches.slot)?)?
+		} else if right.count != 0 {
+			next = 1
+		}
+		for next != 0 {
+			j := next - 1
+			if matches.indexed {
+				next = matches.links.at(j)?
+			} else {
+				next = next < right.count ? next + 1 : usize(0)
+			}
+			b := right.row(j)?
+			if !same(frame, keys.view(), left.layout, right.layout, a, b)? {
+				continue
+			}
+			row.clear()
+			row.extend(a)?
+			row.extend(b)?
+			if accepts(frame, tree, target.condition, row.view())? {
+				output.append(row.view())?
+				found = true
+				if preserve {
+					_ = included.insert(j)?
+				}
+			}
+		}
+		if !found && (target.join == Join.left || target.join == Join.full) {
+			append(output, a, blank.view().drop(width))?
+		}
+	}
+	if preserve {
+		for j in usize(0)..right.count {
+			if !included.contains(j) {
+				b := right.row(j)?
+				for key in keys {
+					blank.set(key.left, b.at(key.right)?)?
+				}
+				append(output, blank.view().prefix(width), b)?
+			}
+		}
+	}
+}

@@ -1,0 +1,127 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#record_format
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L2872-L3197
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.overflow import append_payload
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.format.record import Record
+from std.database.sqlite3.format.decode import copy_field
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+struct Bounds {
+	var first, last int64?
+	var empty bool
+}
+
+@private
+func unpack(@borrow_mut data bytes, @borrow_mut row Cell[], table Table,
+	encoding Encoding, payload byte[], defaults Cell[], key int64) Result {
+	record := Record.open(payload)?
+	for i, slot in table.storage {
+		var value Cell
+		if field := record.next()? {
+			value = copy_field(data, field, encoding)?
+		} else if defaults.len != 0 {
+			value = defaults.at(i)?
+		}
+		if value.kind == Kind.integer && (table.fields.at(slot)?).property.affinity == Affinity.real {
+			value = Cell.real(value.floating())
+		}
+		row.set(slot, value)?
+	}
+	record.finish()?
+	if !table.without_rowid {
+		row.set(table.fields.len, Cell.integer(key))?
+		if alias := table.identity {
+			row.set(alias, Cell.integer(key))?
+		}
+	}
+}
+
+@private
+func fallback(@borrow_mut frame Frame, plan Plan, table Table, output Batch,
+	@borrow_mut defaults List<Cell>, @borrow_mut virtual List<usize>) Result {
+	var empty Cell[0]
+	for i, slot in table.storage {
+		info := table.fields.at(slot)?
+		if info.initial != 0 {
+			bind(frame, plan.tree, info.initial, output.layout)?
+			value := evaluate(frame, plan.tree, info.initial, empty[..])?
+			converted := apply(frame.data, value, info.property.affinity)?
+			if defaults.len == 0 {
+				defaults.resize(table.storage.len)?
+			}
+			defaults.set(i, converted)?
+		}
+	}
+	for i, field in table.fields {
+		if field.generated != 0 && !field.stored {
+			bind(frame, plan.tree, field.generated, output.layout)?
+			virtual.append(i)?
+		}
+	}
+}
+
+@private
+func read(@borrow_mut frame Frame, store Pager, root uint32, plan Plan, table Table,
+	bounds Bounds, @borrow_mut output Batch) Result {
+	if bounds.empty {
+		return
+	}
+	var cursor Cursor
+	cursor.reset(store, root, false, bounds.first)?
+	scoped payload := bytes.new()?
+	scoped defaults := List<Cell>.new()?
+	scoped virtual := List<usize>.new()?
+	fallback(frame, plan, table, output, defaults, virtual)?
+	width := output.layout.len()
+	for item := cursor.next(store)? {
+		if upper := bounds.last {
+			if item.key > upper {
+				break
+			}
+		}
+		first := output.values.len
+		output.values.resize(checked(first + width)?)?
+		if first > output.values.len {
+			return_err CommonError.Bounds
+		}
+		@borrow_mut row := output.values[first..]
+		if item.overflow == 0 {
+			unpack(frame.data, row, table, store.header.encoding, item.payload, defaults.view(), item.key)?
+		} else {
+			payload.clear()
+			append_payload(store, item, payload)?
+			unpack(frame.data, row, table, store.header.encoding, payload.view(), defaults.view(), item.key)?
+		}
+		for i in virtual {
+			field := table.fields.at(i)?
+			value := evaluate(frame, plan.tree, field.generated, row)?
+			row.set(i, apply(frame.data, value, field.property.affinity)?)?
+		}
+		output.count = checked(output.count + 1)?
+	}
+}
+
+func scan(@borrow_mut frame Frame, store Pager, root uint32, plan Plan, table Table,
+	bounds Bounds, @borrow_mut output Batch) Result {
+	scoped child := Frame.new()?
+	child.configure(plan.tree, frame.statistics)?
+	swap_storage(frame.data, child.data)
+	read(child, store, root, plan, table, bounds, output)?
+	swap_storage(frame.data, child.data)
+}

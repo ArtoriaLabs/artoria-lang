@@ -1,0 +1,159 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/schematab.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L2118-L2314
+
+from std.database.sqlite3.btree.block import Block
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.walk import retire
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.freelist import allocate
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.index import auto_name
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import scan, Bounds
+from std.database.sqlite3.storage.write import rebuild
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Statement
+from std.database.sqlite3.value import Value
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private
+func empty(@borrow_mut pager Pager, index bool) Result<uint32> {
+	root := allocate(pager)?
+	scoped page := Block.new()?
+	page.reset(index ? Kind.index_leaf : Kind.table_leaf)
+	page.publish(pager, root, 0, 0, 0)?
+	return root
+}
+
+@private
+func canonical(plan Plan, statement Statement) Result<@owned string> {
+	def := statement.definition
+	prefix := switch def.kind {
+		K.table_kw => "CREATE TABLE ",
+		K.view_kw => "CREATE VIEW ",
+		K.index_kw => def.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ",
+		K.trigger_kw => "CREATE TRIGGER ",
+		_ => "",
+	}
+	tail := plan.tree.source.span(statement.relation.name, statement.after)
+	return f"{prefix}{tail}"
+}
+
+@private
+func create_table(@borrow_mut pager Pager, @borrow_mut catalog Catalog, plan Plan, sql string) Result {
+	scoped table := Table.new()?
+	scoped layout := Layout.new()?
+	name := plan.table_name()
+	table.describe_table(plan, name, layout)?
+	root := empty(pager, table.without_rowid)?
+	// SQLite reserves rowids for implicit indexes before recording the
+	// CREATE TABLE text, but the table itself has the lowest rowid.
+	catalog.add(K.table_kw, name, name, root, Value.Text(sql))?
+	for key in table.constraints {
+		if key.sequence != 0 && !(key.primary && table.without_rowid) {
+			scoped index := auto_name(name, key.sequence)?
+			catalog.add(K.index_kw, index, name, empty(pager, true)?, Value.Null)?
+		}
+	}
+	if table.auto && catalog.lookup("sqlite_sequence")? == null {
+		catalog.add(K.table_kw, "sqlite_sequence", "sqlite_sequence", empty(pager, false)?,
+			Value.Text("CREATE TABLE sqlite_sequence(name,seq)"))?
+	}
+}
+
+@private
+func create_index(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame,
+	name, owner, sql string) Result {
+	parent := catalog.find(owner, K.table_kw)?
+	scoped table_name := (catalog.text(parent.name)?).clone()?
+	catalog.add(K.index_kw, name, table_name, empty(pager, true)?, Value.Text(sql))?
+	entry := catalog.find(name, K.index_kw)?
+	@borrow plan := catalog.definition(parent)?
+	scoped table := Table.new()?
+	scoped rows := Batch.new()?
+	table.describe_table(plan, table_name, rows.layout)?
+	scan(frame, pager, parent.root, plan, table, Bounds{}, rows)?
+	rebuild(frame, catalog, entry, table, rows, pager)?
+}
+
+func create(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame, plan Plan) Result {
+	name := plan.table_name()
+	statement := plan.statement
+	def := statement.definition
+	if name.prefix(7).equal_fold_ascii("sqlite_") || plan.tree.parameters.count != 0 {
+		return_err CommonError.InvalidArgument
+	}
+	if def.temporary || def.virtual {
+		return_err CommonError.Unsupported
+	}
+	if existing := catalog.lookup(name, def.kind == K.trigger_kw ? K.trigger_kw : K.eof)? {
+		if def.tolerate && (existing.kind == def.kind || (def.kind == K.table_kw && existing.kind == K.view_kw)) {
+			return
+		}
+		return_err CommonError.AlreadyExists
+	}
+	scoped sql := canonical(plan, statement)?
+	switch def.kind {
+		case K.table_kw:
+			create_table(pager, catalog, plan, sql)?
+		case K.index_kw:
+			create_index(pager, catalog, frame, name, plan.name(def.table), sql)?
+		case K.view_kw:
+			catalog.add(K.view_kw, name, name, 0, Value.Text(sql))?
+		case K.trigger_kw:
+			owner := catalog.find(plan.name(def.table))?
+			if (owner.kind == K.view_kw) != (def.timing == K.instead_kw) {
+				return_err CommonError.InvalidArgument
+			}
+			scoped table_name := (catalog.text(owner.name)?).clone()?
+			catalog.add(K.trigger_kw, name, table_name, 0, Value.Text(sql))?
+		default:
+			return_err CommonError.InvalidArgument
+	}
+	catalog.save_to(pager)?
+}
+
+@private @pure
+func removed(catalog Catalog, target, item Entry) Result<bool> {
+	if item.rowid == target.rowid {
+		return true
+	}
+	if (target.kind == K.table_kw || target.kind == K.view_kw) &&
+		(item.kind == K.index_kw || item.kind == K.trigger_kw) {
+		return (catalog.text(item.table)?).equal_fold_ascii(catalog.text(target.name)?)
+	}
+	return false
+}
+
+func drop(@borrow_mut pager Pager, @borrow_mut catalog Catalog, plan Plan) Result {
+	def := plan.statement.definition
+	target := catalog.lookup(plan.table_name(), def.kind)?
+	if target == null {
+		if def.tolerate {
+			return
+		}
+		return_err CommonError.NotFound
+	}
+	if target.plan == 0 || plan.table_name().prefix(7).equal_fold_ascii("sqlite_") {
+		return_err CommonError.InvalidArgument
+	}
+	var kept usize
+	for i in usize(0)..catalog.entries.len {
+		entry := catalog.entries.at(i)?
+		if removed(catalog, target, entry)? {
+			if entry.root != 0 {
+				retire(pager, entry.root, false)?
+			}
+		} else {
+			catalog.entries.set(kept, entry)?
+			kept = checked(kept + 1)?
+		}
+	}
+	catalog.entries.truncate(kept)?
+	catalog.save_to(pager)?
+}

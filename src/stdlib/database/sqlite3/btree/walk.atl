@@ -1,0 +1,88 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#b_tree_pages
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L9773-L9857
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.btree.cursor import max_depth
+from std.database.sqlite3.btree.node import Node, Cell
+from std.database.sqlite3.btree.overflow import chain_length
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.freelist import data_page, free
+from std.errors import CommonError
+
+@private @no_heap
+func mark(store Pager, id uint32, @borrow_mut used BitSet) Result {
+	if id == 0 || (id != 1 && !data_page(store, id)) || !used.insert(id - 1)? {
+		return_err CommonError.InvalidValue
+	}
+}
+
+@private @no_heap
+func overflow(store Pager, cell Cell, @borrow_mut used BitSet) Result {
+	left := checked(cell.size - cell.payload.len)?
+	id := cell.overflow
+	for _ in usize(0)..chain_length(store, left)? {
+		if id < 2 {
+			return_err CommonError.InvalidValue
+		}
+		mark(store, id, used)?
+		id = (store.read(id)?).read_be<uint32>(0)?
+	}
+	if id != 0 {
+		return_err CommonError.InvalidValue
+	}
+}
+
+// A valid tree owns each page once and all leaves are at one depth.
+@no_heap
+func visit(store Pager, root uint32, @borrow_mut used BitSet, depth usize = 0) Result<usize> {
+	if depth >= max_depth {
+		return_err CommonError.InvalidValue
+	}
+	mark(store, root, used)?
+	node := Node.open(store.read(root)?, root, store.layout)?
+	var height usize
+	var prior int64
+	for i in usize(0)..node.count {
+		cell := node.cell(i)?
+		if node.kind.table() {
+			if i != 0 && cell.key <= prior {
+				return_err CommonError.InvalidValue
+			}
+			prior = cell.key
+		}
+		if !node.kind.leaf() {
+			level := visit(store, cell.child, used, depth + 1)?
+			if height != 0 && height != level {
+				return_err CommonError.InvalidValue
+			}
+			height = level
+		}
+		if cell.overflow != 0 {
+			overflow(store, cell, used)?
+		}
+	}
+	if node.kind.leaf() {
+		return depth
+	}
+	last := visit(store, node.right, used, depth + 1)?
+	if height != 0 && height != last {
+		return_err CommonError.InvalidValue
+	}
+	return last
+}
+
+// Finish reading references before freeing any of them. The caller owns
+// the savepoint that covers recycling, replacing roots and catalog edits.
+func retire(@borrow_mut store Pager, root uint32, keep_root bool) Result {
+	scoped used := BitSet.new(usize(store.header.pages))?
+	_ = visit(store, root, used)?
+	for index in used {
+		id := uint32.try_from(checked(index + 1)?)?
+		if !keep_root || id != root {
+			free(store, id)?
+		}
+	}
+}

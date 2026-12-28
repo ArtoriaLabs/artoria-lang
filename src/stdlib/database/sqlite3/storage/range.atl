@@ -1,0 +1,124 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/queryplanner.html#lookup_by_rowid
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/whereexpr.c#L888-L1013
+
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import Bounds
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op, Flags
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.errors import CommonError
+
+@private @pure
+func key_column(tree Tree, id usize, layout Layout, table Table) Result<bool> {
+	part := tree.node(id)
+	if part.op != Op.column {
+		return false
+	}
+	if index := layout.lookup(tree.text(part.token), tree.text(part.left))? {
+		if alias := table.identity {
+			if index == alias {
+				return true
+			}
+		}
+		return (layout.columns.at(index)?).rowid
+	}
+	return false
+}
+
+@private @no_heap
+func narrow(@borrow_mut bounds Bounds, op K, number int64) {
+	if op == K.greater || op == K.greater_equal || op == K.equal || op == K.is_kw {
+		n := number
+		if op == K.greater {
+			if n == 9223372036854775807 {
+				bounds.empty = true
+				return
+			}
+			n++
+		}
+		if bounds.first == null || n > (bounds.first ?? n) {
+			bounds.first = n
+		}
+	}
+	if op == K.less || op == K.less_equal || op == K.equal || op == K.is_kw {
+		n := number
+		if op == K.less {
+			if n == -9223372036854775808 {
+				bounds.empty = true
+				return
+			}
+			n--
+		}
+		if bounds.last == null || n < (bounds.last ?? n) {
+			bounds.last = n
+		}
+	}
+}
+
+// Only extract conjuncts equivalent to integer key bounds. Non-integral
+// and nonconstant expressions still run through the normal SQL predicate.
+@private
+func extract(@borrow_mut frame Frame, tree Tree, id usize, layout Layout,
+	table Table, @borrow_mut bounds Bounds, depth usize) Result {
+	if depth > 1000 {
+		return_err CommonError.CapacityExceeded
+	}
+	part := tree.node(id)
+	if part.op != Op.binary || part.flags.has(Flags.negate) {
+		return
+	}
+	op := tree.source.at(part.token)
+	switch op {
+		case K.and_kw:
+			extract(frame, tree, part.left, layout, table, bounds, depth + 1)?
+			return extract(frame, tree, part.right, layout, table, bounds, depth + 1)
+		case K.equal, K.is_kw, K.less, K.less_equal, K.greater, K.greater_equal:
+		default:
+			return
+	}
+	value := part.right
+	if !key_column(tree, part.left, layout, table)? {
+		if !key_column(tree, part.right, layout, table)? {
+			return
+		}
+		value = part.left
+		op = switch op {
+			K.less => K.greater,
+			K.less_equal => K.greater_equal,
+			K.greater => K.less,
+			K.greater_equal => K.less_equal,
+			_ => op,
+		}
+	}
+	item := tree.node(value)
+	if item.op == Op.unary {
+		item = tree.node(item.left)
+	}
+	if item.op != Op.bind && item.op != Op.literal {
+		return
+	}
+	var empty Cell[0]
+	bind(frame, tree, value, layout)?
+	first := evaluate(frame, tree, value, empty[..])?
+	n := apply(frame.data, first, Affinity.integer)?
+	if n.kind == Kind.integer {
+		narrow(bounds, op, n.bits)
+	}
+}
+
+func restrict(@borrow_mut frame Frame, tree Tree, filter usize, layout Layout, table Table) Result<Bounds> {
+	var bounds Bounds
+	if !table.without_rowid && filter != 0 {
+		extract(frame, tree, filter, layout, table, bounds, 0)?
+	}
+	return bounds
+}

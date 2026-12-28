@@ -1,0 +1,188 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/schematab.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/prepare.c#L102-L196
+
+from std.database.sqlite3.btree.block import Block
+from std.database.sqlite3.btree.bulk import build
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.layout import Kind as PageKind
+from std.database.sqlite3.btree.overflow import append_payload
+from std.database.sqlite3.btree.walk import retire
+from std.database.sqlite3.data.cells import Cell, Cells, capture, store as save
+from std.database.sqlite3.format.decode import read_cells
+from std.database.sqlite3.format.encode import Encoder
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.parse import prepare
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.value import Value, Kind
+from std.errors import CommonError
+
+@pure
+func schema_table(name string) bool =>
+	name.equal_fold_ascii("sqlite_schema") || name.equal_fold_ascii("sqlite_master")
+
+@pure
+func category(kind K) string => switch kind {
+	K.table_kw => "table",
+	K.view_kw => "view",
+	K.trigger_kw => "trigger",
+	K.index_kw => "index",
+	_ => "",
+}
+
+@private @pure
+func parse_kind(name string) Result<K> {
+	if name == "table" {
+		return K.table_kw
+	}
+	if name == "index" {
+		return K.index_kw
+	}
+	if name == "view" {
+		return K.view_kw
+	}
+	if name == "trigger" {
+		return K.trigger_kw
+	}
+	return_err CommonError.InvalidValue
+}
+
+struct Entry {
+	var rowid int64
+	var kind K
+	var root uint32
+	var name, table, sql Cell
+	var plan usize
+}
+
+struct Catalog {
+	var entries List<Entry>
+	@private var plans List<@owned Plan>
+	@private var data bytes
+	var cookie uint32
+
+	@pure
+	func text(value Cell) Result<@borrow(this.data) string> {
+		if value.kind != Kind.text {
+			return_err CommonError.InvalidValue
+		}
+		return string.from_utf8(value.span(this.data.view())?)
+	}
+
+	@pure
+	func definition(entry Entry) Result<@borrow(this.plans) Plan> {
+		if entry.plan == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		return this.plans.at(entry.plan - 1)
+	}
+
+	@pure
+	func lookup(name string, kind K = K.eof) Result<Entry?> {
+		for entry in this.entries {
+			if (entry.kind == kind || (kind == K.eof && entry.kind != K.trigger_kw)) &&
+				(this.text(entry.name)?).equal_fold_ascii(name) {
+				return entry
+			}
+		}
+		return null
+	}
+
+	@pure
+	func find(name string, kind K = K.eof) Result<Entry> {
+		if entry := this.lookup(name, kind)? {
+			return entry
+		}
+		return_err CommonError.NotFound
+	}
+
+	@private
+	func record(id int64, kind K, name, table string, root uint32, sql Value) Result {
+		entry := Entry{rowid: id, kind: kind, root: root}
+		entry.name = save(this.data, Kind.text, name.view())?
+		entry.table = save(this.data, Kind.text, table.view())?
+		entry.sql = capture(this.data, sql)?
+		if sql is Value.Text(source) {
+			pending compiled := prepare(source)?
+			if compiled.statement.kind != K.create_kw || compiled.statement.definition.kind != kind ||
+				!compiled.table_name().equal_fold_ascii(name) || compiled.tree.parameters.count != 0 {
+				return_err CommonError.InvalidValue
+			}
+			this.plans.append(move(compiled))?
+			entry.plan = this.plans.len
+		} else if kind != K.index_kw || !entry.sql.is_null() {
+			return_err CommonError.InvalidValue
+		}
+		this.entries.append(entry)?
+	}
+
+	func add(kind K, name, table string, root uint32, sql Value) Result {
+		var id int64 = 1
+		if this.entries.len != 0 {
+			last := this.entries[this.entries.len - 1]
+			id = checked(last.rowid + 1)?
+		}
+		this.record(id, kind, name, table, root, sql)?
+	}
+
+	func load(store Pager) Result {
+		this.plans.clear()
+		this.entries.clear()
+		this.data.clear()
+		this.cookie = store.header.schema_cookie
+		var cursor Cursor
+		cursor.reset(store, 1)?
+		scoped payload := bytes.new()?
+		scoped cells := Cells.new()?
+		for item := cursor.next(store)? {
+			cells.clear()
+			if item.overflow == 0 {
+				read_cells(cells.data, cells.items, item.payload, store.header.encoding)?
+			} else {
+				payload.clear()
+				append_payload(store, item, payload)?
+				read_cells(cells.data, cells.items, payload.view(), store.header.encoding)?
+			}
+			if cells.items.len != 5 {
+				return_err CommonError.InvalidValue
+			}
+			category_name := cells.at(0)?
+			object_name := cells.at(1)?
+			table_name := cells.at(2)?
+			kind := parse_kind(category_name.as_text()?)?
+			name := object_name.as_text()?
+			table := table_name.as_text()?
+			root := uint32.try_from((cells.at(3)?).as_int()?)?
+			if root > store.header.pages || root == 1 {
+				return_err CommonError.InvalidValue
+			}
+			this.record(item.key, kind, name, table, root, cells.at(4)?)?
+		}
+	}
+
+	@readonly
+	func save_to(@borrow_mut store Pager) Result {
+		retire(store, 1, true)?
+		scoped block := Block.new()?
+		block.reset(PageKind.table_leaf)
+		scoped writer := Encoder.new()?
+		writer.encoding = store.header.encoding
+		scoped payload := bytes.new()?
+		for entry in this.entries {
+			writer.clear()
+			writer.append(Value.Text(category(entry.kind)))?
+			writer.append(entry.name.read(this.data.view())?)?
+			writer.append(entry.table.read(this.data.view())?)?
+			writer.append(Value.Integer(int64(entry.root)))?
+			writer.append(entry.sql.read(this.data.view())?)?
+			payload.clear()
+			writer.write(payload)?
+			block.record(store, entry.rowid, payload.view())?
+		}
+		build(store, 1, block)?
+		store.header.schema_cookie = unchecked(store.header.schema_cookie + 1)
+	}
+}

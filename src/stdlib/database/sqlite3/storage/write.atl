@@ -1,0 +1,174 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#representation_of_sql_tables
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2817-L3016
+
+from std.database.sqlite3.btree.block import Block
+from std.database.sqlite3.btree.bulk import build
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.walk import retire
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Column
+from std.database.sqlite3.data.order import Key, Index, ordering
+from std.database.sqlite3.format.encode import Encoder
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.value import Value, Kind as Storage
+from std.database.sqlite3.vm.evaluate import accepts, evaluate
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+@private
+func emit(@borrow_mut pager Pager, @borrow_mut block Block, writer Encoder,
+	@borrow_mut payload bytes, key int64) Result {
+	payload.clear()
+	writer.write(payload)?
+	block.record(pager, key, payload.view())?
+}
+
+@private
+func records(@borrow_mut pager Pager, root uint32, table Table, rows Batch, data byte[], order Index) Result {
+	scoped sorted := order.sort(rows.count)?
+	retire(pager, root, true)?
+	scoped writer := Encoder.new()?
+	writer.encoding = pager.header.encoding
+	scoped payload := bytes.new()?
+	scoped block := Block.new()?
+	block.reset(table.without_rowid ? Kind.index_leaf : Kind.table_leaf)
+	for i, pos in sorted {
+		if i != 0 && order.difference(sorted[i - 1], pos)? == 0 {
+			return_err CommonError.AlreadyExists
+		}
+		row := rows.row(pos)?
+		writer.clear()
+		for slot in table.storage {
+			if alias := table.identity {
+				if slot == alias {
+					writer.append(Value.Null)?
+					continue
+				}
+			}
+			item := row.at(slot)?
+			writer.append(item.read(data)?)?
+		}
+		var key int64
+		if !table.without_rowid {
+			id := row.at(table.fields.len)?
+			if id.kind != Storage.integer {
+				return_err CommonError.InvalidValue
+			}
+			key = id.bits
+		}
+		emit(pager, block, writer, payload, key)?
+	}
+	build(pager, root, block)?
+}
+
+@private
+func write_rows(@borrow_mut pager Pager, root uint32, table Table, rows Batch, data byte[]) Result {
+	if table.without_rowid {
+		keys := table.primary_key()?
+		return records(pager, root, table, rows, data, ordering(rows, data, keys))
+	}
+	var key Key[1]
+	key[0] = Key{index: table.fields.len}
+	return records(pager, root, table, rows, data, ordering(rows, data, key[..]))
+}
+
+func index_rows(@borrow_mut frame Frame, tree Tree, spec IndexSpec, source Batch, @borrow_mut rows Batch) Result {
+	for _ in spec.parts {
+		rows.layout.add("", Column{})?
+	}
+	for i in usize(0)..source.count {
+		row := source.row(i)?
+		if accepts(frame, tree, spec.filter, row)? {
+			for part in spec.parts {
+				if part.expr == 0 {
+					rows.values.append(row.at(part.slot)?)?
+				} else {
+					rows.values.append(evaluate(frame, tree, part.expr, row)?)?
+				}
+			}
+			rows.count = checked(rows.count + 1)?
+		}
+	}
+}
+
+@private @pure
+func permits_duplicate(values Cell[]) bool {
+	for value in values {
+		if value.is_null() {
+			return true
+		}
+	}
+	return false
+}
+
+@private
+func write_index(@borrow_mut pager Pager, root uint32, spec IndexSpec, rows Batch, data byte[]) Result {
+	order := ordering(rows, data, spec.keys.view())
+	prefix := ordering(rows, data, spec.keys.view().prefix(spec.prefix))
+	scoped sorted := order.sort(rows.count)?
+	retire(pager, root, true)?
+	scoped writer := Encoder.new()?
+	writer.encoding = pager.header.encoding
+	scoped payload := bytes.new()?
+	scoped block := Block.new()?
+	block.reset(Kind.index_leaf)
+	for i, pos in sorted {
+		row := rows.row(pos)?
+		if spec.unique && i != 0 && !permits_duplicate(row.prefix(spec.prefix)) &&
+			prefix.difference(sorted[i - 1], pos)? == 0 {
+			return_err CommonError.AlreadyExists
+		}
+		writer.clear()
+		for item in row {
+			writer.append(item.read(data)?)?
+		}
+		emit(pager, block, writer, payload, 0)?
+	}
+	build(pager, root, block)?
+}
+
+@private
+func generate(@borrow_mut frame Frame, catalog Catalog, entry Entry, table Table, rows Batch,
+	@borrow_mut pager Pager, tree Tree) Result {
+	scoped spec := IndexSpec.new()?
+	frame.configure(tree, frame.statistics)?
+	spec.describe(frame, catalog, entry, table, rows.layout)?
+	scoped keys := Batch.new()?
+	index_rows(frame, tree, spec, rows, keys)?
+	write_index(pager, entry.root, spec, keys, frame.data.view())?
+}
+
+func rebuild(@borrow_mut frame Frame, catalog Catalog, entry Entry, table Table, rows Batch,
+	@borrow_mut pager Pager) Result {
+	scoped child := Frame.new()?
+	child.statistics = frame.statistics
+	swap_storage(frame.data, child.data)
+	if entry.plan != 0 {
+		@borrow plan := catalog.definition(entry)?
+		generate(child, catalog, entry, table, rows, pager, plan.tree)?
+	} else {
+		scoped empty := Tree.new()?
+		generate(child, catalog, entry, table, rows, pager, empty)?
+	}
+	swap_storage(frame.data, child.data)
+}
+
+func replace(@borrow_mut frame Frame, catalog Catalog, entry Entry, table Table,
+	rows Batch, @borrow_mut pager Pager) Result {
+	write_rows(pager, entry.root, table, rows, frame.data.view())?
+	name := catalog.text(entry.name)?
+	for index in catalog.entries {
+		if index.kind == K.index_kw && (catalog.text(index.table)?).equal_fold_ascii(name) {
+			rebuild(frame, catalog, index, table, rows, pager)?
+		}
+	}
+}

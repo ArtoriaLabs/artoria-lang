@@ -1,0 +1,229 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_createtable.html
+// https://sqlite.org/fileformat2.html#representation_of_sql_tables
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L1804-L1917
+
+from std.database.sqlite3.data.affinity import Affinity
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Layout, Column, Property
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Op, Flags
+from std.database.sqlite3.syntax.plans import Plan, Rule, Column as Declaration
+from std.collections.byte_table import ByteTable
+from std.errors import CommonError
+
+struct Field {
+	var property Property
+	var initial, generated, primary usize
+	var required, stored, integer, any bool
+	var conflict K
+}
+
+struct Constraint {
+	var first, end, sequence usize
+	var primary bool
+	var conflict K
+}
+
+@pure
+func type_name(plan Plan, col Declaration) @borrow(plan) string {
+	if col.type_start < col.type_end && col.type_end - col.type_start == 1 {
+		return plan.name(col.type_start)
+	}
+	return plan.tree.source.span(col.type_start, col.type_end)
+}
+
+@pure
+func rule_at(plan Plan, id usize) Result<Rule> {
+	if id == 0 {
+		return_err CommonError.InvalidArgument
+	}
+	return plan.rules.at(id - 1)
+}
+
+@private @pure
+func describe(plan Plan, col Declaration, strict bool) Result<Field> {
+	name := type_name(plan, col)
+	var field Field
+	field.integer = name.equal_fold_ascii("integer")
+	field.any = name.equal_fold_ascii("any")
+	if strict && !field.integer && !field.any && !name.equal_fold_ascii("int") &&
+		!name.equal_fold_ascii("text") && !name.equal_fold_ascii("real") && !name.equal_fold_ascii("blob") {
+		return_err CommonError.InvalidArgument
+	}
+	field.property.affinity = Affinity.of(name, strict)
+	id := col.rules
+	for id != 0 {
+		rule := rule_at(plan, id)?
+		switch rule.kind {
+			case K.default_kw:
+				field.initial = rule.value
+			case K.not_kw:
+				field.required = true
+				field.conflict = rule.conflict
+			case K.collate_kw:
+				field.property.collation = Collation.parse(plan.name(rule.value))?
+			case K.generated_kw, K.as_kw:
+				field.generated = rule.value
+				field.stored = rule.stored
+		}
+		id = rule.next
+	}
+	if field.initial != 0 && field.generated != 0 {
+		return_err CommonError.InvalidArgument
+	}
+	return field
+}
+
+struct Table {
+	var fields List<Field>
+	var storage List<usize>
+	var keys List<Key>
+	var constraints List<Constraint>
+	var identity, primary usize?
+	var auto, strict, without_rowid bool
+	var sequence usize
+
+	@pure
+	func key_parts(key Constraint) Result<@borrow(this.keys) Key[]> => this.keys.slice(key.first, key.end)
+
+	@pure
+	func primary_key() Result<@borrow(this.keys) Key[]> {
+		if index := this.primary {
+			return this.key_parts(this.constraints.at(index)?)
+		}
+		return_err CommonError.NotFound
+	}
+
+	@private
+	func components(plan Plan, layout Layout, rule Rule, field usize) Result {
+		if rule.columns == 0 {
+			info := this.fields.at(field)?
+			flags := rule.descending ? Flags.descending : Flags.none
+			this.keys.append(Key{index: field, rule: info.property.collation, flags: flags})?
+			return
+		}
+		next := rule.columns
+		for next != 0 {
+			order := plan.tree.node(next)
+			term := plan.tree.node(order.left)
+			expr := term.op == Op.collate ? plan.tree.node(term.left) : term
+			if expr.op != Op.column || expr.left != 0 {
+				return_err CommonError.InvalidArgument
+			}
+			index := layout.index(plan.name(expr.token))?
+			key := Key{index: index, flags: order.flags, rule: (this.fields.at(index)?).property.collation}
+			if term.op == Op.collate {
+				key.rule = Collation.parse(plan.name(term.right))?
+			}
+			this.keys.append(key)?
+			next = order.next
+		}
+	}
+
+	@private
+	func unique(plan Plan, layout Layout, rule Rule, field usize) Result {
+		first := this.keys.len
+		this.components(plan, layout, rule, field)?
+		key := Constraint{first: first, end: this.keys.len, primary: rule.kind == K.primary_kw, conflict: rule.conflict}
+		if key.primary {
+			if this.primary != null {
+				return_err CommonError.InvalidArgument
+			}
+			this.primary = this.constraints.len
+			for i, part in this.keys.slice(first, key.end)? {
+				@borrow_mut info := this.fields.at_mut(part.index)?
+				if info.generated != 0 {
+					return_err CommonError.InvalidArgument
+				}
+				info.primary = checked(i + 1)?
+				info.required = info.required || this.without_rowid || this.strict
+				if this.without_rowid {
+					this.storage.append(part.index)?
+				}
+			}
+			if !this.without_rowid && !rule.descending && checked(key.end - first)? == 1 {
+				index := (this.keys.at(first)?).index
+				if (this.fields.at(index)?).integer {
+					this.identity = index
+				}
+			}
+			if rule.autoincrement {
+				if this.identity == null {
+					return_err CommonError.InvalidArgument
+				}
+				this.auto = true
+			}
+		}
+		if !key.primary || this.identity == null {
+			this.sequence = checked(this.sequence + 1)?
+			key.sequence = this.sequence
+		}
+		this.constraints.append(key)?
+	}
+
+	@private
+	func rules(plan Plan, layout Layout, first, field usize) Result {
+		id := first
+		for id != 0 {
+			rule := rule_at(plan, id)?
+			if rule.kind == K.primary_kw || rule.kind == K.unique_kw {
+				this.unique(plan, layout, rule, field)?
+			}
+			id = rule.next
+		}
+	}
+
+	// Visible fields stay in declaration order. A WITHOUT ROWID tree
+	// stores primary-key fields first. Virtual columns occupy no disk slot.
+	func describe_table(plan Plan, qualifier string, @borrow_mut layout Layout) Result {
+		def := plan.statement.definition
+		if def.kind != K.table_kw || def.virtual || def.count == 0 {
+			return_err CommonError.Unsupported
+		}
+		this.strict = def.strict
+		this.without_rowid = def.without_rowid
+		owner := layout.source(qualifier)?
+		columns := plan.columns.slice(def.first, checked(def.first + def.count)?)?
+		scoped seen := ByteTable<usize>.new()?
+		scoped folded := bytes.new()?
+		for i, col in columns {
+			info := describe(plan, col, def.strict)?
+			name := plan.name(col.name)
+			folded.clear()
+			folded.ensure_capacity(name.len)?
+			for c in name.view() {
+				folded.append_reserved(c.lower_ascii())?
+			}
+			id := seen.intern(folded.view(), i)?
+			if seen.value(id)? != i {
+				return_err CommonError.AlreadyExists
+			}
+			layout.add(name, Column{origin: owner, property: info.property})?
+			this.fields.append(info)?
+		}
+		for i, col in columns {
+			this.rules(plan, layout, col.rules, i)?
+		}
+		this.rules(plan, layout, def.rules, 0)?
+		if this.without_rowid {
+			if this.primary == null {
+				return_err CommonError.InvalidArgument
+			}
+		} else {
+			property := Property{affinity: Affinity.integer}
+			layout.add("rowid", Column{origin: owner, property: property, rowid: true})?
+		}
+		for i, info in this.fields {
+			if (info.generated == 0 || info.stored) && (!this.without_rowid || info.primary == 0) {
+				this.storage.append(i)?
+			}
+		}
+		if this.storage.len == 0 {
+			return_err CommonError.InvalidArgument
+		}
+	}
+}

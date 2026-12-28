@@ -1,0 +1,128 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+
+// A nested statement has its own expression slots. It shares the byte
+// arena with its caller while it runs, so returned rows remain valid.
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.select import project
+from std.database.sqlite3.query.sources import CommonTables, qualifier, catalog_rows, name_result, rename_columns
+import std.database.sqlite3.query.join
+import std.database.sqlite3.query.compound
+from std.database.sqlite3.schema.catalog import Catalog, schema_table
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import scan
+from std.database.sqlite3.storage.range import restrict
+from std.database.sqlite3.syntax.tree import Tree, Query, Relation
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.frame import Frame
+from std.memory.ownership import swap_storage
+from std.errors import CommonError
+
+@private
+func source(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+	@borrow_mut common CommonTables, relation Relation, filter, depth usize, @borrow_mut rows Batch) Result {
+	label := qualifier(tree, relation)
+	if relation.query != 0 {
+		run(frame, tree, store, catalog, common, relation.query, depth, rows)?
+		return name_result(rows, label)
+	}
+	if relation.schema != 0 && !tree.text(relation.schema).equal_fold_ascii("main") {
+		return_err CommonError.NotFound
+	}
+	if common.read(tree, relation, rows)? {
+		return
+	}
+	name := tree.text(relation.name)
+	if schema_table(name) {
+		return catalog_rows(frame, catalog, label, rows)
+	}
+	entry := catalog.find(name)?
+	@borrow plan := catalog.definition(entry)?
+	if entry.kind == K.view_kw {
+		scoped child := Frame.new()?
+		child.configure(plan.tree, frame.statistics)?
+		scoped local := CommonTables.new()?
+		swap_storage(frame.data, child.data)
+		run(child, plan.tree, store, catalog, local, plan.statement.query, depth, rows)?
+		swap_storage(frame.data, child.data)
+		rename_columns(rows, plan.tree, plan.statement.definition.columns)?
+		return name_result(rows, label)
+	}
+	if relation.index_name != 0 {
+		index := catalog.find(tree.text(relation.index_name), K.index_kw)?
+		if !(catalog.text(index.table)?).equal_fold_ascii(name) {
+			return_err CommonError.NotFound
+		}
+	}
+	scoped table := Table.new()?
+	table.describe_table(plan, label, rows.layout)?
+	bounds := restrict(frame, tree, filter, rows.layout, table)?
+	scan(frame, store, entry.root, plan, table, bounds, rows)?
+}
+
+@private
+func from_clause(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+	@borrow_mut common CommonTables, query Query, depth usize, @borrow_mut rows Batch) Result {
+	if query.tables == 0 {
+		rows.count = 1
+		return
+	}
+	first := tree.relation(query.tables)?
+	filter := first.next == 0 ? query.filter : usize(0)
+	source(frame, tree, store, catalog, common, first, filter, depth, rows)?
+	id := first.next
+	for id != 0 {
+		relation := tree.relation(id)?
+		scoped right := Batch.new()?
+		source(frame, tree, store, catalog, common, relation, 0, depth, right)?
+		scoped combined := Batch.new()?
+		join.combine(frame, tree, relation, rows, right, combined)?
+		swap_storage(rows, combined)
+		id = relation.next
+	}
+}
+
+@private
+func run(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+	@borrow_mut common CommonTables, id, depth usize, @borrow_mut output Batch) Result {
+	if depth >= 256 {
+		return_err CommonError.CapacityExceeded
+	}
+	query := tree.query(id)?
+	start := common.names.len
+	next := query.with_clause
+	for next != 0 {
+		part := tree.node(next)
+		pending result := Batch.new()?
+		run(frame, tree, store, catalog, common, part.right, depth + 1, result)?
+		rename_columns(result, tree, part.left)?
+		common.names.append(part.token)?
+		common.tables.append(move(result))?
+		next = part.next
+	}
+	scoped rows := Batch.new()?
+	from_clause(frame, tree, store, catalog, common, query, depth + 1, rows)?
+	if query.previous != 0 {
+		scoped left := Batch.new()?
+		scoped right := Batch.new()?
+		run(frame, tree, store, catalog, common, query.previous, depth + 1, left)?
+		last := query
+		last.limit = 0
+		last.order = 0
+		project(frame, tree, last, rows, right)?
+		compound.combine(left, right, query, frame.data.view(), output)?
+		compound.complete(frame, tree, query, output)?
+	} else {
+		project(frame, tree, query, rows, output)?
+	}
+	common.tables.truncate(start)?
+	common.names.truncate(start)?
+}
+
+func execute(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+	id usize, @borrow_mut output Batch) Result {
+	scoped common := CommonTables.new()?
+	run(frame, tree, store, catalog, common, id, 0, output)?
+}
