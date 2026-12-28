@@ -1,0 +1,261 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_createtrigger.html
+// https://sqlite.org/lang_conflict.html
+// https://sqlite.org/lang_upsert.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/trigger.c#L1266-L1488
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.mutation.assign import InputMap, Assignment, assignments, assign, excluded, handles
+from std.database.sqlite3.mutation.events import Event, matches, bind_event
+from std.database.sqlite3.mutation.selection import select_rows
+from std.database.sqlite3.mutation.target import Target, Collision
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.project import Projection
+from std.database.sqlite3.query.sources import qualifier
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Statement
+from std.database.sqlite3.syntax.tree import Query
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.evaluate import accepts
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+import std.database.sqlite3.query.run as select_query
+
+struct Triggers {
+	var active List<int64>
+	var recursive bool
+
+	@pure
+	func enabled(id int64) bool {
+		if !this.recursive {
+			for running in this.active {
+				if id == running {
+					return false
+				}
+			}
+		}
+		return true
+	}
+}
+
+@private
+func fire(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, @borrow_mut target Target, event Event) Result {
+	count := target.triggers.len
+	for i in usize(0)..count {
+		index := count - 1 - i
+		entry := target.triggers.at(index)?
+		if !stack.enabled(entry.rowid) {
+			continue
+		}
+		@borrow plan := catalog.definition(entry)?
+		def := plan.statement.definition
+		if !matches(def, plan.tree, target.rows.layout, event)? {
+			continue
+		}
+		if stack.active.len >= 128 {
+			return_err CommonError.CapacityExceeded
+		}
+		stack.active.append(entry.rowid)?
+		scoped child := Frame.new()?
+		child.configure(plan.tree, frame.statistics)?
+		bind_event(child, plan.tree, target.rows.layout, event)?
+		swap_storage(child.data, frame.data)
+		scoped empty := Layout.new()?
+		bind(child, plan.tree, def.when, empty)?
+		var row Cell[0]
+		if accepts(child, plan.tree, def.when, row[..])? {
+			for statement in plan.actions.slice(def.body, def.body_end)? {
+				scoped output := Batch.new()?
+				if statement.kind == K.select_kw {
+					select_query.execute(child, plan.tree, pager, catalog, statement.query, output)?
+				} else if plan.name(statement.relation.name).equal_fold_ascii(catalog.text(target.entry.name)?) {
+					apply(stack, child, catalog, pager, target, plan, statement, output)?
+				} else {
+					execute(stack, child, catalog, pager, plan, statement, output)?
+				}
+			}
+		}
+		frame.statistics.total_changes = child.statistics.total_changes
+		swap_storage(child.data, frame.data)
+		_ = stack.active.pop()?
+	}
+}
+
+@private
+struct Action {
+	var statement Statement
+	var returning Projection
+	var count int64
+
+	func changed(@borrow_mut frame Frame, plan Plan, row Cell[], @borrow_mut output Batch) Result {
+		this.count = checked(this.count + 1)?
+		frame.statistics.total_changes = checked(frame.statistics.total_changes + 1)?
+		if this.statement.returning != 0 {
+			this.returning.emit(frame, plan.tree, row, output)?
+		}
+	}
+
+	func upsert(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+		@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, conflict Collision,
+		candidate Cell[], @borrow_mut output Batch) Result<bool> {
+		next := this.statement.upsert
+		for next != 0 {
+			clause := plan.conflicts.at(next - 1)?
+			if !handles(plan.tree, clause.keys, target, conflict)? {
+				next = clause.next
+				continue
+			}
+			if clause.assignments == 0 {
+				return true
+			}
+			scoped layout := Layout.new()?
+			excluded(target, layout)?
+			scoped changes := List<Assignment>.new()?
+			assignments(frame, plan.tree, clause.assignments, target, layout, changes)?
+			bind(frame, plan.tree, clause.filter, layout)?
+			scoped original := List<Cell>.copy_of(target.rows.row(conflict.row)?)?
+			scoped combined := List<Cell>.copy_of(original.view())?
+			combined.extend(candidate)?
+			if accepts(frame, plan.tree, clause.filter, combined.view())? {
+				scoped updated := List<Cell>.new()?
+				updated.resize(original.len)?
+				assign(frame, plan.tree, changes.view(), combined.view(), updated.view_mut())?
+				change(stack, frame, catalog, pager, target, plan, this, conflict.row,
+					original.view(), updated.view_mut(), changes.view(), output)?
+			}
+			return true
+		}
+		return false
+	}
+}
+
+@private
+func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action, index usize,
+	old Cell[], @borrow_mut row Cell[], edits Assignment[], @borrow_mut output Batch) Result {
+	inserting := old.len == 0
+	mode := inserting || action.statement.kind == K.update_kw ? action.statement.mode : K.abort_kw
+	kind := inserting ? K.insert_kw : K.update_kw
+	target.normalize_id(frame.data, row, inserting)?
+	@borrow schema := catalog.definition(target.entry)?
+	if !target.validation.check(frame.data, schema, target.table, row, mode)? {
+		return
+	}
+	fire(stack, frame, catalog, pager, target, Event{
+		kind: kind, timing: K.before_kw, before: old, after: row, assignments: edits,
+	})?
+	destination := inserting ? target.rows.count : index
+	for conflict := target.collision(frame.data, catalog, row, destination)? {
+		if inserting && action.statement.upsert != 0 &&
+			action.upsert(stack, frame, catalog, pager, target, plan, conflict, row, output)? {
+			return
+		}
+		policy := mode == K.eof ? conflict.policy : mode
+		switch policy {
+			case K.ignore_kw:
+				return
+			case K.replace_kw:
+				target.remove(frame.data, catalog, conflict.row)?
+			default:
+				return_err CommonError.AlreadyExists
+		}
+	}
+	target.store(frame.data, catalog, row, destination)?
+	if inserting && !target.table.without_rowid {
+		frame.statistics.last_rowid = (row.at(target.table.fields.len)?).bits
+	}
+	action.changed(frame, plan, row, output)?
+	fire(stack, frame, catalog, pager, target, Event{
+		kind: kind, timing: K.after_kw, before: old, after: row, assignments: edits,
+	})?
+}
+
+@private
+func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
+	@borrow_mut output Batch) Result {
+	scoped inputs := Batch.new()?
+	if action.statement.query != 0 {
+		select_query.execute(frame, plan.tree, pager, catalog, action.statement.query, inputs)?
+	} else {
+		inputs.count = 1
+	}
+	scoped mapping := InputMap.new()?
+	mapping.prepare(plan.tree, action.statement, target, inputs.layout.len())?
+	scoped row := List<Cell>.new()?
+	row.resize(target.rows.layout.len())?
+	var old Cell[0]
+	var edits Assignment[0]
+	for i in usize(0)..inputs.count {
+		mapping.populate(frame, catalog, target, inputs.row(i)?, row.view_mut())?
+		change(stack, frame, catalog, pager, target, plan, action, 0, old[..], row.view_mut(), edits[..], output)?
+	}
+}
+
+@private
+func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
+	@borrow_mut output Batch) Result {
+	scoped selected := List<usize>.new()?
+	select_rows(frame, plan.tree, target, action.statement.selection, selected)?
+	scoped changes := List<Assignment>.new()?
+	assignments(frame, plan.tree, action.statement.assignments, target, target.rows.layout, changes)?
+	scoped row := List<Cell>.new()?
+	scoped original := List<Cell>.new()?
+	if action.statement.kind == K.update_kw {
+		row.resize(target.rows.layout.len())?
+	}
+	for index in selected {
+		if target.removed.at(index)? {
+			continue
+		}
+		original.clear()
+		original.extend(target.rows.row(index)?)?
+		if action.statement.kind == K.delete_kw {
+			fire(stack, frame, catalog, pager, target, Event{
+				kind: K.delete_kw, timing: K.before_kw, before: original.view(), after: row.view(), assignments: changes.view(),
+			})?
+			target.remove(frame.data, catalog, index)?
+			action.changed(frame, plan, original.view(), output)?
+			fire(stack, frame, catalog, pager, target, Event{
+				kind: K.delete_kw, timing: K.after_kw, before: original.view(), after: row.view(), assignments: changes.view(),
+			})?
+		} else {
+			assign(frame, plan.tree, changes.view(), original.view(), row.view_mut())?
+			change(stack, frame, catalog, pager, target, plan, action, index,
+				original.view(), row.view_mut(), changes.view(), output)?
+		}
+	}
+}
+
+@private
+func apply(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+	scoped action := Action.new()?
+	action.statement = statement
+	if statement.returning != 0 {
+		query := Query{columns: statement.returning}
+		action.returning.prepare(frame, plan.tree, query, target.rows.layout, output.layout)?
+	}
+	if statement.kind == K.insert_kw {
+		insert(stack, frame, catalog, pager, target, plan, action, output)?
+	} else {
+		modify(stack, frame, catalog, pager, target, plan, action, output)?
+	}
+	frame.statistics.changes = action.count
+}
+
+func execute(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+	@borrow_mut pager Pager, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+	scoped target := Target.new()?
+	name := plan.name(statement.relation.name)
+	target.load(frame, catalog, pager, name, qualifier(plan.tree, statement.relation))?
+	apply(stack, frame, catalog, pager, target, plan, statement, output)?
+	target.flush(frame, catalog, pager)?
+}

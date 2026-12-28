@@ -1,0 +1,244 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_transaction.html
+
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.transactions import Transactions
+from std.database.sqlite3.rows import Rows
+from std.database.sqlite3.schema.catalog import Catalog
+import std.database.sqlite3.schema.change
+import std.database.sqlite3.mutation.run as mutation
+from std.database.sqlite3.statement import Statement
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+import std.database.sqlite3.syntax.parse as parser
+from std.database.sqlite3.value import Value
+from std.database.sqlite3.vm.frame import Frame, Statistics
+import std.database.sqlite3.query.run as select_query
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+from std.time import Time
+
+struct Database {
+	@private var pager Pager
+	@private var catalog Catalog
+	@private var transactions Transactions
+	@private var counters Statistics
+
+	@private
+	func new(source @owned Pager) {
+		pending this.pager = move(source)
+		pending this.catalog = Catalog.new()?
+		pending this.transactions = Transactions.new()?
+		this.catalog.load(this.pager)?
+	}
+
+	static func memory(page_size usize = 4096, encoding Encoding = Encoding.utf8) Result<@owned Database> =>
+		Database.new(Pager.memory(page_size, encoding)?)
+
+	static func deserialize(image @owned bytes) Result<@owned Database> =>
+		Database.new(Pager.load(move(image))?)
+
+	@no_heap
+	func destroy() {
+		this.transactions.destroy()
+		this.catalog.destroy()
+		this.pager.destroy()
+	}
+
+	@readonly
+	func serialize() Result<@owned bytes> {
+		pending image := bytes.new()?
+		for i in uint32(0)..this.pager.header.pages {
+			image.extend(this.pager.read(i + 1)?)?
+		}
+		this.pager.header.write(image.view_mut())?
+		return move(image)
+	}
+
+	@pure @inline
+	func in_transaction() bool => this.transactions.active()
+
+	@pure @inline
+	func last_insert_rowid() int64 => this.counters.last_rowid
+
+	@pure @inline
+	func changes() int64 => this.counters.changes
+
+	@pure @inline
+	func total_changes() int64 => this.counters.total_changes
+
+	@no_heap
+	func begin() Result => this.transactions.begin()
+
+	@private
+	func publish() Result {
+		if this.pager.dirty().len != 0 {
+			this.pager.commit()?
+		}
+		this.transactions.clear()
+	}
+
+	func commit() Result {
+		if !this.in_transaction() {
+			return_err CommonError.InvalidArgument
+		}
+		this.publish()?
+	}
+
+	@private
+	func refresh() Result {
+		if this.catalog.cookie != this.pager.header.schema_cookie {
+			scoped updated := Catalog.new()?
+			updated.load(this.pager)?
+			swap_storage(this.catalog, updated)
+		}
+	}
+
+	func rollback() Result {
+		if !this.in_transaction() {
+			return_err CommonError.InvalidArgument
+		}
+		this.pager.discard()
+		this.transactions.clear()
+		this.refresh()?
+	}
+
+	func savepoint(name string) Result => this.transactions.save(this.pager, name)
+
+	func rollback_to(name string) Result {
+		this.transactions.rollback_to(this.pager, name)?
+		this.refresh()?
+	}
+
+	func release(name string) Result {
+		if this.transactions.release(this.pager, name)? {
+			this.publish()?
+		}
+	}
+
+	@private
+	func write(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		switch plan.statement.kind {
+			case K.insert_kw, K.update_kw, K.delete_kw:
+				scoped triggers := mutation.Triggers.new()?
+				mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
+			case K.create_kw, K.drop_kw:
+				scoped edited := Catalog.new()?
+				edited.load(this.pager)?
+				if plan.statement.kind == K.create_kw {
+					change.create(this.pager, edited, frame, plan)?
+				} else {
+					change.drop(this.pager, edited, plan)?
+				}
+			default:
+				return_err CommonError.Unsupported
+		}
+	}
+
+	@private
+	func run(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		this.refresh()?
+		item := plan.statement
+		if item.explain {
+			return_err CommonError.Unsupported
+		}
+		if item.relation.schema != 0 && !plan.name(item.relation.schema).equal_fold_ascii("main") {
+			return_err CommonError.NotFound
+		}
+		switch item.kind {
+			case K.begin_kw:
+				return this.begin()
+			case K.commit_kw, K.end_kw:
+				return this.commit()
+			case K.savepoint_kw:
+				return this.savepoint(plan.name(item.argument))
+			case K.release_kw:
+				return this.release(plan.name(item.argument))
+			case K.rollback_kw:
+				if item.argument != 0 {
+					return this.rollback_to(plan.name(item.argument))
+				}
+				return this.rollback()
+			case K.select_kw:
+				return select_query.execute(frame, plan.tree, this.pager, this.catalog, item.query, result)
+			default:
+				mark := this.pager.begin()?
+				if this.write(plan, frame, result) is Result.Err(problem) {
+					this.pager.rollback(mark)?
+					return_err problem
+				}
+				this.pager.release(mark)?
+				if !this.in_transaction() {
+					if this.publish() is Result.Err(problem) {
+						this.pager.discard()
+						return_err problem
+					}
+				}
+				this.counters = frame.statistics
+		}
+	}
+
+	@private @readonly @no_heap
+	func stats() Result<Statistics> {
+		state := this.counters
+		state.timestamp_ms = Time.now().unix_ms()?
+		return state
+	}
+
+	@readonly
+	func prepare(sql string) Result<@owned Statement> => Statement.new(sql)
+
+	func query_prepared(statement Statement) Result<@owned Rows> {
+		scoped frame := Frame.new()?
+		statement.load(frame, this.stats()?)?
+		scoped batch := Batch.new()?
+		this.run(statement.plan(), frame, batch)?
+		pending rows := Rows.new()?
+		rows.load(batch, frame.data.view())?
+		return move(rows)
+	}
+
+	func execute_prepared(statement Statement) Result {
+		scoped frame := Frame.new()?
+		statement.load(frame, this.stats()?)?
+		scoped result := Batch.new()?
+		this.run(statement.plan(), frame, result)?
+	}
+
+	func query(sql string, @vararg parameters Value[]) Result<@owned Rows> {
+		scoped plan := parser.prepare(sql)?
+		scoped frame := Frame.new()?
+		frame.init(plan.tree, parameters, this.stats()?)?
+		scoped batch := Batch.new()?
+		this.run(plan, frame, batch)?
+		pending rows := Rows.new()?
+		rows.load(batch, frame.data.view())?
+		return move(rows)
+	}
+
+	func execute(sql string, @vararg parameters Value[]) Result {
+		scoped plan := parser.prepare(sql)?
+		scoped frame := Frame.new()?
+		frame.init(plan.tree, parameters, this.stats()?)?
+		scoped result := Batch.new()?
+		this.run(plan, frame, result)?
+	}
+
+	func exec_script(sql string) Result {
+		scoped plan := Plan.new()?
+		plan.tree.source.scan(sql)?
+		for parser.next(plan)? {
+			if plan.tree.parameters.count != 0 {
+				return_err CommonError.InvalidArgument
+			}
+			scoped frame := Frame.new()?
+			frame.configure(plan.tree, this.stats()?)?
+			scoped result := Batch.new()?
+			this.run(plan, frame, result)?
+		}
+	}
+}

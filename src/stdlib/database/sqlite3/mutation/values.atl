@@ -1,0 +1,138 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/stricttables.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L1780-L2116
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.numbers import truth
+from std.database.sqlite3.schema.generated import schedule
+from std.database.sqlite3.schema.table import Table, Field
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.frame import Frame, Statistics
+from std.memory.ownership import swap_storage
+from std.errors import CommonError
+
+@private @pure
+func compatible(value Cell, field Field) bool {
+	if field.any || value.is_null() {
+		return true
+	}
+	return switch field.property.affinity {
+		Affinity.integer => value.kind == Kind.integer,
+		Affinity.real => value.kind == Kind.real,
+		Affinity.blob => value.kind == Kind.blob,
+		Affinity.text => value.kind == Kind.text,
+		_ => false,
+	}
+}
+
+struct Validation {
+	var frame Frame
+	var generated, checks List<usize>
+
+	func setup(@borrow_mut parent Frame, plan Plan, table Table, layout Layout) Result {
+		swap_storage(this.frame.data, parent.data)
+		result := this.prepare(plan, table, layout, parent.statistics)
+		swap_storage(this.frame.data, parent.data)
+		return result
+	}
+
+	@private
+	func prepare(plan Plan, table Table, layout Layout, state Statistics) Result {
+		this.frame.configure(plan.tree, state)?
+		schedule(this.frame, plan.tree, layout, table, this.generated)?
+		for field in table.fields {
+			if field.initial != 0 {
+				bind(this.frame, plan.tree, field.initial, layout)?
+			}
+		}
+		for rule in plan.rules {
+			if rule.kind == K.check_kw {
+				bind(this.frame, plan.tree, rule.value, layout)?
+				this.checks.append(rule.value)?
+			}
+		}
+		if this.frame.aggregates.len != 0 || this.frame.windows.len != 0 {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	func initial(@borrow_mut data bytes, plan Plan, field Field) Result<Cell> {
+		if field.initial == 0 {
+			return Cell{}
+		}
+		var empty Cell[0]
+		swap_storage(this.frame.data, data)
+		result := evaluate(this.frame, plan.tree, field.initial, empty[..])
+		swap_storage(this.frame.data, data)
+		return result
+	}
+
+	@private
+	func compute(plan Plan, table Table, @borrow_mut row Cell[]) Result {
+		for i, info in table.fields {
+			if info.generated == 0 {
+				value := row.at(i)?
+				row.set(i, apply(this.frame.data, value, info.property.affinity)?)?
+			}
+		}
+		for i in this.generated {
+			info := table.fields.at(i)?
+			value := evaluate(this.frame, plan.tree, info.generated, row)?
+			row.set(i, apply(this.frame.data, value, info.property.affinity)?)?
+		}
+	}
+
+	@private
+	func validate(plan Plan, table Table, @borrow_mut row Cell[], mode K) Result<bool> {
+		for i, info in table.fields {
+			value := row.at(i)?
+			if info.required && value.is_null() {
+				policy := mode == K.eof ? info.conflict : mode
+				if policy == K.ignore_kw {
+					return false
+				}
+				if policy != K.replace_kw || info.initial == 0 {
+					return_err CommonError.InvalidValue
+				}
+				fallback := evaluate(this.frame, plan.tree, info.initial, row)?
+				value = apply(this.frame.data, fallback, info.property.affinity)?
+				if value.is_null() {
+					return_err CommonError.InvalidValue
+				}
+				row.set(i, value)?
+			}
+			if table.strict && !compatible(value, info) {
+				return_err CommonError.InvalidValue
+			}
+		}
+		for id in this.checks {
+			result := evaluate(this.frame, plan.tree, id, row)?
+			if !result.is_null() && !truth(result, this.frame.data.view())? {
+				if mode == K.ignore_kw {
+					return false
+				}
+				return_err CommonError.InvalidValue
+			}
+		}
+		return true
+	}
+
+	func check(@borrow_mut data bytes, plan Plan, table Table, @borrow_mut row Cell[], mode K) Result<bool> {
+		swap_storage(this.frame.data, data)
+		if this.compute(plan, table, row) is Result.Err(reason) {
+			swap_storage(this.frame.data, data)
+			return_err reason
+		}
+		passed := this.validate(plan, table, row, mode)
+		swap_storage(this.frame.data, data)
+		return passed
+	}
+}

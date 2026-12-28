@@ -1,0 +1,130 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_createtable.html#uniqueconst
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2263-L2514
+
+from std.collections.byte_table import ByteTable
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.numbers import compact
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.evaluate import accepts, evaluate
+from std.encoding.endian import append_le
+from std.memory.ownership import swap_storage
+from std.errors import CommonError
+
+// Encode equal keys identically, including a real exactly equal to an
+// integer. A length precedes each variable-width part of a composite key.
+@private
+func encode(@borrow_mut buffer bytes, value Cell, data byte[], rule Collation) Result {
+	item := compact(value)?
+	if item.kind == Kind.real && item.floating() == -9223372036854775808.0 {
+		item = Cell.integer(-9223372036854775808)
+	}
+	buffer.append(byte(item.kind))?
+	if item.numeric() {
+		return append_le(buffer, item.bits)
+	}
+	body := item.span(data)?
+	if item.kind != Kind.text || rule == Collation.binary {
+		append_le(buffer, item.length)?
+		return buffer.extend(body)
+	}
+	if rule == Collation.rtrim {
+		last := body.len
+		for last != 0 && last <= body.len && body[last - 1] == ' ' {
+			last--
+		}
+		append_le(buffer, uint32.try_from(last)?)?
+		return buffer.extend(body.prefix(last))
+	}
+	append_le(buffer, item.length)?
+	for c in body {
+		buffer.append(c.lower_ascii())?
+		if c == 0 {
+			break
+		}
+	}
+}
+
+struct Guard {
+	var spec IndexSpec
+	var policy K
+	var entries ByteTable<usize>
+	@private var entry Entry
+	@private var frame Frame
+	@private var buffer bytes
+
+	func setup(@borrow_mut parent Frame, catalog Catalog, index Entry, table Table, layout Layout) Result {
+		this.entry = index
+		@borrow plan := catalog.definition(index)?
+		this.frame.configure(plan.tree, parent.statistics)?
+		swap_storage(parent.data, this.frame.data)
+		status := this.spec.describe(this.frame, catalog, index, table, layout)
+		swap_storage(parent.data, this.frame.data)
+		return status
+	}
+
+	@private
+	func present(tree Tree, row Cell[]) Result<bool> {
+		if !accepts(this.frame, tree, this.spec.filter, row)? {
+			return false
+		}
+		for i, part in this.spec.parts.view().prefix(this.spec.prefix) {
+			var value Cell
+			if part.expr == 0 {
+				value = row.at(part.slot)?
+			} else {
+				value = evaluate(this.frame, tree, part.expr, row)?
+			}
+			if value.is_null() {
+				return false
+			}
+			rule := (this.spec.keys.at(i)?).rule
+			encode(this.buffer, value, this.frame.data.view(), rule)?
+		}
+		return true
+	}
+
+	// Zero denotes a NULL-bearing key or a row outside a partial index.
+	// All other keys are interned once and point to a live row or zero.
+	func key(@borrow_mut data bytes, catalog Catalog, row Cell[]) Result<usize> {
+		this.buffer.clear()
+		if this.entry.plan == 0 {
+			for i, part in this.spec.parts {
+				value := row.at(part.slot)?
+				if value.is_null() {
+					return 0
+				}
+				encode(this.buffer, value, data.view(), (this.spec.keys.at(i)?).rule)?
+			}
+		} else {
+			@borrow plan := catalog.definition(this.entry)?
+			swap_storage(data, this.frame.data)
+			status := this.present(plan.tree, row)
+			swap_storage(data, this.frame.data)
+			if !status? {
+				return 0
+			}
+		}
+		return this.entries.intern(this.buffer.view(), 0)
+	}
+
+	func change(@borrow_mut data bytes, catalog Catalog, row Cell[], position usize) Result {
+		id := this.key(data, catalog, row)?
+		if id != 0 {
+			if position != 0 && this.entries.value(id)? != 0 {
+				return_err CommonError.AlreadyExists
+			}
+			this.entries.set(id, position)?
+		}
+	}
+}

@@ -1,0 +1,236 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/autoinc.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L5608-L5751
+
+from std.collections.map import Map
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.mutation.unique import Guard
+from std.database.sqlite3.mutation.values import Validation
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import scan, Bounds
+from std.database.sqlite3.storage.write import replace
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.crypto.random import fill
+from std.errors import CommonError
+
+struct Collision {
+	var row, guard usize
+	var policy K
+}
+
+// Row slots are stable until the statement finishes. This keeps the
+// original scan independent of rows inserted or removed by a trigger.
+struct Target {
+	var entry Entry
+	var table Table
+	var rows Batch
+	var validation Validation
+	var removed List<bool>
+	var rowids Map<int64, usize>
+	var guards List<@owned Guard>
+	var maximum int64
+	var triggers List<Entry>
+	var dirty bool
+
+	@private
+	func constraints(@borrow_mut frame Frame, catalog Catalog) Result {
+		for key in this.table.constraints {
+			if key.primary && this.table.identity != null {
+				continue
+			}
+			pending guard := Guard.new()?
+			guard.spec.constraint_key(this.table, key)?
+			guard.policy = key.conflict
+			this.guards.append(move(guard))?
+		}
+		name := catalog.text(this.entry.name)?
+		for item in catalog.entries {
+			if item.kind == K.trigger_kw && (catalog.text(item.table)?).equal_fold_ascii(name) {
+				this.triggers.append(item)?
+			}
+			if item.kind == K.index_kw && item.plan != 0 && (catalog.text(item.table)?).equal_fold_ascii(name) {
+				@borrow plan := catalog.definition(item)?
+				if plan.statement.definition.unique {
+					pending guard := Guard.new()?
+					guard.setup(frame, catalog, item, this.table, this.rows.layout)?
+					this.guards.append(move(guard))?
+				}
+			}
+		}
+	}
+
+	func load(@borrow_mut frame Frame, catalog Catalog, pager Pager, name, qualifier string) Result {
+		this.entry = catalog.find(name, K.table_kw)?
+		@borrow plan := catalog.definition(this.entry)?
+		this.table.describe_table(plan, qualifier, this.rows.layout)?
+		this.validation.setup(frame, plan, this.table, this.rows.layout)?
+		scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
+		this.constraints(frame, catalog)?
+		this.removed.resize(this.rows.count)?
+		if !this.table.without_rowid {
+			this.rowids.reserve(this.rows.count)?
+		}
+		for i in usize(0)..this.rows.count {
+			this.register(frame.data, catalog, i)?
+		}
+	}
+
+	@private
+	func register(@borrow_mut data bytes, catalog Catalog, index usize) Result {
+		row := this.rows.row(index)?
+		if !this.table.without_rowid {
+			key := (row.at(this.table.fields.len)?).bits
+			if this.rowids.len == 0 || key > this.maximum {
+				this.maximum = key
+			}
+			this.rowids.set(key, index)?
+		}
+		for @borrow_mut guard in this.guards {
+			guard.change(data, catalog, row, checked(index + 1)?)?
+		}
+	}
+
+	@private
+	func unregister(@borrow_mut data bytes, catalog Catalog, index usize) Result {
+		row := this.rows.row(index)?
+		if !this.table.without_rowid {
+			key := (row.at(this.table.fields.len)?).bits
+			_ = this.rowids.remove(key)?
+		}
+		for @borrow_mut guard in this.guards {
+			guard.change(data, catalog, row, 0)?
+		}
+	}
+
+	@private
+	func allocate_id() Result<int64> {
+		if this.maximum < 9223372036854775807 {
+			return this.maximum + 1
+		}
+		if !this.table.auto {
+			for _ in usize(0)..100 {
+				var data byte[8]
+				fill(data[..])?
+				candidate := data.read_le<int64>(0)? & 0x3fffffffffffffff
+				if candidate != 0 && this.rowids.find(candidate)? == null {
+					return candidate
+				}
+			}
+		}
+		return_err CommonError.CapacityExceeded
+	}
+
+	func normalize_id(@borrow_mut data bytes, @borrow_mut row Cell[], inserting bool) Result {
+		if this.table.without_rowid {
+			return
+		}
+		slot := this.table.fields.len
+		value := row.at(slot)?
+		if alias := this.table.identity {
+			value = row.at(alias)?
+		}
+		if inserting && value.is_null() {
+			value = Cell.integer(this.allocate_id()?)
+		}
+		value = apply(data, value, Affinity.integer)?
+		if value.kind != Kind.integer {
+			return_err CommonError.InvalidValue
+		}
+		row.set(slot, value)?
+		if alias := this.table.identity {
+			row.set(alias, value)?
+		}
+	}
+
+	@pure
+	func slot(name string) Result<usize> {
+		index := this.rows.layout.index(name)?
+		if index == this.table.fields.len {
+			return this.table.identity ?? index
+		}
+		if (this.table.fields.at(index)?).generated != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		return index
+	}
+
+	func collision(@borrow_mut data bytes, catalog Catalog, row Cell[], skip usize) Result<Collision?> {
+		if !this.table.without_rowid {
+			key := (row.at(this.table.fields.len)?).bits
+			if slot := this.rowids.find(key)? {
+				index := this.rowids.values().at(slot)?
+				if index != skip {
+					var conflict K
+					if this.table.identity != null {
+						if primary := this.table.primary {
+							conflict = (this.table.constraints.at(primary)?).conflict
+						}
+					}
+					return Collision{row: index, policy: conflict}
+				}
+			}
+		}
+		for i, (@borrow_mut guard) in this.guards {
+			id := guard.key(data, catalog, row)?
+			if id != 0 {
+				position := guard.entries.value(id)?
+				if position != 0 && position - 1 != skip {
+					return Collision{row: position - 1, guard: checked(i + 1)?, policy: guard.policy}
+				}
+			}
+		}
+		return null
+	}
+
+	func remove(@borrow_mut data bytes, catalog Catalog, index usize) Result {
+		this.unregister(data, catalog, index)?
+		this.removed.set(index, true)?
+		this.dirty = true
+	}
+
+	func store(@borrow_mut data bytes, catalog Catalog, row Cell[], index usize) Result {
+		if index == this.rows.count {
+			this.rows.append(row)?
+			this.removed.append(false)?
+		} else {
+			this.unregister(data, catalog, index)?
+			first := checked(index * row.len)?
+			this.rows.values.view_mut().copy_at(first, row)?
+		}
+		this.register(data, catalog, index)?
+		this.dirty = true
+	}
+
+	func flush(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager) Result {
+		if !this.dirty {
+			return
+		}
+		var kept usize
+		width := this.rows.layout.len()
+		for i in usize(0)..this.rows.count {
+			if !this.removed.at(i)? {
+				if kept != i {
+					first := checked(i * width)?
+					dest := checked(kept * width)?
+					for j in usize(0)..width {
+						item := this.rows.values.at(checked(first + j)?)?
+						this.rows.values.set(checked(dest + j)?, item)?
+					}
+				}
+				kept = checked(kept + 1)?
+			}
+		}
+		this.rows.values.truncate(checked(kept * width)?)?
+		this.rows.count = kept
+		replace(frame, catalog, this.entry, this.table, this.rows, pager)?
+		this.dirty = false
+	}
+}
