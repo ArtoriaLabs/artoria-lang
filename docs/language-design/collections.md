@@ -294,6 +294,8 @@ including the final test, only when the loop requests an index.
 `func next() @borrow(this) Step<string>`. The step and its extracted string
 borrow the cursor. Finish using them before advancing it. An inline cursor
 can update its own position while its `@readonly` input stays borrowed.
+For a copyable local cursor, `preview := cursor` copies the position and
+retains its inputs. Use `@borrow_mut shared := cursor` to advance the original.
 
 ```atl
 from std.generics import Any
