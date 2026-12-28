@@ -1,0 +1,160 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#b_tree_pages
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L7644-L7710
+
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.node import Node
+from std.database.sqlite3.btree.overflow import spill
+from std.database.sqlite3.format.header import header_size
+import std.database.sqlite3.format.varint
+from std.database.sqlite3.pager.core import Pager
+from std.encoding.endian import append_be
+from std.errors import CommonError
+from std.memory.layout import bit_cast
+
+struct Item {
+	var first, end usize
+	var cost usize
+	var child uint32
+	var key int64
+}
+
+// Cell bodies exclude the left-child pointer and alignment padding.
+// A promoted index cell can therefore change levels without touching its
+// overflow chain. One allocation holds all bodies in a batch.
+struct Block {
+	var kind Kind
+	var right uint32
+	var items List<Item>
+	var body bytes
+
+	@no_heap
+	func reset(form Kind) {
+		this.body.clear()
+		this.items.clear()
+		this.kind = form
+		this.right = 0
+	}
+
+	@private
+	func finish(first usize, key int64, child uint32) Result {
+		end := this.body.len
+		cost := checked(end - first)?
+		if !this.kind.leaf() {
+			cost = checked(cost + 4)?
+		}
+		if cost < 4 {
+			cost = 4
+		}
+		this.items.append(Item{first: first, end: end, key: key, child: child, cost: cost})?
+	}
+
+	func append(key int64, child uint32, encoded byte[]) Result {
+		start := this.body.len
+		this.body.extend(encoded)?
+		this.finish(start, key, child)?
+	}
+
+	func fence(key int64, child uint32) Result {
+		start := this.body.len
+		varint.append(this.body, bit_cast<uint64>(key))?
+		this.finish(start, key, child)?
+	}
+
+	func record(@borrow_mut store Pager, key int64, payload byte[]) Result {
+		if !this.kind.leaf() || payload.len > 0x7fffffff {
+			return_err CommonError.InvalidArgument
+		}
+		start := this.body.len
+		varint.append(this.body, uint64(payload.len))?
+		if this.kind.table() {
+			varint.append(this.body, bit_cast<uint64>(key))?
+		}
+		here := store.layout.local(this.kind, payload.len)?
+		this.body.extend(payload.prefix(here))?
+		if here < payload.len {
+			id := spill(store, payload[here..])?
+			append_be(this.body, id)?
+		}
+		this.finish(start, key, 0)?
+	}
+
+	func load(page Node) Result {
+		this.reset(page.kind)
+		this.right = page.right
+		this.items.reserve(page.count)?
+		skip := page.kind.leaf() ? usize(0) : usize(4)
+		for i in usize(0)..page.count {
+			cell := page.cell(i)?
+			this.append(cell.key, cell.child, cell.encoded.drop(skip))?
+		}
+	}
+
+	@pure @inline
+	func data(item Item) Result<@borrow(this.body) byte[]> => this.body.slice(item.first, item.end)
+
+	@pure
+	func fit(first, space usize) Result<usize> {
+		left := space
+		for i in first..this.items.len {
+			cost := checked(this.items[i].cost + 2)?
+			if cost > left {
+				return i
+			}
+			left -= cost
+		}
+		return this.items.len
+	}
+
+	@no_heap @readonly
+	func write(@borrow_mut target byte[], id uint32, first, end usize, last uint32) Result {
+		if end < first || end > this.items.len || this.kind.leaf() != (last == 0) {
+			return_err CommonError.InvalidArgument
+		}
+		start := id == 1 ? header_size : usize(0)
+		slot := this.kind.prefix_size(id)
+		count := end - first
+		bottom := checked(slot + count * 2)?
+		if bottom > target.len || target.len > 65536 {
+			return_err CommonError.CapacityExceeded
+		}
+		if start >= target.len {
+			return_err CommonError.Bounds
+		}
+		target[start..].fill(0)
+		target[start] = byte(this.kind)
+		target.write_be(start + 3, uint16.try_from(count)?)?
+		if last != 0 {
+			target.write_be(start + 8, last)?
+		}
+		top := target.len
+		for i in first..end {
+			item := this.items.at(i)?
+			if item.cost > top || top - item.cost < bottom {
+				return_err CommonError.CapacityExceeded
+			}
+			top -= item.cost
+			target.write_be(slot, uint16.try_from(top)?)?
+			slot = checked(slot + 2)?
+			pos := top
+			if !this.kind.leaf() {
+				target.write_be(pos, item.child)?
+				pos = checked(pos + 4)?
+			}
+			target.copy_at(pos, this.data(item)?)?
+		}
+		target.write_be(start + 5, uint16(top & 65535))?
+	}
+
+	@readonly
+	func publish(@borrow_mut store Pager, id uint32, first, end usize, last uint32) Result {
+		size := store.layout.usable
+		@borrow_mut target := store.edit(id)?
+		if size > target.len {
+			return_err CommonError.InvalidValue
+		}
+		return this.write(target[..size], id, first, end, last)
+	}
+}

@@ -1,0 +1,211 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/c3ref/bind_blob.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L1280-L1370
+
+from std.collections.string_table import StringTable
+from std.database.sqlite3.syntax.keywords import Kind
+from std.database.sqlite3.syntax.scan import Scanner, Token
+from std.errors import CommonError
+
+const parameter_limit usize = 32766
+
+@private
+func unescape(raw string, form Kind) Result<@owned string> {
+	pending data := bytes.new(raw.len)?
+	if form == Kind.integer || form == Kind.real {
+		for c in raw.view() {
+			if c != '_' {
+				data.append(c)?
+			}
+		}
+	} else {
+		quote := raw.view().at(0)?
+		var pair bool
+		for c in raw.drop(1).view() {
+			if c == quote {
+				pair = !pair
+				if pair {
+					continue
+				}
+			}
+			data.append(c)?
+		}
+	}
+	return move(data).take_string()
+}
+
+struct Parameters {
+	@private var names StringTable<usize>
+	@private_set var count usize
+
+	@pure
+	func find(name string) Result<usize> {
+		id := this.names.find(name)?
+		if id == 0 {
+			return_err CommonError.NotFound
+		}
+		return this.names.value(id)
+	}
+
+	func assign(name string) Result<usize> {
+		if name == "?" {
+			if this.count >= parameter_limit {
+				return_err CommonError.CapacityExceeded
+			}
+			this.count++
+			return this.count
+		}
+		next := checked(this.count + 1)?
+		if name.starts_with("?") {
+			next = usize.parse(name.drop(1))?
+		}
+		id := this.names.intern(name, next)?
+		slot := this.names.value(id)?
+		if slot == 0 || slot > parameter_limit {
+			return_err CommonError.InvalidArgument
+		}
+		if slot > this.count {
+			this.count = slot
+		}
+		return slot
+	}
+}
+
+// Tokens and AST positions are one-based. Keep one copy of the input,
+// allocating separate strings only for tokens with doubled delimiters
+// or digit separators. Raw spans preserve SQL for sqlite_schema.
+struct Source {
+	@private @owned var input string
+	@private var tokens List<Token>
+	@private var decoded List<@owned string>
+	var pos, depth usize
+	var expected Kind
+
+	func scan(sql string) Result {
+		if sql.index_byte(0) != null || sql.len > 1000000000 {
+			return_err CommonError.InvalidArgument
+		}
+		this.input = sql.clone()?
+		this.tokens.clear()
+		this.decoded.clear()
+		this.tokens.append(Token{})?
+		this.pos = 1
+		this.depth = 0
+		this.expected = Kind.eof
+		var scanner Scanner
+		for {
+			part := scanner.next(sql.view())?
+			if part.escaped {
+				this.decoded.append(unescape(sql.slice(part.first, part.end)?, part.kind)?)?
+				part.cooked = uint32.try_from(this.decoded.len)?
+			}
+			this.tokens.append(part)?
+			if part.kind == Kind.eof {
+				return
+			}
+		}
+	}
+
+	@pure @inline
+	func token(index usize) Token => this.tokens.get(index) ?? Token{}
+
+	@pure @inline
+	func at(index usize) Kind => this.token(index).kind
+
+	@pure @inline
+	func kind() Kind => this.at(this.pos)
+
+	@pure @inline
+	func ahead() Kind {
+		if this.pos < this.tokens.len {
+			return this.at(this.pos + 1)
+		}
+		return Kind.eof
+	}
+
+	@pure @inline
+	func raw(index usize) @borrow(this) string {
+		part := this.token(index)
+		return this.input.slice_clamped(part.first, part.end)
+	}
+
+	@pure
+	func text(index usize) @borrow(this) string {
+		part := this.token(index)
+		if part.cooked != 0 {
+			return this.decoded.get(usize(part.cooked) - 1) ?? ""
+		}
+		raw := this.input.slice_clamped(part.first, part.end)
+		switch part.kind {
+			case Kind.quoted, Kind.literal, Kind.blob:
+				if raw.len >= 2 {
+					return raw.slice_clamped(part.kind == Kind.blob ? usize(2) : usize(1), raw.len - 1)
+				}
+				return ""
+			default:
+				return raw
+		}
+	}
+
+	@pure
+	func span(first, after usize) @borrow(this) string {
+		if after <= first {
+			return ""
+		}
+		left := this.token(first)
+		right := this.token(after - 1)
+		return this.input.slice_clamped(left.first, right.end)
+	}
+
+	@no_heap @inline
+	func take() usize {
+		first := this.pos
+		if first < this.tokens.len {
+			this.pos = first + 1
+		}
+		return first
+	}
+
+	@no_heap @inline
+	func consume(form Kind) bool {
+		if this.kind() != form {
+			return false
+		}
+		_ = this.take()
+		return true
+	}
+
+	@no_heap @inline
+	func require(form Kind) Result {
+		if !this.consume(form) {
+			this.expected = form
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@no_heap
+	func name() Result<usize> {
+		if !this.kind().name() {
+			this.expected = Kind.word
+			return_err CommonError.InvalidValue
+		}
+		return this.take()
+	}
+
+	@no_heap
+	func enter() Result {
+		if this.depth >= 256 {
+			return_err CommonError.CapacityExceeded
+		}
+		this.depth++
+	}
+
+	@no_heap
+	func leave() {
+		if this.depth != 0 {
+			this.depth--
+		}
+	}
+}

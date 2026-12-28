@@ -1,0 +1,280 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_expr.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/tokenize.c#L273-L579
+
+from std.database.sqlite3.syntax.keywords import Kind, keyword
+from std.errors import CommonError
+
+struct Token {
+	var kind Kind
+	var first, end usize
+	var cooked uint32
+	var escaped bool
+}
+
+@private @pure @inline
+func part(c byte) bool =>
+	c.is_ascii_letter() || c.is_ascii_digit() || c >= 128 || c == '_' || c == '$'
+
+@private @pure @inline
+func space(c byte) bool => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12
+
+struct Scanner {
+	var pos usize
+	@private var escaped bool
+
+	@private @pure @inline
+	func peek(input byte[]) byte => input.get(this.pos) ?? 0
+
+	@private @no_heap @inline
+	func accept(input byte[], c byte) bool {
+		if this.pos < input.len && input[this.pos] == c {
+			this.pos++
+			return true
+		}
+		return false
+	}
+
+	@private @no_heap
+	func trivia(input byte[]) {
+		for this.pos < input.len {
+			c := input[this.pos]
+			if space(c) {
+				this.pos++
+				continue
+			}
+			if c == '-' && input[this.pos..].starts_with(b"--") {
+				for this.pos < input.len && input[this.pos] != '\n' {
+					this.pos++
+				}
+			} else if c == '/' && input[this.pos..].starts_with(b"/*") {
+				this.pos++
+				if this.pos < input.len {
+					this.pos++
+				}
+				for this.pos < input.len {
+					a := input[this.pos]
+					this.pos++
+					if a == '*' && this.accept(input, '/') {
+						break
+					}
+				}
+			} else if c == 239 && input[this.pos..].starts_with(b"\xef\xbb\xbf") {
+				for i in usize(0)..3 {
+					if this.pos < input.len {
+						this.pos++
+					}
+				}
+			} else {
+				break
+			}
+		}
+	}
+
+	@private @no_heap
+	func quoted(input byte[], opener byte) Result<Kind> {
+		end := opener == '[' ? byte(']') : opener
+		for this.pos < input.len {
+			c := input[this.pos]
+			this.pos++
+			if c != end {
+				continue
+			}
+			if opener != '[' && this.accept(input, end) {
+				this.escaped = true
+				continue
+			}
+			return opener == '\'' ? Kind.literal : Kind.quoted
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@private @no_heap
+	func digits(input byte[], hex, have_digit bool) Result {
+		prior := have_digit
+		for this.pos < input.len {
+			c := input[this.pos]
+			if c.is_ascii_digit() || (hex && ((c | 32) >= 'a' && (c | 32) <= 'f')) {
+				prior = true
+			} else if c == '_' && prior {
+				prior = false
+				this.escaped = true
+			} else {
+				break
+			}
+			this.pos++
+		}
+		if !prior {
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@private @no_heap
+	func number(input byte[], first byte) Result<Kind> {
+		form := Kind.integer
+		if first == '0' && (this.accept(input, 'x') || this.accept(input, 'X')) {
+			this.digits(input, true, false)?
+		} else {
+			if first != '.' {
+				this.digits(input, false, true)?
+			}
+			if first == '.' || this.accept(input, '.') {
+				form = Kind.real
+				if this.peek(input).is_ascii_digit() {
+					this.digits(input, false, false)?
+				}
+			}
+			if this.accept(input, 'e') || this.accept(input, 'E') {
+				form = Kind.real
+				if !this.accept(input, '+') {
+					_ = this.accept(input, '-')
+				}
+				this.digits(input, false, false)?
+			}
+		}
+		if part(this.peek(input)) {
+			return_err CommonError.InvalidValue
+		}
+		return form
+	}
+
+	@private @no_heap
+	func parameter(input byte[], first byte) Result<Kind> {
+		if first == '?' {
+			for this.pos < input.len && input[this.pos].is_ascii_digit() {
+				this.pos++
+			}
+			return Kind.parameter
+		}
+		var named bool
+		for this.pos < input.len {
+			c := input[this.pos]
+			if part(c) {
+				this.pos++
+				named = true
+			} else if c == ':' && input[this.pos..].starts_with(b"::") {
+				this.pos++
+				_ = this.accept(input, ':')
+			} else if c == '(' && named {
+				this.pos++
+				for this.pos < input.len && input[this.pos] != ')' && !space(input[this.pos]) {
+					this.pos++
+				}
+				if !this.accept(input, ')') {
+					return_err CommonError.InvalidValue
+				}
+				break
+			} else {
+				break
+			}
+		}
+		if !named {
+			return_err CommonError.InvalidValue
+		}
+		return Kind.parameter
+	}
+
+	@private @no_heap
+	func scan(input byte[], start usize) Result<Kind> {
+		if start >= input.len {
+			return Kind.eof
+		}
+		c := input[start]
+		this.pos = start + 1
+		switch c {
+			case '\'', '"', 96, '[':
+				return this.quoted(input, c)
+			case '@', ':', '$', '?', '#':
+				return this.parameter(input, c)
+			case '(':
+				return Kind.open
+			case ')':
+				return Kind.close
+			case ',':
+				return Kind.comma
+			case ';':
+				return Kind.semicolon
+			case '.':
+				if this.peek(input).is_ascii_digit() {
+					return this.number(input, c)
+				}
+				return Kind.dot
+			case '+':
+				return Kind.plus
+			case '-':
+				if this.accept(input, '>') {
+					return this.accept(input, '>') ? Kind.json_scalar : Kind.json
+				}
+				return Kind.minus
+			case '*':
+				return Kind.multiply
+			case '/':
+				return Kind.divide
+			case '%':
+				return Kind.remainder
+			case '=':
+				_ = this.accept(input, '=')
+				return Kind.equal
+			case '!':
+				if this.accept(input, '=') {
+					return Kind.different
+				}
+				return_err CommonError.InvalidValue
+			case '<':
+				if this.accept(input, '=') {
+					return Kind.less_equal
+				}
+				if this.accept(input, '>') {
+					return Kind.different
+				}
+				return this.accept(input, '<') ? Kind.shift_left : Kind.less
+			case '>':
+				if this.accept(input, '=') {
+					return Kind.greater_equal
+				}
+				return this.accept(input, '>') ? Kind.shift_right : Kind.greater
+			case '&':
+				return Kind.bit_and
+			case '|':
+				return this.accept(input, '|') ? Kind.concat : Kind.bit_or
+			case '~':
+				return Kind.bit_not
+			default:
+				if c.is_ascii_digit() {
+					return this.number(input, c)
+				}
+				if (c == 'x' || c == 'X') && this.accept(input, '\'') {
+					first := this.pos
+					for this.pos < input.len {
+						digit := input[this.pos]
+						if !digit.is_ascii_digit() && ((digit | 32) < 'a' || (digit | 32) > 'f') {
+							break
+						}
+						this.pos++
+					}
+					if checked(this.pos - first)? % 2 != 0 || !this.accept(input, '\'') {
+						return_err CommonError.InvalidValue
+					}
+					return Kind.blob
+				}
+				if !part(c) {
+					return_err CommonError.InvalidValue
+				}
+				for this.pos < input.len && part(input[this.pos]) {
+					this.pos++
+				}
+				return keyword(input.slice(start, this.pos)?)
+		}
+	}
+
+	@no_heap
+	func next(input byte[]) Result<Token> {
+		this.trivia(input)
+		first := this.pos
+		this.escaped = false
+		kind := this.scan(input, first)?
+		return Token{first: first, end: this.pos, kind: kind, escaped: this.escaped}
+	}
+}

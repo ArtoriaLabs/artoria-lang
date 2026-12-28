@@ -1,0 +1,247 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_createtable.html
+// https://sqlite.org/foreignkeys.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L346-L485
+
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Column, Rule, Plan, Definition
+from std.database.sqlite3.syntax.tree import Chain, Tree
+from std.database.sqlite3.syntax.expressions import expression, names, sorting
+from std.database.sqlite3.syntax.mutations import conflict_mode
+from std.database.sqlite3.syntax.precedence import prefix
+from std.errors import CommonError
+
+@private @pure
+func table_rule(token K) bool => switch token {
+	(K.primary_kw, K.check_kw, K.foreign_kw, K.unique_kw, K.constraint_kw) => true,
+	_ => false,
+}
+
+@private @no_heap
+func on_action(@borrow_mut tree Tree) Result<K> {
+	kind := tree.kind()
+	switch kind {
+		case K.cascade_kw, K.restrict_kw:
+			_ = tree.source.take()
+			return kind
+		case K.no_kw:
+			_ = tree.source.take()
+			tree.source.require(K.action_kw)?
+			return K.no_kw
+		case K.set_kw:
+			_ = tree.source.take()
+			action := tree.kind()
+			if action == K.null_kw || action == K.default_kw {
+				_ = tree.source.take()
+				return action
+			}
+			return_err CommonError.InvalidValue
+		default:
+			return_err CommonError.InvalidValue
+	}
+}
+
+@private
+func references(@borrow_mut tree Tree, @borrow_mut rule Rule) Result {
+	rule.parent = tree.source.name()?
+	if tree.source.consume(K.open) {
+		rule.referenced = names(tree)?
+		tree.source.require(K.close)?
+	}
+	for {
+		if tree.source.consume(K.match_kw) {
+			_ = tree.source.name()?
+		} else if tree.source.consume(K.on_kw) {
+			if tree.source.consume(K.delete_kw) {
+				rule.on_delete = on_action(tree)?
+			} else {
+				tree.source.require(K.update_kw)?
+				rule.on_update = on_action(tree)?
+			}
+		} else {
+			break
+		}
+	}
+	negative := tree.kind() == K.not_kw && tree.source.ahead() == K.deferrable_kw
+	if negative {
+		_ = tree.source.take()
+	}
+	if tree.source.consume(K.deferrable_kw) && tree.source.consume(K.initially_kw) {
+		if tree.source.consume(K.deferred_kw) {
+			rule.deferred = !negative
+		} else {
+			tree.source.require(K.immediate_kw)?
+		}
+	}
+}
+
+@private
+func parse_rule(@borrow_mut tree Tree, table bool) Result<Rule> {
+	var rule Rule
+	if tree.source.consume(K.constraint_kw) {
+		rule.name = tree.source.name()?
+	}
+	rule.kind = tree.kind()
+	if table && !table_rule(rule.kind) {
+		return_err CommonError.InvalidValue
+	}
+	_ = tree.source.take()
+	switch rule.kind {
+		case K.primary_kw, K.unique_kw:
+			if rule.kind == K.primary_kw {
+				tree.source.require(K.key_kw)?
+			}
+			if table {
+				tree.source.require(K.open)?
+				rule.columns = sorting(tree)?
+				tree.source.require(K.close)?
+			} else if rule.kind == K.primary_kw {
+				rule.descending = tree.source.consume(K.desc_kw)
+				if !rule.descending {
+					_ = tree.source.consume(K.asc_kw)
+				}
+			}
+		case K.check_kw:
+			tree.source.require(K.open)?
+			rule.value = expression(tree)?
+			tree.source.require(K.close)?
+		case K.foreign_kw:
+			if !table {
+				return_err CommonError.InvalidValue
+			}
+			tree.source.require(K.key_kw)?
+			tree.source.require(K.open)?
+			rule.columns = names(tree)?
+			tree.source.require(K.close)?
+			tree.source.require(K.references_kw)?
+			references(tree, rule)?
+			return rule
+		case K.references_kw:
+			references(tree, rule)?
+			return rule
+		case K.not_kw:
+			tree.source.require(K.null_kw)?
+		case K.null_kw:
+			rule.kind = K.null_kw
+		case K.default_kw:
+			rule.start = tree.source.pos
+			rule.value = expression(tree, prefix)?
+			rule.end = tree.source.pos
+			return rule
+		case K.collate_kw:
+			rule.value = tree.source.name()?
+			return rule
+		case K.as_kw, K.generated_kw:
+			if rule.kind == K.generated_kw {
+				tree.source.require(K.always_kw)?
+				tree.source.require(K.as_kw)?
+			}
+			tree.source.require(K.open)?
+			rule.value = expression(tree)?
+			tree.source.require(K.close)?
+			rule.generated = true
+			if tree.kind() == K.word && tree.text(tree.source.pos).equal_fold_ascii("stored") {
+				rule.stored = true
+				_ = tree.source.take()
+			} else {
+				_ = tree.source.consume(K.virtual_kw)
+			}
+			return rule
+		default:
+			return_err CommonError.InvalidValue
+	}
+	if tree.source.consume(K.on_kw) {
+		tree.source.require(K.conflict_kw)?
+		rule.conflict = conflict_mode(tree)?
+	}
+	if rule.kind == K.primary_kw && !table {
+		rule.autoincrement = tree.source.consume(K.autoincrement_kw)
+	}
+	return rule
+}
+
+@private
+func add_rule(@borrow_mut plan Plan, @borrow_mut chain Chain, table bool) Result {
+	item := parse_rule(plan.tree, table)?
+	plan.rules.append(item)?
+	next := plan.rules.len
+	if chain.last != 0 {
+		@borrow_mut last := plan.rules.at_mut(chain.last - 1)?
+		last.next = next
+	} else {
+		chain.first = next
+	}
+	chain.last = next
+}
+
+func column(@borrow_mut plan Plan) Result {
+	name := plan.tree.source.name()?
+	start := plan.tree.source.pos
+	for plan.tree.kind().name() && plan.tree.kind() != K.generated_kw {
+		_ = plan.tree.source.take()
+	}
+	if plan.tree.source.consume(K.open) {
+		_ = expression(plan.tree)?
+		if plan.tree.source.consume(K.comma) {
+			_ = expression(plan.tree)?
+		}
+		plan.tree.source.require(K.close)?
+	}
+	end := plan.tree.source.pos
+	var chain Chain
+	for {
+		kind := plan.tree.kind()
+		if kind == K.comma || kind == K.close || kind == K.eof || kind == K.semicolon {
+			break
+		}
+		add_rule(plan, chain, false)?
+	}
+	plan.columns.append(Column{name: name, type_start: start, type_end: end, rules: chain.first})?
+}
+
+func table_columns(@borrow_mut plan Plan, @borrow_mut definition Definition) Result {
+	plan.tree.source.require(K.open)?
+	definition.first = plan.columns.len
+	var chain Chain
+	for {
+		if table_rule(plan.tree.kind()) {
+			add_rule(plan, chain, true)?
+		} else {
+			if chain.first != 0 {
+				return_err CommonError.InvalidValue
+			}
+			column(plan)?
+		}
+		if !plan.tree.source.consume(K.comma) {
+			break
+		}
+	}
+	plan.tree.source.require(K.close)?
+	definition.count = checked(plan.columns.len - definition.first)?
+	if definition.count == 0 || definition.count > 32767 {
+		return_err CommonError.InvalidValue
+	}
+	definition.rules = chain.first
+	for {
+		if plan.tree.source.consume(K.without_kw) {
+			name := plan.tree.source.name()?
+			if !plan.name(name).equal_fold_ascii("rowid") || definition.without_rowid {
+				return_err CommonError.InvalidValue
+			}
+			definition.without_rowid = true
+		} else if plan.tree.kind() == K.word && plan.name(plan.tree.source.pos).equal_fold_ascii("strict") {
+			if definition.strict {
+				return_err CommonError.InvalidValue
+			}
+			_ = plan.tree.source.take()
+			definition.strict = true
+		} else {
+			break
+		}
+		if !plan.tree.source.consume(K.comma) {
+			break
+		}
+	}
+}

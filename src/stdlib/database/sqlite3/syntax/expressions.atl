@@ -1,0 +1,302 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_expr.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L1175-L1510
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/go/parser/parser.go#L1872-L1908
+
+from std.database.sqlite3.syntax.tree import Tree, Chain, Node, Op, Flags
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.precedence import precedence, comparison, prefix, negation, negatable, query_start
+from std.database.sqlite3.syntax.query import select_query, read_window
+from std.errors import CommonError
+
+func names(@borrow_mut tree Tree) Result<usize> {
+	var chain Chain
+	for {
+		name := tree.source.name()?
+		tree.push(chain, Node{op: Op.column, token: name})?
+		if !tree.source.consume(K.comma) {
+			return chain.first
+		}
+	}
+}
+
+func expressions(@borrow_mut tree Tree) Result<usize> {
+	var chain Chain
+	for {
+		item := expression(tree)?
+		tree.link(chain, item)?
+		if !tree.source.consume(K.comma) {
+			return chain.first
+		}
+	}
+}
+
+func sorting(@borrow_mut tree Tree) Result<usize> {
+	var chain Chain
+	for {
+		key := expression(tree)?
+		var flags Flags
+		if tree.source.consume(K.desc_kw) {
+			flags |= Flags.descending
+		} else {
+			_ = tree.source.consume(K.asc_kw)
+		}
+		if tree.source.consume(K.nulls_kw) {
+			if tree.source.consume(K.first_kw) {
+				flags |= Flags.nulls_first
+			} else {
+				tree.source.require(K.last_kw)?
+				flags |= Flags.nulls_last
+			}
+		}
+		tree.push(chain, Node{op: Op.sorting, left: key, flags: flags})?
+		if !tree.source.consume(K.comma) {
+			return chain.first
+		}
+	}
+}
+
+func order_by(@borrow_mut tree Tree) Result<usize> {
+	if !tree.source.consume(K.order_kw) {
+		return 0
+	}
+	tree.source.require(K.by_kw)?
+	return sorting(tree)
+}
+
+@private
+func call(@borrow_mut tree Tree, name usize) Result<usize> {
+	invoke := Node{op: Op.call, token: name}
+	if !tree.source.consume(K.close) {
+		if tree.source.consume(K.distinct_kw) {
+			invoke.flags |= Flags.distinct
+		} else {
+			_ = tree.source.consume(K.all_kw)
+		}
+		if tree.source.consume(K.multiply) {
+			invoke.left = tree.add(Node{op: Op.star})?
+		} else {
+			invoke.left = expressions(tree)?
+		}
+		invoke.order = order_by(tree)?
+		tree.source.require(K.close)?
+	}
+	if tree.kind() == K.filter_kw && tree.source.ahead() == K.open {
+		_ = tree.source.take()
+		tree.source.require(K.open)?
+		tree.source.require(K.where_kw)?
+		invoke.right = expression(tree)?
+		tree.source.require(K.close)?
+	}
+	if tree.source.consume(K.over_kw) {
+		invoke.extra = read_window(tree)?
+	}
+	return tree.add(invoke)
+}
+
+@private
+func conditional(@borrow_mut tree Tree, token usize) Result<usize> {
+	node := Node{op: Op.conditional, token: token}
+	if tree.kind() != K.when_kw {
+		node.left = expression(tree)?
+	}
+	var arms Chain
+	for tree.source.consume(K.when_kw) {
+		test := expression(tree)?
+		tree.source.require(K.then_kw)?
+		value := expression(tree)?
+		tree.push(arms, Node{op: Op.branch, left: test, right: value})?
+	}
+	if arms.first == 0 {
+		return_err CommonError.InvalidValue
+	}
+	node.right = arms.first
+	if tree.source.consume(K.else_kw) {
+		node.extra = expression(tree)?
+	}
+	tree.source.require(K.end_kw)?
+	return tree.add(node)
+}
+
+@private
+func cast_value(@borrow_mut tree Tree) Result<usize> {
+	tree.source.require(K.open)?
+	value := expression(tree)?
+	tree.source.require(K.as_kw)?
+	first := tree.source.pos
+	for tree.kind().name() {
+		_ = tree.source.take()
+	}
+	if tree.source.consume(K.open) {
+		_ = expressions(tree)?
+		tree.source.require(K.close)?
+	}
+	after := tree.source.pos
+	tree.source.require(K.close)?
+	return tree.add(Node{op: Op.cast, token: first, left: value, right: after})
+}
+
+@private
+func grouped(@borrow_mut tree Tree, exists bool) Result<usize> {
+	var id usize
+	if query_start(tree.kind()) {
+		query := select_query(tree)?
+		id = tree.add(Node{op: exists ? Op.exists : Op.subquery, left: query})?
+	} else {
+		if exists {
+			return_err CommonError.InvalidValue
+		}
+		id = expressions(tree)?
+		if tree.node(id).next != 0 {
+			id = tree.add(Node{op: Op.tuple, left: id})?
+		}
+	}
+	tree.source.require(K.close)?
+	return id
+}
+
+@private
+func primary(@borrow_mut tree Tree) Result<usize> {
+	kind := tree.kind()
+	first := tree.source.take()
+	switch kind {
+		case K.null_kw, K.integer, K.real, K.blob, K.literal:
+			return tree.add(Node{op: Op.literal, token: first})
+		case K.parameter:
+			slot := tree.parameters.assign(tree.source.text(first))?
+			return tree.add(Node{op: Op.bind, token: first, left: slot})
+		case K.plus, K.minus, K.bit_not, K.not_kw:
+			inner := expression(tree, kind == K.not_kw ? negation : prefix)?
+			return tree.add(Node{op: Op.unary, token: first, left: inner})
+		case K.open:
+			return grouped(tree, false)
+		case K.exists_kw:
+			tree.source.require(K.open)?
+			return grouped(tree, true)
+		case K.case_kw:
+			return conditional(tree, first)
+		case K.cast_kw:
+			return cast_value(tree)
+		case K.current_time_kw, K.current_date_kw, K.current_timestamp_kw:
+			return tree.add(Node{op: Op.call, token: first})
+		default:
+			if !kind.name() {
+				return_err CommonError.InvalidValue
+			}
+			if tree.source.consume(K.open) {
+				return call(tree, first)
+			}
+			node := Node{op: Op.column, token: first}
+			if tree.source.consume(K.dot) {
+				node.left = first
+				if tree.source.consume(K.multiply) {
+					node.op = Op.star
+				} else {
+					node.token = tree.source.name()?
+					if tree.source.consume(K.dot) {
+						node.right = node.left
+						node.left = node.token
+						node.token = tree.source.name()?
+					}
+				}
+			}
+			return tree.add(node)
+	}
+}
+
+@private
+func membership(@borrow_mut tree Tree) Result<usize> {
+	if !tree.source.consume(K.open) {
+		name := tree.source.name()?
+		var table usize
+		if tree.source.consume(K.dot) {
+			table = name
+			name = tree.source.name()?
+		}
+		var args usize
+		if tree.source.consume(K.open) {
+			if !tree.source.consume(K.close) {
+				args = expressions(tree)?
+				tree.source.require(K.close)?
+			}
+		}
+		return tree.add(Node{op: Op.column, token: name, left: table, extra: args})
+	}
+	if query_start(tree.kind()) {
+		return grouped(tree, false)
+	}
+	var values usize
+	if !tree.source.consume(K.close) {
+		values = expressions(tree)?
+		tree.source.require(K.close)?
+	}
+	return tree.add(Node{op: Op.tuple, left: values})
+}
+
+@private
+func operator_tail(@borrow_mut tree Tree, left usize, strength byte, negative bool) Result<usize> {
+	if negative {
+		_ = tree.source.take()
+	}
+	kind := tree.kind()
+	op := tree.source.take()
+	value := Node{op: Op.binary, token: op, left: left}
+	if negative {
+		value.flags |= Flags.negate
+	}
+	tighter := checked(strength + 1)?
+	switch kind {
+		case K.collate_kw:
+			value.op = Op.collate
+			value.right = tree.source.name()?
+		case K.notnull_kw, K.isnull_kw, K.null_kw:
+			value.op = Op.missing
+			if kind == K.notnull_kw {
+				value.flags |= Flags.negate
+			}
+		case K.is_kw:
+			if tree.source.consume(K.not_kw) {
+				value.flags |= Flags.negate
+			}
+			if tree.source.consume(K.distinct_kw) {
+				tree.source.require(K.from_kw)?
+				value.flags ^= Flags.negate
+			}
+			value.right = expression(tree, tighter)?
+		case K.in_kw:
+			value.op = Op.membership
+			value.right = membership(tree)?
+		case K.between_kw:
+			value.op = Op.between
+			value.right = expression(tree, tighter)?
+			tree.source.require(K.and_kw)?
+			value.extra = expression(tree, tighter)?
+		case K.like_kw, K.glob_kw, K.regexp_kw, K.match_kw:
+			value.op = Op.pattern
+			value.right = expression(tree, tighter)?
+			if tree.source.consume(K.escape_kw) {
+				value.extra = expression(tree, 7)?
+			}
+		default:
+			value.right = expression(tree, tighter)?
+	}
+	return tree.add(value)
+}
+
+func expression(@borrow_mut tree Tree, minimum byte = 1) Result<usize> {
+	tree.source.enter()?
+	left := primary(tree)?
+	for {
+		kind := tree.kind()
+		negative := kind == K.not_kw && negatable(tree.source.ahead())
+		strength := negative ? comparison : precedence(kind)
+		if strength < minimum || strength == 0 {
+			break
+		}
+		left = operator_tail(tree, left, strength, negative)?
+	}
+	tree.source.leave()
+	return left
+}

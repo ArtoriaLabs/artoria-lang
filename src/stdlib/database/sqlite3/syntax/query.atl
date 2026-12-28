@@ -1,0 +1,330 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_select.html
+// https://sqlite.org/windowfunctions.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L565-L829
+
+from std.database.sqlite3.syntax.tree import Chain, Node, Op, Flags, Tree, Relation, Join, Query, Window
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.precedence import query_start
+from std.database.sqlite3.syntax.expressions import names, expression, expressions, order_by
+from std.errors import CommonError
+
+@private @no_heap
+func alias(@borrow_mut tree Tree) Result<usize> {
+	if tree.source.consume(K.as_kw) {
+		return tree.source.name()
+	}
+	switch tree.kind() {
+		case K.word, K.quoted, K.literal:
+			return tree.source.take()
+		default:
+			return 0
+	}
+}
+
+func projection(@borrow_mut tree Tree) Result<usize> {
+	var chain Chain
+	for {
+		first := tree.source.pos
+		var item usize
+		if tree.source.consume(K.multiply) {
+			item = tree.add(Node{op: Op.star, token: first})?
+		} else {
+			item = expression(tree)?
+		}
+		after := tree.source.pos
+		name := alias(tree)?
+		tree.push(chain, Node{op: Op.projection, token: name, left: item, right: first, extra: after})?
+		if !tree.source.consume(K.comma) {
+			return chain.first
+		}
+	}
+}
+
+@private @no_heap
+func join_operator(@borrow_mut tree Tree, @borrow_mut relation Relation) Result<bool> {
+	if tree.source.consume(K.comma) || tree.source.consume(K.join_kw) {
+		return true
+	}
+	relation.natural = tree.source.consume(K.natural_kw)
+	switch tree.kind() {
+		case K.inner_kw:
+			relation.join = Join.inner
+		case K.left_kw:
+			relation.join = Join.left
+		case K.right_kw:
+			relation.join = Join.right
+		case K.full_kw:
+			relation.join = Join.full
+		case K.cross_kw:
+			relation.join = Join.cross
+		default:
+			if relation.natural {
+				tree.source.require(K.join_kw)?
+				return true
+			}
+			return false
+	}
+	_ = tree.source.take()
+	if relation.join != Join.inner && relation.join != Join.cross {
+		_ = tree.source.consume(K.outer_kw)
+	}
+	tree.source.require(K.join_kw)?
+	return true
+}
+
+@no_heap
+func target(@borrow_mut tree Tree, @borrow_mut relation Relation) Result {
+	relation.name = tree.source.name()?
+	if tree.source.consume(K.dot) {
+		relation.schema = relation.name
+		relation.name = tree.source.name()?
+	}
+}
+
+@no_heap
+func indexed_by(@borrow_mut tree Tree, @borrow_mut relation Relation) Result {
+	if tree.source.consume(K.indexed_kw) {
+		tree.source.require(K.by_kw)?
+		relation.index_name = tree.source.name()?
+	} else if tree.kind() == K.not_kw && tree.source.ahead() == K.indexed_kw {
+		_ = tree.source.take()
+		_ = tree.source.take()
+		relation.no_index = true
+	}
+}
+
+func sources(@borrow_mut tree Tree) Result<usize> {
+	var chain Chain
+	for {
+		var entry Relation
+		if chain.first != 0 && !join_operator(tree, entry)? {
+			return chain.first
+		}
+		if tree.source.consume(K.open) {
+			if query_start(tree.kind()) {
+				entry.query = select_query(tree)?
+			} else {
+				tree.source.enter()?
+				inner := sources(tree)?
+				tree.source.leave()
+				star := tree.add(Node{op: Op.star})?
+				columns := tree.add(Node{op: Op.projection, left: star})?
+				entry.query = tree.save(Query{tables: inner, columns: columns})?
+			}
+			tree.source.require(K.close)?
+		} else {
+			target(tree, entry)?
+			if tree.source.consume(K.open) {
+				if !tree.source.consume(K.close) {
+					entry.arguments = expressions(tree)?
+					tree.source.require(K.close)?
+				}
+			}
+		}
+		entry.alias = alias(tree)?
+		indexed_by(tree, entry)?
+		if chain.first != 0 && !entry.natural {
+			if tree.source.consume(K.on_kw) {
+				entry.condition = expression(tree)?
+			} else if tree.source.consume(K.using_kw) {
+				tree.source.require(K.open)?
+				entry.using_columns = names(tree)?
+				tree.source.require(K.close)?
+			}
+		}
+		tree.tables.append(entry)?
+		if chain.last != 0 {
+			@borrow_mut previous := tree.tables.at_mut(chain.last - 1)?
+			previous.next = tree.tables.len
+		} else {
+			chain.first = tree.tables.len
+		}
+		chain.last = tree.tables.len
+	}
+}
+
+@private
+func frame_bound(@borrow_mut tree Tree) Result<usize> {
+	first := tree.source.pos
+	if tree.source.consume(K.current_kw) {
+		tree.source.require(K.row_kw)?
+		return tree.add(Node{op: Op.group, token: first})
+	}
+	var amount usize
+	if !tree.source.consume(K.unbounded_kw) {
+		amount = expression(tree)?
+	}
+	if tree.kind() != K.preceding_kw && tree.kind() != K.following_kw {
+		return_err CommonError.InvalidValue
+	}
+	direction := tree.source.take()
+	return tree.add(Node{op: Op.group, token: direction, left: amount})
+}
+
+func read_window(@borrow_mut tree Tree) Result<usize> {
+	var window Window
+	if !tree.source.consume(K.open) {
+		window.name = tree.source.name()?
+	} else {
+		if tree.kind() == K.word || tree.kind() == K.quoted {
+			window.name = tree.source.take()
+		}
+		if tree.source.consume(K.partition_kw) {
+			tree.source.require(K.by_kw)?
+			window.partition = expressions(tree)?
+		}
+		window.order = order_by(tree)?
+		if tree.kind() == K.range_kw || tree.kind() == K.rows_kw || tree.kind() == K.groups_kw {
+			window.frame = tree.kind()
+			_ = tree.source.take()
+			if tree.source.consume(K.between_kw) {
+				window.first = frame_bound(tree)?
+				tree.source.require(K.and_kw)?
+				window.last = frame_bound(tree)?
+			} else {
+				window.first = frame_bound(tree)?
+			}
+			if tree.source.consume(K.exclude_kw) {
+				window.exclusion = tree.kind()
+				switch window.exclusion {
+					case K.current_kw:
+						_ = tree.source.take()
+						tree.source.require(K.row_kw)?
+					case K.no_kw:
+						_ = tree.source.take()
+						tree.source.require(K.others_kw)?
+					case K.group_kw, K.ties_kw:
+						_ = tree.source.take()
+					default:
+						return_err CommonError.InvalidValue
+				}
+			}
+		}
+		tree.source.require(K.close)?
+	}
+	tree.windows.append(window)?
+	return tree.windows.len
+}
+
+func values(@borrow_mut tree Tree) Result<usize> {
+	var rows Chain
+	for {
+		tree.source.require(K.open)?
+		fields := expressions(tree)?
+		tree.source.require(K.close)?
+		tree.push(rows, Node{op: Op.tuple, left: fields})?
+		if !tree.source.consume(K.comma) {
+			return rows.first
+		}
+	}
+}
+
+func with_clause(@borrow_mut tree Tree) Result<usize> {
+	if !tree.source.consume(K.with_kw) {
+		return 0
+	}
+	_ = tree.source.consume(K.recursive_kw)
+	var entries Chain
+	for {
+		name := tree.source.name()?
+		item := Node{op: Op.cte, token: name}
+		if tree.source.consume(K.open) {
+			item.left = names(tree)?
+			tree.source.require(K.close)?
+		}
+		tree.source.require(K.as_kw)?
+		if tree.source.consume(K.not_kw) {
+			tree.source.require(K.materialized_kw)?
+			item.flags = Flags.negate
+		} else if tree.source.consume(K.materialized_kw) {
+			item.flags = Flags.materialized
+		}
+		tree.source.require(K.open)?
+		item.right = select_query(tree)?
+		tree.source.require(K.close)?
+		tree.push(entries, item)?
+		if !tree.source.consume(K.comma) {
+			return entries.first
+		}
+	}
+}
+
+@private
+func core(@borrow_mut tree Tree, @borrow_mut query Query) Result {
+	if tree.source.consume(K.values_kw) {
+		query.rows = values(tree)?
+		return
+	}
+	tree.source.require(K.select_kw)?
+	query.distinct = tree.source.consume(K.distinct_kw)
+	if !query.distinct {
+		_ = tree.source.consume(K.all_kw)
+	}
+	query.columns = projection(tree)?
+	if tree.source.consume(K.from_kw) {
+		query.tables = sources(tree)?
+	}
+	if tree.source.consume(K.where_kw) {
+		query.filter = expression(tree)?
+	}
+	if tree.source.consume(K.group_kw) {
+		tree.source.require(K.by_kw)?
+		query.groups = expressions(tree)?
+	}
+	if tree.source.consume(K.having_kw) {
+		query.having = expression(tree)?
+	}
+	if tree.source.consume(K.window_kw) {
+		var windows Chain
+		for {
+			name := tree.source.name()?
+			tree.source.require(K.as_kw)?
+			window := read_window(tree)?
+			tree.push(windows, Node{op: Op.named_window, token: name, left: window})?
+			if !tree.source.consume(K.comma) {
+				break
+			}
+		}
+		query.windows = windows.first
+	}
+}
+
+func limits(@borrow_mut tree Tree, @borrow_mut query Query) Result {
+	query.order = order_by(tree)?
+	if tree.source.consume(K.limit_kw) {
+		query.limit = expression(tree)?
+		if tree.source.consume(K.offset_kw) {
+			query.offset = expression(tree)?
+		} else if tree.source.consume(K.comma) {
+			query.offset = query.limit
+			query.limit = expression(tree)?
+		}
+	}
+}
+
+func select_query(@borrow_mut tree Tree, leading usize = 0) Result<usize> {
+	tree.source.enter()?
+	ctes := leading
+	if ctes == 0 {
+		ctes = with_clause(tree)?
+	}
+	var current Query
+	for {
+		core(tree, current)?
+		next := tree.kind()
+		if next != K.union_kw && next != K.except_kw && next != K.intersect_kw {
+			break
+		}
+		_ = tree.source.take()
+		all := next == K.union_kw && tree.source.consume(K.all_kw)
+		previous := tree.save(current)?
+		current = Query{previous: previous, compound: next, all: all}
+	}
+	limits(tree, current)?
+	current.with_clause = ctes
+	tree.source.leave()
+	return tree.save(current)
+}

@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L399-L450
+
+from std.database.sqlite3.format.header import Header, Encoding, max_page, page_size_of
+from std.database.sqlite3.btree.layout import Layout
+from std.database.sqlite3.pager.versions import Savepoint, Versions
+from std.errors import CommonError
+
+@pure @inline
+func offset_of(id uint32, size usize) Result<usize> {
+	if id == 0 {
+		return_err CommonError.InvalidValue
+	}
+	return checked(usize(id - 1) * size)
+}
+
+// Readers see the newest page version. The committed image remains
+// intact until the transaction has been published successfully.
+struct Pager {
+	@private var image bytes
+	@private var changes Versions
+	@private var committed Header
+	@private_set var layout Layout
+	var header Header
+
+	@private
+	func new(source @owned bytes, settings Header) {
+		pending this.image = move(source)
+		pending this.changes = Versions.new()?
+		this.layout = Layout.from_size(settings.usable()?)?
+		this.header = settings
+		this.committed = settings
+	}
+
+	static func memory(page_size usize = 4096, encoding Encoding = Encoding.utf8,
+			reserved byte = 0) Result<@owned Pager> {
+		initial := Header{page_size: page_size, encoding: encoding, reserved: reserved}
+		usable := initial.usable()?
+		pending data := bytes.new(page_size)?
+		data.resize(page_size)?
+		initial.write(data.view_mut())?
+		// Page 1 starts as the single empty leaf of sqlite_schema.
+		data.set(100, 13)?
+		data.write_be(105, uint16(usable & 65535))?
+		return Pager.new(move(data), initial)
+	}
+
+	static func load(source @owned bytes) Result<@owned Pager> {
+		pending data := move(source)
+		size := page_size_of(data)?
+		if size == 0 || data.len % size != 0 {
+			return_err CommonError.InvalidValue
+		}
+		settings := Header.read(data, uint32.try_from(data.len / size)?)?
+		return Pager.new(move(data), settings)
+	}
+
+	@no_heap
+	func destroy() {
+		this.changes.destroy()
+		this.image.destroy()
+	}
+
+	@pure @inline
+	func dirty() @borrow(this) uint32[] => this.changes.changed()
+
+	@pure @inline
+	func committed_bytes() @borrow(this) byte[] => this.image.view()
+
+	@pure
+	func original(id uint32) Result<@borrow(this.image) byte[]> {
+		if id > this.committed.pages {
+			return this.image.prefix(0)
+		}
+		start := offset_of(id, this.committed.page_size)?
+		return this.image.slice(start, checked(start + this.committed.page_size)?)
+	}
+
+	@pure
+	func read(id uint32) Result<@borrow(this) byte[]> {
+		if id == 0 || id > this.header.pages {
+			return_err CommonError.InvalidValue
+		}
+		chosen := this.changes.find(id)?
+		if chosen != 0 {
+			return this.changes.page(chosen)
+		}
+		if id > this.committed.pages {
+			return_err CommonError.InvalidValue
+		}
+		return this.original(id)
+	}
+
+	func edit(id uint32) Result<@borrow_mut(this) byte[]> {
+		if id == 0 || id > this.header.pages {
+			return_err CommonError.InvalidValue
+		}
+		return this.changes.writable(id, this.original(id)?, this.header.page_size)
+	}
+
+	func grow() Result<uint32> {
+		count := this.header.pages
+		if count >= max_page || this.header.page_size == 0 {
+			return_err CommonError.CapacityExceeded
+		}
+		id := count + 1
+		// The pending-lock page must never be allocated to a tree.
+		if usize(id) == checked(0x40000000 / this.header.page_size + 1)? {
+			id = checked(id + 1)?
+		}
+		@borrow_mut fresh := this.changes.writable(id, this.original(id)?, this.header.page_size)?
+		fresh.fill(0)
+		this.header.pages = id
+		return id
+	}
+
+	@no_heap @inline
+	func begin() Result<Savepoint> => this.changes.begin(this.header)
+
+	@no_heap
+	func rollback(mark Savepoint) Result {
+		this.header = this.changes.rollback(mark)?
+	}
+
+	@no_heap @inline
+	func release(mark Savepoint) Result => this.changes.release(mark)
+
+	@no_heap
+	func discard() {
+		this.header = this.committed
+		this.changes.clear()
+	}
+
+	// Resolve every fallible allocation before writing a journal.
+	func prepare() Result {
+		this.header.validate()?
+		if this.header.page_size != this.committed.page_size || this.header.reserved != this.committed.reserved {
+			return_err CommonError.InvalidArgument
+		}
+		total := checked(usize(this.header.pages) * this.header.page_size)?
+		this.image.ensure_capacity(total)?
+		next := this.header
+		// The file change counter rolls over modulo 2^32 by design.
+		next.generation = unchecked(this.committed.generation + 1)
+		next.writer_version = 0
+		next.write(this.edit(1)?)?
+		this.header = next
+	}
+
+	func publish() Result {
+		this.image.resize(checked(usize(this.header.pages) * this.header.page_size)?)?
+		for id in this.changes.changed() {
+			if id <= this.header.pages {
+				index := this.changes.find(id)?
+				start := offset_of(id, this.header.page_size)?
+				this.image.view_mut().copy_at(start, this.changes.page(index)?)?
+			}
+		}
+		this.committed = this.header
+		this.changes.clear()
+	}
+
+	func commit() Result {
+		this.prepare()?
+		this.publish()?
+	}
+}

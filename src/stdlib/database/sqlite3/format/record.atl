@@ -1,0 +1,129 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#record_format
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbeaux.c#L3853-L3895
+
+from std.database.sqlite3.value import Value
+import std.database.sqlite3.format.varint
+from std.errors import CommonError
+from std.math import is_nan
+
+@pure
+func payload_size(serial uint64) Result<usize> {
+	if serial >= 12 {
+		return usize.try_from((serial - 12) >> 1)
+	}
+	switch serial {
+		case 0, 8, 9:
+			return 0
+		case 1, 2, 3, 4:
+			return usize(serial)
+		case 5:
+			return 6
+		case 6, 7:
+			return 8
+		default:
+			return_err CommonError.InvalidValue
+	}
+}
+
+// SQLite stores signed integers most significant byte first. Start the
+// accumulator with the extension bits, including for 24 and 48 bit data.
+@private @pure
+func signed(input byte[]) Result<int64> {
+	if input.len == 0 || input.len > 8 {
+		return_err CommonError.InvalidValue
+	}
+	number := input[0] >= 128 ? int64(-1) : int64(0)
+	for part in input {
+		number = (number << 8) | int64(part)
+	}
+	return number
+}
+
+struct Field {
+	@readonly @required var serial uint64
+	@readonly @required @borrow var data byte[]
+
+	@pure @inline
+	func is_text() bool => this.serial >= 13 && this.serial & 1 != 0
+
+	@pure
+	func value() Result<@borrow(this.data) Value> {
+		switch this.serial {
+			case 0:
+				return Value.Null
+			case 1, 2, 3, 4, 5, 6:
+				return Value.Integer(signed(this.data)?)
+			case 7:
+				number := float64.from_bits(this.data.read_be<uint64>(0)?)
+				if is_nan(number) {
+					return Value.Null
+				}
+				return Value.Real(number)
+			case 8, 9:
+				return Value.Integer(this.serial == 8 ? int64(0) : int64(1))
+			case 10, 11:
+				return_err CommonError.InvalidValue
+			default:
+				if this.is_text() {
+					return Value.Text(string.from_utf8(this.data)?)
+				}
+				return Value.Blob(this.data)
+		}
+	}
+}
+
+// A record stores its serial types together, followed by the bodies.
+// Advance both offsets only after the entire next field fits.
+struct Record {
+	@readonly @required @borrow var data byte[]
+	@private var split, header, body usize
+
+	@pure
+	static func open(input byte[]) Result<@borrow(input) Record> {
+		first := varint.read(input)?
+		start := usize.try_from(first.value)?
+		if start < first.size || start > input.len {
+			return_err CommonError.InvalidValue
+		}
+		return Record{data: input, split: start, header: first.size, body: start}
+	}
+
+	@no_heap
+	func next() Result<@borrow(this.data) Field?> {
+		if this.header == this.split {
+			if this.body != this.data.len {
+				return_err CommonError.InvalidValue
+			}
+			return null
+		}
+		kind := varint.read(this.data.slice(this.header, this.split)?)?
+		size := payload_size(kind.value)?
+		start := this.body
+		if start > this.data.len || size > this.data.len - start {
+			return_err CommonError.InvalidValue
+		}
+		end := start + size
+		part := this.data[start..end]
+		this.header = checked(this.header + kind.size)?
+		this.body = end
+		return Field{serial: kind.value, data: part}
+	}
+
+	@no_heap
+	func read() Result<@borrow(this.data) Value> {
+		if field := this.next()? {
+			return field.value()
+		}
+		return_err CommonError.NotFound
+	}
+
+	@no_heap
+	func finish() Result {
+		if this.header != this.split || this.body != this.data.len {
+			return_err CommonError.InvalidValue
+		}
+	}
+}

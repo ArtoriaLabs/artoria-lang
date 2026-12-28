@@ -1,0 +1,156 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_savepoint.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L430-L450
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L7011-L7116
+
+from std.collections.map import Map
+from std.database.sqlite3.format.header import Header
+from std.errors import CommonError
+
+struct Savepoint {
+	@internal @required var boundary, parent, level usize
+	@internal @required var snapshot Header
+}
+
+@private
+struct Version {
+	var id uint32
+	var previous usize
+	var data bytes
+}
+
+// One-based positions. The committed page is position zero. The map
+// points at the newest copy of a page, regardless of savepoint depth.
+struct Versions {
+	@private var pages List<@owned Version>
+	@private var latest Map<uint32, usize>
+	@private var boundary, depth usize
+
+	@pure @inline
+	func changed() @borrow(this) uint32[] => this.latest.keys()
+
+	@no_heap
+	func begin(header Header) Result<Savepoint> {
+		this.depth = checked(this.depth + 1)?
+		mark := Savepoint{boundary: this.pages.len, parent: this.boundary, level: this.depth, snapshot: header}
+		this.boundary = this.pages.len
+		return mark
+	}
+
+	@pure
+	func find(id uint32) Result<usize> {
+		if index := this.latest.find(id)? {
+			return this.latest.values().at(index)?
+		}
+		return 0
+	}
+
+	@pure
+	func page(position usize) Result<@borrow(this) byte[]> {
+		if position == 0 || position > this.pages.len {
+			return_err CommonError.Bounds
+		}
+		return this.pages[position - 1].data.view()
+	}
+
+	@private
+	func publish(id uint32, previous usize, data @owned bytes) Result<usize> {
+		pending storage := move(data)
+		pending version := Version.new()?
+		version.id = id
+		version.previous = previous
+		version.data = move(storage)
+		next := checked(this.pages.len + 1)?
+		this.pages.ensure_capacity(next)?
+		this.latest.set(id, next)?
+		this.pages.append(move(version))?
+		return next
+	}
+
+	func writable(id uint32, committed byte[], size usize) Result<@borrow_mut(this) byte[]> {
+		index := this.find(id)?
+		if index == 0 {
+			pending page_data := bytes.copy_of(committed)?
+			if page_data.len != size {
+				if page_data.len != 0 {
+					return_err CommonError.InvalidValue
+				}
+				page_data.resize(size)?
+			}
+			index = this.publish(id, 0, move(page_data))?
+		} else if index <= this.boundary {
+			pending copy := bytes.copy_of(this.page(index)?)?
+			index = this.publish(id, index, move(copy))?
+		}
+		if index == 0 || index > this.pages.len {
+			return_err CommonError.InvalidValue
+		}
+		return this.pages[index - 1].data.view_mut()
+	}
+
+	@private @pure
+	func check(mark Savepoint) Result {
+		if mark.level != this.depth || mark.boundary != this.boundary ||
+				mark.parent > mark.boundary || mark.boundary > this.pages.len || this.depth == 0 {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	@no_heap
+	func rollback(mark Savepoint) Result<Header> {
+		this.check(mark)?
+		for this.pages.len > mark.boundary {
+			scoped version := this.pages.pop()?
+			if version.previous == 0 {
+				_ = this.latest.remove(version.id)?
+			} else {
+				@borrow_mut current := this.latest.get_mut(version.id)?
+				current = version.previous
+			}
+		}
+		this.boundary = mark.parent
+		this.depth = checked(this.depth - 1)?
+		return mark.snapshot
+	}
+
+	// Keep at most one version per page per active level. Releasing a
+	// statement transfers ownership of its page buffers to its parent.
+	@no_heap
+	func release(mark Savepoint) Result {
+		this.check(mark)?
+		// Walk backwards. Every version moved down from the tail has
+		// already been promoted and only its map position can change.
+		end := this.pages.len
+		for end > mark.boundary {
+			end--
+			previous := (this.pages.at(end)?).previous
+			if previous <= mark.parent {
+				continue
+			}
+			if previous > mark.boundary {
+				return_err CommonError.InvalidValue
+			}
+			pending newer := this.pages.swap_remove(end)?
+			if end < this.pages.len {
+				@borrow_mut moved := this.latest.get_mut(this.pages[end].id)?
+				moved = end + 1
+			}
+			newer.previous = (this.pages.at(previous - 1)?).previous
+			@borrow_mut current := this.latest.get_mut(newer.id)?
+			current = previous
+			this.pages.set(previous - 1, move(newer))?
+		}
+		this.boundary = mark.parent
+		this.depth = checked(this.depth - 1)?
+	}
+
+	@no_heap
+	func clear() {
+		this.pages.clear()
+		this.latest.clear()
+		this.boundary = 0
+		this.depth = 0
+	}
+}

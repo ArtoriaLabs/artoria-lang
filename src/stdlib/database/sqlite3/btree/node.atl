@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#b_tree_pages
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L1242-L1385
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L2218-L2272
+
+from std.database.sqlite3.btree.layout import Kind, Layout
+from std.database.sqlite3.format.header import header_size
+import std.database.sqlite3.format.varint
+from std.errors import CommonError
+from std.memory.layout import bit_cast
+
+struct Cell {
+	@readonly @required @borrow var encoded, payload byte[]
+	var size usize
+	var key int64
+	var child, overflow uint32
+}
+
+// The reserved page trailer is excluded even for a fragmented page.
+// Page 1 alone has the database header before the b-tree header.
+struct Node {
+	@readonly @required @borrow var data byte[]
+	@readonly @required var layout Layout
+	@readonly @required var kind Kind
+	@readonly @required var count, pointers, top usize
+	@readonly @required var right uint32
+
+	@pure
+	static func open(page byte[], id uint32, limits Layout) Result<@borrow(page) Node> {
+		if id == 0 || limits.usable < 480 || limits.usable > page.len {
+			return_err CommonError.InvalidValue
+		}
+		data := page.prefix(limits.usable)
+		start := id == 1 ? header_size : usize(0)
+		prefix := data.drop(start)
+		if prefix.len < 12 || prefix[7] > 60 {
+			return_err CommonError.InvalidValue
+		}
+		kind := Kind.parse(prefix[0])?
+		n := usize(prefix.read_be<uint16>(3)?)
+		offset := kind.prefix_size(id)
+		end := usize(prefix.read_be<uint16>(5)?)
+		if end == 0 {
+			end = 65536
+		}
+		if end > data.len || offset > end || n > (end - offset) / 2 {
+			return_err CommonError.InvalidValue
+		}
+		var last uint32
+		if !kind.leaf() {
+			last = prefix.read_be<uint32>(8)?
+			if last <= 1 {
+				return_err CommonError.InvalidValue
+			}
+		}
+		return Node{data: data, layout: limits, kind: kind, count: n, pointers: offset, top: end, right: last}
+	}
+
+	@pure @inline
+	func slot(index usize) Result<usize> {
+		if index >= this.count {
+			return_err CommonError.Bounds
+		}
+		start := usize(this.data.read_be<uint16>(checked(this.pointers + index * 2)?)?)
+		if start < this.top || start >= this.data.len {
+			return_err CommonError.InvalidValue
+		}
+		return start
+	}
+
+	@pure
+	func child(index usize) Result<uint32> {
+		if this.kind.leaf() {
+			return_err CommonError.InvalidArgument
+		}
+		if index == this.count {
+			return this.right
+		}
+		id := this.data.read_be<uint32>(this.slot(index)?)?
+		if id <= 1 {
+			return_err CommonError.InvalidValue
+		}
+		return id
+	}
+
+	// A point lookup in a table only needs the key. Avoid decoding
+	// payloads, allocating overflow buffers or touching other pages.
+	@pure @inline
+	func key(index usize) Result<int64> {
+		data := this.data.drop(this.slot(index)?)
+		if this.kind == Kind.table_branch {
+			return bit_cast<int64>((varint.read(data.drop(4))?).value)
+		}
+		if this.kind != Kind.table_leaf {
+			return_err CommonError.InvalidArgument
+		}
+		length := varint.read(data)?
+		return bit_cast<int64>((varint.read(data.drop(length.size))?).value)
+	}
+
+	@pure
+	func lower_bound(rowid int64) Result<usize> {
+		left := usize(0)
+		right := this.count
+		for left < right {
+			middle := checked(left + (right - left) / 2)?
+			if this.key(middle)? < rowid {
+				left = checked(middle + 1)?
+			} else {
+				right = middle
+			}
+		}
+		return left
+	}
+
+	@pure
+	func cell(index usize) Result<@borrow(this.data) Cell> {
+		data := this.data.drop(this.slot(index)?)
+		var first usize
+		var id, overflow uint32
+		var size usize
+		var key_value int64
+		if !this.kind.leaf() {
+			id = data.read_be<uint32>(0)?
+			if id <= 1 {
+				return_err CommonError.InvalidValue
+			}
+			first = 4
+		}
+		if this.kind != Kind.table_branch {
+			length := varint.read(data.drop(first))?
+			if length.value > 0x7fffffff {
+				return_err CommonError.InvalidValue
+			}
+			size = usize(length.value)
+			first = checked(first + length.size)?
+		}
+		if this.kind.table() {
+			row := varint.read(data.drop(first))?
+			key_value = bit_cast<int64>(row.value)
+			first = checked(first + row.size)?
+		}
+		here := this.layout.local(this.kind, size)?
+		end := checked(first + here)?
+		span := end
+		if here < size {
+			overflow = data.read_be<uint32>(end)?
+			if overflow <= 1 {
+				return_err CommonError.InvalidValue
+			}
+			span = checked(end + 4)?
+		}
+		wire_end := span
+		if span < 4 {
+			span = 4
+		}
+		if first > end || end > data.len || span > data.len {
+			return_err CommonError.InvalidValue
+		}
+		return Cell{
+			child: id, key: key_value, size: size, overflow: overflow,
+			encoded: data.prefix(wire_end), payload: data[first..end],
+		}
+	}
+}

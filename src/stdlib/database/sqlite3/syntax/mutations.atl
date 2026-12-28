@@ -1,0 +1,142 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_insert.html
+// https://sqlite.org/lang_upsert.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L957-L1125
+
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Statement, Upsert
+from std.database.sqlite3.syntax.tree import Chain, Node, Op, Tree
+from std.database.sqlite3.syntax.expressions import expression, names, sorting
+from std.database.sqlite3.syntax.query import select_query, projection, target, sources, indexed_by, limits
+from std.database.sqlite3.syntax.precedence import query_start
+from std.errors import CommonError
+
+@no_heap
+func conflict_mode(@borrow_mut tree Tree) Result<K> {
+	mode := tree.kind()
+	switch mode {
+		case K.rollback_kw, K.abort_kw, K.fail_kw, K.ignore_kw, K.replace_kw:
+			_ = tree.source.take()
+			return mode
+		default:
+			return_err CommonError.InvalidValue
+	}
+}
+
+@private
+func assignments(@borrow_mut tree Tree) Result<usize> {
+	tree.source.require(K.set_kw)?
+	var chain Chain
+	for {
+		column := Node{op: Op.assignment}
+		if tree.source.consume(K.open) {
+			column.left = names(tree)?
+			tree.source.require(K.close)?
+		} else {
+			column.token = tree.source.name()?
+		}
+		tree.source.require(K.equal)?
+		column.right = expression(tree)?
+		tree.push(chain, column)?
+		if !tree.source.consume(K.comma) {
+			return chain.first
+		}
+	}
+}
+
+@private
+func upserts(@borrow_mut plan Plan) Result<usize> {
+	var chain Chain
+	for plan.tree.source.consume(K.on_kw) {
+		plan.tree.source.require(K.conflict_kw)?
+		var clause Upsert
+		if plan.tree.source.consume(K.open) {
+			clause.keys = sorting(plan.tree)?
+			plan.tree.source.require(K.close)?
+			if plan.tree.source.consume(K.where_kw) {
+				clause.predicate = expression(plan.tree)?
+			}
+		}
+		plan.tree.source.require(K.do_kw)?
+		if !plan.tree.source.consume(K.nothing_kw) {
+			plan.tree.source.require(K.update_kw)?
+			clause.assignments = assignments(plan.tree)?
+			if plan.tree.source.consume(K.where_kw) {
+				clause.filter = expression(plan.tree)?
+			}
+		}
+		plan.conflicts.append(clause)?
+		if chain.last == 0 {
+			chain.first = plan.conflicts.len
+		} else {
+			@borrow_mut prior := plan.conflicts.at_mut(chain.last - 1)?
+			prior.next = plan.conflicts.len
+		}
+		chain.last = plan.conflicts.len
+		if clause.keys == 0 {
+			break
+		}
+	}
+	return chain.first
+}
+
+func mutation(@borrow_mut plan Plan, @borrow_mut statement Statement) Result {
+	if query_start(plan.tree.kind()) {
+		statement.kind = K.select_kw
+		statement.query = select_query(plan.tree, statement.ctes)?
+		return
+	}
+	statement.kind = plan.tree.kind()
+	_ = plan.tree.source.take()
+	switch statement.kind {
+		case K.replace_kw:
+			statement.kind = K.insert_kw
+			statement.mode = K.replace_kw
+		case K.insert_kw, K.update_kw:
+			if plan.tree.source.consume(K.or_kw) {
+				statement.mode = conflict_mode(plan.tree)?
+			}
+		case K.delete_kw:
+			plan.tree.source.require(K.from_kw)?
+		default:
+			return_err CommonError.InvalidValue
+	}
+	if statement.kind == K.insert_kw {
+		plan.tree.source.require(K.into_kw)?
+	}
+	target(plan.tree, statement.relation)?
+	if plan.tree.source.consume(K.as_kw) {
+		statement.relation.alias = plan.tree.source.name()?
+	}
+	if statement.kind == K.insert_kw {
+		if plan.tree.source.consume(K.open) {
+			statement.columns = names(plan.tree)?
+			plan.tree.source.require(K.close)?
+		}
+		if plan.tree.source.consume(K.default_kw) {
+			plan.tree.source.require(K.values_kw)?
+		} else {
+			statement.query = select_query(plan.tree)?
+			statement.upsert = upserts(plan)?
+		}
+	} else {
+		indexed_by(plan.tree, statement.relation)?
+		if statement.kind == K.update_kw {
+			statement.assignments = assignments(plan.tree)?
+			if plan.tree.source.consume(K.from_kw) {
+				statement.selection.tables = sources(plan.tree)?
+			}
+		}
+		if plan.tree.source.consume(K.where_kw) {
+			statement.selection.filter = expression(plan.tree)?
+		}
+	}
+	if plan.tree.source.consume(K.returning_kw) {
+		statement.returning = projection(plan.tree)?
+	}
+	if statement.kind != K.insert_kw {
+		limits(plan.tree, statement.selection)?
+	}
+}
