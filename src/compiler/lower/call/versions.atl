@@ -9,7 +9,15 @@ from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.model import Form, Mode, Model
 from compiler.ir.code import Code
-from compiler.ir.inline.templates import BoundBody, Callbacks
+from compiler.ir.inline.templates import Binding, BoundBody
+
+// Keep the original declaration reachable for implicit effect diagnostics.
+// Instantiated templates already have a separate body check.
+@pure
+func can_bind(m Model, fn int64) bool {
+	info := m.info(fn)
+	return info.origin != fn || info.pure || m.tree.has(m.node(fn).attrs, Modifier.no_heap)
+}
 
 // The dependency range belongs to this body. A specialized inline
 // wrapper can call a different set of symbols than its generic template.
@@ -27,11 +35,28 @@ func reserve_body(@borrow_mut m Model, fn, expansion int64) Result<int64> {
 	return symbol
 }
 
+// Charge each successive version against a smaller size budget.
+// Bounding the chain also keeps lookup independent of the call count.
+@private const max_copies usize = 4
+
+@private @pure
+func matches(saved, actual Binding[]) bool {
+	if saved.len != actual.len {
+		return false
+	}
+	for entry, other in zip_shortest(saved, actual) {
+		if entry.param != other.param || entry.target != other.target {
+			return false
+		}
+	}
+	return true
+}
+
 // A clone keeps the original ABI and type bindings. The body is queued
 // like any other dependency, so recursive calls find the same symbol
 // without recursively walking the call graph during specialization.
 @private
-func version(@borrow_mut m Model, @borrow_mut c Code, fn int64, targets Callbacks) Result<int64> {
+func version(@borrow_mut m Model, @borrow_mut c Code, fn int64, selected usize) Result<int64> {
 	first := c.templates.bound.find(fn)?
 	var head int64
 	if first != null {
@@ -39,9 +64,10 @@ func version(@borrow_mut m Model, @borrow_mut c Code, fn int64, targets Callback
 	}
 	id := head
 	var copies usize
-	for id != 0 && copies < 4 {
+	for id != 0 && copies < max_copies {
 		body := c.templates.bound.get(id)?
-		if body.targets.same(targets) {
+		if matches(c.templates.bindings.slice(body.first, body.limit)?, c.templates.bindings.drop(selected)) {
+			c.templates.bindings.truncate(selected)?
 			return id
 		}
 		id = body.next
@@ -51,59 +77,48 @@ func version(@borrow_mut m Model, @borrow_mut c Code, fn int64, targets Callback
 	// normal indirect version. Bound both work and emitted code per body.
 	decl := m.node(fn)
 	nodes := checked(decl.third - m.tree.node(decl.third).right)?
-	if copies >= 4 || nodes > c.level.inline_budget() >> uint64(copies) {
+	if copies >= max_copies || nodes > c.level.inline_budget() >> uint64(copies) {
+		c.templates.bindings.truncate(selected)?
 		return fn
 	}
 	symbol := reserve_body(m, fn, 0)?
 	c.templates.bound.set(fn, BoundBody{next: symbol})?
-	c.templates.bound.set(symbol, BoundBody{source: fn, next: head, targets: targets})?
+	c.templates.bound.set(symbol, BoundBody{
+		source: fn, next: head, first: selected, limit: c.templates.bindings.len,
+	})?
 	return symbol
 }
 
 func fixed_target(@borrow_mut m Model, @borrow_mut c Code, fn, start int64) Result<int64> {
-	// Bail out before looking up the signature on ordinary calls.
-	first := usize.try_from(start)?
-	var known bool
-	for i in first..c.args.len {
-		if c.args[i].callback != 0 {
-			known = true
-			break
-		}
-	}
-	if !known {
-		return fn
-	}
 	decl := m.node(fn)
 	info := m.info(fn)
 	if decl.op != Op.function || decl.third == 0 || info.foreign || info.provided || info.slot != 0 ||
 			m.tree.has(decl.attrs, Modifier.exported) || m.tree.has(decl.attrs, Modifier.cold) ||
-			(info.origin == fn && !info.pure && !m.tree.has(decl.attrs, Modifier.no_heap)) {
+			!can_bind(m, fn) {
 		return fn
 	}
-	var selected Callbacks
-	var index usize
+	selected := c.templates.bindings.len
+	index := usize.try_from(start)?
 	ret := m.typ(info.typ)
 	if ret.returns_buffer() && !ret.returns_address(info.mode) {
-		index++
+		checked(index++)?
 	}
 	if info.receiver != 0 && !m.tree.has(decl.attrs, Modifier.static_decl) {
-		index++
+		checked(index++)?
 	}
-	known = false
 	param := m.first_param(fn)
-	for param != 0 && index < selected.targets.len {
-		@borrow actual := c.args.at(checked(first + index)?)?
+	for param != 0 && index < c.args.len {
+		@borrow actual := c.args[index]
 		if actual.form == Form.callable && actual.callback != 0 && m.tree.has(m.tree.node(param).attrs, Modifier.readonly) {
 			input := m.param_info(fn, param)
 			if input.mode == Mode.plain && input.typ == actual.typ {
-				selected.targets[index] = actual.callback
-				known = true
+				c.templates.bindings.append(Binding{param: param, target: actual.callback})?
 			}
 		}
 		param = m.tree.node(param).next
 		index++
 	}
-	if !known {
+	if c.templates.bindings.len == selected {
 		return fn
 	}
 	return version(m, c, fn, selected)

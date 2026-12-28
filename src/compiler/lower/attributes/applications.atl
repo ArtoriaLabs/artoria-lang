@@ -3,7 +3,7 @@
 
 from compiler.ir.code import Code
 from compiler.lower.attributes.catalogs import plan, query
-from compiler.lower.attributes.constants import value
+from compiler.lower.attributes.constants import value, computed
 from compiler.lower.attributes.constraints import check_conflicts, check_member
 from compiler.lower.attributes.definitions import definitions, bounds
 from compiler.lower.attributes.unique import Keys
@@ -13,7 +13,8 @@ from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.metadata import schema, applied, control
 from compiler.frontend.syntax.tree import Node, Op
 from compiler.frontend.types.attributes.data import Application, Definition, Fact, Property
-from compiler.frontend.types.model import Model
+from compiler.frontend.types.model import Model, RecordFeatures
+from compiler.lower.attributes.specialize import delay, bind_options
 from compiler.frontend.types.callables import matches
 from std.attributes.usage import AttributeUsage
 
@@ -37,23 +38,16 @@ func supplied(@borrow_mut m Model, @borrow p Property, target, index, token int6
 // Resolve each supplied name once, even if most properties are omitted.
 @private
 func bind_arguments(@borrow_mut m Model, @borrow d Definition, args, start int64) Result<void, Error> {
-	m.metadata.values.resize(checked(usize(start + d.count))?)?
+	m.metadata.values.resize(usize.try_from(checked(start + d.count)?)?)?
 	current := args
 	for current != 0 {
 		item := m.tree.node(current)
 		name := m.tree.text(item.token)
-		var i int64
-		for i < d.count {
-			@borrow p := m.metadata.properties.at(unchecked(d.first + i))?
-			if m.tree.text(m.tree.node(p.decl).token) == name {
-				break
-			}
-			i++
-		}
-		slot := unchecked(start + i)
-		if i == d.count {
+		field := m.field(m.info(d.decl).typ, name)
+		if m.node(field).op != Op.field {
 			return_err m.tree.issue(item.token, Reason.attribute_argument, f"unknown attribute property {name}"?)
 		}
+		slot := checked(start + int64(m.info(field).slot))?
 		previous := m.metadata.values.at(slot)?
 		if previous != 0 {
 			return_err m.tree.issue(m.tree.node(previous).token, Reason.attribute_argument, f"repeated attribute property {name}"?)
@@ -91,6 +85,9 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
 			return_err m.tree.issue(a.token, Reason.attribute_duplicate, "duplicate attribute", m.tree.node(other.node).token)
 		}
 	}
+	enclosing_record := parent == 0 ? target : parent
+	owner_node := m.tree.node(enclosing_record)
+	params := owner_node.op == Op.record && site != AttributeUsage.method ? owner_node.right : int64(0)
 	entry := Application{node: id, schema: projection, start: m.metadata.values.len, next: info.annotations}
 	if d.count != 0 || a.left != 0 {
 		bind_arguments(m, d, a.left, entry.start)?
@@ -107,6 +104,10 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
 			if p.source != Fact.none && p.source != Fact.field_name {
 				return_err m.tree.issue(item.token, Reason.attribute_argument, "this property is supplied by the compiler", m.tree.node(p.decl).token)
 			}
+			if params != 0 && computed(m, params, item.left) {
+				delay(m, entry, item.left, i)?
+				continue
+			}
 			bits = value(m, c, item.left, p.typ)?
 		} else if p.optional {
 			bits = p.fallback
@@ -118,7 +119,16 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
 		}
 		m.metadata.values.set(slot, bits)?
 	}
-	if d.first_conflict != d.end_conflict {
+	if entry.deferred != 0 {
+		if enclosing_record == target {
+			info.features = info.features | RecordFeatures.dependent_attributes
+		} else {
+			owner_info := m.info(enclosing_record)
+			owner_info.features = owner_info.features | RecordFeatures.dependent_attributes
+			m.details.set(enclosing_record, owner_info)?
+		}
+	} else if d.first_conflict != d.end_conflict &&
+		(params == 0 || !m.info(enclosing_record).features.has(RecordFeatures.dependent_attributes)) {
 		enclosing := site == AttributeUsage.variant ? int64(0) : parent
 		check_conflicts(m, d, entry, enclosing, m.tree.node(target).token)?
 	}
@@ -139,7 +149,7 @@ func apply(@borrow_mut m Model, @borrow_mut c Code, @borrow_mut keys Keys,
 			return_err m.tree.issue(m.tree.node(target).token, Reason.attribute_constraint, "missing attribute on enclosing type", m.tree.node(required).token)
 		}
 		member := m.tree.node(target)
-		if !entry.is_group() {
+		if !entry.is_group() && entry.deferred == 0 {
 			if owner.right == 0 {
 				check_member(m, d, entry, parent, target, member)?
 			}
@@ -220,6 +230,7 @@ func annotate(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
 			id = n.next
 		}
 	}
+	bind_options(m)?
 	for owner in m.metadata.group_owners {
 		check_groups(m, owner, keys)?
 	}

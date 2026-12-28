@@ -1,0 +1,121 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.evaluation.context import Evaluation, Scalar, Scope
+from compiler.frontend.evaluation.expressions import expression
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.metadata import applied, standard
+from compiler.frontend.syntax.scope import resolve_type_name
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Node, Op
+from compiler.frontend.types.model import Form, Model
+from compiler.frontend.types.resolve import resolve_type
+
+// The evaluator keeps the owner type as the identity of an annotation.
+// Two specializations can share a layout while supplying different options.
+func attribute_query(@borrow_mut m Model, call Node) Result<Scalar, Error> {
+	callee := m.tree.node(call.left)
+	first := callee.right
+	second := m.tree.node(first).next
+	name := m.tree.node(second)
+	if callee.op != Op.generic || second == 0 || name.next != 0 || call.right != 0 {
+		return_err m.tree.issue(call.token, Reason.attribute_argument,
+			"attribute_of<T, A>() expects a type, an attribute declaration and no values")
+	}
+	marker := resolve_type_name(m.tree, name.token)
+	typ := m.info(marker).typ
+	if name.op != Op.type_name || name.left != 0 || name.attrs != 0 || m.typ(typ).form != Form.attribute {
+		return_err m.tree.issue(name.token, Reason.attribute_type, "expected an attribute declaration")
+	}
+	target := resolve_type(m, first)?
+	t := m.typ(target)
+	if !t.parameter && !m.info(t.decl).proof && applied(m.tree, m.node(t.decl).attrs, marker) == 0 {
+		return_err m.tree.issue(m.tree.node(first).token, Reason.metadata_access,
+			f"the requested type does not declare @{m.tree.text(m.node(marker).token)}"?, m.node(marker).token)
+	}
+	return Scalar{typ: typ, bits: uint64.wrap(target)}
+}
+
+// Globals, defaults and other annotations can refer to a property before
+// the metadata pass. Evaluate just that initializer in its declaring scope.
+// Reuse the caller's evaluation budget, including for recursive references.
+@private
+func initializer(@borrow_mut m Model, @borrow_mut session Evaluation, owner, marker, field int64,
+	depth int32, active bool) Result<Scalar, Error> {
+	site := m.node(owner)
+	decl := m.tree.node(field)
+	annotation := m.tree.node(applied(m.tree, site.attrs, marker))
+	explicit := m.tree.find(annotation.left, m.tree.text(decl.token))
+	id := explicit != 0 ? m.tree.node(explicit).left : decl.right
+	if id == 0 {
+		if applied(m.tree, decl.attrs, standard(m.tree, "type_name")) != 0 {
+			label := m.tree.text(site.token)
+			key := m.static_strings.intern(label, 0)?
+			return Scalar{typ: m.text, bits: uint64(key)}
+		}
+		return_err m.tree.issue(annotation.token, Reason.attribute_argument,
+			f"missing required attribute property {m.tree.text(decl.token)}"?, decl.token)
+	}
+	caller := m.context()
+	m.begin_body()
+	typ := resolve_type(m, decl.left)?
+	if explicit != 0 {
+		_ = m.enter_instance(owner)
+	}
+	value := expression(m, session, Scope{}, id, typ, depth, active)?
+	m.restore_context(caller)
+	if value.typ != typ {
+		return_err m.tree.issue(m.tree.node(id).token, Reason.attribute_type,
+			"expected a constant matching the attribute property type", decl.token)
+	}
+	return value
+}
+
+func attribute_property(@borrow_mut m Model, @borrow_mut session Evaluation, value Scalar,
+	token int64, depth int32, active bool) Result<Scalar, Error> {
+	field := m.field(value.typ, m.tree.text(token))
+	if m.node(field).op != Op.field {
+		return_err m.tree.issue(token, Reason.metadata_access, "unknown attribute property")
+	}
+	t := m.typ(int64.wrap(value.bits))
+	spec := m.info(field)
+	if t.parameter || m.info(t.decl).proof {
+		// A generic body checks the property's type. Only a concrete
+		// specialization can check the application and supply a value.
+		if spec.typ == m.text {
+			return Scalar{typ: m.text, bits: uint64.wrap(m.intern_text("")?)}
+		}
+		return Scalar{typ: spec.typ}
+	}
+	marker := m.typ(value.typ).decl
+	entry := m.metadata.find(m.annotation_head(t.decl), marker)
+	if entry.node != 0 && entry.deferred == 0 {
+		bits := m.metadata.values.at(checked(entry.start + int64(spec.slot))?)?
+		return Scalar{typ: spec.typ, bits: uint64.wrap(bits)}
+	}
+	return initializer(m, session, t.decl, marker, field, depth, active)
+}
+
+// Use the same declaration order as @field_index. An inherited field
+// belongs to its declaring type; its ordinal can overlap a derived one.
+func field_position(@borrow_mut m Model, call Node, caller int64) Result<int64, Error> {
+	field := m.tree.node(call.right)
+	owner := m.tree.node(field.left)
+	if m.tree.node(call.left).op == Op.generic || field.op != Op.member || field.next != 0 ||
+			m.tree.text(field.third) != "." || (owner.op != Op.name && owner.op != Op.generic && owner.op != Op.member) {
+		return_err m.tree.issue(call.token, Reason.attribute_argument,
+			"field_index_of expects a declared field or variant, e.g. field_index_of(Packet.payload)")
+	}
+	typ := resolve_type(m, field.left)?
+	id := m.field(typ, m.tree.text(field.token))
+	n := m.node(id)
+	info := m.info(id)
+	if (n.op != Op.field && n.op != Op.variant) || m.tree.has(n.attrs, Modifier.static_decl) ||
+			(n.op == Op.field && info.receiver != typ) {
+		return_err m.tree.issue(field.token, Reason.metadata_access, "expected an instance field or variant declared on this type")
+	}
+	if !m.accessible(id, caller, m.tree.file_of(field.token), typ) {
+		return_err m.tree.issue(field.token, Reason.unexported, f"field {m.tree.text(field.token)} is inaccessible here"?)
+	}
+	return int64(info.slot)
+}

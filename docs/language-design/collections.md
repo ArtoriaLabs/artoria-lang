@@ -95,6 +95,39 @@ the current allocation.
   elements left. `.swap_remove(i)` fills the gap with the last element in constant
   time. Both return the removed element, including its ownership.
 
+## Ordering
+
+```atl
+from std.collections.order import sort, argsort, permute, lower_bound
+
+sort(values[..])
+first := lower_bound(values[..], needle)
+scoped rows := argsort(times.view())?
+permute(times.view_mut(), rows.view())?
+permute(prices.view_mut(), rows.view())?
+```
+
+`sort` uses no heap and falls back to heap sort to bound worst-case work.
+`stable_sort(data)?` preserves ties. `argsort(data)?` returns stable
+destination-to-source indices. `permute` checks length, bounds and
+uniqueness before moving any elements. For sorted inputs, `lower_bound`
+and `upper_bound` give the start and exclusive end of an equal range.
+
+Use `_by` with a pure strict ordering on two borrowed elements for custom
+orders. For example, `sort_by(data, descending<int32>)`. Both built-in
+orders put NaNs last and treat signed zeros as equal.
+
+| Explicit algorithm | Suitable input | Extra space |
+| --- | --- | --- |
+| `heap_sort` | Bounded stack and no allocation | Constant |
+| `insertion_sort` | Short or nearly ordered runs | Constant |
+| `binary_insertion_sort` | Short runs with expensive comparisons | Constant |
+| `radix_sort` | Integer keys | One key buffer and 256 counters |
+
+Both insertion sorts are stable and can move quadratically many items.
+Binary insertion uses at most O(n log n) comparisons. `radix_sort_by` and
+`radix_argsort_by` take a pure integer key function and cache each key once.
+
 ## Structs of arrays
 
 Use column storage when a loop touches a few fields of many rows. Keep an
@@ -380,6 +413,11 @@ columns. Like `add`, it consumes the owner even on error. It reports
 - `text.len` counts bytes. `for offset, rune in text` yields a byte offset
   and a `Rune` with `point` and `width`. In `"A計🌊"` the offsets are 0, 1
   and 4. Use `text.view()[i]` or `for b in text.view()` for individual bytes.
+- `std.text.utf16` counts code units for protocols that use those offsets.
+  `utf16.length("A計🌊")` is 4. `utf16.slice(text, offset, count)?` and
+  `utf16.byte_offset(text, units)?` reject a split surrogate pair.
+  Use `encode` and `decode` for `uint16` buffers, or `Decoder.write` and
+  `finish` for chunks.
 - `text[start..end]` requires ordered, in-bounds offsets and proof of
   `text.is_boundary(start)` and `text.is_boundary(end)`. For dynamic offsets
   use `.slice(start, end)?` or `.get_slice(start, end)`. `prefix` and `drop`
@@ -415,8 +453,10 @@ columns. Like `add`, it consumes the owner even on error. It reports
   non-overlapping matches. The empty string matches before the first
   scalar and after each scalar.
 - Use `for line in text.lines()` for LF or CRLF lines, `.fields()` for runs
-  between ASCII whitespace, and `.split(sep)` to retain empty fields.
+  between Unicode whitespace, and `.split(sep)` to retain empty fields.
   `.split("")` yields one substring per scalar.
+  `.trim_start()`, `.trim_end()` and `.trim_space()` use Unicode White_Space.
+  For ASCII protocols use `.fields_ascii()` and `.trim_ascii()`.
   The element type follows the input (`string` or `AsciiString`).
   A loop consumes the cursor. Loop over
   `parts.cursor()` to leave the original position intact.

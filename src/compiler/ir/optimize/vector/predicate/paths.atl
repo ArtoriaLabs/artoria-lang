@@ -7,7 +7,7 @@
 
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
-from compiler.ir.steps import Operation
+from compiler.ir.steps import Operation, Cond
 from compiler.ir.optimize.loops.counted import Counted
 from compiler.ir.optimize.vector.plan.expression import Expression, Mask, Part, Path
 from compiler.ir.optimize.vector.plan.predicates import blend, compare, conjunction, disjunction
@@ -76,12 +76,57 @@ func incoming(g Graph, @borrow range Counted, @borrow_mut expr Expression, outpu
 	return joined
 }
 
+// An inlined predicate may materialize 0 or 1 and test it again.
+// Follow private byte copies to the producing comparison. Invert the
+// resulting mask, so floating point unordered cases keep their meaning.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineCompares.cpp#L6793-L6826
+@private @pure
+func boolean_source(g Graph, s Schedule, id, first, before int64) Result<int64> {
+	left := g.input(id, Role.left)?
+	if left != g.input(id, Role.right)? {
+		return 0
+	}
+	for left != 0 {
+		@borrow item := g.values.at(left)?
+		if !item.live || item.at < first || item.at >= before || item.indirect || item.observable ||
+				item.folded || item.replacement != 0 {
+			return 0
+		}
+		if item.kind == Kind.instruction && (s.control.steps.at(item.at)?).op == Operation.set_if {
+			return left
+		}
+		if item.width != 1 || (item.kind != Kind.load && item.kind != Kind.assign) {
+			return 0
+		}
+		before = item.at
+		left = g.input(left, Role.operand)?
+	}
+	return 0
+}
+
 @private
 func predicate(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
 		@borrow_mut formula Formula, simd Simd, at int64) Result<Mask?> {
 	branch := (g.sites.at(at)?).value
 	id := g.input(branch, Role.condition)?
 	test := g.values.at(id)?
+	cc := (s.control.steps.at(at)?).cc
+	var inverted bool
+	for test.kind == Kind.instruction && test.at >= range.first && test.at < at &&
+			(s.control.steps.at(test.at)?).op == Operation.test {
+		if !test.live || test.folded || test.replacement != 0 || (cc != Cond.equal && cc != Cond.unequal) {
+			return null
+		}
+		source := boolean_source(g, s, id, range.first, test.at)?
+		if source == 0 {
+			return null
+		}
+		inverted = inverted != (cc == Cond.equal)
+		at = (g.values.at(source)?).at
+		cc = (s.control.steps.at(at)?).cc
+		id = g.input(source, Role.condition)?
+		test = g.values.at(id)?
+	}
 	if !test.live || test.folded || test.replacement != 0 || test.at < range.first || test.at >= at ||
 			int64(test.width) != formula.shape.width {
 		return null
@@ -95,7 +140,10 @@ func predicate(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expr
 	if left == 0 || right == 0 {
 		return null
 	}
-	return compare(expr, simd, (s.control.steps.at(at)?).cc, floating, left, right)
+	if result := compare(expr, simd, cc, floating, left, right)? {
+		return inverted ? result.inverse() : result
+	}
+	return null
 }
 
 func paths(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,

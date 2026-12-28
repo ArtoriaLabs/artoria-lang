@@ -86,9 +86,19 @@ constructed, stored in a user field or declared as an ordinary variable.
 `owner` requires an enclosing marker. `kinds` restricts the selected fields.
 `values: true` also permits standalone values such as a JSON list.
 
-Supply named constant arguments, including imported constants and checked
-constant expressions. Integers, booleans, floats, static strings, enums and
-bitflags are supported. Each property needs an argument, a default or one
+Use `meta.attribute_of<Packet, layout>().key` to read one declared
+property at compile time, including on a specialized type. A missing
+annotation is a compile error. A direct property read needs no record
+instance or catalog. Binding the whole annotation gives a read-only view.
+`meta.field_index_of(Packet.payload)` returns the same zero-based `usize`
+position as `@field_index`. Use the declaring type. Visibility still applies.
+
+Attribute arguments are constants. They can use imported constants,
+checked expressions and compile-time calls. On a generic record,
+`@layout(key: T.code())` or a field's `@slot(id: BASE)` is evaluated
+with the concrete type or constant argument. Each specialization must
+satisfy the same range, uniqueness and conflict checks. Integers,
+booleans, floats, static strings, enums and bitflags are supported. Each property needs an argument, a default or one
 of these imported compiler facts.
 
 | Property marker | Value |

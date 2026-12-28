@@ -6,15 +6,15 @@
 // https://doi.org/10.6028/NIST.FIPS.197-upd1
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/aes/aes_generic.go#L148-L165
 
-from std.crypto.internal.aes.layers import add_key, mix_columns, shift_rows
+from std.crypto.internal.aes.layers import add_key, mix_columns, shift_rows, inverse_mix_columns, inverse_shift_rows
 from std.crypto.internal.aes.planes import Batch, ColumnBlock, pack, unpack, sub_word
-from std.crypto.internal.aes.substitute import Planes, substitute
+from std.crypto.internal.aes.substitute import Planes, substitute, inverse_substitute
 from std.memory.layout import bit_cast
 #if ARCH_AMD64 || ARCH_ARM64
 import std.cpu
 from std.cpu import Feature, requires_cpu
 from std.simd import xor_u32x4
-from std.simd.crypto import aes_round, aes_last_round
+from std.simd.crypto import aes_round, aes_last_round, aes_inverse_round, aes_inverse_last_round, aes_inverse_mix
 #endif
 
 // AES uses 4, 6 or 8 key words and exactly NK + 6 rounds. Store only
@@ -57,18 +57,47 @@ struct Schedule<const NK usize> {
 	func encrypt(@borrow input byte[16]) byte[16] {
 #if ARCH_AMD64 || ARCH_ARM64
 		if cpu.has(Feature.aes) {
-			state := xor_u32x4(bit_cast<ColumnBlock>(input), this.rounds[0])
-			for i in usize(1)..this.rounds.len - 1 {
-				state = aes_round(state, this.rounds[i])
-			}
-			last := aes_last_round(state, this.rounds[this.rounds.len - 1])
-			return bit_cast<byte[16]>(last)
+			return this.encrypt_block(input)
 		}
 #endif
 		return this.portable().encrypt(input)
 	}
 
+	@no_heap @readonly @thread_safe
+	func decrypt(@borrow input byte[16]) byte[16] {
 #if ARCH_AMD64 || ARCH_ARM64
+		if cpu.has(Feature.aes) {
+			return this.inverse().decrypt(input)
+		}
+#endif
+		return this.portable().decrypt(input)
+	}
+
+#if ARCH_AMD64 || ARCH_ARM64
+	@requires_cpu(Feature.aes) @pure @inline
+	func encrypt_block(@borrow input byte[16]) byte[16] {
+		state := xor_u32x4(bit_cast<ColumnBlock>(input), this.rounds[0])
+		for i in usize(1)..this.rounds.len - 1 {
+			state = aes_round(state, this.rounds[i])
+		}
+		last := aes_last_round(state, this.rounds[this.rounds.len - 1])
+		return bit_cast<byte[16]>(last)
+	}
+
+	// Derive keys for the equivalent inverse cipher only on demand.
+	// AES-GCM and CTR never have to store or compute these keys.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/internal/fips140/aes/aes_generic.go#L168-L183
+	@requires_cpu(Feature.aes) @pure
+	func inverse() Inverse<NK> {
+		var keys ColumnBlock[NK + 7]
+		keys[0] = this.rounds[this.rounds.len - 1]
+		for i in usize(1)..keys.len - 1 {
+			keys[i] = aes_inverse_mix(this.rounds[this.rounds.len - 1 - i])
+		}
+		keys[keys.len - 1] = this.rounds[0]
+		return Inverse<NK>{rounds: keys}
+	}
+
 	// Independent chains let the processor overlap four rounds and
 	// reuse each round key. Select the implementation before the loop.
 	@requires_cpu(Feature.aes)
@@ -91,6 +120,22 @@ struct Schedule<const NK usize> {
 	}
 #endif
 }
+
+#if ARCH_AMD64 || ARCH_ARM64
+struct Inverse<const NK usize> {
+	@required var rounds ColumnBlock[NK + 7]
+
+	@requires_cpu(Feature.aes) @pure
+	func decrypt(@borrow input byte[16]) byte[16] {
+		state := xor_u32x4(bit_cast<ColumnBlock>(input), this.rounds[0])
+		for i in usize(1)..this.rounds.len - 1 {
+			state = aes_inverse_round(state, this.rounds[i])
+		}
+		last := aes_inverse_last_round(state, this.rounds[this.rounds.len - 1])
+		return bit_cast<byte[16]>(last)
+	}
+}
+#endif
 
 struct Portable<const NK usize> {
 	@required var rounds Planes[NK + 7]
@@ -115,6 +160,30 @@ struct Portable<const NK usize> {
 		var batch Batch
 		batch[0] = bit_cast<ColumnBlock>(input)
 		output := this.encrypt_batch(batch)
+		return bit_cast<byte[16]>(output[0])
+	}
+
+	@pure
+	func decrypt_batch(@borrow input Batch) Batch {
+		state := pack(input)
+		last := this.rounds.len - 1
+		add_key(state, this.rounds[last])
+		for i in usize(1)..this.rounds.len {
+			inverse_shift_rows(state)
+			state = inverse_substitute(state)
+			add_key(state, this.rounds[last - i])
+			if i != last {
+				inverse_mix_columns(state)
+			}
+		}
+		return unpack(state)
+	}
+
+	@pure
+	func decrypt(@borrow input byte[16]) byte[16] {
+		var batch Batch
+		batch[0] = bit_cast<ColumnBlock>(input)
+		output := this.decrypt_batch(batch)
 		return bit_cast<byte[16]>(output[0])
 	}
 }

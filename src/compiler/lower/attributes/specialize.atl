@@ -1,0 +1,115 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Like Clang's dependent annotations, substitute the delayed arguments
+// in a constant-evaluation context when the type arguments are known.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/Sema/SemaTemplateInstantiateDecl.cpp#L196-L229
+
+from compiler.frontend.evaluation.context import Evaluation
+from compiler.lower.attributes.constants import compute_option
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.attributes.data import Application, DeferredOption
+from compiler.frontend.types.model import Model, RecordFeatures
+from compiler.lower.attributes.constraints import check_conflicts
+from compiler.lower.attributes.definitions import bounds
+from compiler.lower.attributes.unique import Keys
+
+func delay(@borrow_mut m Model, @borrow_mut entry Application, expr, property int64) Result {
+	m.metadata.deferred.append(DeferredOption{expression: expr, property: property, next: entry.deferred})?
+	entry.deferred = m.metadata.deferred.len
+}
+
+@private
+func bind(@borrow_mut m Model, @borrow_mut session Evaluation, @borrow_mut entry Application) Result<void, Error> {
+	d := m.metadata.definitions.at(m.typ(m.info(entry.schema).typ).first_field)?
+	start := m.metadata.values.len
+	for i in int64(0)..d.count {
+		bits := m.metadata.values.at(checked(entry.start + i)?)?
+		m.metadata.values.append(bits)?
+	}
+	entry.start = start
+	for entry.deferred != 0 {
+		arg := m.metadata.deferred.at(entry.deferred - 1)?
+		entry.deferred = arg.next
+		p := m.metadata.properties.at(checked(d.first + arg.property)?)?
+		token := m.tree.node(arg.expression).token
+		bits := compute_option(m, session, arg.expression, p.typ)?
+		if p.bounded || p.excluded {
+			bounds(m, p, bits, token)?
+		}
+		m.metadata.values.set(checked(start + arg.property)?, bits)?
+	}
+}
+
+// The concrete record and its field slots already exist for layout.
+// Store the specialized annotation heads there so projections and the
+// descriptor interner see exactly the same values as validation.
+@private
+func bind_site(@borrow_mut m Model, @borrow_mut session Evaluation, @borrow_mut keys Keys,
+	id, member int64) Result<void, Error> {
+	origin := m.original(id)
+	target := member == 0 ? origin : member
+	head := m.info(target).annotations
+	if head == 0 {
+		return
+	}
+	slot := member == 0 ? id : checked(member + (id - origin))?
+	site := m.tree.node(target)
+	var annotations int64
+	for head != 0 {
+		entry := m.metadata.application(head)
+		head = entry.next
+		if entry.deferred != 0 {
+			bind(m, session, entry)?
+		}
+		if !entry.is_group() {
+			d := m.metadata.definitions.at(m.typ(m.info(entry.schema).typ).first_field)?
+			if d.first_conflict != d.end_conflict {
+				parent := member != 0 && site.op != Op.variant ? id : int64(0)
+				check_conflicts(m, d, entry, parent, site.token)?
+			}
+			if member != 0 {
+				keys.check(m, d, entry, site.token)?
+			}
+		}
+		entry.next = annotations
+		m.metadata.applications.append(entry)?
+		annotations = m.metadata.applications.len
+	}
+	binding := m.info(slot)
+	binding.annotations = annotations
+	m.details.set(slot, binding)?
+}
+
+@private
+func specialize(@borrow_mut m Model, id int64) Result<void, Error> {
+	scoped session := Evaluation.new()?
+	scoped keys := Keys.new()?
+	caller := m.enter_instance(id)
+	bind_site(m, session, keys, id, 0)?
+	member := m.node(id).left
+	for member != 0 {
+		n := m.tree.node(member)
+		if n.op == Op.field || n.op == Op.variant {
+			bind_site(m, session, keys, id, member)?
+		}
+		member = n.next
+	}
+	m.restore_context(caller)
+}
+
+// Checking the first projected field can require a nested record that
+// was just instantiated. Drain new instances only, including any added
+// by evaluation itself. A proof witness has no concrete metadata.
+func bind_options(@borrow_mut m Model) Result<void, Error> {
+	if m.metadata.deferred.len == 0 {
+		return
+	}
+	for m.metadata.next_record < m.records.len {
+		id := m.records[m.metadata.next_record]
+		m.metadata.next_record++
+		if !m.info(id).proof && m.info(m.original(id)).features.has(RecordFeatures.dependent_attributes) {
+			specialize(m, id)?
+		}
+	}
+}

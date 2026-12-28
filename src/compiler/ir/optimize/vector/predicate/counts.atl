@@ -1,0 +1,103 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A reduction may have several conditional updates in one iteration.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/IVDescriptors.cpp#L454-L512
+
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, local
+from compiler.ir.steps import Operation
+from compiler.ir.optimize.loops.counted import Counted
+from compiler.ir.optimize.vector.operations import operation
+from compiler.ir.optimize.vector.loops.reduce import Accumulation, Reduction, update_operation
+from compiler.ir.optimize.vector.plan.expression import Expression
+from compiler.ir.optimize.vector.plan.predicates import masked
+
+// Each update must consume the current counter in its own block. An
+// earlier snapshot, a reset or a different operation breaks the chain.
+@private @pure
+func weight(g Graph, s Schedule, @borrow range Counted, @borrow fold Reduction, output, previous int64) Result<int64> {
+	id := update_operation(g, s, range, output, fold.width)?
+	if id == 0 {
+		return 0
+	}
+	@borrow add := g.values.at(id)?
+	if operation(add.op, add.form, add.width) != Operation.vector_add {
+		return 0
+	}
+	left := g.input(id, Role.left)?
+	right := g.input(id, Role.right)?
+	reversed := (g.values.at(left)?).kind == Kind.literal
+	input := reversed ? right : left
+	@borrow amount := g.values.at(reversed ? left : right)?
+	@borrow read := g.values.at(input)?
+	@borrow store := g.values.at(output)?
+	if amount.kind != Kind.literal || amount.width != store.width || read.kind != Kind.load ||
+			read.indirect || read.origin == 0 || read.folded || read.replacement != 0 ||
+			read.width != store.width || read.block != store.block || read.at <= previous {
+		return 0
+	}
+	@borrow use := s.transfers.at(read.origin - 1)?
+	if use.slot != fold.slot || use.offset != 0 || use.global_id != 0 || use.reference {
+		return 0
+	}
+	@borrow source := g.values.at(g.input(input, Role.operand)?)?
+	if source.name != store.name || (source.kind != Kind.phi && source.kind != Kind.assign) {
+		return 0
+	}
+	return amount.bits
+}
+
+// Add the active weights per lane, then widen once. Even if all paths
+// overlap, the packed subtotal must fit one byte for vector_byte_sums.
+// Scan definitions once instead of enumerating paths through joins.
+func weighted_count(g Graph, s Schedule, @borrow range Counted, @borrow_mut expr Expression,
+		@borrow_mut fold Reduction) Result<int64> {
+	home := g.storage.homes.at(fold.slot)?
+	if home.exposed || home.indirect || home.writes < 3 {
+		return 0
+	}
+	width := expr.shape.width
+	if fold.width != width {
+		if width > 2 || fold.width < width {
+			return 0
+		}
+		fold.mode = Accumulation.sum_bytes
+	}
+	var root, previous int64
+	room := int64(255)
+	remaining := home.writes - 1
+	name := local(fold.slot)
+	for at in range.first..range.end {
+		output := (g.sites.at(at)?).value
+		@borrow store := g.values.at(output)?
+		if store.name != name {
+			continue
+		}
+		if store.kind != Kind.assign || !store.live || store.origin == 0 || store.indirect ||
+				store.folded || store.replacement != 0 || int64(store.width) != fold.width || remaining == 0 {
+			return 0
+		}
+		@borrow dst := s.transfers.at(store.origin - 1)?
+		if dst.slot != fold.slot || dst.offset != 0 || dst.global_id != 0 {
+			return 0
+		}
+		step := weight(g, s, range, fold, output, previous)?
+		if step == 0 {
+			return 0
+		}
+		if fold.mode == Accumulation.sum_bytes {
+			if step < 0 || step > room {
+				return 0
+			}
+			room -= step
+		}
+		path := expr.paths.at(checked(store.block - range.loop.header)?)?
+		value := expr.constant(step)?
+		term := masked(expr, path.active, value)?
+		root = root == 0 ? term : expr.compute(Operation.vector_add, root, term)?
+		previous = at
+		remaining--
+	}
+	return remaining == 0 ? root : 0
+}
