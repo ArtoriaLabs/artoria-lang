@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_altertable.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L313-L463
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.mutation.values import Validation
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import Bounds, scan
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Op
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private
+func append_column(original, command Plan) Result<@owned string> {
+	add := original.statement.definition.add_at
+	if add == 0 {
+		return_err CommonError.Unsupported
+	}
+	source := original.sql()
+	first := original.tree.source.token(original.statement.first).first
+	next := original.tree.source.token(add).first
+	split := usize.try_from(checked(next - first)?)?
+	if split > source.len {
+		return_err CommonError.InvalidValue
+	}
+	added := command.columns.at(command.statement.definition.first)?
+	text := command.tree.source.span(added.name, command.statement.after)
+	return f"{source.prefix(split)}, {text}{source.drop(split)}"
+}
+
+@private @pure
+func constant_default(plan Plan, id usize) bool {
+	if id == 0 {
+		return true
+	}
+	node := plan.tree.node(id)
+	if node.op == Op.unary {
+		node = plan.tree.node(node.left)
+	}
+	kind := plan.tree.source.at(node.token)
+	return node.op == Op.literal && kind != K.current_time_kw &&
+		kind != K.current_date_kw && kind != K.current_timestamp_kw
+}
+
+// An ordinary added column only changes the schema. Previous records
+// read their absent trailing field from the column's constant default.
+// CHECK and NOT NULL on a generated column require validating old rows.
+@private
+func validate_added(pager Pager, @borrow_mut frame Frame, root uint32, plan Plan, command Plan) Result {
+	scoped table := Table.new()?
+	scoped rows := Batch.new()?
+	table.describe_table(plan, plan.table_name(), rows.layout)?
+	scoped validation := Validation.new()?
+	validation.setup(frame, plan, table, rows.layout)?
+	var verify bool
+	for rule in command.rules {
+		if rule.kind == K.primary_kw || rule.kind == K.unique_kw {
+			return_err CommonError.InvalidArgument
+		}
+		verify = verify || rule.kind == K.check_kw
+	}
+	var cursor Cursor
+	cursor.reset(pager, root)?
+	if cursor.next(pager)? == null {
+		return
+	}
+	if table.fields.len == 0 {
+		return_err CommonError.InvalidArgument
+	}
+	field := table.fields[table.fields.len - 1]
+	if field.stored || !constant_default(plan, field.initial) {
+		return_err CommonError.InvalidArgument
+	}
+	if field.required && field.generated == 0 {
+		initial := validation.initial(frame.data, plan, field)?
+		if initial.is_null() {
+			return_err CommonError.InvalidValue
+		}
+	}
+	if verify || (field.required && field.generated != 0) {
+		scan(frame, pager, root, plan, table, Bounds{}, rows)?
+		scoped copy := List<Cell>.new(rows.layout.len())?
+		for i in usize(0)..rows.count {
+			copy.clear()
+			copy.extend(rows.row(i)?)?
+			_ = validation.check(frame.data, plan, table, copy.view_mut(), K.abort_kw)?
+		}
+	}
+}
+
+func execute(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame, command Plan) Result {
+	entry := catalog.find(command.table_name(), K.table_kw)?
+	if command.table_name().prefix(7).equal_fold_ascii("sqlite_") || command.tree.parameters.count != 0 {
+		return_err CommonError.InvalidArgument
+	}
+	switch command.statement.mode {
+		case K.add_kw:
+			scoped sql := append_column(catalog.definition(entry)?, command)?
+			catalog.revise(entry, sql)?
+			validate_added(pager, frame, entry.root, catalog.definition(entry)?, command)?
+		default:
+			return_err CommonError.Unsupported
+	}
+	catalog.save_to(pager)?
+}

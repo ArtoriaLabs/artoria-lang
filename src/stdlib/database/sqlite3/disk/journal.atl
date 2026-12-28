@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/atomiccommit.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L4326-L4461
+
+from std.collections.bitset import BitSet
+from std.crypto.random import fill
+from std.database.sqlite3.format.journal import Section, checksum
+from std.database.sqlite3.pager.core import Pager, offset_of
+from std.fs.file import File, OpenMode, sync_directory
+from std.fs.path import Path
+from std.errors import CommonError
+
+@private const batch_bytes usize = 131072
+
+@private
+func drain(@borrow_mut file File, @borrow_mut buffer bytes, offset int64) Result<int64> {
+	if buffer.len != 0 {
+		file.write_at(offset, buffer.view())?
+	}
+	next := checked(offset + int64(buffer.len))?
+	buffer.clear()
+	return next
+}
+
+@private
+func append(@borrow_mut buffer bytes, store Pager, id, seed uint32) Result {
+	var number byte[4]
+	number.write_be(0, id)?
+	buffer.extend(number)?
+	original := store.original(id)?
+	buffer.extend(original)?
+	number.write_be(0, checksum(original, seed))?
+	buffer.extend(number)?
+}
+
+// When several pages share a sector, even an unchanged neighbor is
+// vulnerable to a torn sector write. Save each such sector only once.
+@private
+func records(@borrow_mut file File, store Pager, @borrow_mut section Section) Result {
+	if section.pages == 0 {
+		return
+	}
+	width := section.page_size
+	per_sector := width < section.sector_size ? checked(section.sector_size / width)? : usize(1)
+	scoped seen := BitSet.new()?
+	if per_sector > 1 {
+		seen.resize(checked(usize(section.pages) / per_sector + 1)?)?
+	}
+	scoped buffer := bytes.new(batch_bytes)?
+	position := int64.try_from(section.sector_size)?
+	for index in store.dirty() {
+		if index == 0 {
+			return_err CommonError.InvalidValue
+		}
+		block := checked(usize(index - 1) / per_sector)?
+		start := checked(block * per_sector)?
+		if start >= usize(section.pages) || (per_sector > 1 && !seen.insert(block)?) {
+			continue
+		}
+		stop := checked(start + per_sector)?
+		for i in start..stop {
+			if i >= usize(section.pages) {
+				break
+			}
+			append(buffer, store, uint32.try_from(i + 1)?, section.seed)?
+			section.records = checked(section.records + 1)?
+			if buffer.len >= batch_bytes {
+				position = drain(file, buffer, position)?
+			}
+		}
+	}
+	// A truncating transaction must also retain pages beyond its new end.
+	if store.header.pages < section.pages {
+		for i in store.header.pages..section.pages {
+			id := i + 1
+			if store.modified(id)? || (per_sector > 1 && seen.contains(checked(usize(i) / per_sector)?)) {
+				continue
+			}
+			append(buffer, store, id, section.seed)?
+			section.records = checked(section.records + 1)?
+			if buffer.len >= batch_bytes {
+				position = drain(file, buffer, position)?
+			}
+		}
+	}
+	_ = drain(file, buffer, position)?
+}
+
+// First phase of a commit. All participating journals must be sealed
+// before any of the database files is modified.
+func protect(path Path, store Pager, original_count uint32) Result {
+	var entropy byte[4]
+	fill(entropy[..])?
+	section := Section{pages: original_count, page_size: store.header.page_size, seed: entropy.read_be<uint32>(0)?}
+	scoped file := File.open(path, OpenMode.create_new)?
+	var header byte[4096]
+	section.write(header[..])?
+	file.write_at(0, header)?
+	records(file, store, section)?
+	// Make the page records and directory entry durable before publishing
+	// a valid header. Recovery ignores a journal with a zero magic prefix.
+	file.sync()?
+	sync_directory(path.parent())?
+	section.seal(header[..])?
+	file.write_at(0, header[..12])?
+	file.sync()?
+	file.close()?
+}
+
+func finish(path Path) Result {
+	path.remove()?
+	sync_directory(path.parent())?
+}
+
+// The caller holds EXCLUSIVE until the journal has disappeared.
+func publish(@borrow_mut file File, path Path, store Pager, original_count uint32) Result {
+	if path.is_file()? {
+		scoped stale := File.open(path)?
+		var first byte[1]
+		if stale.read_at(0, first[..])? != 0 && first[0] != 0 {
+			return_err CommonError.Busy
+		}
+		stale.close()?
+		path.remove()?
+	}
+	protect(path, store, original_count)?
+	size := store.header.page_size
+	for id in store.dirty() {
+		if id <= store.header.pages {
+			file.write_at(int64.try_from(offset_of(id, size)?)?, store.read(id)?)?
+		}
+	}
+	count := checked(int64(store.header.pages) * int64(size))?
+	if file.size()? != count {
+		file.resize(count)?
+	}
+	file.sync()?
+	finish(path)?
+}

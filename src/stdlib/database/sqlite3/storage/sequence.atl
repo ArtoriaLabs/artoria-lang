@@ -1,0 +1,114 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/autoinc.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L381-L592
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.numbers import as_integer
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import Bounds, scan
+from std.database.sqlite3.storage.write import replace
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private struct Sequences {
+	var entry Entry
+	var table Table
+	var rows Batch
+	var found usize?
+	var value, last_id int64
+
+	func load(@borrow_mut frame Frame, catalog Catalog, pager Pager, name string) Result {
+		this.entry = catalog.find("sqlite_sequence", K.table_kw)?
+		@borrow plan := catalog.definition(this.entry)?
+		this.table.describe_table(plan, "sqlite_sequence", this.rows.layout)?
+		if this.table.without_rowid || this.table.fields.len != 2 || this.rows.layout.len() != 3 {
+			return_err CommonError.InvalidValue
+		}
+		scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
+		for i in usize(0)..this.rows.count {
+			row := this.rows.row(i)?
+			this.last_id = (row.at(2)?).bits
+			label := row.at(0)?
+			if this.found == null && label.kind == Kind.text && frame.text(label)? == name {
+				this.found = i
+				this.value = as_integer(row.at(1)?, frame.data.view())?
+			}
+		}
+	}
+
+	func update(@borrow_mut frame Frame, name string, number int64) Result {
+		if index := this.found {
+			this.rows.values.set(checked(3 * index + 1)?, Cell.integer(number))?
+		} else {
+			var row Cell[3]
+			row[0] = frame.string_value(name)?
+			row[1] = Cell.integer(number)
+			row[2] = Cell.integer(checked(this.last_id + 1)?)
+			this.rows.append(row)?
+		}
+	}
+
+	func save(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager) Result =>
+		replace(frame, catalog, this.entry, this.table, this.rows, pager)
+}
+
+// Keep the highest attempted INSERT separate from the largest live rowid.
+// IGNORE and UPSERT may consume a number. UPDATE does not advance it.
+struct Counter {
+	@private var initialized, dirty bool
+	@private_set var value int64
+
+	func start(@borrow_mut frame Frame, catalog Catalog, pager Pager, entry Entry) Result {
+		if this.initialized {
+			return
+		}
+		scoped sequences := Sequences.new()?
+		sequences.load(frame, catalog, pager, catalog.text(entry.name)?)?
+		this.value = sequences.value
+		this.dirty = sequences.found == null
+		this.initialized = true
+	}
+
+	@no_heap
+	func observe(rowid int64) {
+		if rowid > this.value {
+			this.value = rowid
+			this.dirty = true
+		}
+	}
+
+	func flush(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager, entry Entry) Result {
+		if !this.dirty {
+			return
+		}
+		// A trigger may have advanced a different table in the meantime.
+		name := catalog.text(entry.name)?
+		scoped sequences := Sequences.new()?
+		sequences.load(frame, catalog, pager, name)?
+		if sequences.found == null || this.value > sequences.value {
+			sequences.update(frame, name, this.value)?
+			sequences.save(frame, catalog, pager)?
+		}
+		this.dirty = false
+	}
+}
+
+func remove(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager, name string) Result {
+	scoped sequences := Sequences.new()?
+	sequences.load(frame, catalog, pager, name)?
+	if index := sequences.found {
+		start := checked(index * 3)?
+		for i in usize(0)..3 {
+			_ = sequences.rows.values.remove(start)?
+		}
+		sequences.rows.count = checked(sequences.rows.count - 1)?
+		sequences.save(frame, catalog, pager)?
+	}
+}

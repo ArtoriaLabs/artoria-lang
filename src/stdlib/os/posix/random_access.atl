@@ -1,0 +1,215 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+#platform OS_LINUX || OS_ANDROID || OS_MACOS
+
+from std.errors import CommonError
+from std.fs.options import LockMode, OpenMode
+from std.os.posix.abi import exists, interrupted, missing
+from std.os.posix.files import Stat, here, stat, stat_fd, directory_flag, open_fd, close_fd
+from std.os.posix.io import filename
+import std.raw
+
+#ifdef KERNEL_LINUX
+import std.os.linux.random_access as native
+#else
+import std.os.macos.random_access as native
+#endif
+
+@private @pure
+func failure(code int64) CommonError {
+	if code == missing {
+		return CommonError.NotFound
+	}
+	if code == exists {
+		return CommonError.AlreadyExists
+	}
+	if code == -13 || code == -1 || code == -30 {
+		return CommonError.PermissionDenied
+	}
+	if code == native.again {
+		return CommonError.Busy
+	}
+	return CommonError.IO
+}
+
+@private
+func acquire(path string, flags uint64) Result<uint64> {
+	scoped name := filename(path)?
+	unsafe {
+		for {
+			fd := open_fd(name.ptr(), flags, 0x180) // New files are private to the user.
+			if likely(fd >= 0) {
+				return uint64.wrap(fd)
+			}
+			if fd != interrupted {
+				return_err failure(fd)
+			}
+		}
+	}
+}
+
+func open(path string, mode OpenMode) Result<uint64> {
+	flags := switch mode {
+		OpenMode.read_only => uint64(0),
+		OpenMode.read_write => uint64(2),
+		OpenMode.create => native.create | 2,
+		OpenMode.create_new => native.create | native.exclusive | 2,
+	}
+	fd := acquire(path, flags | native.no_follow)?
+	var info Stat
+	if stat_fd(fd, info) != 0 || !info.regular() {
+		_ = close_fd(fd)
+		return_err CommonError.IO
+	}
+	return fd
+}
+
+@unsafe @no_heap
+func close(handle uint64) bool => close_fd(handle) == 0
+
+#if KERNEL_LINUX && !ARCH_LOONG64
+@no_heap
+#endif
+@unsafe
+func size(handle uint64) Result<int64> {
+	var info Stat
+	if stat_fd(handle, info) != 0 || info.size < 0 {
+		return_err CommonError.IO
+	}
+	return info.size
+}
+
+@unsafe
+func matches(handle uint64, path string) Result<bool> {
+	var info, other Stat
+	scoped name := filename(path)?
+	unsafe {
+		if stat_fd(handle, info) != 0 || stat(here, name.ptr(), other, false) != 0 {
+			return_err CommonError.IO
+		}
+	}
+#ifdef ARCH_LOONG64
+	return info.inode == other.inode && info.major == other.major && info.minor == other.minor
+#else
+	return info.inode == other.inode && info.device == other.device
+#endif
+}
+
+@private @pure
+func chunk(count usize) uint64 => count > 0x40000000 ? uint64(0x40000000) : uint64(count)
+
+@unsafe
+func read(handle uint64, offset int64, @borrow_mut output byte[]) Result<usize> {
+	unsafe {
+		for {
+			n := native.read_at(handle, raw.data(output), chunk(output.len), offset)
+			if n >= 0 {
+				return usize(n)
+			}
+			if n != interrupted {
+				return_err failure(n)
+			}
+		}
+	}
+}
+
+@unsafe
+func write(handle uint64, offset int64, input byte[]) Result<usize> {
+	unsafe {
+		for {
+			n := native.write_at(handle, raw.data(input), chunk(input.len), offset)
+			if n >= 0 {
+				return usize(n)
+			}
+			if n != interrupted {
+				return_err failure(n)
+			}
+		}
+	}
+}
+
+#ifdef KERNEL_LINUX
+@no_heap
+#endif
+@unsafe
+func resize(handle uint64, length int64) Result {
+	unsafe {
+		for {
+			status := native.resize_fd(handle, length)
+			if status == 0 {
+				return
+			}
+			if status != interrupted {
+				return_err failure(status)
+			}
+		}
+	}
+}
+
+#ifdef KERNEL_LINUX
+@no_heap
+#endif
+@unsafe
+func region(handle uint64, offset, length int64, mode LockMode) Result {
+	unsafe {
+		for {
+			status := native.lock_fd(handle, offset, length, mode)
+			if status == 0 {
+				return
+			}
+			// Older kernels and filesystems may not support OFD locks.
+			// A process lock can disappear on an unrelated close.
+			if status == -22 || status == native.unsupported {
+				return_err CommonError.Unsupported
+			}
+			if status == -13 || status == native.again {
+				return_err CommonError.Busy
+			}
+			if status != interrupted {
+				return_err failure(status)
+			}
+		}
+	}
+}
+
+#ifdef KERNEL_LINUX
+@no_heap
+#endif
+@private @unsafe
+func flush(handle uint64, directory bool) Result {
+	unsafe {
+		for {
+			status := native.sync_fd(handle, directory)
+			if status == 0 {
+				return
+			}
+			if status != interrupted {
+				return_err failure(status)
+			}
+		}
+	}
+}
+
+#ifdef KERNEL_LINUX
+@no_heap
+#endif
+@unsafe
+func sync(handle uint64) Result {
+	unsafe {
+		return flush(handle, false)
+	}
+}
+
+@private @no_heap
+func release(fd uint64) {
+	_ = close_fd(fd)
+}
+
+func sync_directory(path string) Result {
+	fd := acquire(path, directory_flag)?
+	defer release(fd)
+	unsafe {
+		flush(fd, true)?
+	}
+}

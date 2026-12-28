@@ -1,0 +1,174 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lockingv3.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L5306-L5462
+
+import std.database.sqlite3.disk.journal
+from std.database.sqlite3.disk.locks import Level, Locks, pending_byte
+import std.database.sqlite3.disk.recovery
+from std.database.sqlite3.format.header import Header, Journal, header_size, page_size_of
+from std.database.sqlite3.pager.core import Pager
+from std.errors import CommonError
+from std.fs.file import File, OpenMode
+from std.fs.path import Path
+from std.memory.ownership import swap_storage
+
+// The pending byte resides on a reserved page which readers skip. This
+// matters on Windows, where byte-range locks also restrict ReadFile.
+@private
+func read_image(file File, size, width usize) Result<@owned Pager> {
+	pending data := bytes.new(size)?
+	data.resize(size)?
+	if size <= usize(pending_byte) {
+		file.read_exact_at(0, data.view_mut())?
+	} else {
+		file.read_exact_at(0, data.view_mut()[..usize(pending_byte)])?
+		next := checked(usize(pending_byte) + width)?
+		if next < data.len {
+			file.read_exact_at(int64.try_from(next)?, data.view_mut()[next..])?
+		}
+	}
+	return Pager.load(move(data))
+}
+
+struct Disk {
+	@owned @private var path, rollback_path, wal_path Path
+	@private var file File
+	@private var locks Locks
+	@private var read_only, loaded bool
+	@private var pages uint32
+	@private var length int64
+
+	func new(source Path, mode OpenMode) {
+		if source.len == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		pending this.path = source.absolute()?
+		pending this.rollback_path = this.path.add_suffix("-journal")?
+		pending this.wal_path = this.path.add_suffix("-wal")?
+		pending this.file = File.open(this.path, mode)?
+		this.read_only = mode == OpenMode.read_only
+	}
+
+	@no_heap
+	func destroy() {
+		this.file.destroy()
+		this.wal_path.destroy()
+		this.rollback_path.destroy()
+		this.path.destroy()
+	}
+
+	@no_heap
+	func close() Result => this.file.close()
+
+	func release() Result {
+		if this.file.is_open() {
+			this.locks.release(this.file)?
+		}
+	}
+
+	@private
+	func recover() Result {
+		if !this.rollback_path.is_file()? || this.locks.active_writer(this.file)? ||
+				!recovery.hot(this.rollback_path)? {
+			return
+		}
+		if this.read_only {
+			return_err CommonError.PermissionDenied
+		}
+		this.locks.exclude(this.file)?
+		recovery.recover(this.file, this.rollback_path)?
+		this.loaded = false
+		this.release()?
+		this.locks.read(this.file)?
+	}
+
+	@private
+	func refresh(@borrow_mut store Pager) Result<bool> {
+		this.locks.read(this.file)?
+		this.recover()?
+		if this.wal_path.is_file()? {
+			scoped log := File.open(this.wal_path)?
+			if log.size()? > 0 {
+				return_err CommonError.Unsupported
+			}
+		}
+		physical := this.file.size()?
+		if physical == 0 {
+			if this.loaded && this.length != 0 {
+				scoped fresh := Pager.memory()?
+				swap_storage(store, fresh)
+			}
+			this.pages = 0
+			this.loaded = true
+			this.length = 0
+			return true
+		}
+		var header byte[header_size]
+		this.file.read_exact_at(0, header[..])?
+		width := page_size_of(header)?
+		bytes_on_disk := usize.try_from(physical)?
+		count := uint32.try_from(checked(bytes_on_disk / width)?)?
+		meta := Header.read(header, count)?
+		if meta.journal != Journal.rollback {
+			return_err CommonError.Unsupported
+		}
+		previous := store.committed_bytes()
+		if this.loaded && this.length == physical && previous.len >= 40 &&
+				header[24..40] == previous[24..40] {
+			return false
+		}
+		scoped snapshot := read_image(this.file, bytes_on_disk, width)?
+		swap_storage(store, snapshot)
+		this.loaded = true
+		this.length = physical
+		this.pages = meta.pages
+		return true
+	}
+
+	func acquire(@borrow_mut store Pager) Result<bool> {
+		if !this.file.is_open() {
+			return_err CommonError.IO
+		}
+		if this.locks.level != Level.none {
+			return false
+		}
+		switch this.refresh(store) {
+			case .Success(changed):
+				return changed
+			case .Err(problem):
+				this.release()?
+				return_err problem
+		}
+	}
+
+	func reserve(exclusive bool) Result {
+		if this.read_only {
+			return_err CommonError.PermissionDenied
+		}
+		if this.locks.level == Level.shared {
+			this.locks.reserve(this.file)?
+			if !this.file.matches(this.path)? {
+				return_err CommonError.IO
+			}
+		}
+		if exclusive {
+			this.locks.exclude(this.file)?
+		}
+	}
+
+	func publish(store Pager) Result {
+		if this.locks.level != Level.exclusive || !this.file.matches(this.path)? {
+			return_err CommonError.IO
+		}
+		if journal.publish(this.file, this.rollback_path, store, this.pages) is Result.Err(problem) {
+			// A failed I/O may leave a hot journal. End the connection
+			// rather than trust any cached pages from this point on.
+			this.close().ignore_error()
+			return_err problem
+		}
+		this.pages = store.header.pages
+		this.length = checked(int64(this.pages) * int64(store.header.page_size))?
+	}
+}

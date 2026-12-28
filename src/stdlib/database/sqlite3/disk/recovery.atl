@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lockingv3.html#dealing_with_hot_journals
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L1303-L1351
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L2864-L3028
+
+from std.database.sqlite3.disk.journal import finish
+from std.database.sqlite3.disk.locks import pending_byte
+from std.database.sqlite3.format.header import header_size, page_size_of
+from std.database.sqlite3.format.journal import Section, checksum, header_bytes, magic, uncounted
+from std.database.sqlite3.pager.core import offset_of
+from std.errors import CommonError
+from std.fs.file import File, OpenMode
+from std.fs.path import Path
+
+func hot(path Path) Result<bool> {
+	scoped log := File.open(path)?
+	var first byte[1]
+	return log.read_at(0, first[..])? == 1 && first[0] != 0
+}
+
+// When multiple databases participated in one atomic transaction,
+// removing the super-journal commits them all. Never delete a file named
+// by a journal. Its presence only determines whether to replay this log.
+@private
+func committed(log File, size int64) Result<bool> {
+	var footer byte[16]
+	if size < 16 {
+		return false
+	}
+	log.read_exact_at(size - 16, footer[..])?
+	if !footer[8..].starts_with(magic) {
+		return false
+	}
+	length := int64(footer.read_be<uint32>(0)?)
+	if length == 0 || length > size - 16 || length > 32768 {
+		return_err CommonError.InvalidValue
+	}
+	scoped name := bytes.new(usize(length))?
+	name.resize(usize(length))?
+	log.read_exact_at(checked(size - 16 - length)?, name.view_mut())?
+	var sum int32
+	for unit in name {
+		sum = checked(sum + int32(int8.wrap(unit)))?
+	}
+	if uint32.wrap(sum) != footer.read_be<uint32>(4)? {
+		return_err CommonError.InvalidValue
+	}
+	text := string.from_utf8(name.view())?
+#ifdef OS_WINDOWS
+	if text.starts_with("\\\\") || text.starts_with("//") {
+		return_err CommonError.Unsupported
+	}
+#endif
+	other := Path(text)
+	if !other.is_absolute() || !other.name().contains("-mj") {
+		return_err CommonError.Unsupported
+	}
+	return !other.is_file()?
+}
+
+@private
+func initial(file, log File) Result<Section> {
+	var data byte[header_bytes]
+	log.read_exact_at(0, data[..])?
+	var fallback usize
+	if data.read_be<uint32>(24)? == 0 {
+		var header byte[header_size]
+		file.read_exact_at(0, header[..])?
+		fallback = page_size_of(header)?
+	}
+	return Section.parse(data, fallback)
+}
+
+@private
+func replay(@borrow_mut file File, log File, length int64, first Section,
+		@borrow_mut block byte[], apply bool) Result {
+	position := int64(0)
+	sector := int64.try_from(first.sector_size)?
+	width := int64.try_from(block.len)?
+	if width <= 8 || sector < int64(header_bytes) {
+		return_err CommonError.InvalidValue
+	}
+	for position < length {
+		var header byte[header_bytes]
+		if log.read_at(position, header[..])? < header_bytes || !header.starts_with(magic) {
+			break
+		}
+		section := Section.parse(header, first.page_size)?
+		if section.pages != first.pages || section.page_size != first.page_size ||
+				section.sector_size != first.sector_size {
+			return_err CommonError.InvalidValue
+		}
+		position = checked(position + sector)?
+		if position > length {
+			return_err CommonError.InvalidValue
+		}
+		count := int64(section.records)
+		available := checked((length - position) / width)?
+		if section.records == uncounted {
+			count = available
+		}
+		if count > available {
+			return_err CommonError.InvalidValue
+		}
+		for i in int64(0)..count {
+			log.read_exact_at(position, block)?
+			position = checked(position + width)?
+			id := block.read_be<uint32>(0)?
+			if id == 0 || offset_of(id, first.page_size)? == usize(pending_byte) {
+				if section.records == uncounted {
+					return
+				}
+				return_err CommonError.InvalidValue
+			}
+			stop := checked(first.page_size + 4)?
+			if stop > block.len || stop < 4 {
+				return_err CommonError.InvalidValue
+			}
+			page := block[4..stop]
+			if checksum(page, section.seed) != block.read_be<uint32>(stop)? {
+				if section.records == uncounted {
+					return
+				}
+				return_err CommonError.InvalidValue
+			}
+			if apply && id <= first.pages {
+				file.write_at(int64.try_from(offset_of(id, first.page_size)?)?, page)?
+			}
+		}
+		if section.records == uncounted {
+			break
+		}
+		tail := checked(position % sector)?
+		if tail != 0 {
+			position = checked(position + (sector - tail))?
+		}
+	}
+}
+
+// Recovery is rare. Validate the whole log before modifying the database,
+// then replay with one page of scratch space regardless of journal size.
+func recover(@borrow_mut file File, path Path) Result {
+	scoped log := File.open(path, OpenMode.read_write)?
+	length := log.size()?
+	physical := file.size()?
+	if physical != 0 && !committed(log, length)? {
+		first := initial(file, log)?
+		total := checked(int64(first.pages) * int64(first.page_size))?
+		if total > checked(physical + length)? {
+			return_err CommonError.InvalidValue
+		}
+		scoped block := bytes.new()?
+		block.resize(checked(first.page_size + 8)?)?
+		log.sync()?
+		replay(file, log, length, first, block.view_mut(), false)?
+		replay(file, log, length, first, block.view_mut(), true)?
+		file.resize(total)?
+		file.sync()?
+	}
+	log.close()?
+	finish(path)?
+}

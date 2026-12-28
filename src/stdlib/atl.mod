@@ -8,6 +8,7 @@ provide std.platform.heap from std.os.windows.heap
 provide std.platform.random from std.os.windows.random
 provide std.platform.trust from std.os.windows.trust
 provide std.platform.files from std.os.windows.files
+provide std.platform.random_access from std.os.windows.random_access
 provide std.platform.paths from std.os.windows.paths
 provide std.platform.directory from std.os.windows.directory
 provide std.platform.process from std.os.windows.process
@@ -22,6 +23,7 @@ provide std.platform.heap from std.os.posix.heap
 provide std.platform.random from std.os.posix.random
 provide std.platform.trust from std.os.posix.trust
 provide std.platform.files from std.os.posix.io
+provide std.platform.random_access from std.os.posix.random_access
 provide std.platform.paths from std.os.posix.paths
 provide std.platform.directory from std.os.posix.directory
 provide std.platform.process from std.os.posix.process

@@ -1,0 +1,122 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lockingv3.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/os_win.c#L3319-L3553
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/os_unix.c
+
+from std.errors import CommonError
+from std.fs.file import File, LockMode
+
+const pending_byte int64 = 0x40000000
+@private const reserved_byte int64 = pending_byte + 1
+@private const shared_start int64 = pending_byte + 2
+@private const shared_length int64 = 510
+
+enum Level {
+	@default none
+	shared
+	reserved
+	exclusive
+}
+
+// The pending byte prevents new readers while the writer waits for
+// existing readers. Recovery skips reserved so a crash during recovery
+// cannot make another reader mistake a hot journal for a live writer.
+struct Locks {
+	@private_set var level Level
+	@private var pending_lock bool
+	@private var writer bool
+
+	@private
+	func drop_pending(@borrow_mut file File) Result {
+		if this.pending_lock {
+			file.unlock(pending_byte, 1)?
+			this.pending_lock = false
+		}
+	}
+
+	func read(@borrow_mut file File) Result {
+		if this.level != Level.none {
+			return
+		}
+		file.lock(pending_byte, 1, LockMode.shared)?
+		this.pending_lock = true
+		if file.lock(shared_start, shared_length, LockMode.shared) is Result.Err(problem) {
+			this.drop_pending(file)?
+			return_err problem
+		}
+		this.level = Level.shared
+		this.drop_pending(file)?
+	}
+
+	// Probe with a shared lock so this also works on a read-only handle.
+	@readonly
+	func active_writer(@borrow_mut file File) Result<bool> {
+		if this.writer {
+			return true
+		}
+		switch file.lock(reserved_byte, 1, LockMode.shared) {
+			case .Err(CommonError.Busy):
+				return true
+			case .Err(problem):
+				return_err problem
+			case .Success:
+				file.unlock(reserved_byte, 1)?
+				return false
+		}
+	}
+
+	func reserve(@borrow_mut file File) Result {
+		if this.level == Level.none {
+			this.read(file)?
+		}
+		if this.level == Level.shared {
+			file.lock(reserved_byte, 1, LockMode.exclusive)?
+			this.writer = true
+			this.level = Level.reserved
+		}
+	}
+
+	func exclude(@borrow_mut file File) Result {
+		if this.level == Level.exclusive {
+			return
+		}
+		if this.level == Level.none {
+			return_err CommonError.InvalidArgument
+		}
+		if !this.pending_lock {
+			file.lock(pending_byte, 1, LockMode.exclusive)?
+			this.pending_lock = true
+		}
+		// LockFileEx needs an explicit unlock before upgrading the range.
+		file.unlock(shared_start, shared_length)?
+		if file.lock(shared_start, shared_length, LockMode.exclusive) is Result.Err(problem) {
+			// Keep the original snapshot and the pending byte for a COMMIT retry.
+			file.lock(shared_start, shared_length, LockMode.shared)?
+			return_err problem
+		}
+		this.level = Level.exclusive
+	}
+
+	@private
+	func release_ranges(@borrow_mut file File) Result {
+		if this.level != Level.none {
+			file.unlock(shared_start, shared_length)?
+			this.level = Level.none
+		}
+		if this.writer {
+			file.unlock(reserved_byte, 1)?
+			this.writer = false
+		}
+		this.drop_pending(file)?
+	}
+
+	func release(@borrow_mut file File) Result {
+		if this.release_ranges(file) is Result.Err(problem) {
+			// Never reuse a handle whose lock state is uncertain.
+			file.close().ignore_error()
+			return_err problem
+		}
+	}
+}

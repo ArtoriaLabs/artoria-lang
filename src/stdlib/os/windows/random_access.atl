@@ -1,0 +1,181 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-lockfileex
+// https://learn.microsoft.com/windows/win32/api/minwinbase/ns-minwinbase-overlapped
+
+#platform OS_WINDOWS
+
+from std.errors import CommonError
+from std.fs.options import LockMode, OpenMode
+from std.os.windows.files import CreateFileW, GetFileSizeEx, ReadFile
+from std.os.windows.handles import CloseHandle, GetLastError, WriteFile
+from std.os.windows.unicode import wide
+import std.raw
+
+@private struct FileInfo {
+	var attributes uint32
+	var times uint32[6]
+	var volume, size_high, size_low, links, id_high, id_low uint32
+}
+
+@private struct Overlapped {
+	var internal, transferred usize
+	var low, high uint32
+	var event uint64
+}
+
+@private @extern(kernel32) func GetFileInformationByHandle(handle uint64, @borrow_mut info FileInfo) int32
+@private @extern(kernel32) func SetFilePointerEx(handle uint64, distance int64, result uint64, method uint32) int32
+@private @extern(kernel32) func SetEndOfFile(handle uint64) int32
+@private @extern(kernel32) func FlushFileBuffers(handle uint64) int32
+@private @extern(kernel32) func LockFileEx(handle uint64, flags, reserved, low, high uint32, @borrow_mut range Overlapped) int32
+@private @extern(kernel32) func UnlockFileEx(handle uint64, reserved, low, high uint32, @borrow_mut range Overlapped) int32
+
+@private @pure
+func failure(code uint32) CommonError => switch code {
+	(2, 3) => CommonError.NotFound,
+	5 => CommonError.PermissionDenied,
+	(32, 33) => CommonError.Busy,
+	(80, 183) => CommonError.AlreadyExists,
+	_ => CommonError.IO,
+}
+
+func open(path string, mode OpenMode) Result<uint64> {
+	scoped name := wide(path)?
+	access := mode == OpenMode.read_only ? uint32(0x80000000) : uint32(0xc0000000)
+	disposition := switch mode {
+		OpenMode.create_new => uint32(1),
+		OpenMode.create => uint32(4),
+		_ => uint32(3),
+	}
+	unsafe {
+		// Share read and write, deny rename/delete. Open the link itself so
+		// a side file cannot redirect a write through a reparse point.
+		handle := CreateFileW(name.ptr(), access, 3, 0, disposition, 0x200080, 0)
+		if handle == 0xffffffffffffffff {
+			return_err failure(GetLastError())
+		}
+		var info FileInfo
+		if GetFileInformationByHandle(handle, info) == 0 || (info.attributes & 0x410) != 0 {
+			_ = CloseHandle(handle)
+			return_err CommonError.IO
+		}
+		return handle
+	}
+}
+
+@unsafe @no_heap
+func close(handle uint64) bool {
+	unsafe {
+		return CloseHandle(handle) != 0
+	}
+}
+
+@unsafe
+func size(handle uint64) Result<int64> {
+	var count int64
+	unsafe {
+		if GetFileSizeEx(handle, count) == 0 {
+			return_err failure(GetLastError())
+		}
+	}
+	return count
+}
+
+@unsafe
+func resize(handle uint64, length int64) Result {
+	unsafe {
+		if SetFilePointerEx(handle, length, 0, 0) == 0 || SetEndOfFile(handle) == 0 {
+			return_err failure(GetLastError())
+		}
+	}
+}
+
+@private @pure
+func position(offset int64) Overlapped =>
+	Overlapped{low: uint32.wrap(offset), high: uint32.wrap(uint64.wrap(offset) >> 32)}
+
+@private @pure
+func chunk(length usize) uint32 =>
+	length < 0x40000000 ? uint32.wrap(length) : uint32(0x40000000)
+
+@unsafe
+func read(handle uint64, offset int64, @borrow_mut output byte[]) Result<usize> {
+	var count uint32
+	at := position(offset)
+	unsafe {
+		if ReadFile(handle, raw.data(output), chunk(output.len), count, raw.address(at)) == 0 {
+			code := GetLastError()
+			if code == 38 {
+				return usize(0)
+			}
+			return_err failure(code)
+		}
+	}
+	return usize(count)
+}
+
+@unsafe
+func write(handle uint64, offset int64, input byte[]) Result<usize> {
+	var count uint32
+	at := position(offset)
+	unsafe {
+		if WriteFile(handle, raw.data(input), chunk(input.len), count, raw.address(at)) == 0 {
+			return_err failure(GetLastError())
+		}
+	}
+	return usize(count)
+}
+
+@unsafe
+func region(handle uint64, offset, length int64, mode LockMode) Result {
+	at := position(offset)
+	span := position(length)
+	unsafe {
+		if mode == LockMode.release {
+			if UnlockFileEx(handle, 0, span.low, span.high, at) == 0 {
+				return_err failure(GetLastError())
+			}
+		} else {
+			flags := mode == LockMode.exclusive ? uint32(3) : uint32(1)
+			if LockFileEx(handle, flags, 0, span.low, span.high, at) == 0 {
+				return_err failure(GetLastError())
+			}
+		}
+	}
+}
+
+@unsafe
+func matches(handle uint64, path string) Result<bool> {
+	var info, other FileInfo
+	unsafe {
+		if GetFileInformationByHandle(handle, info) == 0 {
+			return_err failure(GetLastError())
+		}
+		second := open(path, OpenMode.read_only)?
+		ok := GetFileInformationByHandle(second, other)
+		_ = CloseHandle(second)
+		if ok == 0 {
+			return_err CommonError.IO
+		}
+	}
+	return info.volume == other.volume && info.id_low == other.id_low && info.id_high == other.id_high
+}
+
+@unsafe
+func sync(handle uint64) Result {
+	unsafe {
+		if FlushFileBuffers(handle) == 0 {
+			return_err failure(GetLastError())
+		}
+	}
+}
+
+// Windows flushes file metadata through the file handle itself.
+@no_heap
+func sync_directory(path string) Result {
+	if path.len == 0 {
+		return_err CommonError.InvalidArgument
+	}
+}

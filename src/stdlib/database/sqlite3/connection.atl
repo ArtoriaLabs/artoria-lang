@@ -4,32 +4,46 @@
 // https://sqlite.org/lang_transaction.html
 
 from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.disk.database import Disk
 from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.pager.backing import Backing
+from std.fs.path import Path
+from std.fs.options import OpenMode
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.pager.transactions import Transactions
 from std.database.sqlite3.rows import Rows
 from std.database.sqlite3.schema.catalog import Catalog
 import std.database.sqlite3.schema.change
 import std.database.sqlite3.mutation.run as mutation
+import std.database.sqlite3.schema.alter
 from std.database.sqlite3.statement import Statement
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 import std.database.sqlite3.syntax.parse as parser
 from std.database.sqlite3.value import Value
-from std.database.sqlite3.vm.frame import Frame, Statistics
+from std.database.sqlite3.vm.frame import Frame, Context
 import std.database.sqlite3.query.run as select_query
 from std.errors import CommonError
 from std.memory.ownership import swap_storage
 from std.time import Time
 
+enum TransactionMode {
+	@default deferred
+	immediate
+	exclusive
+}
+
 struct Database {
+	@private var backing Backing
+	@private var closed, stale bool
 	@private var pager Pager
 	@private var catalog Catalog
 	@private var transactions Transactions
-	@private var counters Statistics
+	@private var counters Context
 
 	@private
-	func new(source @owned Pager) {
+	func new(source @owned Pager, storage @owned Backing) {
+		pending this.backing = move(storage)
 		pending this.pager = move(source)
 		pending this.catalog = Catalog.new()?
 		pending this.transactions = Transactions.new()?
@@ -37,26 +51,64 @@ struct Database {
 	}
 
 	static func memory(page_size usize = 4096, encoding Encoding = Encoding.utf8) Result<@owned Database> =>
-		Database.new(Pager.memory(page_size, encoding)?)
+		Database.new(Pager.memory(page_size, encoding)?, Backing.Memory)
 
-	static func deserialize(image @owned bytes) Result<@owned Database> =>
-		Database.new(Pager.load(move(image))?)
+	static func deserialize(input @owned bytes) Result<@owned Database> =>
+		Database.new(Pager.load(move(input))?, Backing.Memory)
+
+	static func open(path Path, mode OpenMode = OpenMode.create) Result<@owned Database> {
+		pending pages := Pager.memory()?
+		pending storage := Backing.File(Disk.new(path, mode)?)
+		pending db := Database.new(move(pages), move(storage))?
+		db.acquire()?
+		db.backing.release()?
+		return move(db)
+	}
+
+	// Closing with an active transaction discards it. Only an explicit
+	// commit or a successful autocommit statement can publish changes.
+	@no_heap
+	func close() Result {
+		if !this.closed {
+			this.closed = true
+			this.transactions.clear()
+			this.pager.discard()
+			this.backing.close()?
+		}
+	}
 
 	@no_heap
 	func destroy() {
 		this.transactions.destroy()
 		this.catalog.destroy()
 		this.pager.destroy()
+		this.backing.destroy()
 	}
 
-	@readonly
 	func serialize() Result<@owned bytes> {
-		pending image := bytes.new()?
-		for i in uint32(0)..this.pager.header.pages {
-			image.extend(this.pager.read(i + 1)?)?
+		if this.acquire() is Result.Err(problem) {
+			this.finish_statement()?
+			return_err problem
 		}
-		this.pager.header.write(image.view_mut())?
-		return move(image)
+		switch this.image() {
+			case .Success(data):
+				pending copy := move(data)
+				this.finish_statement()?
+				return move(copy)
+			case .Err(problem):
+				this.finish_statement()?
+				return_err problem
+		}
+	}
+
+	@private @readonly
+	func image() Result<@owned bytes> {
+		pending output := bytes.new()?
+		for i in uint32(0)..this.pager.header.pages {
+			output.extend(this.pager.read(i + 1)?)?
+		}
+		this.pager.header.write(output.view_mut())?
+		return move(output)
 	}
 
 	@pure @inline
@@ -71,15 +123,50 @@ struct Database {
 	@pure @inline
 	func total_changes() int64 => this.counters.total_changes
 
-	@no_heap
-	func begin() Result => this.transactions.begin()
+	func begin(mode TransactionMode = TransactionMode.deferred) Result {
+		if this.closed || this.in_transaction() {
+			return_err CommonError.InvalidArgument
+		}
+		if mode != TransactionMode.deferred {
+			if this.start_writer(mode == TransactionMode.exclusive) is Result.Err(problem) {
+				this.backing.release()?
+				return_err problem
+			}
+		}
+		this.transactions.begin()?
+	}
+
+	@private
+	func start_writer(exclusive bool) Result {
+		this.acquire()?
+		this.backing.reserve(exclusive)?
+	}
+
+	@private
+	func acquire() Result {
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		if this.backing.acquire(this.pager)? {
+			this.stale = true
+		}
+		this.refresh()?
+	}
+
+	@private
+	func finish_statement() Result {
+		if !this.in_transaction() {
+			this.backing.release()?
+		}
+	}
 
 	@private
 	func publish() Result {
 		if this.pager.dirty().len != 0 {
-			this.pager.commit()?
+			this.backing.commit(this.pager)?
 		}
 		this.transactions.clear()
+		this.backing.release()?
 	}
 
 	func commit() Result {
@@ -91,10 +178,11 @@ struct Database {
 
 	@private
 	func refresh() Result {
-		if this.catalog.cookie != this.pager.header.schema_cookie {
+		if this.stale || this.catalog.cookie != this.pager.header.schema_cookie {
 			scoped updated := Catalog.new()?
 			updated.load(this.pager)?
 			swap_storage(this.catalog, updated)
+			this.stale = false
 		}
 	}
 
@@ -104,10 +192,20 @@ struct Database {
 		}
 		this.pager.discard()
 		this.transactions.clear()
+		this.backing.release()?
 		this.refresh()?
 	}
 
-	func savepoint(name string) Result => this.transactions.save(this.pager, name)
+	func savepoint(name string) Result {
+		if this.acquire() is Result.Err(problem) {
+			this.finish_statement()?
+			return_err problem
+		}
+		if this.transactions.save(this.pager, name) is Result.Err(problem) {
+			this.finish_statement()?
+			return_err problem
+		}
+	}
 
 	func rollback_to(name string) Result {
 		this.transactions.rollback_to(this.pager, name)?
@@ -126,13 +224,15 @@ struct Database {
 			case K.insert_kw, K.update_kw, K.delete_kw:
 				scoped triggers := mutation.Triggers.new()?
 				mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
-			case K.create_kw, K.drop_kw:
+			case K.create_kw, K.drop_kw, K.alter_kw:
 				scoped edited := Catalog.new()?
 				edited.load(this.pager)?
 				if plan.statement.kind == K.create_kw {
 					change.create(this.pager, edited, frame, plan)?
+				} else if plan.statement.kind == K.alter_kw {
+					alter.execute(this.pager, edited, frame, plan)?
 				} else {
-					change.drop(this.pager, edited, plan)?
+					change.drop(this.pager, edited, frame, plan)?
 				}
 			default:
 				return_err CommonError.Unsupported
@@ -141,7 +241,18 @@ struct Database {
 
 	@private
 	func run(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
-		this.refresh()?
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		if this.dispatch(plan, frame, result) is Result.Err(problem) {
+			this.finish_statement()?
+			return_err problem
+		}
+		this.finish_statement()?
+	}
+
+	@private
+	func dispatch(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		item := plan.statement
 		if item.explain {
 			return_err CommonError.Unsupported
@@ -151,7 +262,12 @@ struct Database {
 		}
 		switch item.kind {
 			case K.begin_kw:
-				return this.begin()
+				mode := switch item.mode {
+					K.exclusive_kw => TransactionMode.exclusive,
+					K.immediate_kw => TransactionMode.immediate,
+					_ => TransactionMode.deferred,
+				}
+				return this.begin(mode)
 			case K.commit_kw, K.end_kw:
 				return this.commit()
 			case K.savepoint_kw:
@@ -164,8 +280,12 @@ struct Database {
 				}
 				return this.rollback()
 			case K.select_kw:
+				this.acquire()?
+				frame.context.encoding = this.pager.header.encoding
 				return select_query.execute(frame, plan.tree, this.pager, this.catalog, item.query, result)
 			default:
+				this.start_writer(false)?
+				frame.context.encoding = this.pager.header.encoding
 				mark := this.pager.begin()?
 				if this.write(plan, frame, result) is Result.Err(problem) {
 					this.pager.rollback(mark)?
@@ -178,12 +298,12 @@ struct Database {
 						return_err problem
 					}
 				}
-				this.counters = frame.statistics
+				this.counters = frame.context
 		}
 	}
 
 	@private @readonly @no_heap
-	func stats() Result<Statistics> {
+	func stats() Result<Context> {
 		state := this.counters
 		state.timestamp_ms = Time.now().unix_ms()?
 		return state
