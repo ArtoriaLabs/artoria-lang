@@ -1,0 +1,130 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#wal_format
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L1390-L1609
+
+from std.database.sqlite3.disk.locks import pending_byte
+from std.database.sqlite3.format.header import max_page
+from std.database.sqlite3.format.wal import Header, Frame, header_size, frame_header
+from std.database.sqlite3.format.wal_index import Snapshot
+from std.database.sqlite3.pager.core import offset_of
+from std.fs.file import File
+from std.errors import CommonError
+
+@private const chunk_size usize = 262144
+
+func read_header(file File) Result<Header?> {
+	var data byte[header_size]
+	if file.read_at(0, data[..])? < header_size {
+		return null
+	}
+	return Header.parse(data)
+}
+
+// During recovery keep only the frame numbers. When reading a published
+// snapshot the exact logical size is already known, so overlay each
+// validated frame in place and avoid a second full copy of the WAL.
+struct Scan {
+	var pages List<uint32>
+	var last Snapshot
+	var prefix Header
+
+	func read(file File, limit uint32?, @borrow_mut image byte[]) Result {
+		if header := read_header(file)? {
+			this.prefix = header
+		} else {
+			if limit != null {
+				return_err CommonError.InvalidValue
+			}
+			return
+		}
+		stride := this.prefix.stride()?
+		physical := usize.try_from(file.size()?)?
+		if physical < header_size || stride == 0 {
+			return_err CommonError.InvalidValue
+		}
+		available := (physical - header_size) / stride
+		frames := limit ?? uint32.try_from(available)?
+		if frames > available {
+			return_err CommonError.InvalidValue
+		}
+		batch := chunk_size / stride
+		width := this.prefix.page_size
+		if batch == 0 || width == 0 {
+			return_err CommonError.InvalidValue
+		}
+		image_pages := image.len / width
+		reserved := usize(pending_byte) / width + 1
+		scoped buffer := bytes.new()?
+		buffer.resize(checked(batch * stride)?)?
+		digest := this.prefix.checksum
+		var number uint32
+		for number < frames {
+			count := usize(frames - number)
+			if count > batch {
+				count = batch
+			}
+			block := checked(count * stride)?
+			if block > buffer.len {
+				return_err CommonError.InvalidValue
+			}
+			file.read_exact_at(this.prefix.end(number)?, buffer[..block])?
+			var first usize
+			for _ in usize(0)..count {
+				end := checked(first + stride)?
+				data := buffer.slice(first, end)?
+				if item := Frame.parse(data, this.prefix, digest)? {
+					if item.page == reserved {
+						return_err CommonError.InvalidValue
+					}
+					digest = item.checksum
+					number = checked(number + 1)?
+					if image.len == 0 {
+						this.pages.append(item.page)?
+					} else if item.page <= image_pages {
+						offset := offset_of(item.page, width)?
+						image.copy_at(offset, data.drop(frame_header))?
+					}
+					if item.pages != 0 {
+						if item.pages > max_page {
+							return_err CommonError.InvalidValue
+						}
+						this.last = Snapshot{
+							width: this.prefix.page_size, frames: number, pages: item.pages,
+							salts: this.prefix.salts, big: this.prefix.big, digest: digest,
+						}
+					}
+				} else {
+					// A torn write or an old frame from a previous cycle
+					// terminates the recoverable prefix.
+					return this.finish(limit)
+				}
+				first = end
+			}
+		}
+		this.finish(limit)?
+	}
+
+	@private @no_heap
+	func finish(limit uint32?) Result {
+		if expected := limit {
+			if this.last.frames != expected {
+				return_err CommonError.InvalidValue
+			}
+		}
+		if this.pages.len != 0 {
+			this.pages.truncate(usize(this.last.frames))?
+		}
+	}
+}
+
+func overlay(file File, snapshot Snapshot, @borrow_mut image byte[]) Result {
+	scoped scan := Scan.new()?
+	scan.read(file, snapshot.frames, image)?
+	actual := scan.last
+	actual.changes = snapshot.changes
+	if !actual.equal(snapshot) {
+		return_err CommonError.InvalidValue
+	}
+}

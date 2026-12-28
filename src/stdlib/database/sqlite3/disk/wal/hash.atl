@@ -1,0 +1,93 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/walformat.html#the_wal_index_hash_tables
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L1203-L1366
+
+from std.database.sqlite3.format.wal_index import native_big
+from std.fs.mapping import Mapping
+from std.errors import CommonError
+
+const block_size usize = 32768
+@private const slots usize = 8192
+@private const block_frames usize = 4096
+@private const reserved usize = 136
+@private const first_frames usize = block_frames - reserved / 4
+@private const table_offset usize = block_frames * 4
+
+@pure
+func extent(frames uint32) Result<usize> {
+	if frames <= first_frames {
+		return block_size
+	}
+	extra := usize(frames) - first_frames
+	return checked((2 + (extra - 1) / block_frames) * block_size)
+}
+
+// Interrupted writes can leave entries after the last published frame.
+// Remove only that suffix. Readers of older snapshots keep using the
+// same hash chains and never see their frame numbers removed.
+@private @no_heap
+func reset(@borrow_mut view Mapping, start, first, used usize) Result {
+	var zeros byte[block_size]
+	if used == 0 {
+		view.write_at(checked(start + first)?, zeros.drop(first))?
+		return
+	}
+	table := checked(start + table_offset)?
+	offset := checked(first + used * 4)?
+	if offset > table_offset {
+		return_err CommonError.InvalidValue
+	}
+	view.write_at(checked(start + offset)?, zeros[..table_offset - offset])?
+	for i in usize(0)..slots / 2 {
+		at := checked(table + i * 4)?
+		old := view.load_u32(at)?
+		value := old
+		if (value & 65535) > used {
+			value &= 0xffff0000
+		}
+		if value >> 16 > used {
+			value &= 0x0000ffff
+		}
+		if old != value {
+			view.store_u32(at, value)?
+		}
+	}
+}
+
+// Frame numbers in the buckets are relative to their block, starting
+// at one. The page numbers and hash table occupy separate half-blocks.
+@no_heap
+func append(@borrow_mut view Mapping, number, page uint32) Result {
+	if number == 0 {
+		return_err CommonError.InvalidArgument
+	}
+	end := extent(number)?
+	start := checked(end - block_size)?
+	first := start == 0 ? reserved : usize(0)
+	used := usize(number - 1)
+	if start != 0 {
+		used = checked(used - first_frames)? % block_frames
+	}
+	at := checked(start + first + used * 4)?
+	if used == 0 || view.load_u32(at)? != 0 {
+		reset(view, start, first, used)?
+	}
+	table := checked(start + table_offset)?
+	// SQLite's bucket hash is defined modulo the table size.
+	index := unchecked(usize(page) * 383) & (slots - 1)
+	for _ in usize(0)..checked(used + 1)? {
+		offset := checked(table + (index & ~usize(1)) * 2)?
+		word := view.load_u32(offset)?
+		shift := ((index & 1) != 0) == native_big() ? uint32(0) : uint32(16)
+		if (word >> shift) & 65535 == 0 {
+			ordinal := uint32.try_from(used + 1)?
+			view.store_u32(at, page)?
+			view.store_u32(offset, word | (ordinal << shift))?
+			return
+		}
+		index = (index + 1) & (slots - 1)
+	}
+	return_err CommonError.InvalidValue
+}

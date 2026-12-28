@@ -6,8 +6,10 @@ from std.database.sqlite3.mutation.target import Target
 from std.database.sqlite3.query.finalize import limits
 from std.database.sqlite3.query.keys import Terms
 from std.database.sqlite3.storage.range import restrict
-from std.database.sqlite3.syntax.tree import Query, Tree
-from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.syntax.tree import Query, Tree, Op, Flags
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame, Input
 from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.vm.evaluate import accepts
 from std.errors import CommonError
@@ -18,6 +20,35 @@ func include(@borrow_mut frame Frame, tree Tree, target Target, filter, index us
 	if !target.removed.at(index)? && accepts(frame, tree, filter, target.rows.row(index)?)? {
 		rows.append(index)?
 	}
+}
+
+// A DELETE keeps row slots stable. Build one index for the whole
+// parameter batch and recheck the complete predicate on every candidate.
+func index_deletes(@borrow_mut frame Frame, tree Tree, @borrow_mut target Target, filter usize) Result {
+	node := tree.node(filter)
+	if node.op != Op.binary || node.flags.has(Flags.negate) || tree.source.at(node.token) != K.equal {
+		return
+	}
+	column := node.left
+	param := node.right
+	if tree.node(column).op == Op.bind {
+		column = node.right
+		param = node.left
+	}
+	if tree.node(column).op != Op.column || tree.node(param).op != Op.bind {
+		return
+	}
+	bind(frame, tree, column, target.rows.layout)?
+	info := frame.get(column)
+	if info.source != Input.column || (target.rows.layout.columns.at(info.offset)?).rowid {
+		return
+	}
+	if alias := target.table.identity {
+		if alias == info.offset {
+			return
+		}
+	}
+	target.probe.prepare(param, target.rows, info.offset)?
 }
 
 @private
@@ -36,6 +67,18 @@ func matching(@borrow_mut frame Frame, tree Tree, target Target, filter usize, @
 				}
 				return
 			}
+		}
+	}
+	if target.probe.indexed {
+		value := frame.get(target.probe.slot).value
+		if value.kind == Kind.integer {
+			next := target.probe.lookup(value)?
+			for next != 0 {
+				i := next - 1
+				include(frame, tree, target, filter, i, rows)?
+				next = target.probe.links.at(i)?
+			}
+			return
 		}
 	}
 	for i in usize(0)..target.rows.count {

@@ -3,9 +3,12 @@
 //
 // https://sqlite.org/lang_transaction.html
 
+from std.database.sqlite3.batch import CommandBatch
+from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch
 from std.database.sqlite3.disk.database import Disk
-from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.format.header import Encoding, Journal
+from std.database.sqlite3.disk.wal.checkpoint import Checkpoint, Progress
 from std.database.sqlite3.pager.backing import Backing
 from std.fs.path import Path
 from std.fs.options import OpenMode
@@ -28,6 +31,16 @@ from std.errors import CommonError
 from std.memory.ownership import swap_storage
 from std.time import Time
 
+@private struct Parameters {
+	@required @readonly @borrow var values Cell[]
+	var count usize
+}
+
+@private oneof Execution {
+	Single
+	Many(@borrow Parameters)
+}
+
 enum TransactionMode {
 	@default deferred
 	immediate
@@ -41,6 +54,7 @@ struct Database {
 	@private var catalog Catalog
 	@private var transactions Transactions
 	@private var counters Context
+	@private var auto_checkpoint uint32 = 1000
 
 	@private
 	func new(source @owned Pager, storage @owned Backing) {
@@ -68,7 +82,6 @@ struct Database {
 
 	// Closing with an active transaction discards it. Only an explicit
 	// commit or a successful autocommit statement can publish changes.
-	@no_heap
 	func close() Result {
 		if !this.closed {
 			this.closed = true
@@ -163,11 +176,15 @@ struct Database {
 
 	@private
 	func publish() Result {
-		if this.pager.dirty().len != 0 {
+		writing := this.pager.dirty().len != 0
+		if writing {
 			this.backing.commit(this.pager)?
 		}
 		this.transactions.clear()
 		this.backing.release()?
+		if writing && this.auto_checkpoint != 0 && this.backing.frames() >= this.auto_checkpoint {
+			_ = this.backing.checkpoint(Checkpoint.passive)?
+		}
 	}
 
 	func commit() Result {
@@ -220,13 +237,17 @@ struct Database {
 	}
 
 	@private
-	func write(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	func write(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		switch plan.statement.kind {
 			case K.pragma_kw:
 				return pragma.write(plan, this.pager)
 			case K.insert_kw, K.update_kw, K.delete_kw:
 				scoped triggers := mutation.Triggers.new()?
-				mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
+				if input is Execution.Many(sets) {
+					mutation.repeat(triggers, frame, this.catalog, this.pager, plan, sets.values, sets.count, result)?
+				} else {
+					mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
+				}
 			case K.create_kw, K.drop_kw, K.alter_kw:
 				scoped edited := Catalog.new()?
 				edited.load(this.pager)?
@@ -243,19 +264,80 @@ struct Database {
 	}
 
 	@private
-	func run(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	func run(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch, input Execution) Result {
 		if this.closed {
 			return_err CommonError.InvalidArgument
 		}
-		if this.dispatch(plan, frame, result) is Result.Err(problem) {
+		if this.dispatch(plan, input, frame, result) is Result.Err(problem) {
 			this.finish_statement()?
 			return_err problem
 		}
 		this.finish_statement()?
 	}
 
+	func wal_checkpoint(mode Checkpoint = Checkpoint.passive) Result<Progress> {
+		if this.in_transaction() || this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		if this.acquire() is Result.Err(problem) {
+			this.backing.release()?
+			return_err problem
+		}
+		this.backing.release()?
+		return this.backing.checkpoint(mode)
+	}
+
 	@private
-	func dispatch(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	func journal_mode(argument string) Result<string> {
+		if this.backing.memory() {
+			return "memory"
+		}
+		current := this.pager.header.journal
+		mode := current
+		if argument.equal_fold_ascii("wal") {
+			mode = Journal.wal
+		} else if argument.equal_fold_ascii("delete") {
+			mode = Journal.rollback
+		} else if argument.len != 0 {
+			return_err CommonError.Unsupported
+		}
+		if mode != current {
+			if this.in_transaction() {
+				return_err CommonError.InvalidArgument
+			}
+			if this.backing.change_mode(this.pager, mode) is Result.Err(problem) {
+				this.pager.discard()
+				return_err problem
+			}
+		}
+		return mode == Journal.wal ? "wal" : "delete"
+	}
+
+	@private
+	func setting(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		name := plan.table_name()
+		value := pragma.argument(plan)
+		if name.equal_fold_ascii("wal_checkpoint") {
+			return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
+		}
+		if name.equal_fold_ascii("wal_autocheckpoint") {
+			if plan.statement.argument != 0 {
+				count := int64.parse(value)?
+				this.auto_checkpoint = count <= 0 ? uint32(0) : uint32.try_from(count)?
+			}
+			return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.auto_checkpoint)))
+		}
+		this.acquire()?
+		frame.context.encoding = this.pager.header.encoding
+		if name.equal_fold_ascii("journal_mode") {
+			label := this.journal_mode(value)?
+			return pragma.single(result, "journal_mode", frame.string_value(label)?)
+		}
+		return pragma.read(plan, this.catalog, this.pager.header, frame, result)
+	}
+
+	@private
+	func dispatch(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		item := plan.statement
 		if item.explain {
 			return_err CommonError.Unsupported
@@ -264,9 +346,7 @@ struct Database {
 			return_err CommonError.NotFound
 		}
 		if item.kind == K.pragma_kw && !pragma.writes_header(plan) {
-			this.acquire()?
-			frame.context.encoding = this.pager.header.encoding
-			return pragma.read(plan, this.catalog, this.pager.header, frame, result)
+			return this.setting(plan, frame, result)
 		}
 		switch item.kind {
 			case K.begin_kw:
@@ -295,7 +375,7 @@ struct Database {
 				this.start_writer(false)?
 				frame.context.encoding = this.pager.header.encoding
 				mark := this.pager.begin()?
-				if this.write(plan, frame, result) is Result.Err(problem) {
+				if this.write(plan, input, frame, result) is Result.Err(problem) {
 					this.pager.rollback(mark)?
 					return_err problem
 				}
@@ -320,11 +400,28 @@ struct Database {
 	@readonly
 	func prepare(sql string) Result<@owned Statement> => Statement.new(sql)
 
+	@readonly
+	func batch(sql string) Result<@owned CommandBatch> => CommandBatch.new(sql)
+
+	func execute_many(commands CommandBatch) Result {
+		if this.closed {
+			return_err CommonError.InvalidArgument
+		}
+		if commands.count == 0 {
+			return
+		}
+		scoped frame := Frame.new()?
+		commands.load(frame, this.stats()?)?
+		scoped output := Batch.new()?
+		sets := Parameters{values: commands.cells(), count: commands.count}
+		this.run(commands.plan(), frame, output, Execution.Many(sets))?
+	}
+
 	func query_prepared(statement Statement) Result<@owned Rows> {
 		scoped frame := Frame.new()?
 		statement.load(frame, this.stats()?)?
 		scoped batch := Batch.new()?
-		this.run(statement.plan(), frame, batch)?
+		this.run(statement.plan(), frame, batch, Execution.Single)?
 		pending rows := Rows.new()?
 		rows.load(batch, frame.data.view())?
 		return move(rows)
@@ -334,7 +431,7 @@ struct Database {
 		scoped frame := Frame.new()?
 		statement.load(frame, this.stats()?)?
 		scoped result := Batch.new()?
-		this.run(statement.plan(), frame, result)?
+		this.run(statement.plan(), frame, result, Execution.Single)?
 	}
 
 	func query(sql string, @vararg parameters Value[]) Result<@owned Rows> {
@@ -342,7 +439,7 @@ struct Database {
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
 		scoped batch := Batch.new()?
-		this.run(plan, frame, batch)?
+		this.run(plan, frame, batch, Execution.Single)?
 		pending rows := Rows.new()?
 		rows.load(batch, frame.data.view())?
 		return move(rows)
@@ -353,7 +450,7 @@ struct Database {
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
 		scoped result := Batch.new()?
-		this.run(plan, frame, result)?
+		this.run(plan, frame, result, Execution.Single)?
 	}
 
 	func exec_script(sql string) Result {
@@ -366,7 +463,7 @@ struct Database {
 			scoped frame := Frame.new()?
 			frame.configure(plan.tree, this.stats()?)?
 			scoped result := Batch.new()?
-			this.run(plan, frame, result)?
+			this.run(plan, frame, result, Execution.Single)?
 		}
 	}
 }

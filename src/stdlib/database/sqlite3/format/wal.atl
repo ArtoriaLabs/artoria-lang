@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#the_write_ahead_log
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L856-L1066
+
+from std.database.sqlite3.format.header import valid_page_size, max_page
+from std.errors import CommonError
+
+const version uint32 = 3007000
+const header_size usize = 32
+const frame_header usize = 24
+@private const magic uint32 = 0x377f0682
+
+struct Sum {
+	var a, b uint32
+
+	@pure @inline
+	func equal(other Sum) bool => this.a == other.a && this.b == other.b
+
+	// Each pair feeds both accumulators modulo 2^32. The byte order is
+	// selected by the log magic, not by the machine opening the database.
+	@pure
+	func add(data byte[], big bool) Result<Sum> {
+		result := this
+		var i usize
+		for i <= data.len && data.len - i >= 8 {
+			x := big ? data.read_be<uint32>(i)? : data.read_le<uint32>(i)?
+			y := big ? data.read_be<uint32>(i + 4)? : data.read_le<uint32>(i + 4)?
+			result.a = unchecked(result.a + result.b + x)
+			result.b = unchecked(result.b + result.a + y)
+			i += 8
+		}
+		if i != data.len {
+			return_err CommonError.InvalidValue
+		}
+		return result
+	}
+
+	@pure
+	static func read(data byte[], offset usize) Result<Sum> =>
+		Sum{a: data.read_be<uint32>(offset)?, b: data.read_be<uint32>(checked(offset + 4)?)?}
+
+	@readonly @no_heap
+	func write(@borrow_mut target byte[], offset usize) Result {
+		target.write_be(offset, this.a)?
+		target.write_be(checked(offset + 4)?, this.b)?
+	}
+}
+
+struct Header {
+	var page_size usize
+	var sequence uint32
+	var salts uint64
+	var big bool
+	var checksum Sum
+
+	@pure
+	static func parse(data byte[]) Result<Header?> {
+		if data.len < header_size {
+			return null
+		}
+		signature := data.read_be<uint32>(0)?
+		size := usize(data.read_be<uint32>(8)?)
+		if signature & ~uint32(1) != magic || !valid_page_size(size) {
+			return null
+		}
+		mode := (signature & 1) != 0
+		digest := Sum{}.add(data[..24], mode)?
+		if !digest.equal(Sum.read(data, 24)?) {
+			return null
+		}
+		if data.read_be<uint32>(4)? != version {
+			return_err CommonError.Unsupported
+		}
+		return Header{
+			page_size: size, sequence: data.read_be<uint32>(12)?, salts: data.read_be<uint64>(16)?,
+			big: mode, checksum: digest,
+		}
+	}
+
+	@no_heap
+	func encode(@borrow_mut output byte[]) Result {
+		if output.len < header_size || !valid_page_size(this.page_size) {
+			return_err CommonError.InvalidArgument
+		}
+		output.write_be(0, this.big ? magic + 1 : magic)?
+		output.write_be(4, version)?
+		output.write_be(8, uint32.try_from(this.page_size)?)?
+		output.write_be(12, this.sequence)?
+		output.write_be(16, this.salts)?
+		this.checksum = Sum{}.add(output[..24], this.big)?
+		this.checksum.write(output, 24)?
+	}
+
+	@pure
+	func stride() Result<usize> => checked(this.page_size + frame_header)
+
+	// Frame numbers start at one. A prefix of zero frames ends after
+	// the file header and before the first frame.
+	@pure
+	func end(count uint32) Result<int64> {
+		width := int64.try_from(this.stride()?)?
+		return checked(int64(header_size) + int64(count) * width)
+	}
+}
+
+struct Frame {
+	var page, pages uint32
+	var checksum Sum
+
+	@pure
+	static func parse(input byte[], header Header, prior Sum) Result<Frame?> {
+		if input.len < frame_header || input.len - frame_header != header.page_size {
+			return null
+		}
+		id := input.read_be<uint32>(0)?
+		if id == 0 || id > max_page || input.read_be<uint64>(8)? != header.salts {
+			return null
+		}
+		prefix := prior.add(input[..8], header.big)?
+		digest := prefix.add(input[frame_header..], header.big)?
+		if !digest.equal(Sum.read(input, 16)?) {
+			return null
+		}
+		return Frame{page: id, pages: input.read_be<uint32>(4)?, checksum: digest}
+	}
+
+	@no_heap
+	func encode(@borrow_mut target byte[], data byte[], header Header, prior Sum) Result {
+		if target.len < frame_header || data.len != header.page_size || this.page == 0 || this.page > max_page {
+			return_err CommonError.InvalidArgument
+		}
+		target.write_be(0, this.page)?
+		target.write_be(4, this.pages)?
+		target.write_be(8, header.salts)?
+		prefix := prior.add(target[..8], header.big)?
+		this.checksum = prefix.add(data, header.big)?
+		this.checksum.write(target, 16)?
+	}
+}

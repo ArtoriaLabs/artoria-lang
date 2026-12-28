@@ -1,0 +1,208 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/c3ref/wal_checkpoint_v2.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L2168-L2402
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.disk.wal.index import (
+	Index, writer, checkpoint, first_reader, readers, mark, backfill, attempted, unused
+)
+from std.database.sqlite3.disk.wal.scan import Scan
+from std.database.sqlite3.format.wal import frame_header
+from std.database.sqlite3.format.wal_index import Snapshot
+from std.database.sqlite3.pager.core import offset_of
+from std.errors import CommonError
+from std.fs.file import File, LockMode
+
+enum Checkpoint {
+	@default passive
+	full
+	restart
+	truncate
+	noop
+
+	@pure
+	static func parse(value string) Result<Checkpoint> {
+		if value.len == 0 || value.equal_fold_ascii("passive") {
+			return Checkpoint.passive
+		}
+		if value.equal_fold_ascii("full") {
+			return Checkpoint.full
+		}
+		if value.equal_fold_ascii("restart") {
+			return Checkpoint.restart
+		}
+		if value.equal_fold_ascii("truncate") {
+			return Checkpoint.truncate
+		}
+		if value.equal_fold_ascii("noop") {
+			return Checkpoint.noop
+		}
+		return_err CommonError.InvalidArgument
+	}
+}
+
+struct Progress {
+	var busy bool
+	var frames int64 = -1
+	var copied int64 = -1
+}
+
+// A mark belongs to an active reader only if its lock cannot be taken.
+// Retire unused slots as we go so future readers choose the latest mark.
+@private
+func safe_limit(@borrow_mut index Index, frames uint32) Result<uint32> {
+	stop := frames
+	for slot in int64(1)..readers {
+		offset := mark(slot)?
+		position := index.load(offset)?
+		if position >= stop {
+			continue
+		}
+		if index.try_lock(first_reader + slot, 1, LockMode.exclusive)? {
+			index.store(offset, slot == 1 ? stop : unused)?
+			index.unlock(first_reader + slot, 1)?
+		} else {
+			stop = position
+		}
+	}
+	return stop
+}
+
+@private
+func copy_pages(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
+	current Snapshot, before, stop uint32) Result {
+	scoped scan := Scan.new()?
+	var empty byte[0]
+	scan.read(log, current.frames, empty[..])?
+	verified := scan.last
+	verified.changes = current.changes
+	if !verified.equal(current) {
+		return_err CommonError.InvalidValue
+	}
+	width := current.width
+	scoped seen := BitSet.new(checked(usize(current.pages) + 1)?)?
+	scoped buffer := bytes.new()?
+	buffer.resize(width)?
+	index.store(attempted, stop)?
+	log.sync()?
+	// Walk backwards to visit each page only once. Pages with a later
+	// version beyond the safe cutoff stay in the log for active readers.
+	for i in usize(0)..scan.pages.len {
+		frame := scan.pages.len - i
+		if frame <= before {
+			break
+		}
+		page := scan.pages.at(frame - 1)?
+		if page > current.pages || !seen.insert(page)? || frame > stop {
+			continue
+		}
+		position := scan.prefix.end(uint32.try_from(frame - 1)?)?
+		log.read_exact_at(checked(position + int64(frame_header))?, buffer.view_mut())?
+		db.write_at(int64.try_from(offset_of(page, width)?)?, buffer.view())?
+	}
+	if latest := index.header()? {
+		if latest.equal(current) && stop == current.frames {
+			length := checked(int64(current.pages) * int64(width))?
+			if db.size()? != length {
+				db.resize(length)?
+			}
+		}
+	}
+	db.sync()?
+	index.store(backfill, stop)?
+}
+
+@private
+func copy(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
+	current Snapshot, before uint32) Result<uint32> {
+	stop := safe_limit(index, current.frames)?
+	if stop <= before || !index.try_lock(first_reader, 1, LockMode.exclusive)? {
+		return before
+	}
+	if latest := index.header()? {
+		if latest.salts == current.salts {
+			copy_pages(db, log, index, current, before, stop)?
+			index.unlock(first_reader, 1)?
+			return stop
+		}
+	}
+	index.unlock(first_reader, 1)?
+	return before
+}
+
+// Called with the writer lock and all nonzero reader slots excluded.
+// A generation change invalidates old reader snapshots even if two
+// commits happened to use exactly the same number of frames.
+@no_heap
+func reset_index(@borrow_mut index Index, current Snapshot) Result<Snapshot> {
+	next := Snapshot{
+		width: current.width, pages: current.pages, changes: current.changes, big: current.big,
+		salts: unchecked(current.salts + 0x100000000),
+	}
+	index.publish(next)?
+	index.store(backfill, 0)?
+	index.store(attempted, 0)?
+	index.store(mark(1)?, 0)?
+	for slot in int64(2)..readers {
+		index.store(mark(slot)?, unused)?
+	}
+	return next
+}
+
+@private
+func perform(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
+	current Snapshot, mode Checkpoint, can_write bool) Result<Progress> {
+	before := index.load(backfill)?
+	if before > current.frames {
+		return_err CommonError.InvalidValue
+	}
+	done := before
+	if mode != Checkpoint.noop && before < current.frames {
+		done = copy(db, log, index, current, before)?
+	}
+	result := Progress{frames: int64(current.frames), copied: int64(done)}
+	if mode == Checkpoint.passive || mode == Checkpoint.noop {
+		return result
+	}
+	if done != current.frames || !can_write {
+		result.busy = true
+		return result
+	}
+	if mode == Checkpoint.restart || mode == Checkpoint.truncate {
+		if !index.try_lock(first_reader + 1, readers - 1, LockMode.exclusive)? {
+			result.busy = true
+			return result
+		}
+		if mode == Checkpoint.truncate {
+			_ = reset_index(index, current)?
+			log.resize(0)?
+			log.sync()?
+			result.frames = 0
+			result.copied = 0
+		}
+		index.unlock(first_reader + 1, readers - 1)?
+	}
+	return result
+}
+
+// On an I/O error the caller closes the side files and releases every
+// outstanding range lock. A busy reader is a normal partial result.
+func run(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
+	mode Checkpoint) Result<Progress> {
+	if !index.try_lock(checkpoint, 1, LockMode.exclusive)? {
+		return Progress{busy: true}
+	}
+	requested := mode != Checkpoint.passive && mode != Checkpoint.noop
+	locked := requested && index.try_lock(writer, 1, LockMode.exclusive)?
+	result := Progress{busy: true}
+	if current := index.header()? {
+		result = perform(db, log, index, current, mode, locked)?
+	}
+	if locked {
+		index.unlock(writer, 1)?
+	}
+	index.unlock(checkpoint, 1)?
+	return result
+}

@@ -1,0 +1,109 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#wal_format
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L4023-L4273
+
+from std.crypto.random import fill
+from std.database.sqlite3.disk.wal.index import Index
+from std.database.sqlite3.disk.wal.scan import read_header
+from std.database.sqlite3.format.wal import Header, Frame, header_size, frame_header
+from std.database.sqlite3.format.wal_index import Snapshot, native_big
+from std.database.sqlite3.pager.core import Pager
+from std.errors import CommonError
+from std.fs.file import File, sync_directory
+from std.fs.path import Path
+
+@private const sector int64 = 4096
+@private const chunk_size usize = 262144
+
+@private struct Frames {
+	var buffer bytes
+	var header Header
+	var result Snapshot
+	var offset int64
+
+	func begin(@borrow_mut file File, path Path, current Snapshot, width usize) Result {
+		this.result = current
+		if current.frames == 0 {
+			var random byte[8]
+			fill(random[..])?
+			this.header = Header{page_size: width, salts: random.read_be<uint64>(0)?, big: native_big()}
+			if previous := read_header(file)? {
+				this.header.sequence = unchecked(previous.sequence + 1)
+			}
+			var prefix byte[header_size]
+			this.header.encode(prefix[..])?
+			file.resize(0)?
+			file.write_at(0, prefix)?
+			file.sync()?
+			sync_directory(path.parent())?
+			this.result.salts = this.header.salts
+			this.result.width = width
+			this.result.big = this.header.big
+			this.result.digest = this.header.checksum
+		} else if prefix := read_header(file)? {
+			if prefix.page_size != width || prefix.salts != current.salts || prefix.big != current.big {
+				return_err CommonError.InvalidValue
+			}
+			this.header = prefix
+		} else {
+			return_err CommonError.InvalidValue
+		}
+		this.offset = this.header.end(current.frames)?
+		if file.size()? < this.offset {
+			return_err CommonError.InvalidValue
+		}
+		this.result.changes = unchecked(current.changes + 1)
+	}
+
+	func drain(@borrow_mut file File) Result {
+		if this.buffer.len != 0 {
+			file.write_at(this.offset, this.buffer.view())?
+			this.offset = checked(this.offset + int64(this.buffer.len))?
+			this.buffer.clear()
+		}
+	}
+
+	func append(@borrow_mut file File, @borrow_mut index Index, store Pager, id, pages uint32) Result {
+		item := Frame{page: id, pages: pages}
+		data := store.read(id)?
+		var prefix byte[frame_header]
+		item.encode(prefix[..], data, this.header, this.result.digest)?
+		this.buffer.extend(prefix)?
+		this.buffer.extend(data)?
+		this.result.digest = item.checksum
+		this.result.frames = checked(this.result.frames + 1)?
+		index.ensure(this.result.frames)?
+		index.append(this.result.frames, id)?
+		if this.buffer.len >= chunk_size {
+			this.drain(file)?
+		}
+	}
+}
+
+func commit(@borrow_mut file File, path Path, @borrow_mut index Index,
+	current Snapshot, store Pager) Result<Snapshot> {
+	scoped frames := Frames.new()?
+	frames.begin(file, path, current, store.header.page_size)?
+	for id in store.dirty() {
+		if id != 1 && id <= store.header.pages {
+			frames.append(file, index, store, id, 0)?
+		}
+	}
+	// The pager always prepares page one. Write it last, carrying the
+	// commit size, and repeat it across a partial sector so a subsequent
+	// write cannot tear the only copy of a committed frame.
+	frames.append(file, index, store, 1, store.header.pages)?
+	end := frames.header.end(frames.result.frames)?
+	boundary := checked((end + sector - 1) / sector * sector)?
+	for end < boundary {
+		frames.append(file, index, store, 1, store.header.pages)?
+		end = frames.header.end(frames.result.frames)?
+	}
+	frames.drain(file)?
+	file.sync()?
+	frames.result.pages = store.header.pages
+	index.publish(frames.result)?
+	return frames.result
+}

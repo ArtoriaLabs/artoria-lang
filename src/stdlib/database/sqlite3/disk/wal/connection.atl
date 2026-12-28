@@ -1,0 +1,136 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/wal.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L3020-L3272
+
+import std.database.sqlite3.disk.image
+import std.database.sqlite3.disk.wal.write
+import std.database.sqlite3.disk.wal.checkpoint as checkpoints
+from std.database.sqlite3.disk.wal.checkpoint import Checkpoint, Progress
+from std.database.sqlite3.disk.wal.index import backfill, first_reader, readers
+from std.database.sqlite3.disk.wal.index import Index
+from std.database.sqlite3.disk.wal.scan import overlay
+from std.database.sqlite3.disk.wal.transaction import Transaction
+from std.database.sqlite3.format.header import Journal, page_size_of, header_size
+from std.database.sqlite3.pager.core import Pager
+from std.errors import CommonError
+from std.fs.file import File, OpenMode, LockMode
+from std.fs.path import Path
+from std.memory.ownership import swap_storage
+
+struct Log {
+	@private var file File
+	@private var index Index
+	@private var transaction Transaction
+	@private var loaded bool
+
+	@no_heap
+	func new() {
+		pending this.file = File.closed()
+		pending this.index = Index.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.index.destroy()
+		this.file.destroy()
+	}
+
+	@no_heap
+	func close() Result {
+		this.transaction = Transaction{}
+		this.loaded = false
+		this.index.close()?
+		this.file.close()?
+	}
+
+	@pure
+	func active() bool => this.file.is_open()
+
+	@pure
+	func reading() bool => this.transaction.reading
+
+	func open(database File, path, shared Path, read_only bool) Result {
+		mode := read_only && path.is_file()? ? OpenMode.read_only : OpenMode.create
+		scoped file_handle := File.open(path, mode)?
+		if database.matches(path)? || (shared.is_file()? && (database.matches(shared)? || file_handle.matches(shared)?)) {
+			return_err CommonError.InvalidValue
+		}
+		if this.index.open(shared, read_only) is Result.Err(problem) {
+			this.index.close()?
+			return_err problem
+		}
+		swap_storage(this.file, file_handle)
+	}
+
+	func refresh(database File, @borrow_mut store Pager) Result<bool> {
+		changed := this.transaction.begin(this.index, this.file)?
+		if this.loaded && !changed {
+			return false
+		}
+		this.loaded = false
+		current := this.transaction.current
+		physical := usize.try_from(database.size()?)?
+		size := physical
+		width := current.width
+		if this.transaction.use_log {
+			size = checked(usize(current.pages) * width)?
+			log_size := usize.try_from(this.file.size()?)?
+			if size > physical && size - physical > log_size {
+				return_err CommonError.InvalidValue
+			}
+		} else {
+			var first byte[header_size]
+			database.read_exact_at(0, first[..])?
+			width = page_size_of(first)?
+		}
+		pending bytes_read := image.read(database, physical, size, width)?
+		if this.transaction.use_log {
+			overlay(this.file, current, bytes_read.view_mut())?
+		}
+		scoped latest := Pager.load(move(bytes_read))?
+		if latest.header.journal != Journal.wal || latest.header.page_size != width ||
+			(this.transaction.use_log && latest.header.pages != current.pages) {
+			return_err CommonError.InvalidValue
+		}
+		swap_storage(store, latest)
+		this.loaded = true
+		return true
+	}
+
+	func reserve() Result => this.transaction.reserve(this.index)
+
+	@private
+	func restart_if_idle() Result {
+		current := this.transaction.current
+		if current.frames == 0 || this.transaction.use_log || this.index.load(backfill)? != current.frames {
+			return
+		}
+		if this.index.try_lock(first_reader + 1, readers - 1, LockMode.exclusive)? {
+			this.transaction.advance(checkpoints.reset_index(this.index, current)?)
+			this.index.unlock(first_reader + 1, readers - 1)?
+		}
+	}
+
+	func checkpoint(@borrow_mut database File, mode Checkpoint) Result<Progress> {
+		if this.transaction.reading {
+			return_err CommonError.Busy
+		}
+		return checkpoints.run(database, this.file, this.index, mode)
+	}
+
+	@pure
+	func frames() uint32 => this.transaction.current.frames
+
+	func publish(store Pager, path Path) Result {
+		if !this.transaction.writing || !this.file.matches(path)? {
+			return_err CommonError.IO
+		}
+		this.restart_if_idle()?
+		next := write.commit(this.file, path, this.index, this.transaction.current, store)?
+		this.transaction.advance(next)
+	}
+
+	func release() Result => this.transaction.release(this.index)
+}

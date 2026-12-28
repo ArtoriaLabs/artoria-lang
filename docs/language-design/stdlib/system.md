@@ -27,6 +27,39 @@ capacity before calling `buffer.spare()` in an unsafe block.
 Keep exclusive access to the buffer and call `buffer.advance(n)?` with only the
 number of bytes the producer initialized.
 
+`std.fs.file.File` provides positioned reads, writes and nonblocking
+region locks. Unlock the same range you locked. An unsafe call to
+`file.map_shared(size, MapMode.read_write)?` requires a stable file extent
+until the mapping is closed. Use `read_at` and `write_at` for copies or
+`load_u32` and `store_u32` for aligned atomic words.
+
+## SQLite
+
+```atl
+from std.database.sqlite3 import Database, Value
+from std.fs.path import Path
+
+func save(path Path, name string, data byte[]) Result {
+	scoped db := Database.open(path)?
+	db.execute("CREATE TABLE IF NOT EXISTS files(name TEXT PRIMARY KEY, body BLOB)")?
+	db.execute("REPLACE INTO files VALUES (?, ?)", Value.Text(name), Value.Blob(data))?
+	db.close()?
+}
+```
+
+`Database.memory()?` creates a private database. Bind values with
+`Value.Null`, `Integer`, `Real`, `Text` or `Blob`. `db.query` returns owned
+rows. Text and blob views borrow the rows. A prepared statement owns its
+bindings. Use `db.batch(sql)?`, `batch.append(...)` and `db.execute_many(batch)?`
+for an atomic group of changes with the same SQL.
+
+Use `begin`, `commit` and `rollback` for explicit transactions. Close
+discards pending changes. With `PRAGMA journal_mode=WAL` readers retain
+their snapshot. A deferred writer that lost its snapshot must roll back
+before retrying. `db.wal_checkpoint()?` reports how many log frames have
+been copied. Use `db.close()?` to report cleanup errors. Keep the log
+with its database until the last connection closes successfully.
+
 ## HTTP and HTTPS
 
 ```atl

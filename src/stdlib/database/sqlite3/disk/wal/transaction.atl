@@ -1,0 +1,159 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/walformat.html#wal_locks
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L1390-L1609
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L3020-L3272
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L3683-L3734
+
+from std.database.sqlite3.disk.wal.index import Index, backfill, attempted, writer, first_reader, readers, mark, unused
+from std.database.sqlite3.disk.wal.scan import Scan
+from std.database.sqlite3.format.wal_index import Snapshot
+from std.errors import CommonError
+from std.fs.file import File, LockMode
+
+// Rebuild only while all coordination locks are held. The unpublished
+// tail can include complete frames but never contributes to the index.
+@private
+func recover(@borrow_mut index Index, log File) Result<Snapshot> {
+	if existing := index.header()? {
+		return existing
+	}
+	scoped scan := Scan.new()?
+	var empty byte[0]
+	scan.read(log, null, empty[..])?
+	index.ensure(scan.last.frames)?
+	var number uint32
+	for id in scan.pages {
+		number = checked(number + 1)?
+		index.append(number, id)?
+	}
+	index.store(backfill, 0)?
+	index.store(attempted, number)?
+	index.store(mark(0)?, 0)?
+	for i in int64(1)..readers {
+		value := i == 1 && number != 0 ? number : unused
+		index.store(mark(i)?, value)?
+	}
+	index.publish(scan.last)?
+	return scan.last
+}
+
+func snapshot(@borrow_mut index Index, log File) Result<Snapshot> {
+	if current := index.header()? {
+		return current
+	}
+	if !index.writable {
+		return_err CommonError.PermissionDenied
+	}
+	index.lock(writer, 8, LockMode.exclusive)?
+	switch recover(index, log) {
+		case .Success(value):
+			index.unlock(writer, 8)?
+			return value
+		case .Err(problem):
+			index.unlock(writer, 8)?
+			return_err problem
+	}
+}
+
+@private
+func choose(@borrow_mut index Index, frames uint32) Result<int64> {
+	if index.load(backfill)? == frames {
+		return 0
+	}
+	var best int64
+	var high uint32
+	for i in int64(1)..readers {
+		value := index.load(mark(i)?)?
+		if value <= frames && value >= high {
+			high = value
+			best = i
+		}
+	}
+	if high != frames && index.writable {
+		for i in int64(1)..readers {
+			if index.try_lock(first_reader + i, 1, LockMode.exclusive)? {
+				if index.store(mark(i)?, frames) is Result.Err(problem) {
+					index.unlock(first_reader + i, 1)?
+					return_err problem
+				}
+				index.unlock(first_reader + i, 1)?
+				return i
+			}
+		}
+	}
+	if best == 0 {
+		return_err CommonError.Busy
+	}
+	return best
+}
+
+struct Transaction {
+	@private_set var current Snapshot
+	@private_set var reading, writing, use_log bool
+	@private var slot int64
+
+	func begin(@borrow_mut index Index, log File) Result<bool> {
+		wanted := snapshot(index, log)?
+		selected := choose(index, wanted.frames)?
+		offset := mark(selected)?
+		before := index.load(offset)?
+		position := checked(first_reader + selected)?
+		index.lock(position, 1, LockMode.shared)?
+		this.slot = position
+		this.reading = true
+		// A writer or checkpointer can move the end mark between choosing
+		// the reader slot and locking it. Check both after the lock.
+		if after := index.header()? {
+			if wanted.equal(after) && index.load(offset)? == before && before <= wanted.frames &&
+				(selected != 0 || index.load(backfill)? == wanted.frames) {
+				changed := !this.current.equal(after)
+				this.current = after
+				this.use_log = selected != 0
+				return changed
+			}
+		}
+		return_err CommonError.Busy
+	}
+
+	func reserve(@borrow_mut index Index) Result {
+		if this.writing {
+			return
+		}
+		if !this.reading {
+			return_err CommonError.InvalidArgument
+		}
+		index.lock(writer, 1, LockMode.exclusive)?
+		this.writing = true
+		if latest := index.header()? {
+			if this.current.equal(latest) {
+				return
+			}
+		}
+		// A deferred transaction may not fork an older snapshot.
+		this.unlock_writer(index)?
+		return_err CommonError.Busy
+	}
+
+	@no_heap
+	func advance(value Snapshot) {
+		this.current = value
+	}
+
+	@private
+	func unlock_writer(@borrow_mut index Index) Result {
+		if this.writing {
+			index.unlock(writer, 1)?
+			this.writing = false
+		}
+	}
+
+	func release(@borrow_mut index Index) Result {
+		this.unlock_writer(index)?
+		if this.reading {
+			index.unlock(this.slot, 1)?
+			this.reading = false
+		}
+	}
+}

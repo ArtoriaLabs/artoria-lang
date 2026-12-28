@@ -5,35 +5,21 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L5306-L5462
 
 import std.database.sqlite3.disk.journal
-from std.database.sqlite3.disk.locks import Level, Locks, pending_byte
+from std.database.sqlite3.disk.locks import Level, Locks
+from std.database.sqlite3.disk.wal.connection import Log
+from std.database.sqlite3.disk.wal.checkpoint import Checkpoint, Progress
+import std.database.sqlite3.disk.image
 import std.database.sqlite3.disk.recovery
 from std.database.sqlite3.format.header import Header, Journal, header_size, page_size_of
 from std.database.sqlite3.pager.core import Pager
 from std.errors import CommonError
-from std.fs.file import File, OpenMode
+from std.fs.file import File, OpenMode, sync_directory
 from std.fs.path import Path
 from std.memory.ownership import swap_storage
 
-// The pending byte resides on a reserved page which readers skip. This
-// matters on Windows, where byte-range locks also restrict ReadFile.
-@private
-func read_image(file File, size, width usize) Result<@owned Pager> {
-	pending data := bytes.new(size)?
-	data.resize(size)?
-	if size <= usize(pending_byte) {
-		file.read_exact_at(0, data.view_mut())?
-	} else {
-		file.read_exact_at(0, data.view_mut()[..usize(pending_byte)])?
-		next := checked(usize(pending_byte) + width)?
-		if next < data.len {
-			file.read_exact_at(int64.try_from(next)?, data.view_mut()[next..])?
-		}
-	}
-	return Pager.load(move(data))
-}
-
 struct Disk {
-	@owned @private var path, rollback_path, wal_path Path
+	@owned @private var path, rollback_path, wal_path, index_path Path
+	@private var log Log
 	@private var file File
 	@private var locks Locks
 	@private var read_only, loaded bool
@@ -47,23 +33,67 @@ struct Disk {
 		pending this.path = source.absolute()?
 		pending this.rollback_path = this.path.add_suffix("-journal")?
 		pending this.wal_path = this.path.add_suffix("-wal")?
+		pending this.index_path = this.path.add_suffix("-shm")?
+		pending this.log = Log.new()?
 		pending this.file = File.open(this.path, mode)?
 		this.read_only = mode == OpenMode.read_only
 	}
 
 	@no_heap
 	func destroy() {
+		this.log.destroy()
 		this.file.destroy()
+		this.index_path.destroy()
 		this.wal_path.destroy()
 		this.rollback_path.destroy()
 		this.path.destroy()
 	}
 
 	@no_heap
-	func close() Result => this.file.close()
+	func close() Result {
+		this.log.close()?
+		this.file.close()?
+	}
+
+	@private
+	func finish_log() Result {
+		this.log.release()?
+		switch this.locks.exclude(this.file) {
+			case .Err(CommonError.Busy):
+				// Another connection still owns its view of the log.
+				return
+			case .Err(problem):
+				return_err problem
+			case .Success:
+				status := this.checkpoint(Checkpoint.truncate)?
+				if !status.busy {
+					this.log.close()?
+					this.wal_path.remove()?
+					this.index_path.remove()?
+					sync_directory(this.path.parent())?
+				}
+		}
+	}
+
+	// Explicit close may checkpoint. Destruction only releases handles,
+	// preserving a valid WAL if the caller cannot report an I/O failure.
+	func disconnect() Result {
+		if this.log.active() && !this.read_only {
+			if this.finish_log() is Result.Err(problem) {
+				this.close().ignore_error()
+				return_err problem
+			}
+		}
+		this.close()?
+	}
 
 	func release() Result {
-		if this.file.is_open() {
+		if this.log.active() {
+			if this.log.release() is Result.Err(problem) {
+				this.close().ignore_error()
+				return_err problem
+			}
+		} else if this.file.is_open() {
 			this.locks.release(this.file)?
 		}
 	}
@@ -86,14 +116,11 @@ struct Disk {
 
 	@private
 	func refresh(@borrow_mut store Pager) Result<bool> {
+		if this.log.active() {
+			return this.log.refresh(this.file, store)
+		}
 		this.locks.read(this.file)?
 		this.recover()?
-		if this.wal_path.is_file()? {
-			scoped log := File.open(this.wal_path)?
-			if log.size()? > 0 {
-				return_err CommonError.Unsupported
-			}
-		}
 		physical := this.file.size()?
 		if physical == 0 {
 			if this.loaded && this.length != 0 {
@@ -108,18 +135,25 @@ struct Disk {
 		var header byte[header_size]
 		this.file.read_exact_at(0, header[..])?
 		width := page_size_of(header)?
+		if header[18] == byte(Journal.wal) && header[19] == byte(Journal.wal) {
+			this.log.open(this.file, this.wal_path, this.index_path, this.read_only)?
+			return this.log.refresh(this.file, store)
+		}
+		if this.wal_path.is_file()? {
+			scoped sidecar := File.open(this.wal_path)?
+			if sidecar.size()? > 0 {
+				return_err CommonError.InvalidValue
+			}
+		}
 		bytes_on_disk := usize.try_from(physical)?
 		count := uint32.try_from(checked(bytes_on_disk / width)?)?
 		meta := Header.read(header, count)?
-		if meta.journal != Journal.rollback {
-			return_err CommonError.Unsupported
-		}
 		previous := store.committed_bytes()
 		if this.loaded && this.length == physical && previous.len >= 40 &&
 				header[24..40] == previous[24..40] {
 			return false
 		}
-		scoped snapshot := read_image(this.file, bytes_on_disk, width)?
+		scoped snapshot := Pager.load(image.read(this.file, bytes_on_disk, bytes_on_disk, width)?)?
 		swap_storage(store, snapshot)
 		this.loaded = true
 		this.length = physical
@@ -131,7 +165,7 @@ struct Disk {
 		if !this.file.is_open() {
 			return_err CommonError.IO
 		}
-		if this.locks.level != Level.none {
+		if this.log.active() ? this.log.reading() : this.locks.level != Level.none {
 			return false
 		}
 		switch this.refresh(store) {
@@ -147,6 +181,9 @@ struct Disk {
 		if this.read_only {
 			return_err CommonError.PermissionDenied
 		}
+		if this.log.active() {
+			return this.log.reserve()
+		}
 		if this.locks.level == Level.shared {
 			this.locks.reserve(this.file)?
 			if !this.file.matches(this.path)? {
@@ -158,8 +195,65 @@ struct Disk {
 		}
 	}
 
+	// Leaving WAL mode needs both a current writer snapshot and an
+	// exclusive database-file lock. Hold the writer until that upgrade
+	// succeeds so no commit can slip between it and the final checkpoint.
+	func change_mode(store Pager) Result {
+		this.reserve(true)?
+		if !this.log.active() {
+			return
+		}
+		if this.locks.exclude(this.file) is Result.Err(problem) {
+			this.log.close()?
+			return_err problem
+		}
+		this.log.release()?
+		status := this.checkpoint(Checkpoint.truncate)?
+		this.log.close()?
+		if status.busy {
+			return_err CommonError.Busy
+		}
+		this.pages = store.header.pages
+		this.length = this.file.size()?
+		this.loaded = false
+		this.wal_path.remove()?
+		this.index_path.remove()?
+	}
+
+	@pure
+	func frames() uint32 => this.log.frames()
+
+	func checkpoint(mode Checkpoint) Result<Progress> {
+		if !this.log.active() {
+			return Progress{}
+		}
+		if this.read_only && mode != Checkpoint.noop {
+			return_err CommonError.PermissionDenied
+		}
+		if !this.file.matches(this.path)? {
+			return_err CommonError.IO
+		}
+		switch this.log.checkpoint(this.file, mode) {
+			case .Success(status):
+				return status
+			case .Err(problem):
+				this.close().ignore_error()
+				return_err problem
+		}
+	}
+
 	func publish(store Pager) Result {
-		if this.locks.level != Level.exclusive || !this.file.matches(this.path)? {
+		if !this.file.matches(this.path)? {
+			return_err CommonError.IO
+		}
+		if this.log.active() {
+			if this.log.publish(store, this.wal_path) is Result.Err(problem) {
+				this.close().ignore_error()
+				return_err problem
+			}
+			return
+		}
+		if this.locks.level != Level.exclusive {
 			return_err CommonError.IO
 		}
 		if journal.publish(this.file, this.rollback_path, store, this.pages) is Result.Err(problem) {

@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/walformat.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/os_unix.c#L4862-L4948
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/os_win.c#L4084-L4116
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L942-L955
+
+from std.database.sqlite3.format.wal_index import Snapshot
+import std.database.sqlite3.disk.wal.hash
+from std.errors import CommonError
+from std.fs.file import File, OpenMode, LockMode, MapMode
+from std.fs.mapping import Mapping
+from std.fs.path import Path
+from std.memory.ownership import swap_storage
+
+const writer int64 = 120
+const checkpoint int64 = 121
+const recovery int64 = 122
+const first_reader int64 = 123
+const readers int64 = 5
+@private const lifetime int64 = first_reader + readers
+const backfill usize = 96
+const attempted usize = 128
+const unused uint32 = 0xffffffff
+
+@pure
+func mark(slot int64) Result<usize> {
+	if slot < 0 || slot >= readers {
+		return_err CommonError.InvalidArgument
+	}
+	return 100 + usize(slot) * 4
+}
+
+struct Index {
+	@private var file File
+	@private var view Mapping
+	@private_set var writable bool
+
+	@no_heap
+	func new() {
+		this.file = File.closed()
+		this.view = Mapping.closed()
+	}
+
+	@no_heap
+	func destroy() {
+		this.view.destroy()
+		this.file.destroy()
+	}
+
+	@no_heap
+	func close() Result {
+		this.view.close()?
+		this.file.close()?
+	}
+
+	func lock(offset, count int64, mode LockMode) Result => this.file.lock(offset, count, mode)
+
+	func try_lock(offset, count int64, mode LockMode) Result<bool> {
+		switch this.lock(offset, count, mode) {
+			case .Success:
+				return true
+			case .Err(CommonError.Busy):
+				return false
+			case .Err(problem):
+				return_err problem
+		}
+	}
+
+	func unlock(offset, count int64) Result => this.file.unlock(offset, count)
+
+	func ensure(frames uint32) Result {
+		needed := hash.extent(frames)?
+		if this.view.len >= needed {
+			return
+		}
+		if this.file.size()? < int64.try_from(needed)? {
+			if !this.writable {
+				return_err CommonError.PermissionDenied
+			}
+			// Grow by writing the last byte. Windows does not allow
+			// SetEndOfFile while another process has a mapped view.
+			end := int64.try_from(needed)?
+			this.file.write_at(checked(end - 1)?, b"\x00")?
+		}
+		mode := this.writable ? MapMode.read_write : MapMode.read_only
+		// The lifetime lock prevents truncation for the full mapping.
+		unsafe {
+			scoped next := this.file.map_shared(needed, mode)?
+			swap_storage(this.view, next)
+		}
+	}
+
+	@private
+	func attach(path Path, read_only bool) Result {
+		this.writable = !read_only
+		mode := read_only ? OpenMode.read_only : OpenMode.create
+		scoped opened := File.open(path, mode)?
+		swap_storage(this.file, opened)
+		if this.writable && this.try_lock(lifetime, 1, LockMode.exclusive)? {
+			// No live mappings. A stale index cannot establish a commit
+			// after a crash. Reconstruct it from the checksummed log.
+			this.file.resize(0)?
+			this.unlock(lifetime, 1)?
+		}
+		this.lock(lifetime, 1, LockMode.shared)?
+		if !this.file.matches(path)? {
+			return_err CommonError.Busy
+		}
+		this.ensure(0)?
+	}
+
+	func open(path Path, read_only bool) Result {
+		switch this.attach(path, false) {
+			case .Success:
+				return
+			case .Err(CommonError.PermissionDenied):
+				this.close()?
+				if read_only {
+					return this.attach(path, true)
+				}
+				return_err CommonError.PermissionDenied
+			case .Err(problem):
+				return_err problem
+		}
+	}
+
+	@readonly @no_heap
+	func load(offset usize) Result<uint32> => this.view.load_u32(offset)
+
+	@no_heap
+	func store(offset usize, value uint32) Result => this.view.store_u32(offset, value)
+
+	@readonly @no_heap
+	func header() Result<Snapshot?> {
+		var words uint32[12]
+		for i in usize(0)..12 {
+			words[i] = this.load(i * 4)?
+		}
+		for i in usize(0)..12 {
+			if words[i] != this.load(48 + i * 4)? {
+				return null
+			}
+		}
+		return Snapshot.parse(words)
+	}
+
+	// Publish the second copy first. Atomic stores order all preceding
+	// frame index writes before readers can see the new commit.
+	@no_heap
+	func publish(snapshot Snapshot) Result {
+		words := snapshot.words()?
+		for i, word in words {
+			this.store(48 + i * 4, word)?
+		}
+		for i, word in words {
+			this.store(i * 4, word)?
+		}
+	}
+
+	@no_heap
+	func append(number, page uint32) Result => hash.append(this.view, number, page)
+}
