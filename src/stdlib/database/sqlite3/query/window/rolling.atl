@@ -1,0 +1,126 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L1929-L2051
+// https://github.com/pandas-dev/pandas/blob/4df45fc08a4dc25364f0c97fdf080666e8060836/pandas/_libs/window/aggregations.pyx#L149-L190
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.query.aggregate.numeric import Sum
+from std.database.sqlite3.query.aggregate.reduce import better
+from std.database.sqlite3.query.window.arguments import Arguments
+from std.database.sqlite3.query.window.frame import Selection
+from std.database.sqlite3.vm.routines import Routine as R
+from std.math.statistics.rolling.bounds import Bounds
+from std.math.statistics.rolling.candidates import Candidates
+
+@private
+struct Order {
+	@required @readonly @borrow var values Cell[]
+	@required @readonly @borrow var data byte[]
+	var op R
+	var rule Collation
+	var encoding Encoding
+
+	@pure
+	func dominates(newer, older usize) Result<bool> =>
+		better(this.op, this.values.at(newer)?, this.values.at(older)?, this.data, this.rule, this.encoding)
+}
+
+@private
+struct State {
+	var count int64
+	var sum Sum
+	var extreme Cell
+
+	@no_heap
+	func add(order Order, value Cell) Result {
+		if value.is_null() {
+			return
+		}
+		this.count = checked(this.count + 1)?
+		if order.op == R.min || order.op == R.max {
+			if better(order.op, value, this.extreme, order.data, order.rule, order.encoding)? {
+				this.extreme = value
+			}
+		} else if order.op != R.count {
+			this.sum.add(value, order.data)?
+		}
+	}
+
+	@pure
+	func result(op R) Result<Cell> => switch op {
+		(R.min, R.max) => this.extreme,
+		R.count => Cell.integer(this.count),
+		_ => this.sum.result(op, this.count)?,
+	}
+}
+
+@private
+struct Accumulator {
+	var previous Bounds
+	var state State
+	var candidates Candidates
+
+	func advance(order Order, next Bounds) Result {
+		change := this.previous.advance(next)
+		this.previous = next
+		if change.reset {
+			this.state = State{}
+			this.candidates.clear()
+		}
+		if order.op == R.min || order.op == R.max {
+			this.candidates.expire(next.first)?
+			for i in change.entering.first..change.entering.end {
+				if !(order.values.at(i)?).is_null() {
+					this.candidates.push(i, order)?
+				}
+			}
+			if i := this.candidates.front() {
+				this.state.extreme = order.values.at(i)?
+			} else {
+				this.state.extreme = Cell{}
+			}
+			return
+		}
+		for i in change.leaving.first..change.leaving.end {
+			value := order.values.at(i)?
+			if !value.is_null() {
+				this.state.count = checked(this.state.count - 1)?
+				if order.op != R.count {
+					this.state.sum.add(value, order.data, subtract: true)?
+				}
+			}
+		}
+		for i in change.entering.first..change.entering.end {
+			this.state.add(order, order.values.at(i)?)?
+		}
+	}
+}
+
+// The portions on either side of an exclusion both advance in order.
+// Keeping them separate avoids rescanning a large frame for each row.
+struct Rolling {
+	@private var left, right Accumulator
+
+	func value(args Arguments, selection Selection, data byte[], coding Encoding) Result<Cell> {
+		order := Order{values: args.first.view(), data: data, op: args.op, rule: args.rule, encoding: coding}
+		this.left.advance(order, selection.left)?
+		state := this.left.state
+		if index := selection.single {
+			state.add(order, args.first.at(index)?)?
+		}
+		if selection.right.len != 0 {
+			this.right.advance(order, selection.right)?
+			part := this.right.state
+			if args.op == R.min || args.op == R.max {
+				state.add(order, part.extreme)?
+			} else {
+				state.count = checked(state.count + part.count)?
+				state.sum.merge(part.sum)?
+			}
+		}
+		return state.result(args.op)
+	}
+}

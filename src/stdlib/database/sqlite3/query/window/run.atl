@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/windowfunctions.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/window.c#L18-L126
+// https://duckdb.org/2021/10/13/windowing.html#partitioning-and-sorting
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.query.project import Projection
+from std.database.sqlite3.query.window.arguments import Arguments
+from std.database.sqlite3.query.window.concat import Join
+from std.database.sqlite3.query.window.frame import Position, Edges
+from std.database.sqlite3.query.window.order import Timeline
+from std.database.sqlite3.query.window.rolling import Rolling
+from std.database.sqlite3.query.window.spec import Spec
+from std.database.sqlite3.query.window.value import builtin
+from std.database.sqlite3.syntax.tree import Query, Tree
+from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.routines import Routine as R
+from std.errors import CommonError
+from std.math.statistics.rolling.bounds import Bounds
+from std.memory.ownership import swap_storage
+
+@private
+func compute(@borrow_mut frame Frame, args Arguments, spec Spec, order Timeline, @borrow_mut results Cell[]) Result {
+	scoped concat := Join.new()?
+	joining := args.op == R.group_concat || args.op == R.string_agg
+	if joining {
+		concat.prepare(args, frame.data)?
+	}
+	for partition in order.partitions {
+		scoped aggregate := Rolling.new()?
+		var edges Edges
+		pos := Position{groups: partition, rows: order.rows(partition)?}
+		for group in partition.first..partition.end {
+			pos.group = group
+			pos.peers = order.rows(Bounds.between(group, checked(group + 1)?))?
+			for i in pos.peers.first..pos.peers.end {
+				pos.row = i
+				selection := edges.select(order, spec, pos, frame.data.view(), frame.context.encoding)?
+				var value Cell
+				if args.op.window_only() {
+					value = builtin(args, pos, selection, frame.data.view())?
+				} else if joining {
+					value = concat.value(frame.data, selection)?
+				} else if args.op == R.count || args.op == R.min || args.op == R.max ||
+						args.op == R.sum || args.op == R.avg || args.op == R.total {
+					value = aggregate.value(args, selection, frame.data.view(), frame.context.encoding)?
+				} else {
+					return_err CommonError.Unsupported
+				}
+				results.set(order.order.at(i)?, value)?
+			}
+		}
+	}
+}
+
+struct Schedule {
+	@private var jobs List<Spec>
+	@private var results List<Cell>
+	@private var sequence List<usize>
+
+	func prepare(@borrow_mut frame Frame, tree Tree, query Query, columns Layout, start usize) Result {
+		count := frame.windows.len
+		for i in start..count {
+			var spec Spec
+			id := frame.windows.at(i)?
+			spec.prepare(frame, tree, query, columns, id)?
+			this.jobs.append(spec)?
+		}
+	}
+
+	@private
+	func calculate(@borrow_mut frame Frame, tree Tree, source Batch, selected usize[]) Result {
+		scoped done := List<bool>.new()?
+		done.resize(this.jobs.len)?
+		this.results.resize(checked(this.jobs.len * selected.len)?)?
+		for i, spec in this.jobs {
+			if done.at(i)? {
+				continue
+			}
+			scoped order := Timeline.new()?
+			order.prepare(frame, tree, spec.window, source, selected)?
+			for j in i..this.jobs.len {
+				job := this.jobs.at(j)?
+				if done.at(j)? || !spec.shares_order(tree, job) {
+					continue
+				}
+				scoped args := Arguments.new()?
+				args.prepare(frame, tree, job.call, source, selected, order)?
+				start := checked(j * selected.len)?
+				end := checked(start + selected.len)?
+				if end > this.results.len || start > end {
+					return_err CommonError.Bounds
+				}
+				compute(frame, args, job, order, this.results[start..end])?
+				done.set(j, true)?
+			}
+			if i == 0 {
+				swap_storage(this.sequence, order.order)
+			}
+		}
+	}
+
+	func project(@borrow_mut frame Frame, tree Tree, source Batch, selected usize[], projection Projection,
+			@borrow_mut output Batch) Result {
+		this.calculate(frame, tree, source, selected)?
+		for index in this.sequence {
+			for j, item in this.jobs {
+				value := this.results.at(checked(j * selected.len + index)?)?
+				@borrow_mut slot := frame.slots.at_mut(item.call)?
+				slot.source = Input.constant
+				slot.value = value
+			}
+			projection.emit(frame, tree, source.row(selected.at(index)?)?, output)?
+		}
+	}
+
+	func grouped(@borrow_mut frame Frame, tree Tree, width, first usize,
+			projection Projection, @borrow_mut output Batch) Result {
+		scoped source := Batch.new()?
+		swap_storage(output.values, source.values)
+		source.count = output.count
+		output.count = 0
+		end := width
+		for i in first..frame.aggregates.len {
+			id := frame.aggregates.at(i)?
+			@borrow_mut slot := frame.slots.at_mut(id)?
+			slot.source = Input.column
+			slot.offset = end
+			end = checked(end + 1)?
+		}
+		source.layout.columns.resize(end)?
+		scoped selected := List<usize>.new(source.count)?
+		for i in usize(0)..source.count {
+			selected.append_reserved(i)?
+		}
+		this.project(frame, tree, source, selected.view(), projection, output)?
+	}
+}

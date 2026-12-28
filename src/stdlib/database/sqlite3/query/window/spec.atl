@@ -1,0 +1,146 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/windowfunctions.html#window_chaining
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/window.c#L1157-L1331
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Query, Window, Op
+from std.database.sqlite3.syntax.equivalent import chain
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.errors import CommonError
+
+@private @pure
+func definition(tree Tree, head, name usize) Result<usize> {
+	id := head
+	for id != 0 {
+		node := tree.node(id)
+		if tree.text(node.token).equal_fold_ascii(tree.text(name)) {
+			return node.left
+		}
+		id = node.next
+	}
+	return_err CommonError.NotFound
+}
+
+@private @pure
+func resolve(tree Tree, query Query, id usize) Result<Window> {
+	index := id
+	var spec Window
+	for _ in usize(0)..tree.windows.len {
+		if index == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		inherited := tree.windows.at(index - 1)?
+		if index == id || spec.named {
+			spec = inherited
+		} else {
+			if spec.partition != 0 || (inherited.order != 0 && spec.order != 0) || inherited.frame != K.eof {
+				return_err CommonError.InvalidArgument
+			}
+			spec.partition = inherited.partition
+			if spec.order == 0 {
+				spec.order = inherited.order
+			}
+		}
+		if inherited.name == 0 {
+			return spec
+		}
+		index = definition(tree, query.windows, inherited.name)?
+	}
+	return_err CommonError.InvalidArgument
+}
+
+enum Edge {
+	past
+	before
+	@default current
+	after
+	future
+}
+
+struct Limit {
+	var edge Edge
+	var amount Cell
+
+	@pure @inline
+	func relative() bool => this.edge == Edge.before || this.edge == Edge.after
+}
+
+@private
+func limit(@borrow_mut frame Frame, tree Tree, id usize, range_mode bool) Result<Limit> {
+	if id == 0 {
+		return Limit{}
+	}
+	bound := tree.node(id)
+	direction := tree.source.at(bound.token)
+	if direction == K.current_kw {
+		return Limit{}
+	}
+	prior := direction == K.preceding_kw
+	if bound.left == 0 {
+		return Limit{edge: prior ? Edge.past : Edge.future}
+	}
+	scoped empty := Layout.new()?
+	var row Cell[0]
+	bind(frame, tree, bound.left, empty)?
+	value := evaluate(frame, tree, bound.left, row[..])?
+	amount := apply(frame.data, value, Affinity.numeric)?
+	if !amount.numeric() || amount.floating() < 0.0 || (!range_mode && amount.kind != Kind.integer) {
+		return_err CommonError.InvalidArgument
+	}
+	return Limit{edge: prior ? Edge.before : Edge.after, amount: amount}
+}
+
+@private
+func bind_terms(@borrow_mut frame Frame, tree Tree, first usize, columns Layout) Result {
+	id := first
+	for id != 0 {
+		part := tree.node(id)
+		bind(frame, tree, part.op == Op.sorting ? part.left : id, columns)?
+		id = part.next
+	}
+}
+
+struct Spec {
+	var call usize
+	var window Window
+	var lower, upper Limit
+
+	@pure
+	func shares_order(tree Tree, other Spec) bool =>
+		(this.window.partition == other.window.partition && this.window.order == other.window.order) ||
+		(chain(tree, this.window.partition, tree, other.window.partition) &&
+		chain(tree, this.window.order, tree, other.window.order))
+
+	func prepare(@borrow_mut frame Frame, tree Tree, query Query, columns Layout, id usize) Result {
+		this.call = id
+		spec := resolve(tree, query, tree.node(id).extra)?
+		count := frame.windows.len
+		bind_terms(frame, tree, spec.partition, columns)?
+		bind_terms(frame, tree, spec.order, columns)?
+		if spec.frame == K.eof {
+			spec.frame = K.range_kw
+			this.lower.edge = Edge.past
+		} else {
+			this.lower = limit(frame, tree, spec.first, spec.frame == K.range_kw)?
+			this.upper = limit(frame, tree, spec.last, spec.frame == K.range_kw)?
+		}
+		if this.lower.edge == Edge.future || this.upper.edge == Edge.past ||
+				(this.lower.edge == Edge.after && this.upper.edge != Edge.after && this.upper.edge != Edge.future) ||
+				(this.lower.edge == Edge.current && this.upper.edge == Edge.before) || frame.windows.len != count {
+			return_err CommonError.InvalidArgument
+		}
+		if spec.frame == K.range_kw && (this.lower.relative() || this.upper.relative()) &&
+				(spec.order == 0 || tree.node(spec.order).next != 0) {
+			return_err CommonError.InvalidArgument
+		}
+		this.window = spec
+	}
+}

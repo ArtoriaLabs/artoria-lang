@@ -1,0 +1,126 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/windowfunctions.html#frame_specifications
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/window.c#L2078-L2178
+
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.query.window.order import Timeline
+from std.database.sqlite3.query.window.spec import Edge, Limit, Spec
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Flags
+from std.database.sqlite3.vm.arithmetic import arithmetic
+from std.math.statistics.rolling.bounds import Bounds
+
+// An exclusion breaks a frame into at most two moving intervals and
+// the current row. EXCLUDE TIES retains that row only if it was in range.
+struct Selection {
+	var left, right Bounds
+	var single usize?
+
+	@pure
+	func count() Result<usize> =>
+		checked(this.left.len + this.right.len + (this.single != null ? usize(1) : usize(0)))
+
+	@pure
+	func at(position usize) Result<usize?> {
+		width := this.left.len
+		if position < width {
+			return checked(this.left.first + position)?
+		}
+		i := position - width
+		if middle := this.single {
+			if i == 0 {
+				return middle
+			}
+			i--
+		}
+		if i < this.right.len {
+			return checked(this.right.first + i)?
+		}
+		return null
+	}
+}
+
+@private @pure
+func exclude(spec Spec, row usize, peers, all Bounds) Result<Selection> {
+	kind := spec.window.exclusion
+	if kind == K.eof || kind == K.no_kw {
+		return Selection{left: all}
+	}
+	first := peers.first
+	end := peers.end
+	if kind == K.current_kw {
+		first = row
+		end = checked(row + 1)?
+	}
+	var keep usize?
+	if kind == K.ties_kw && all.contains(row) {
+		keep = row
+	}
+	return Selection{
+		left: Bounds.between(all.first, all.clamp(first)), single: keep,
+		right: Bounds.between(all.clamp(end), all.end),
+	}
+}
+
+struct Position {
+	var groups, rows, peers Bounds
+	var group, row usize
+}
+
+// The two RANGE endpoints advance monotonically in ordering direction.
+// Each cursor passes an input value at most once per partition.
+@private @no_heap
+func endpoint(order Timeline, spec Spec, pos Position, limit Limit, upper bool,
+		data byte[], coding Encoding, @borrow_mut cursor usize) Result<usize> {
+	if limit.edge == Edge.past {
+		return pos.rows.first
+	}
+	if limit.edge == Edge.future {
+		return pos.rows.end
+	}
+	prior := limit.edge == Edge.before
+	one := upper ? usize(1) : usize(0)
+	if spec.window.frame == K.rows_kw {
+		return pos.rows.shift(checked(pos.row + one)?, usize.try_from(limit.amount.bits)?, prior)
+	}
+	if spec.window.frame == K.groups_kw {
+		group := pos.groups.shift(checked(pos.group + one)?, usize.try_from(limit.amount.bits)?, prior)
+		return order.peers.at(group)
+	}
+	peer := upper ? pos.peers.end : pos.peers.first
+	if !limit.relative() {
+		return peer
+	}
+	value := order.values.at(pos.row)?
+	if !value.numeric() {
+		return peer
+	}
+	descending := order.ordering.flags.has(Flags.descending)
+	op := prior == descending ? K.plus : K.minus
+	pivot := arithmetic(op, value, limit.amount, data)?
+	if cursor < pos.rows.first {
+		cursor = pos.rows.first
+	}
+	for cursor < pos.rows.end {
+		current := order.values.at(cursor)?
+		diff := order.ordering.compare_cells(current, pivot, data, coding)?
+		if diff > 0 || (!upper && diff == 0) {
+			break
+		}
+		cursor = checked(cursor + 1)?
+	}
+	return cursor
+}
+
+struct Edges {
+	@private var first, end usize
+
+	@no_heap
+	func select(order Timeline, spec Spec, pos Position, data byte[], coding Encoding) Result<Selection> {
+		start := endpoint(order, spec, pos, spec.lower, false, data, coding, this.first)?
+		stop := endpoint(order, spec, pos, spec.upper, true, data, coding, this.end)?
+		return exclude(spec, pos.row, pos.peers, Bounds.between(start, stop))
+	}
+}
