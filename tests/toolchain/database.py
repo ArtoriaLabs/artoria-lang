@@ -3,6 +3,7 @@
 
 """Exchange SQLite files, writer locks and unfinished transactions."""
 
+import json
 import random
 import sqlite3
 import subprocess
@@ -198,11 +199,75 @@ def indexed_edits(program: Path, path: Path, without_rowid: bool) -> None:
             assert actual.execute(query).fetchall() == expected.execute(query).fetchall()
 
 
+def json_exchange(program: Path, path: Path) -> None:
+    """Read native JSONB in ATL and validate every edited tree in SQLite."""
+    docs = [
+        (i, json.dumps({"id": i, "data": ["海", None, "x" * n], "opts": {"keep": True}}))
+        for i, n in enumerate((0, 11, 12, 255, 256, 65535, 65536))
+    ]
+    script = """
+        BEGIN;
+        UPDATE docs SET body=jsonb_set(body,'$.data[#]',id,'$.opts.extra',json('[1,2]'));
+        UPDATE docs SET body=jsonb_patch(body,'{"opts":{"keep":null,"ready":true}}');
+        CREATE TABLE leaves(doc INTEGER, path TEXT, item);
+        INSERT INTO leaves SELECT d.id, j.fullkey, j.atom FROM docs d, json_tree(d.body) j
+            WHERE j.atom IS NOT NULL;
+        COMMIT;
+    """
+    with closing(sqlite3.connect(path)) as db, closing(sqlite3.connect(":memory:")) as expected:
+        for conn in (db, expected):
+            conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body BLOB)")
+            conn.executemany("INSERT INTO docs VALUES(?, jsonb(?))", docs)
+            conn.commit()
+        expected.executescript(script)
+        source = path.with_suffix(".sql")
+        source.write_text(script, encoding="utf-8")
+        run([program, path, "script", source])
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        for sql in (
+            "SELECT id, json_valid(body,8), json(body) FROM docs ORDER BY id",
+            "SELECT * FROM leaves ORDER BY doc,path",
+        ):
+            assert db.execute(sql).fetchall() == expected.execute(sql).fetchall()
+
+
+def vacuum_exchange(program: Path, path: Path, journal: str) -> None:
+    copy = path.with_suffix(".copy")
+    rows = [(i, f"海-{i}", bytes([i]) * (310 * (i % 7))) for i in range(230)]
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript(f"""
+            PRAGMA page_size=512;
+            PRAGMA encoding='UTF-16be';
+            PRAGMA auto_vacuum=INCREMENTAL;
+            PRAGMA journal_mode={journal};
+            CREATE TABLE sample(id INTEGER, label TEXT, body BLOB, PRIMARY KEY(id,label)) WITHOUT ROWID;
+            CREATE INDEX bodies ON sample(body);
+        """)
+        db.executemany("INSERT INTO sample VALUES(?,?,?)", rows)
+        db.commit()
+    run([program, path, "rebuild", copy])
+    expected = [row for row in rows if row[0] % 3]
+    for result in (path, copy):
+        with closing(sqlite3.connect(result)) as db:
+            width = 512 if result == path and journal == "WAL" else 4096
+            assert db.execute("PRAGMA page_size").fetchone() == (width,)
+            assert db.execute("PRAGMA auto_vacuum").fetchone() == (1,)
+            assert db.execute("PRAGMA freelist_count").fetchone() == (0,)
+            assert db.execute("SELECT * FROM sample ORDER BY id").fetchall() == expected
+            db.execute("DELETE FROM sample WHERE id > 90")
+            db.commit()
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
 def verify(compiler: Path, work: Path) -> None:
     program = work / ("database.exe" if sys.platform == "win32" else "database")
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
+        for journal in ("DELETE", "WAL"):
+            vacuum_exchange(program, root / f"compact-{journal}.db", journal)
+        if sqlite3.sqlite_version_info >= (3, 45, 0):
+            json_exchange(program, root / "documents.db")
         indexed_edits(program, root / "edits.db", False)
         indexed_edits(program, root / "primary.db", True)
         wal_recovery(program, root / "unfinished.db")
@@ -213,7 +278,7 @@ def verify(compiler: Path, work: Path) -> None:
         for page_size, encoding in [(512, "UTF-8"), (4096, "UTF-16le"), (65536, "UTF-16be")]:
             exchange(program, root / f"ページ-{page_size}.db", page_size, encoding)
             wal_exchange(program, root / f"wal-{page_size}.db", page_size)
-    print(f"Verified file exchange, WAL snapshots, locking and hot journals with SQLite {sqlite3.sqlite_version}")
+    print(f"Verified file exchange, vacuum, integrity, WAL snapshots, locking and hot journals with SQLite {sqlite3.sqlite_version}")
 
 
 if __name__ == "__main__":

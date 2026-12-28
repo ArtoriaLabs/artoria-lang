@@ -11,69 +11,116 @@ from std.database.sqlite3.query.finalize import limits, finish
 from std.database.sqlite3.syntax.tree import Tree, Query
 from std.database.sqlite3.query.window.run import Schedule
 from std.database.sqlite3.vm.evaluate import accepts
+from std.database.sqlite3.vm.nested import Queries, Demand
 from std.database.sqlite3.vm.frame import Frame
-from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.resolve import bind_aliases
 from std.errors import CommonError
 
-func project(@borrow_mut frame Frame, tree Tree, query Query, source Batch, @borrow_mut output Batch) Result {
+// A schema lookup must resolve nested columns even when the query has
+// no rows. Supply only their layouts and discard all temporary bindings.
+func describe_nested(@borrow_mut frame Frame, tree Tree, queries Queries?, first usize) Result {
+	after := frame.scopes.queries.len
+	if first == after {
+		return
+	}
+	if reader := queries {
+		var empty Cell[0]
+		for i in first..after {
+			query := (frame.scopes.queries.at(i)?).statement
+			width := (frame.scopes.queries.at(i)?).layout.len()
+			frame.scopes.enter(i, query, empty[..], frame.aggregates.len, frame.windows.len)?
+			frame.scopes.captured.resize(checked(frame.scopes.captured.len + width)?)?
+			scoped shape := Batch.new()?
+			reader.read_nested(frame, tree, query, frame.scopes.active.len, Demand.description, shape)?
+			frame.leave()?
+		}
+		return
+	}
+	return_err CommonError.InvalidArgument
+}
+
+func project(@borrow_mut frame Frame, tree Tree, query Query, source Batch, @borrow_mut output Batch,
+		queries Queries?, demand Demand = Demand.all) Result {
+	children := frame.scopes.queries.len
 	if query.rows != 0 {
 		var empty Cell[0]
-		return values(frame, tree, query.rows, source.layout, empty[..], output)
+		values(frame, tree, query.rows, source.layout, empty[..], output, queries, demand)?
+		if demand == Demand.description {
+			describe_nested(frame, tree, queries, children)?
+		}
+		return
 	}
 	start := frame.aggregates.len
 	windows := frame.windows.len
-	bind(frame, tree, query.filter, source.layout)?
+	bind_aliases(frame, tree, query.filter, source.layout, query.columns)?
 	if start != frame.aggregates.len || windows != frame.windows.len {
 		return_err CommonError.InvalidArgument
 	}
 	scoped projection := Projection.new()?
 	projection.prepare(frame, tree, query, source.layout, output.layout)?
 	window_end := frame.windows.len
-	bind(frame, tree, query.having, source.layout)?
+	bind_aliases(frame, tree, query.having, source.layout, query.columns)?
 	if frame.windows.len != window_end {
 		return_err CommonError.InvalidArgument
 	}
-	limit := limits(frame, tree, query)?
+	if demand == Demand.description {
+		return describe_nested(frame, tree, queries, children)
+	}
+	limit := limits(frame, tree, query, queries)?
+	if demand != Demand.all {
+		if limit.done() {
+			return
+		}
+		limit.unbounded = false
+		limit.take = 1
+		// EXISTS need not evaluate the selected expressions. DISTINCT
+		// matters only if OFFSET can skip one of the surviving rows.
+		projection.existence = demand == Demand.existence && (!query.distinct || limit.skip == 0)
+	}
 	windowed := windows != window_end
 	if start != frame.aggregates.len || query.groups != 0 || windowed {
 		scoped schedule := Schedule.new()?
 		if windowed {
-			schedule.prepare(frame, tree, query, source.layout, windows)?
+			schedule.prepare(frame, tree, query, source.layout, windows, queries)?
 		}
 		scoped selected := List<usize>.new(source.count)?
 		for index in usize(0)..source.count {
-			if accepts(frame, tree, query.filter, source.row(index)?)? {
+			if accepts(frame, tree, query.filter, source.row(index)?, queries)? {
 				selected.append_reserved(index)?
 			}
 		}
 		if start != frame.aggregates.len || query.groups != 0 {
-			group(frame, tree, query, source, selected, start, projection, output, windowed)?
+			group(frame, tree, query, source, selected, start, projection, output, windowed, queries)?
 			if windowed {
-				schedule.grouped(frame, tree, source.layout.len(), start, projection, output)?
+				schedule.grouped(frame, tree, source.layout.len(), start, projection, output, queries)?
 			}
 		} else {
 			if query.having != 0 {
 				return_err CommonError.InvalidArgument
 			}
-			schedule.project(frame, tree, source, selected.view(), projection, output)?
+			schedule.project(frame, tree, source, selected.view(), projection, output, queries)?
 		}
 	} else {
 		if query.having != 0 {
 			return_err CommonError.InvalidArgument
 		}
-		stream := !query.distinct && query.order == 0
+		stream := projection.existence || (!query.distinct && query.order == 0)
 		for index in usize(0)..source.count {
 			if stream && limit.done() {
 				break
 			}
 			row := source.row(index)?
-			if accepts(frame, tree, query.filter, row)? && (!stream || limit.include()) {
-				projection.emit(frame, tree, row, output)?
+			if accepts(frame, tree, query.filter, row, queries)? && (!stream || limit.include()) {
+				projection.emit(frame, tree, row, output, queries)?
 			}
 		}
 		if stream {
 			return
 		}
+	}
+	if projection.existence {
+		output.count = output.count > limit.skip ? usize(1) : usize(0)
+		return
 	}
 	finish(output, frame, projection.order.view(), projection.width, query.distinct, limit)?
 }

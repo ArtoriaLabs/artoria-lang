@@ -1,0 +1,133 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_with.html#recursive_common_table_expressions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L2631-L2665
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L2714-L2766
+
+from std.collections.byte_table import ByteTable
+from std.collections.priority import IndexHeap
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.key import encode
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.data.order import Index, Key
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.query.compound import order_keys
+from std.database.sqlite3.syntax.tree import Tree, Query
+from std.errors import CommonError
+
+@private
+struct Priority {
+	@required @readonly var columns Index
+	@required @readonly @borrow var tickets usize[]
+
+	@pure
+	func before(left, right usize) Result<bool> {
+		difference := this.columns.difference(left, right)?
+		if difference != 0 {
+			return difference < 0
+		}
+		return this.tickets.at(left)? < this.tickets.at(right)?
+	}
+}
+
+// Plain recursion uses a sliding FIFO. ORDER BY selects the next row
+// with a stable min-heap and recycles vacated slots. Only UNION retains
+// keys after extraction. Its equivalence includes NULL and collations.
+struct Frontier {
+	@private var unique bool
+	@private var seen ByteTable<usize>
+	@private var key bytes
+	@private var order List<Key>
+	@private var heap IndexHeap
+	@private var values List<Cell>
+	@private var tickets, free List<usize>
+	@private var next, head, width usize
+	@private var encoding Encoding
+
+	func prepare(tree Tree, query Query, layout Layout, format Encoding) Result {
+		this.unique = !query.all
+		this.width = layout.len()
+		this.encoding = format
+		if this.width == 0 {
+			return_err CommonError.LengthMismatch
+		}
+		order_keys(tree, query, layout, this.order)?
+	}
+
+	@private
+	func admit(row Cell[], layout Layout, data byte[]) Result<bool> {
+		if !this.unique {
+			return true
+		}
+		this.key.clear()
+		for item, column in zip_equal(row, layout.columns.view())? {
+			encode(this.key, item, data, column.property.collation)?
+		}
+		count := this.seen.len()
+		_ = this.seen.intern(this.key.view(), count)?
+		return count != this.seen.len()
+	}
+
+	@private
+	func insert(row Cell[], data byte[]) Result {
+		if this.order.len == 0 {
+			return this.values.extend(row)
+		}
+		slot := this.tickets.len
+		if this.free.len == 0 {
+			this.values.extend(row)?
+			this.tickets.append(this.next)?
+		} else {
+			slot = this.free.pop()?
+			first := checked(slot * this.width)?
+			for i, item in row {
+				this.values.set(checked(first + i)?, item)?
+			}
+			this.tickets.set(slot, this.next)?
+		}
+		this.next = checked(this.next + 1)?
+		columns := Index{values: this.values.view(), data: data, keys: this.order.view(),
+			width: this.width, encoding: this.encoding}
+		this.heap.insert(slot, Priority{columns: columns, tickets: this.tickets.view()})?
+	}
+
+	func enqueue(batch Batch, layout Layout, data byte[]) Result {
+		if batch.layout.len() != this.width {
+			return_err CommonError.LengthMismatch
+		}
+		for i in usize(0)..batch.count {
+			row := batch.row(i)?
+			if this.admit(row, layout, data)? {
+				this.insert(row, data)?
+			}
+		}
+	}
+
+	func advance(@borrow_mut current Batch, data byte[]) Result<bool> {
+		current.clear_rows()
+		if this.order.len != 0 {
+			if this.heap.len == 0 {
+				return false
+			}
+			columns := Index{values: this.values.view(), data: data, keys: this.order.view(),
+				width: this.width, encoding: this.encoding}
+			slot := this.heap.pop(Priority{columns: columns, tickets: this.tickets.view()})?
+			first := checked(slot * this.width)?
+			current.append(this.values.slice(first, checked(first + this.width)?)?)?
+			this.free.append(slot)?
+			return true
+		}
+		if this.head >= this.values.len {
+			return false
+		}
+		end := checked(this.head + this.width)?
+		current.append(this.values.slice(this.head, end)?)?
+		this.head = end
+		if end >= this.values.len / 2 {
+			this.values.remove_range(0, end)?
+			this.head = 0
+		}
+		return true
+	}
+}

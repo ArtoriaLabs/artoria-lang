@@ -1,0 +1,182 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L5262-L5449
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L5524-L5615
+
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.data.cells import Cell, Subtype, store
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.json.document import document, source, text
+from std.database.sqlite3.json.extract import Output, value_of
+from std.database.sqlite3.json.table.columns import Mode, Needed, append_path
+from std.database.sqlite3.value import Kind
+from std.encoding.jsonb.element import root, Kind as Tag
+from std.encoding.jsonb.path import path, locate
+from std.encoding.jsonb.walk import Entry, Walker, MissingValue, children
+
+@private struct Parent {
+	var start, length usize
+}
+
+@private @pure
+func offset(value Cell, arena_start int64) Result<Cell> {
+	item := value
+	if item.kind == Kind.text || item.kind == Kind.blob {
+		item.bits = checked(item.bits + arena_start)?
+	}
+	return item
+}
+
+@private
+func root_key(@borrow_mut out bytes, selector byte[], split usize) Result<Cell> {
+	@borrow tail := selector.drop(split)
+	if tail.starts_with(b"[") {
+		var index int64
+		for c in tail.drop(1) {
+			if !c.is_ascii_digit() {
+				break
+			}
+			index = checked(index * 10 + int64(c - '0'))?
+		}
+		return Cell.integer(index)
+	}
+	if tail.len >= 3 && tail.starts_with(b".\"") {
+		return store(out, Kind.text, tail.prefix(tail.len - 1).drop(2))
+	}
+	if tail.starts_with(b".") {
+		return store(out, Kind.text, tail.drop(1))
+	}
+	return Cell{}
+}
+
+// Reuse scratch across correlated scans. New row data is appended to a
+// separate buffer until the last reference to the input arena expires.
+struct Scan {
+	var mode Mode
+	var needed Needed
+	@private var output, full, scratch bytes
+	@private var walker Walker
+	@private var parents List<Parent>
+	@private var input, selector Cell
+	@private var arena_start int64
+
+	@private
+	func emit(@borrow_mut rows Batch, raw byte[], item Entry, parent Parent, top bool) Result {
+		var row Cell[11]
+		if this.needed.has(Needed.key) {
+			var key Cell
+			if top {
+				if this.mode.recursive() {
+					key = root_key(this.output, this.full.view(), parent.length)?
+				}
+			} else if item.named() {
+				key = value_of(this.output, raw, item.label, Output.sql)?
+			} else {
+				key = Cell.integer(int64.try_from(item.index)?)
+			}
+			row[0] = offset(key, this.arena_start)?
+		}
+		tag := item.value.kind
+		if this.needed.has(Needed.value) || (this.needed.has(Needed.atom) && !tag.container()) {
+			format := this.mode.binary() ? Output.binary : Output.normal
+			value := value_of(this.output, raw, item.value, format)?
+			if tag.container() {
+				value.subtype = Subtype.json
+			}
+			row[1] = offset(value, this.arena_start)?
+			if !tag.container() {
+				row[3] = row[1]
+			}
+		}
+		if this.needed.has(Needed.kind) {
+			row[2] = offset(store(this.output, Kind.text, tag.type_label().view())?, this.arena_start)?
+		}
+		row[4] = Cell.integer(int64.try_from(item.start())?)
+		if !top && this.mode.recursive() {
+			row[5] = Cell.integer(int64.try_from(parent.start)?)
+		}
+		if this.needed.has(Needed.paths) {
+			if !top {
+				this.full.truncate(parent.length)?
+				append_path(this.full, raw, item)?
+			}
+			fullkey := offset(store(this.output, Kind.text, this.full.view())?, this.arena_start)?
+			row[6] = fullkey
+			row[7] = Cell{kind: Kind.text, bits: fullkey.bits, length: uint32.try_from(parent.length)?}
+		}
+		row[8] = this.input
+		row[9] = this.selector
+		row[10] = Cell.integer(int64.try_from(rows.count)?)
+		rows.append(row)?
+	}
+
+	@private
+	func traverse(@borrow_mut rows Batch, raw byte[], selector_text string) Result {
+		this.full.clear()
+		this.full.extend(selector_text)?
+		this.parents.clear()
+		this.walker.reset()
+		cursor := path(selector_text.view())?
+		origin := Entry{value: root(raw)?}
+		split := usize(1)
+		for cursor.more() {
+			if cursor.array_step() && origin.value.kind != Tag.array {
+				return
+			}
+			start := cursor.pos
+			step := cursor.next()?
+			matched := locate(raw, origin.value, cursor.input, step, this.scratch)?
+			if !matched.found {
+				return
+			}
+			origin = matched.entry
+			// SQLite reports the selected root's parent only when the
+			// selected entry begins at the parent payload's first byte.
+			split = origin.index == 0 ? start : usize(1)
+		}
+		base_path := Parent{start: origin.start(), length: this.full.len}
+		if !this.mode.recursive() {
+			if !origin.value.kind.container() {
+				return this.emit(rows, raw, origin, base_path, true)
+			}
+			items := children(origin.value)
+			for child := items.next(raw, MissingValue.label)? {
+				this.emit(rows, raw, child, base_path, false)?
+			}
+			return
+		}
+		base_path.length = split
+		for item := this.walker.next(raw, origin.value, MissingValue.label)? {
+			if item.closing {
+				_ = this.parents.pop()?
+				continue
+			}
+			entry := item
+			parent := base_path
+			if item.depth == 0 {
+				entry = origin
+			} else {
+				parent = this.parents.at(item.depth - 1)?
+			}
+			this.emit(rows, raw, entry, parent, item.depth == 0)?
+			if item.value.kind.container() {
+				this.parents.append(Parent{start: entry.start(), length: this.full.len})?
+			}
+		}
+	}
+
+	func read(@borrow_mut data bytes, @borrow_mut rows Batch, value, selected Cell, @borrow_mut storage bytes) Result {
+		rows.clear_rows()
+		if value.is_null() || selected.is_null() {
+			return
+		}
+		this.output.clear()
+		this.input = source(data, value)?
+		this.selector = as_text(data, selected)?
+		this.arena_start = int64.try_from(data.len)?
+		@borrow raw := document(storage, data.view(), this.input)?
+		this.traverse(rows, raw, text(data.view(), this.selector)?)?
+		data.extend(this.output.view())?
+	}
+}

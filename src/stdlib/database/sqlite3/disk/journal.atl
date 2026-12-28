@@ -8,6 +8,7 @@ from std.collections.bitset import BitSet
 from std.crypto.random import fill
 from std.database.sqlite3.format.journal import Section, checksum
 from std.database.sqlite3.pager.core import Pager, offset_of
+from std.database.sqlite3.pager.pointers import pending_page
 from std.fs.file import File, OpenMode, sync_directory
 from std.fs.path import Path
 from std.errors import CommonError
@@ -38,9 +39,12 @@ func append(@borrow_mut buffer bytes, store Pager, id, seed uint32) Result {
 // When several pages share a sector, even an unchanged neighbor is
 // vulnerable to a torn sector write. Save each such sector only once.
 @private
-func records(@borrow_mut file File, store Pager, @borrow_mut section Section) Result {
+func records(@borrow_mut file File, store Pager, @borrow_mut section Section, entire bool) Result {
 	if section.pages == 0 {
 		return
+	}
+	if entire {
+		return save_all(file, store, section)
 	}
 	width := section.page_size
 	per_sector := width < section.sector_size ? checked(section.sector_size / width)? : usize(1)
@@ -88,9 +92,27 @@ func records(@borrow_mut file File, store Pager, @borrow_mut section Section) Re
 	_ = drain(file, buffer, position)?
 }
 
+// A VACUUM can change the page size. Recovery must always use the
+// original size and cover the old image, including its truncated tail.
+@private
+func save_all(@borrow_mut file File, store Pager, @borrow_mut section Section) Result {
+	scoped buffer := bytes.new()?
+	position := int64.try_from(section.sector_size)?
+	for i in uint32(0)..section.pages {
+		if !pending_page(store, i + 1) {
+			append(buffer, store, i + 1, section.seed)?
+			section.records = checked(section.records + 1)?
+			if buffer.len >= batch_bytes {
+				position = drain(file, buffer, position)?
+			}
+		}
+	}
+	_ = drain(file, buffer, position)?
+}
+
 // First phase of a commit. All participating journals must be sealed
 // before any of the database files is modified.
-func protect(path Path, store Pager, original_count uint32) Result {
+func protect(path Path, store Pager, original_count uint32, entire bool = false) Result {
 	var entropy byte[4]
 	fill(entropy[..])?
 	section := Section{pages: original_count, page_size: store.header.page_size, seed: entropy.read_be<uint32>(0)?}
@@ -98,7 +120,7 @@ func protect(path Path, store Pager, original_count uint32) Result {
 	var header byte[4096]
 	section.write(header[..])?
 	file.write_at(0, header)?
-	records(file, store, section)?
+	records(file, store, section, entire)?
 	// Make the page records and directory entry durable before publishing
 	// a valid header. Recovery ignores a journal with a zero magic prefix.
 	file.sync()?
@@ -115,7 +137,7 @@ func finish(path Path) Result {
 }
 
 // The caller holds EXCLUSIVE until the journal has disappeared.
-func publish(@borrow_mut file File, path Path, store Pager, original_count uint32) Result {
+func publish(@borrow_mut file File, path Path, store, previous Pager, original_count uint32, rewrite bool) Result {
 	if path.is_file()? {
 		scoped stale := File.open(path)?
 		var first byte[1]
@@ -125,7 +147,7 @@ func publish(@borrow_mut file File, path Path, store Pager, original_count uint3
 		stale.close()?
 		path.remove()?
 	}
-	protect(path, store, original_count)?
+	protect(path, previous, original_count, rewrite)?
 	size := store.header.page_size
 	for id in store.dirty() {
 		if id <= store.header.pages {

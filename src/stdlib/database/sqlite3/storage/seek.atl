@@ -16,7 +16,7 @@ from std.database.sqlite3.schema.table import Table
 from std.database.sqlite3.storage.access import Access
 from std.database.sqlite3.storage.prefix import Prefix, Component
 from std.database.sqlite3.storage.range import Terms
-from std.database.sqlite3.storage.scan import scan, Decoder
+from std.database.sqlite3.storage.scan import scan, Decoder, Bounds
 from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.syntax.tree import Tree, Relation, Flags
 from std.database.sqlite3.vm.frame import Frame
@@ -113,51 +113,96 @@ func rowid(payload byte[], columns usize) Result<int64> {
 	}
 }
 
+// A scan can be driven by either endpoint of a composite key. Interior
+// records and overflow payloads follow the same comparison rules as leaves.
+struct Records {
+	@private var cursor Cursor
+	@private var range Bounds
+	@private var locator Locator
+	@private var overflow, scratch bytes
+
+	func open(store Pager, root uint32, table Table, path Access, bounds Bounds) Result {
+		this.range = bounds
+		if !bounds.empty {
+			if path.root != 0 {
+				this.start(store, table, path)?
+			} else {
+				first := path.reverse ? bounds.last : bounds.first
+				this.cursor.reset(store, root, path.reverse, first)?
+			}
+		}
+	}
+
+	func start(store Pager, table Table, path Access) Result {
+		from_upper := path.reverse
+		if from_upper ? path.upper.len == 0 : path.lower.len == 0 {
+			this.cursor.reset(store, path.root, from_upper)?
+		} else {
+			first := Prefix{
+				components: from_upper ? path.upper.view() : path.lower.view(), arena: path.arena.view(),
+				encoding: store.header.encoding, after_equal: from_upper ? !path.upper_open : path.lower_open,
+			}
+			this.cursor.seek_index(store, path.root, first, from_upper)?
+		}
+		this.locator.prepare(table, path)?
+	}
+
+	func next(store Pager, root uint32, path Access) Result<@borrow(store) RecordCell?> {
+		if this.range.empty {
+			return null
+		}
+		if record := this.cursor.next(store)? {
+			if path.root == 0 {
+				if path.reverse {
+					if lower := this.range.first {
+						if record.key < lower {
+							return null
+						}
+					}
+				} else if upper := this.range.last {
+					if record.key > upper {
+						return null
+					}
+				}
+				return record
+			}
+			if record.overflow != 0 {
+				this.overflow.clear()
+				append_payload(store, record, this.overflow)?
+			}
+			payload := record.overflow == 0 ? record.payload : this.overflow.view()
+			end := Prefix{
+				components: path.reverse ? path.lower.view() : path.upper.view(), arena: path.arena.view(),
+				encoding: store.header.encoding, after_equal: path.reverse ? path.lower_open : !path.upper_open,
+			}
+			if end.components.len != 0 && end.before(payload, this.scratch)? == path.reverse {
+				return null
+			}
+			if path.primary {
+				return record
+			}
+			return this.locator.find(store, root, path, payload)?
+		}
+		return null
+	}
+}
+
 @private
 func indexed(@borrow_mut frame Frame, store Pager, root uint32, plan Plan, table Table,
-	path Access, @borrow_mut output Batch) Result {
-	var cursor Cursor
-	if path.lower.len == 0 {
-		cursor.reset(store, path.root)?
-	} else {
-		first := Prefix{
-			components: path.lower.view(), arena: path.arena.view(),
-			encoding: store.header.encoding, after_equal: path.lower_open,
-		}
-		cursor.seek_index(store, path.root, first)?
-	}
-	end := Prefix{
-		components: path.upper.view(), arena: path.arena.view(),
-		encoding: store.header.encoding, after_equal: !path.upper_open,
-	}
-	scoped locator := Locator.new()?
-	locator.prepare(table, path)?
+		path Access, @borrow_mut output Batch) Result {
+	scoped records := Records.new()?
+	records.start(store, table, path)?
 	scoped decoder := Decoder.new()?
 	decoder.prepare(frame, plan, table, output)?
-	scoped overflow := bytes.new()?
-	scoped scratch := bytes.new()?
-	for record := cursor.next(store)? {
-		if record.overflow != 0 {
-			overflow.clear()
-			append_payload(store, record, overflow)?
-		}
-		payload := record.overflow == 0 ? record.payload : overflow.view()
-		if path.upper.len != 0 && !end.before(payload, scratch)? {
-			break
-		}
-		if path.primary {
-			decoder.append(frame, store, plan, table, record, output)?
-		} else {
-			item := locator.find(store, root, path, payload)?
-			decoder.append(frame, store, plan, table, item, output)?
-		}
+	for record := records.next(store, root, path)? {
+		decoder.append(frame, store, plan, table, record, output)?
 	}
 }
 
 func fetch(@borrow_mut frame Frame, store Pager, root uint32, plan Plan, table Table,
 		path Access, @borrow_mut output Batch) Result {
 	scoped child := Frame.new()?
-	child.configure(plan.tree, frame.context)?
+	child.context = frame.context
 	swap_storage(frame.data, child.data)
 	indexed(child, store, root, plan, table, path, output)?
 	swap_storage(frame.data, child.data)

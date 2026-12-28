@@ -1,0 +1,84 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_with.html#recursive_common_table_expressions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L2768-L2832
+
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.query.finalize import Limit, limits
+from std.database.sqlite3.query.project import Projection
+from std.database.sqlite3.query.recursive.arm import Arm
+from std.database.sqlite3.query.recursive.frontier import Frontier
+from std.database.sqlite3.query.sources import name_result, qualifier
+from std.database.sqlite3.syntax.tree import Tree, Query
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Queries, Demand
+from std.database.sqlite3.vm.evaluate import accepts
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+
+struct Traversal {
+	var arms List<@owned Arm>
+	@private var queue Frontier
+	@private var current Batch
+	@private var projection Projection
+	@private var recursive_limit, outer_limit Limit
+	@private var filter usize
+	@private var streaming bool
+
+	func prepare(@borrow_mut frame Frame, tree Tree, query Query, seed Batch, queries Queries) Result {
+		this.recursive_limit = limits(frame, tree, query, queries)?
+		this.queue.prepare(tree, query, seed.layout, frame.context.encoding)?
+		this.queue.enqueue(seed, seed.layout, frame.data.view())?
+	}
+
+	func bind_columns(layout Layout) Result => this.current.layout.extend(layout)
+
+	// A single consumer can process rows as they leave the queue. In
+	// particular, an outer LIMIT can terminate an otherwise unbounded CTE.
+	func stream(@borrow_mut frame Frame, tree Tree, consumer Query,
+			@borrow_mut output Batch, queries Queries, demand Demand) Result {
+		this.streaming = true
+		this.outer_limit = limits(frame, tree, consumer, queries)?
+		if demand != Demand.all && !this.outer_limit.done() {
+			this.outer_limit.unbounded = false
+			this.outer_limit.take = 1
+			this.projection.existence = demand == Demand.existence
+		}
+		this.filter = consumer.filter
+		name_result(this.current, qualifier(tree, tree.relation(consumer.tables)?))?
+		aggregates := frame.aggregates.len
+		windows := frame.windows.len
+		bind(frame, tree, this.filter, this.current.layout)?
+		this.projection.prepare(frame, tree, consumer, this.current.layout, output.layout)?
+		if frame.aggregates.len != aggregates || frame.windows.len != windows {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	func execute(@borrow_mut frame Frame, tree Tree, @borrow_mut output Batch, queries Queries) Result {
+		if !this.streaming {
+			output.layout.extend(this.current.layout)?
+		}
+		for !this.recursive_limit.done() && !this.outer_limit.done() &&
+				this.queue.advance(this.current, frame.data.view())? {
+			row := this.current.row(0)?
+			// OFFSET suppresses output but never suppresses the step that
+			// expands this row. LIMIT, on the other hand, ends traversal.
+			if this.recursive_limit.include() {
+				if !this.streaming {
+					output.append(row)?
+				} else if accepts(frame, tree, this.filter, row, queries)? && this.outer_limit.include() {
+					this.projection.emit(frame, tree, row, output, queries)?
+				}
+				if this.recursive_limit.done() || this.outer_limit.done() {
+					break
+				}
+			}
+			for @borrow_mut arm in this.arms {
+				arm.evaluate(frame, tree, row, queries)?
+				this.queue.enqueue(arm.result, this.current.layout, frame.data.view())?
+			}
+		}
+	}
+}

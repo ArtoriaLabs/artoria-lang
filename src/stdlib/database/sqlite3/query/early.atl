@@ -1,0 +1,180 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/optoverview.html#the_min_max_optimization
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L5370-L5421
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L5208-L5265
+
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.data.numbers import literal
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.access import Access
+from std.database.sqlite3.storage.range import Terms
+from std.database.sqlite3.storage.scan import Decoder
+from std.database.sqlite3.storage.seek import Records
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Tree, Query, Flags, Op, Relation
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.evaluate import accepts
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Demand, Queries
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.routines import Routine, find
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+@private
+struct Goal {
+	var key Key?
+	var skip_null bool
+	var count usize = 1
+}
+
+@private @pure
+func column(tree Tree, id usize, layout Layout, flags Flags) Result<Key?> {
+	part := tree.node(id)
+	name := part.op == Op.collate ? tree.node(part.left) : part
+	if name.op != Op.column {
+		return null
+	}
+	if pos := layout.lookup(tree.text(name.token), tree.text(name.left))? {
+		rule := (layout.columns.at(pos)?).property.collation
+		if part.op == Op.collate {
+			rule = Collation.parse(tree.text(part.right))?
+		}
+		return Key{index: pos, rule: rule, flags: flags}
+	}
+	return null
+}
+
+@private @pure
+func goal(tree Tree, query Query, layout Layout, demand Demand) Result<Goal?> {
+	if query.distinct || query.previous != 0 || query.groups != 0 || query.having != 0 || query.offset != 0 {
+		return null
+	}
+	term := tree.node(query.columns)
+	expr := tree.node(term.left)
+	if term.next == 0 && expr.op == Op.call && expr.extra == 0 && expr.order == 0 &&
+			expr.right == 0 && expr.left != 0 && tree.node(expr.left).next == 0 && query.order == 0 {
+		op := find(tree.text(expr.token))?
+		if op == Routine.min || op == Routine.max {
+			flags := op == Routine.max ? Flags.descending : Flags.none
+			if key := column(tree, expr.left, layout, flags)? {
+				return Goal{key: key, skip_null: true}
+			}
+		}
+		return null
+	}
+	if query.limit == 0 && demand == Demand.all {
+		return null
+	}
+	var result Goal
+	if query.limit != 0 {
+		bound := tree.node(query.limit)
+		if bound.op != Op.literal || tree.source.at(bound.token) != K.integer {
+			return null
+		}
+		number := literal(tree.text(bound.token))?
+		if number.kind != Kind.integer || number.bits < 0 {
+			return null
+		}
+		n := usize.try_from(number.bits)?
+		if demand == Demand.all || n == 0 {
+			result.count = n
+		}
+	}
+	// Every emitted row must correspond to one input row. Window
+	// functions, aggregates and a projected alias can change that rule
+	// or the meaning of an ORDER BY name.
+	id := query.columns
+	for id != 0 {
+		item := tree.node(id)
+		op := tree.node(item.left).op
+		if op != Op.column && op != Op.star && op != Op.literal {
+			return null
+		}
+		if item.token != 0 && query.order != 0 {
+			return null
+		}
+		id = item.next
+	}
+	if query.order != 0 {
+		sort := tree.node(query.order)
+		if sort.next != 0 || sort.flags.has_any(Flags.nulls_first | Flags.nulls_last) {
+			return null
+		}
+		result.key = column(tree, sort.left, layout, sort.flags)?
+		if result.key == null {
+			return null
+		}
+	}
+	return result
+}
+
+// Take a bounded prefix only when the chosen access path supplies the
+// requested order. Residual predicates are checked before counting rows.
+func prefix(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+		relation Relation, entry Entry, plan Plan, table Table, @borrow_mut query Query,
+		demand Demand, queries Queries, @borrow_mut rows Batch) Result<bool> {
+	var wanted Goal
+	if target := goal(tree, query, rows.layout, demand)? {
+		wanted = target
+	} else {
+		return false
+	}
+	scoped terms := Terms.new()?
+	terms.secondary = !relation.no_index || table.without_rowid
+	if query.filter != 0 {
+		terms.collect(frame, tree, query.filter, rows.layout, table)?
+	}
+	scoped path := Access.new()?
+	path.choose(terms, catalog, table, rows.layout, entry, tree, relation, frame, wanted.key)?
+	if wanted.key != null && !path.ordered {
+		return false
+	}
+	aggregates := frame.aggregates.len
+	windows := frame.windows.len
+	bind(frame, tree, query.filter, rows.layout)?
+	if frame.aggregates.len != aggregates || frame.windows.len != windows {
+		return_err CommonError.InvalidArgument
+	}
+	scoped records := Records.new()?
+	records.open(store, entry.root, table, path, terms.rowids)?
+	scoped decoder := Decoder.new()?
+	scoped child := Frame.new()?
+	child.context = frame.context
+	swap_storage(frame.data, child.data)
+	decoder.prepare(child, plan, table, rows)?
+	swap_storage(frame.data, child.data)
+	for rows.count < wanted.count {
+		if record := records.next(store, entry.root, path)? {
+			first := rows.values.len
+			swap_storage(frame.data, child.data)
+			decoder.append(child, store, plan, table, record, rows)?
+			swap_storage(frame.data, child.data)
+			@borrow row := rows.values.drop(first)
+			if accepts(frame, tree, query.filter, row, queries)? {
+				if !wanted.skip_null {
+					continue
+				}
+				if key := wanted.key {
+					if !(row.at(key.index)?).is_null() {
+						continue
+					}
+				}
+			}
+			rows.values.truncate(first)?
+			rows.count = checked(rows.count - 1)?
+		} else {
+			break
+		}
+	}
+	query.filter = 0
+	query.order = 0
+	return true
+}

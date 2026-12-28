@@ -1,0 +1,96 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L1340-L1530
+
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.mutation.assign import Assignment, excluded_columns
+from std.database.sqlite3.mutation.events import Event, bind_event
+from std.database.sqlite3.query.run import Reader, sources, view
+from std.database.sqlite3.query.select import describe_nested
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Statement
+from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Demand, Queries
+from std.database.sqlite3.vm.resolve import bind
+
+@private
+func target(reader Reader, @borrow_mut frame Frame, name, label string, @borrow_mut rows Batch) Result {
+	entry := reader.catalog.find(name)?
+	@borrow plan := reader.catalog.definition(entry)?
+	if entry.kind == K.view_kw {
+		return view(frame, reader.store, reader.catalog, plan, label, 1, rows, Demand.description)
+	}
+	scoped table := Table.new()?
+	return table.describe_table(plan, label, rows.layout)
+}
+
+@private
+func expressions(@borrow_mut frame Frame, tree Tree, first usize, source Layout, assignment bool) Result {
+	id := first
+	for id != 0 {
+		item := tree.node(id)
+		bind(frame, tree, assignment ? item.right : id, source)?
+		id = item.next
+	}
+}
+
+@private
+func mutation(reader Reader, @borrow_mut frame Frame, plan Plan, action Statement) Result {
+	scoped rows := Batch.new()?
+	relation := action.relation
+	label := relation.alias != 0 ? relation.alias : relation.name
+	target(reader, frame, plan.name(relation.name), plan.name(label), rows)?
+	if action.selection.tables != 0 {
+		scoped joined := Batch.new()?
+		sources(frame, plan.tree, reader.store, reader.catalog, action.selection.tables, joined, Demand.description)?
+		rows.layout.extend(joined.layout)?
+	}
+
+	first := frame.scopes.queries.len
+	bind(frame, plan.tree, action.selection.filter, rows.layout)?
+	expressions(frame, plan.tree, action.assignments, rows.layout, true)?
+	id := action.upsert
+	for id != 0 {
+		upsert := plan.conflicts.at(id - 1)?
+		expressions(frame, plan.tree, upsert.keys, rows.layout, false)?
+		bind(frame, plan.tree, upsert.predicate, rows.layout)?
+		if upsert.assignments != 0 {
+			scoped combined := Layout.new()?
+			excluded_columns(rows.layout, combined)?
+			expressions(frame, plan.tree, upsert.assignments, combined, true)?
+			bind(frame, plan.tree, upsert.filter, combined)?
+		}
+		id = upsert.next
+	}
+	@borrow var queries Queries = reader
+	return describe_nested(frame, plan.tree, queries, first)
+}
+
+// Resolve both branches of a trigger against table descriptions. No
+// predicate is evaluated and the statements never run during a migration.
+func link(reader Reader, @borrow_mut frame Frame, plan Plan) Result {
+	def := plan.statement.definition
+	name := plan.name(def.table)
+	scoped rows := Batch.new()?
+	target(reader, frame, name, name, rows)?
+	rows.values.resize(rows.layout.len())?
+	var empty Assignment[0]
+	event := Event{kind: def.event, before: rows.values.view(), after: rows.values.view(), assignments: empty[..]}
+	bind_event(frame, plan.tree, rows.layout, event)?
+	scoped source := Layout.new()?
+	bind(frame, plan.tree, def.when, source)?
+	@borrow var queries Queries = reader
+	describe_nested(frame, plan.tree, queries, 0)?
+	for action in plan.actions {
+		if action.relation.name != 0 {
+			mutation(reader, frame, plan, action)?
+		}
+		if action.query != 0 {
+			scoped output := Batch.new()?
+			reader.read_nested(frame, plan.tree, action.query, 1, Demand.description, output)?
+		}
+	}
+}

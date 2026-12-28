@@ -1,0 +1,134 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/pragma.html#pragma_integrity_check
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L1790-L2140
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.node import Node
+from std.database.sqlite3.btree.overflow import append_payload
+from std.database.sqlite3.data.cells import Cell, Cells
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.format.decode import read_cells
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pragma.integrity.report import Report
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.prefix import Probe
+from std.database.sqlite3.storage.write import index_values, permits_duplicate
+from std.database.sqlite3.vm.frame import Frame
+from std.memory.ownership import swap_storage
+
+@pure
+func compare_row(prev Cells, current Cell[], data byte[], keys Key[], encoding Encoding) Result<int32> {
+	for key in keys {
+		a := prev.items.at(key.index)?
+		b := current.at(key.index)?
+		difference := key.compare_across(a, prev.data.view(), b, data, encoding)?
+		if difference != 0 {
+			return difference
+		}
+	}
+	return 0
+}
+
+// The table scan looks up the complete key including the row locator.
+// Checking order and cardinality independently excludes extra entries
+// and duplicates, without keeping a copy of the table or index.
+struct Inspection {
+	@private var index Entry
+	@private var spec IndexSpec
+	@private var evaluator Frame
+	@private var key List<Cell>
+	@private var expected usize
+
+	func setup(@borrow_mut parent Frame, catalog Catalog, entry Entry, table Table, layout Layout) Result {
+		this.index = entry
+		this.spec.prepare(this.evaluator, parent, catalog, entry, table, layout)?
+	}
+
+	@private
+	func included(@borrow_mut data bytes, catalog Catalog, row Cell[]) Result<bool> {
+		this.key.clear()
+		if this.index.plan == 0 {
+			for part in this.spec.parts {
+				this.key.append(row.at(part.slot)?)?
+			}
+			return true
+		}
+		@borrow plan := catalog.definition(this.index)?
+		swap_storage(data, this.evaluator.data)
+		present := index_values(this.evaluator, plan.tree, this.spec, row, this.key)
+		swap_storage(data, this.evaluator.data)
+		return present
+	}
+
+	func lookup(store Pager, catalog Catalog, @borrow_mut data bytes, row Cell[], @borrow_mut probe Probe,
+			position usize, @borrow_mut report Report) Result {
+		if !this.included(data, catalog, row)? {
+			return
+		}
+		this.expected = checked(this.expected + 1)?
+		var cursor Cursor
+		if !probe.seek(store, this.index.root, this.key.view(), this.spec.keys.view(), data.view(), cursor)? {
+			name := catalog.text(this.index.name)?
+			report.add(f"row {position} missing from index {name}"?)?
+		} else if !probe.exact(store, cursor, data.view())? {
+			name := catalog.text(this.index.name)?
+			report.add(f"row {position} values differ from index {name}"?)?
+		}
+	}
+
+	@readonly
+	func verify(store Pager, catalog Catalog, @borrow_mut report Report) Result {
+		var cursor Cursor
+		cursor.reset(store, this.index.root)?
+		name := catalog.text(this.index.name)?
+		root := Node.open(store.read(this.index.root)?, this.index.root, store.layout)?
+		if root.kind.table() {
+			report.add(f"incorrect B-tree type for index {name}"?)?
+			return
+		}
+		scoped previous := Cells.new()?
+		scoped current := Cells.new()?
+		scoped overflow := bytes.new()?
+		var count usize
+		for cell := cursor.next(store)? {
+			current.clear()
+			if cell.overflow == 0 {
+				read_cells(current.data, current.items, cell.payload, store.header.encoding)?
+			} else {
+				overflow.clear()
+				append_payload(store, cell, overflow)?
+				read_cells(current.data, current.items, overflow.view(), store.header.encoding)?
+			}
+			if current.items.len != this.spec.parts.len {
+				report.add(f"wrong number of columns in index {name}"?)?
+				return
+			}
+			if count != 0 && !report.quick {
+				@borrow row := current.items.view()
+				@borrow bytes_view := current.data.view()
+				@borrow keys := this.spec.keys.view()
+				if compare_row(previous, row, bytes_view, keys, store.header.encoding)? >= 0 {
+					report.add(f"out of order in index {name}"?)?
+				}
+				if this.spec.unique && !permits_duplicate(row.prefix(this.spec.prefix)) &&
+					compare_row(previous, row, bytes_view, keys.prefix(this.spec.prefix), store.header.encoding)? == 0 {
+					report.add(f"non-unique entry in index {name}"?)?
+				}
+				if report.full() {
+					return
+				}
+			}
+			count = checked(count + 1)?
+			swap_storage(previous, current)
+		}
+		if !report.quick && count != this.expected {
+			report.add(f"wrong # of entries in index {name}"?)?
+		}
+	}
+}

@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L1671-L2140
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.node import Node
+from std.database.sqlite3.data.cells import Cell, Cells, copy_cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.numbers import truth, number, Conversion
+from std.database.sqlite3.data.affinity import Affinity
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.mutation.values import Validation, compatible
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pragma.integrity.index import Inspection, compare_row
+from std.database.sqlite3.pragma.integrity.report import Report
+from std.database.sqlite3.schema.associations import Associations
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.prefix import Probe
+from std.database.sqlite3.storage.scan import Decoder
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.frame import Frame, Context
+from std.memory.ownership import swap_storage
+
+@private
+func constraints(@borrow_mut report Report, @borrow_mut validation Validation, plan Plan, table Table,
+		name string, rows Batch, row Cell[]) Result {
+	for i, info in table.fields {
+		value := row.at(i)?
+		if info.required && value.is_null() {
+			label := rows.layout.labels.at(i)?
+			report.add(f"NULL value in {name}.{label}"?)?
+		} else if table.strict && !compatible(value, info) {
+			label := rows.layout.labels.at(i)?
+			report.add(f"invalid storage class in {name}.{label}"?)?
+		} else if !table.strict && info.property.affinity == Affinity.text && value.numeric() {
+			label := rows.layout.labels.at(i)?
+			report.add(f"NUMERIC value in {name}.{label}"?)?
+		} else if !table.strict && info.property.affinity.numerical() && value.kind == Kind.text {
+			numeric := number(value.span(validation.frame.data.view())?, Conversion.whole)?
+			if numeric.numeric() {
+				label := rows.layout.labels.at(i)?
+				report.add(f"TEXT value in {name}.{label}"?)?
+			}
+		}
+		if report.full() {
+			return
+		}
+	}
+	for expression in validation.checks {
+		value := evaluate(validation.frame, plan.tree, expression, row)?
+		if !value.is_null() && !truth(value, validation.frame.data.view())? {
+			report.add(f"CHECK constraint failed in {name}"?)?
+			return
+		}
+	}
+}
+
+@private
+func primary(@borrow_mut report Report, @borrow_mut prev Cells, table Table, name string, row Cell[], frame Frame) Result {
+	@borrow keys := table.primary_key()?
+	if prev.items.len > 0 && compare_row(prev, row, frame.data.view(), keys, frame.context.encoding)? >= 0 {
+		report.add(f"row not in PRIMARY KEY order for {name}"?)?
+	}
+	prev.data.clear()
+	prev.items.resize(row.len)?
+	for key in keys {
+		value := copy_cell(prev.data, row.at(key.index)?, frame.data.view())?
+		prev.items.set(key.index, value)?
+	}
+}
+
+// Keep schema constants, one decoded row and one lookup buffer. Drop
+// transient expression results after the last index has used the row.
+func inspect(@borrow_mut report Report, store Pager, catalog Catalog, links Associations, entry Entry, context Context) Result {
+	@borrow plan := catalog.definition(entry)?
+	name := catalog.text(entry.name)?
+	scoped table := Table.new()?
+	scoped rows := Batch.new()?
+	table.describe_table(plan, name, rows.layout)?
+	scoped frame := Frame.new()?
+	frame.context = context
+	scoped decoder := Decoder.new()?
+	decoder.prepare(frame, plan, table, rows)?
+	scoped checks := Validation.new()?
+	checks.setup(frame, plan, table, rows.layout)?
+	scoped indexes := List<@owned Inspection>.new()?
+	position := links.first(name)?
+	for position != 0 {
+		pending index := Inspection.new()?
+		item := catalog.entries.at(position - 1)?
+		index.setup(frame, catalog, item, table, rows.layout)?
+		indexes.append(move(index))?
+		position = links.next(position)?
+	}
+
+	scoped previous := Cells.new()?
+	scoped probe := Probe.new()?
+	root := Node.open(store.read(entry.root)?, entry.root, store.layout)?
+	if root.kind.table() == table.without_rowid {
+		report.add(f"incorrect B-tree type for table {name}"?)?
+		return
+	}
+	var cursor Cursor
+	cursor.reset(store, entry.root)?
+	keep := frame.data.len
+	var ordinal usize
+	for cell := cursor.next(store)? {
+		if report.full() {
+			return
+		}
+		frame.data.truncate(keep)?
+		rows.clear_rows()
+		decoder.append(frame, store, plan, table, cell, rows)?
+		@borrow row := rows.row(0)?
+		ordinal = checked(ordinal + 1)?
+		if table.without_rowid {
+			primary(report, previous, table, name, row, frame)?
+		}
+		swap_storage(frame.data, checks.frame.data)
+		constraints(report, checks, plan, table, name, rows, row)?
+		swap_storage(frame.data, checks.frame.data)
+		if !report.quick {
+			for @borrow_mut index in indexes {
+				index.lookup(store, catalog, frame.data, row, probe, ordinal, report)?
+			}
+		}
+	}
+	for index in indexes {
+		if report.full() {
+			return
+		}
+		index.verify(store, catalog, report)?
+	}
+}

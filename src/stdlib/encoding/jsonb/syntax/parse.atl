@@ -1,0 +1,165 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/json1.html#json5_extensions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L1581-L2072
+
+from std.encoding.jsonb.builder import Builder
+from std.encoding.jsonb.element import Kind, scalar, max_depth
+from std.encoding.jsonb.syntax.scan import Scanner, Token
+from std.errors import CommonError
+
+@private
+func append(@borrow_mut builder Builder, token Token, input byte[]) Result {
+	if token.infinite {
+		if input.at(token.first)? == '-' {
+			return scalar(builder.body, Kind.real, b"-9e999")
+		}
+		return scalar(builder.body, Kind.real, b"9e999")
+	}
+	scalar(builder.body, token.kind, input.slice(token.first, token.end)?)?
+}
+
+@private
+func member(@borrow_mut scanner Scanner, @borrow_mut builder Builder, writing bool) Result {
+	label := scanner.label()?
+	if writing {
+		append(builder, label, scanner.input)?
+	}
+	scanner.spaces()?
+	if !scanner.accept(':') {
+		// A malformed quoted token has its own, more precise location.
+		c := scanner.peek()
+		if c == '"' || c == 39 {
+			start := scanner.pos
+			_ = scanner.quoted(c)?
+			scanner.pos = start
+		}
+		return_err CommonError.InvalidValue
+	}
+	scanner.spaces()?
+}
+
+// The parser keeps only the expected terminators on the validation
+// path. Neither input depth nor sibling count grows the call stack.
+func parse(@borrow_mut scanner Scanner, @borrow_mut builder Builder, writing bool) Result {
+	var delimiters byte[max_depth]
+	var depth usize
+	var reading_key bool
+	var invalid_key_depth, invalid_key_start usize
+	scanner.spaces()?
+	if scanner.pos == scanner.input.len {
+		scanner.pos = 0
+		return_err CommonError.InvalidValue
+	}
+	scanner.previous = scanner.pos
+	for {
+		c := scanner.peek()
+		if reading_key {
+			reading_key = false
+			if c != '{' && c != '[' {
+				member(scanner, builder, writing)?
+				continue
+			}
+			// Report a syntax error inside a malformed key at its actual token.
+			invalid_key_depth = depth
+			invalid_key_start = scanner.previous
+		}
+		if c == '{' || c == '[' {
+			if depth >= max_depth {
+				return_err CommonError.InvalidValue
+			}
+			object := c == '{'
+			closing := object ? byte('}') : byte(']')
+			delimiters[depth] = closing
+			depth++
+			if writing {
+				builder.open(object ? Kind.object : Kind.array)?
+			}
+			_ = scanner.accept(c)
+			scanner.spaces()?
+			if scanner.peek() != closing {
+				reading_key = object
+				continue
+			}
+			scanner.fallback = scanner.pos
+		} else {
+			value := scanner.atom()?
+			if writing {
+				append(builder, value, scanner.input)?
+			}
+		}
+		for {
+			scanner.spaces()?
+			if depth == 0 {
+				if scanner.pos != scanner.input.len {
+					scanner.pos = scanner.fallback
+					return_err CommonError.InvalidValue
+				}
+				return
+			}
+			closing := delimiters.at(depth - 1)?
+			if scanner.accept(',') {
+				scanner.spaces()?
+				if scanner.peek() != closing {
+					reading_key = closing == '}'
+					break
+				}
+				scanner.fallback = scanner.pos
+				scanner.relaxed = true
+			}
+			if !scanner.accept(closing) {
+				return_err CommonError.InvalidValue
+			}
+			if writing {
+				builder.close()?
+			}
+			depth--
+			if depth == invalid_key_depth && invalid_key_depth != 0 {
+				scanner.pos = invalid_key_start
+				return_err CommonError.InvalidValue
+			}
+		}
+	}
+}
+
+func append_encoded(@borrow_mut output bytes, text string, allow_json5 bool = false) Result {
+	scanner := Scanner{input: text.view()}
+	scoped builder := Builder.new()?
+	builder.body.reserve(text.len)?
+	parse(scanner, builder, true)?
+	if !allow_json5 && scanner.relaxed {
+		return_err CommonError.InvalidValue
+	}
+	builder.finish(output)?
+}
+
+func encode(text string, allow_json5 bool = false) Result<@owned bytes> {
+	pending result := bytes.new()?
+	append_encoded(result, text, allow_json5)?
+	return move(result)
+}
+
+func valid(text string, allow_json5 bool = false) Result<bool> {
+	scanner := Scanner{input: text.view()}
+	scoped builder := Builder.new()?
+	if parse(scanner, builder, false) is Result.Err(_) {
+		return false
+	}
+	return allow_json5 || !scanner.relaxed
+}
+
+func error_position(text string) Result<usize> {
+	scanner := Scanner{input: text.view()}
+	scoped builder := Builder.new()?
+	if parse(scanner, builder, false) is Result.Err(_) {
+		var position usize = 1
+		for c in text.view().prefix(scanner.pos) {
+			if (c & 0xc0) != 0x80 {
+				position = checked(position + 1)?
+			}
+		}
+		return position
+	}
+	return 0
+}

@@ -5,6 +5,7 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3161-L3478
 
 from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.order import Key
 from std.database.sqlite3.data.cells import copy_cell
 from std.database.sqlite3.schema.catalog import Entry, Catalog
 from std.database.sqlite3.schema.index import IndexSpec
@@ -49,17 +50,47 @@ func score(terms Terms, keys IndexSpec) Result<usize> {
 	return keys.unique ? checked(value + 2)? : value
 }
 
+// A key is already ordered when every earlier dimension in the
+// index has an equality constraint. Opposite directions use the same
+// tree and swap the start and stop bounds.
+@private @pure
+func direction(terms Terms, keys IndexSpec, wanted Key) Result<bool?> {
+	for i in usize(0)..keys.parts.len {
+		part := keys.parts[i]
+		key := keys.keys.at(i)?
+		if part.expr == 0 && part.slot == wanted.index && key.rule == wanted.rule {
+			// Every row in a fixed run compares equal. Preserve traversal
+			// order even when equal keys have different spellings.
+			if span := constraint(terms, keys, i)? {
+				if span.exact {
+					return false
+				}
+			}
+			return key.flags.has(Flags.descending) != wanted.flags.has(Flags.descending)
+		}
+		if span := constraint(terms, keys, i)? {
+			if span.exact {
+				continue
+			}
+		}
+		break
+	}
+	return null
+}
+
 struct Access {
 	var root uint32
 	var primary bool
 	var spec IndexSpec
 	var lower, upper List<Component>
 	var lower_open, upper_open bool
+	var ordered, reverse bool
 	var arena bytes
 	@private var priority usize
 
 	@private @no_heap
-	func consider(terms Terms, candidate @owned IndexSpec, id uint32, main, required bool) Result {
+	func consider(terms Terms, candidate @owned IndexSpec, id uint32, main, required bool,
+			wanted Key?) Result {
 		scoped keys := move(candidate)
 		if keys.filter != 0 {
 			// A partial index cannot supply rows outside its predicate.
@@ -69,7 +100,16 @@ struct Access {
 			return
 		}
 		value := score(terms, keys)?
+		var backward bool?
+		if key := wanted {
+			backward = direction(terms, keys, key)?
+			if backward != null {
+				value = checked(value + 2)?
+			}
+		}
 		if required || value > this.priority {
+			this.ordered = backward != null
+			this.reverse = backward ?? false
 			this.root = id
 			this.primary = main
 			this.priority = value
@@ -104,9 +144,16 @@ struct Access {
 	}
 
 	func choose(terms Terms, catalog Catalog, table Table, layout Layout, entry Entry,
-		tree Tree, relation Relation, frame Frame) Result {
+		tree Tree, relation Relation, frame Frame, wanted Key? = null) Result {
 		forced := relation.index_name != 0
-		if !forced && terms.empty() {
+		if key := wanted {
+			if !table.without_rowid && (key.index == table.fields.len || (table.identity ?? table.fields.len) == key.index) {
+				this.ordered = true
+				this.reverse = key.flags.has(Flags.descending)
+				this.priority = 2
+			}
+		}
+		if !forced && wanted == null && terms.empty() {
 			return
 		}
 		if !forced {
@@ -114,7 +161,7 @@ struct Access {
 				if pos := table.primary {
 					pending keys := IndexSpec.new()?
 					keys.constraint_key(table, table.constraints.at(pos)?)?
-					this.consider(terms, move(keys), entry.root, true, false)?
+					this.consider(terms, move(keys), entry.root, true, false, wanted)?
 				}
 			} else if first := terms.rowids.first {
 				if last := terms.rowids.last {
@@ -122,9 +169,9 @@ struct Access {
 						return
 					}
 				}
-				this.priority = 1
+				this.priority = checked(this.priority + 1)?
 			} else if terms.rowids.last != null {
-				this.priority = 1
+				this.priority = checked(this.priority + 1)?
 			}
 		}
 		if !relation.no_index {
@@ -143,7 +190,7 @@ struct Access {
 				}
 				pending candidate := IndexSpec.new()?
 				candidate.describe(child, catalog, index, table, layout)?
-				this.consider(terms, move(candidate), index.root, false, forced)?
+				this.consider(terms, move(candidate), index.root, false, forced, wanted)?
 			}
 		}
 		if this.root != 0 {

@@ -1,0 +1,114 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L2306-L2425
+
+from std.database.sqlite3.btree.cursor import Cursor, Position
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.ordered import Ordered
+from std.database.sqlite3.btree.overflow import append_payload
+from std.database.sqlite3.btree.walk import retire
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.format.encode import Encoder
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.table import Table, rule_at
+from std.database.sqlite3.data.numbers import truth
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.storage.scan import Decoder
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.frame import Frame, Context
+from std.errors import CommonError
+
+// Check existing values, including generated columns and defaults of
+// records stored before ADD COLUMN, without retaining the whole table.
+func verify(store Pager, root uint32, plan Plan, context Context, required usize? = null,
+		rules usize = 0, require_true bool = false) Result {
+	scoped table := Table.new()?
+	scoped rows := Batch.new()?
+	table.describe_table(plan, plan.table_name(), rows.layout)?
+	scoped frame := Frame.new()?
+	frame.context = context
+	scoped decoder := Decoder.new()?
+	decoder.prepare(frame, plan, table, rows)?
+	scoped checks := List<usize>.new()?
+	if rules != 0 && !table.decode_expressions {
+		frame.configure(plan.tree, context)?
+	}
+	id := rules
+	for id != 0 {
+		rule := rule_at(plan, id)?
+		if rule.kind == K.check_kw {
+			bind(frame, plan.tree, rule.value, rows.layout)?
+			if frame.aggregates.len != 0 || frame.windows.len != 0 {
+				return_err CommonError.InvalidArgument
+			}
+			checks.append(rule.value)?
+		}
+		id = rule.next
+	}
+	keep := frame.data.len
+	var cursor Cursor
+	cursor.reset(store, root)?
+	for cell := cursor.next(store)? {
+		rows.clear_rows()
+		frame.data.truncate(keep)?
+		decoder.append(frame, store, plan, table, cell, rows)?
+		if index := required {
+			if (rows.values.at(index)?).is_null() {
+				return_err CommonError.InvalidValue
+			}
+		}
+		for expression in checks {
+			result := evaluate(frame, plan.tree, expression, rows.values.view())?
+			// ADD CHECK requires a positive result on existing rows.
+			// An inline CHECK during ADD COLUMN also permits SQL NULL.
+			if result.is_null() ? require_true : !truth(result, frame.data.view())? {
+				return_err CommonError.InvalidValue
+			}
+		}
+	}
+}
+
+@private
+func project(store Pager, site Position, index usize, @borrow_mut writer Encoder, @borrow_mut original bytes) Result<int64> {
+	cell := site.cell(store)?
+	if cell.overflow == 0 {
+		writer.omit(cell.payload, index)?
+	} else {
+		original.clear()
+		append_payload(store, cell, original)?
+		writer.omit(original.view(), index)?
+	}
+	return cell.key
+}
+
+// Keep the old root reachable until the last source row is consumed.
+// The new tree can spill full pages immediately, then reuse the root.
+func omit(@borrow_mut store Pager, root uint32, table Table, index usize) Result {
+	var storage usize?
+	for i, column in table.storage {
+		if column == index {
+			storage = i
+			break
+		}
+	}
+	if position := storage {
+		scoped builder := Ordered.new()?
+		builder.start(table.without_rowid ? Kind.index_leaf : Kind.table_leaf)
+		scoped original := bytes.new()?
+		scoped payload := bytes.new()?
+		scoped writer := Encoder.new()?
+		var cursor Cursor
+		cursor.reset(store, root)?
+		for site := cursor.next_position(store)? {
+			key := project(store, site, position, writer, original)?
+			payload.clear()
+			writer.write(payload)?
+			builder.record(store, key, payload.view())?
+		}
+		retire(store, root, true)?
+		builder.finish(store, root)?
+	}
+}

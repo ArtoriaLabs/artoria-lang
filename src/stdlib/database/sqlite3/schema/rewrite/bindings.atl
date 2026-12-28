@@ -1,0 +1,168 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L1340-L1902
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.rewrite.scopes import Change, Scopes
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Op
+
+// Names in a declaration list have a fixed owner. They must not also
+// participate in expression lookup (for example REFERENCES other(id)).
+@private @no_heap
+func names(plan Plan, first usize, change Change, applies bool,
+		@borrow_mut seen BitSet, @borrow_mut edits BitSet) Result {
+	id := first
+	for id != 0 {
+		node := plan.tree.node(id)
+		_ = seen.insert(node.token)?
+		if applies && plan.name(node.token).equal_fold_ascii(change.column) {
+			_ = edits.insert(node.token)?
+		}
+		id = node.next
+	}
+}
+
+@private @no_heap
+func declarations(plan Plan, change Change, attached bool,
+		@borrow_mut seen BitSet, @borrow_mut edits BitSet) Result {
+	def := plan.statement.definition
+	if def.kind == K.view_kw || def.kind == K.trigger_kw {
+		rename := attached && def.kind == K.trigger_kw && !change.dropping
+		names(plan, def.columns, change, rename, seen, edits)?
+	}
+	for rule in plan.rules {
+		if rule.referenced != 0 {
+			matches := !change.dropping && plan.name(rule.parent).equal_fold_ascii(change.table)
+			names(plan, rule.referenced, change, matches, seen, edits)?
+		}
+	}
+	// An ORDER BY name resolves a result alias before any input
+	// column with the same spelling. Only a bare alias gets priority.
+	for query in plan.tree.queries {
+		if query.order == 0 {
+			continue
+		}
+		projection := query.columns
+		for projection != 0 {
+			item := plan.tree.node(projection)
+			if item.token != 0 && plan.name(item.token).equal_fold_ascii(change.column) {
+				id := query.order
+				for id != 0 {
+					term := plan.tree.node(id)
+					key := plan.tree.node(term.left)
+					if key.op == Op.collate {
+						key = plan.tree.node(key.left)
+					}
+					if key.op == Op.column && key.left == 0 {
+						_ = seen.insert(key.token)?
+					}
+					id = term.next
+				}
+				break
+			}
+			projection = item.next
+		}
+	}
+	for item in plan.tree.definitions {
+		names(plan, item.columns, change, false, seen, edits)?
+	}
+	for source in plan.tree.tables {
+		names(plan, source.using_columns, change, false, seen, edits)?
+	}
+	for statement in plan.actions {
+		target := change.refers_to(plan, statement.relation)
+		names(plan, statement.columns, change, target && !change.dropping, seen, edits)?
+		id := statement.assignments
+		for id != 0 {
+			node := plan.tree.node(id)
+			if node.left != 0 {
+				names(plan, node.left, change, target && !change.dropping, seen, edits)?
+			} else {
+				_ = seen.insert(node.token)?
+				if target && !change.dropping && plan.name(node.token).equal_fold_ascii(change.column) {
+					_ = edits.insert(node.token)?
+				}
+			}
+			id = node.next
+		}
+	}
+}
+
+@private @no_heap
+func table_names(plan Plan, change Change, attached bool, @borrow_mut edits BitSet) Result {
+	def := plan.statement.definition
+	if attached {
+		token := def.kind == K.table_kw ? plan.statement.relation.name : def.table
+		_ = edits.insert(token)?
+	}
+	if !change.legacy || change.foreign_keys {
+		for rule in plan.rules {
+			if rule.parent != 0 && plan.name(rule.parent).equal_fold_ascii(change.table) {
+				_ = edits.insert(rule.parent)?
+			}
+		}
+	}
+	if !change.legacy {
+		for relation in plan.tree.tables {
+			if change.refers_to(plan, relation) {
+				_ = edits.insert(relation.name)?
+			}
+		}
+		for action in plan.actions {
+			if change.refers_to(plan, action.relation) {
+				_ = edits.insert(action.relation.name)?
+			}
+		}
+	}
+}
+
+func collect(catalog Catalog, plan Plan, entry Entry, change Change, slot usize,
+		@borrow_mut edits BitSet) Result {
+	edits.reset(plan.statement.after)?
+	attached := (catalog.text(entry.table)?).equal_fold_ascii(change.table)
+	scoped seen := BitSet.new()?
+	if change.table_name {
+		table_names(plan, change, attached, edits)?
+		if change.legacy {
+			return
+		}
+	} else {
+		if attached && entry.kind == K.table_kw && !change.dropping {
+			_ = edits.insert((plan.columns.at(slot)?).name)?
+		}
+		seen.resize(plan.statement.after)?
+		declarations(plan, change, attached, seen, edits)?
+	}
+
+	nested := entry.kind == K.view_kw || entry.kind == K.trigger_kw
+	if !nested && !attached {
+		return
+	}
+	scoped scopes := Scopes.new()?
+	if nested {
+		scopes.prepare(catalog, plan, change)?
+	}
+	for node in plan.tree.nodes {
+		var token usize
+		if change.table_name {
+			if (node.op != Op.column && node.op != Op.star) || node.left == 0 ||
+				!plan.name(node.left).equal_fold_ascii(change.table) {
+				continue
+			}
+			token = node.left
+		} else {
+			if (node.op != Op.column && node.op != Op.assignment) || node.token == 0 ||
+				seen.contains(node.token) || !plan.name(node.token).equal_fold_ascii(change.column) {
+				continue
+			}
+			token = node.token
+		}
+		if !nested || scopes.resolves(plan, change, node, attached)? {
+			_ = edits.insert(token)?
+		}
+	}
+}

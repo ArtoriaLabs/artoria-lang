@@ -1,0 +1,246 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://www.rfc-editor.org/rfc/rfc7396#section-2
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L4200-L4382
+
+from std.collections.byte_table import ByteTable
+from std.encoding.endian import append_le
+from std.encoding.jsonb.builder import Builder
+from std.encoding.jsonb.edit import overwrite, fits
+from std.encoding.jsonb.element import Element, Kind, max_depth, root, header_size
+from std.encoding.jsonb.syntax.string import append_unquoted
+from std.encoding.jsonb.walk import Children, children
+from std.errors import CommonError
+
+// Expand only objects reached by the patch. Untouched subtrees remain
+// single spans of the original input, including arrays of any length.
+@private struct Field {
+	var label, value Element
+	var group, next, duplicate, width usize
+	var new_label, replaced, deleted bool
+}
+
+@private struct Chain {
+	var first, last usize
+}
+
+@private struct Group {
+	var first, last, size usize
+}
+
+@private struct Task {
+	var group, parent, field usize
+	var cursor Children
+}
+
+@private @pure
+func length(item Element) Result<usize> => checked(item.end - item.start)?
+
+// Preserve field order separately from the per-object name index. A name
+// can have duplicates. Removing one exposes the next one to later edits.
+@private struct Overlay {
+	var fields List<Field>
+	var groups List<Group>
+	var names ByteTable<Chain>
+	var key bytes
+
+	func index(group usize, input byte[], label Element) Result<usize> {
+		this.key.clear()
+		append_le(this.key, group)?
+		append_unquoted(this.key, label.kind, label.payload(input)?)?
+		return this.names.intern(this.key.view(), Chain{})
+	}
+
+	func link(group, name usize, field Field) Result<usize> {
+		index := this.fields.len
+		chain := this.names.value(name)?
+		order := this.groups.at(group)?
+		if chain.first == 0 {
+			chain.first = index
+		} else {
+			@borrow_mut tail := this.fields.at_mut(chain.last)?
+			tail.duplicate = index
+		}
+		chain.last = index
+		this.names.set(name, chain)?
+		if order.first == 0 {
+			order.first = index
+		} else {
+			@borrow_mut previous := this.fields.at_mut(order.last)?
+			previous.next = index
+		}
+		order.last = index
+		this.groups.set(group, order)?
+		this.fields.append(field)?
+		return index
+	}
+
+	func expand(target byte[], index usize) Result<usize> {
+		field := this.fields.at(index)?
+		if field.group != 0 {
+			return field.group
+		}
+		group := this.groups.len
+		var object Group
+		if !field.replaced && field.value.kind == Kind.object {
+			object.size = checked(field.value.end - field.value.first)?
+		}
+		this.groups.append(object)?
+		field.group = group
+		this.fields.set(index, field)?
+		if !field.replaced && field.value.kind == Kind.object {
+			items := children(field.value)
+			for row := items.next(target)? {
+				name := this.index(group, target, row.label)?
+				child := Field{label: row.label, value: row.value, width: length(row.value)?}
+				_ = this.link(group, name, child)?
+			}
+		}
+		return group
+	}
+
+	@no_heap
+	func resize(group, removed, added usize) Result {
+		@borrow_mut parent := this.groups.at_mut(group)?
+		parent.size = checked(parent.size - removed + added)?
+	}
+
+	@no_heap
+	func replace(parent, index usize, item Element) Result {
+		field := this.fields.at(index)?
+		if !fits(item, field.width)? {
+			size := length(item)?
+			this.resize(parent, field.width, size)?
+			field.width = size
+		}
+		field.replaced = true
+		field.value = item
+		field.group = 0
+		this.fields.set(index, field)?
+	}
+
+	@no_heap
+	func finish(task Task) Result {
+		if task.parent == 0 {
+			return
+		}
+		size := (this.groups.at(task.group)?).size
+		width := checked(size + header_size(size))?
+		field := this.fields.at(task.field)?
+		this.resize(task.parent, field.width, width)?
+		field.width = width
+		this.fields.set(task.field, field)?
+	}
+
+	func apply(target byte[], patch byte[], update Element) Result {
+		scoped stack := List<Task>.new()?
+		first := this.expand(target, 0)?
+		stack.append(Task{group: first, cursor: children(update)})?
+		for stack.len > 0 {
+			task := stack.pop()?
+			if step := task.cursor.next(patch)? {
+				stack.append(task)?
+				key_id := this.index(task.group, patch, step.label)?
+				chain := this.names.value(key_id)?
+				id := chain.first
+				if step.value.kind == Kind.null_value {
+					if id != 0 {
+						old := this.fields.at(id)?
+						key_width := length(old.label)?
+						this.resize(task.group, checked(key_width + old.width)?, 0)?
+						old.deleted = true
+						this.fields.set(id, old)?
+						chain.first = old.duplicate
+						this.names.set(key_id, chain)?
+					}
+					continue
+				}
+				if id == 0 {
+					this.resize(task.group, 0, length(step.label)?)?
+					id = this.link(task.group, key_id, Field{label: step.label, new_label: true})?
+				}
+				if step.value.kind == Kind.object {
+					if stack.len >= max_depth {
+						return_err CommonError.InvalidValue
+					}
+					group := this.expand(target, id)?
+					stack.append(Task{group: group, cursor: children(step.value), parent: task.group, field: id})?
+				} else {
+					this.replace(task.group, id, step.value)?
+				}
+			} else {
+				this.finish(task)?
+			}
+		}
+	}
+
+	@readonly
+	func render(@borrow_mut out bytes, target byte[], patch byte[]) Result {
+		scoped builder := Builder.new()?
+		scoped stack := List<usize>.new()?
+		var id usize
+		for {
+			field := this.fields.at(id)?
+			id = field.next
+			if !field.deleted {
+				if field.new_label {
+					builder.body.extend(field.label.encoded(patch)?)?
+				} else if field.label.kind.label() {
+					builder.body.extend(field.label.encoded(target)?)?
+				}
+				if field.group != 0 {
+					builder.open(Kind.object)?
+					stack.append(id)?
+					id = (this.groups.at(field.group)?).first
+				} else if field.replaced {
+					append_replacement(builder.body, field.value.encoded(patch)?, field.width)?
+				} else {
+					builder.body.extend(field.value.encoded(target)?)?
+				}
+			}
+			for id == 0 && stack.len > 0 {
+				builder.close()?
+				id = stack.pop()?
+			}
+			if id == 0 {
+				break
+			}
+		}
+		builder.finish(out)?
+	}
+}
+
+@private
+func append_replacement(@borrow_mut out bytes, raw byte[], width usize) Result {
+	if width > raw.len && width - raw.len <= 8 {
+		start := out.len
+		out.resize(checked(start + width)?)?
+		if start > out.len {
+			return_err CommonError.Bounds
+		}
+		if overwrite(out.view_mut()[start..], raw)? {
+			return
+		}
+		out.truncate(start)?
+	}
+	out.extend(raw)?
+}
+
+// One ordered pass through the patch and one through the output. Each
+// expanded target object is indexed once, even for repeated patch keys.
+func merge_patch(target byte[], patch byte[]) Result<@owned bytes> {
+	initial := root(target)?
+	update := root(patch)?
+	pending out := bytes.new()?
+	if update.kind != Kind.object {
+		append_replacement(out, patch, target.len)?
+		return move(out)
+	}
+	scoped overlay := Overlay.new()?
+	overlay.fields.append(Field{value: initial})?
+	overlay.groups.append(Group{})?
+	overlay.apply(target, patch, update)?
+	overlay.render(out, target, patch)?
+	return move(out)
+}

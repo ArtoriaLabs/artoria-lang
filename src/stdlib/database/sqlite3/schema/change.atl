@@ -6,10 +6,13 @@
 
 from std.database.sqlite3.btree.block import Block
 from std.database.sqlite3.btree.layout import Kind
-from std.database.sqlite3.btree.walk import retire
+from std.collections.bitset import BitSet
+from std.database.sqlite3.btree.walk import Walk
+from std.database.sqlite3.btree.vacuum.roots import create_root, move_root
+from std.database.sqlite3.btree.vacuum.pages import preceding
 from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.pager.core import Pager
-from std.database.sqlite3.pager.freelist import allocate
+from std.database.sqlite3.pager.freelist import free
 from std.database.sqlite3.schema.catalog import Catalog, Entry
 from std.database.sqlite3.schema.index import auto_name
 from std.database.sqlite3.schema.table import Table
@@ -25,7 +28,7 @@ from std.errors import CommonError
 
 @private
 func empty(@borrow_mut pager Pager, index bool) Result<uint32> {
-	root := allocate(pager)?
+	root := create_root(pager)?
 	scoped page := Block.new()?
 	page.reset(index ? Kind.index_leaf : Kind.table_leaf)
 	page.publish(pager, root, 0, 0, 0)?
@@ -42,7 +45,7 @@ func canonical(plan Plan, statement Statement) Result<@owned string> {
 		K.trigger_kw => "CREATE TRIGGER ",
 		_ => "",
 	}
-	tail := plan.tree.source.span(statement.relation.name, statement.after)
+	tail := plan.schema_sql(statement.relation.name)
 	return f"{prefix}{tail}"
 }
 
@@ -134,6 +137,35 @@ func removed(catalog Catalog, target, item Entry) Result<bool> {
 	return false
 }
 
+// One scan covers every tree owned by a dropped table. Fill holes in
+// the dense root prefix with the surviving roots above its new end.
+@private
+func release_pages(@borrow_mut pager Pager, @borrow_mut catalog Catalog, released BitSet, last uint32) Result {
+	scoped holes := List<uint32>.new()?
+	for index in released {
+		id := uint32.try_from(checked(index + 1)?)?
+		if id <= last {
+			holes.append(id)?
+		} else {
+			free(pager, id)?
+		}
+	}
+	if last != 0 {
+		scoped scratch := bytes.new()?
+		for @borrow_mut entry in catalog.entries {
+			if entry.root > last {
+				target := holes.pop()?
+				move_root(pager, entry.root, target, scratch)?
+				entry.root = target
+			}
+		}
+		if holes.len != 0 {
+			return_err CommonError.InvalidValue
+		}
+		pager.header.largest_root = last
+	}
+}
+
 func drop(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame, plan Plan) Result {
 	def := plan.statement.definition
 	var target Entry
@@ -157,12 +189,21 @@ func drop(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut fram
 			sequence.remove(frame, catalog, pager, name)?
 		}
 	}
+	scoped walk := Walk.new()?
+	walk.prepare(pager)?
+	last := pager.header.largest_root
 	var kept usize
 	for i in usize(0)..catalog.entries.len {
 		entry := catalog.entries.at(i)?
 		if removed(catalog, target, entry)? {
 			if entry.root != 0 {
-				retire(pager, entry.root, false)?
+				_ = walk.visit(pager, entry.root)?
+				if last != 0 {
+					if entry.root > pager.header.largest_root {
+						return_err CommonError.InvalidValue
+					}
+					last = preceding(pager, last)?
+				}
 			}
 		} else {
 			catalog.entries.set(kept, entry)?
@@ -170,5 +211,6 @@ func drop(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut fram
 		}
 	}
 	catalog.entries.truncate(kept)?
+	release_pages(pager, catalog, walk.used, last)?
 	catalog.save_to(pager)?
 }

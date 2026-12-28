@@ -1,0 +1,332 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/json1.html#json5_extensions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L1581-L1665
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L1744-L2050
+
+from std.encoding.jsonb.element import Kind
+from std.encoding.jsonb.syntax.space import comment_end, extra_space, line_end
+from std.errors import CommonError
+from std.text.utf8.scalars import decode
+
+@pure @inline
+func hexadecimal(c byte) bool {
+	letter := c.lower_ascii()
+	return c.is_ascii_digit() || (letter >= 'a' && letter <= 'f')
+}
+
+struct Token {
+	var kind Kind
+	var first, end usize
+	var infinite bool
+}
+
+struct Scanner {
+	@required @readonly @borrow var input byte[]
+	var pos, previous, fallback usize
+	var relaxed bool
+
+	@pure @inline
+	func peek() byte => this.input.get(this.pos) ?? 0
+
+	@no_heap @inline
+	func accept(c byte) bool {
+		if this.pos < this.input.len && this.input[this.pos] == c {
+			this.pos++
+			return true
+		}
+		return false
+	}
+
+	@no_heap
+	func spaces() Result {
+		this.previous = this.pos
+		for this.pos < this.input.len {
+			c := this.input[this.pos]
+			if c == ' ' || c == '\n' || c == '\r' || c == '\t' {
+				this.pos++
+				continue
+			}
+			if c == '/' {
+				after := comment_end(this.input, this.pos)
+				if after == this.pos {
+					break
+				}
+				this.pos = after
+			} else {
+				width := extra_space(this.input, this.pos)?
+				if width == 0 {
+					break
+				}
+				this.pos = checked(this.pos + width)?
+			}
+			this.relaxed = true
+		}
+	}
+
+	@private @no_heap
+	func word(name string, insensitive bool = false, boundary bool = true) bool {
+		start := this.pos
+		if start > this.input.len || name.len > this.input.len - start {
+			return false
+		}
+		for current, c in zip_shortest(this.input[start..], name.view()) {
+			if current != c && (!insensitive || current.lower_ascii() != c) {
+				return false
+			}
+		}
+		end := start + name.len
+		if boundary && end < this.input.len {
+			next := this.input[end]
+			if next.is_ascii_letter() || next.is_ascii_digit() {
+				return false
+			}
+		}
+		this.pos = end
+		return true
+	}
+
+	@private @no_heap
+	func digits() bool {
+		start := this.pos
+		for this.pos < this.input.len && this.input[this.pos].is_ascii_digit() {
+			this.pos++
+		}
+		return this.pos != start
+	}
+
+	@no_heap
+	func number() Result<Token> {
+		origin := this.pos
+		positive := this.accept('+')
+		start := this.pos
+		if positive {
+			this.relaxed = true
+		} else {
+			_ = this.accept('-')
+		}
+		signed := origin != this.pos
+		if this.word("infinity", true, !signed) || this.word("inf", true, !signed) {
+			this.relaxed = true
+			return Token{kind: Kind.real, first: start, end: this.pos, infinite: true}
+		}
+		var digits_before bool
+		whole := this.pos
+		if this.accept('0') {
+			if this.peek().lower_ascii() == 'x' && this.pos < this.input.len &&
+				hexadecimal(this.input.get(this.pos + 1) ?? 0) {
+				this.pos++
+				for this.pos < this.input.len && hexadecimal(this.input[this.pos]) {
+					this.pos++
+				}
+				this.relaxed = true
+				return Token{kind: Kind.hexadecimal, first: start, end: this.pos}
+			}
+			if this.peek().is_ascii_digit() {
+				if signed {
+					this.pos = whole
+				}
+				return_err CommonError.InvalidValue
+			}
+			digits_before = true
+		} else {
+			digits_before = this.digits()
+		}
+		kind := Kind.integer
+		if this.accept('.') {
+			after := this.digits()
+			if !digits_before && !after {
+				if !signed {
+					this.pos = origin
+				}
+				return_err CommonError.InvalidValue
+			}
+			if !digits_before || !after {
+				kind = Kind.relaxed_real
+				this.relaxed = true
+			} else {
+				kind = Kind.real
+			}
+		} else if !digits_before {
+			this.pos = origin
+			return_err CommonError.InvalidValue
+		}
+		if this.accept('e') || this.accept('E') {
+			if !this.accept('-') {
+				_ = this.accept('+')
+			}
+			if !this.digits() {
+				if this.pos > 0 {
+					this.pos--
+				}
+				return_err CommonError.InvalidValue
+			}
+			if kind == Kind.integer {
+				kind = Kind.real
+			}
+		}
+		if this.peek() == '.' || this.peek().lower_ascii() == 'e' {
+			return_err CommonError.InvalidValue
+		}
+		return Token{kind: kind, first: start, end: this.pos}
+	}
+
+	@private @no_heap
+	func hex(count usize) Result {
+		for _ in usize(0)..count {
+			if this.pos >= this.input.len || !hexadecimal(this.input[this.pos]) {
+				return_err CommonError.InvalidValue
+			}
+			this.pos++
+		}
+	}
+
+	@no_heap
+	func escape() Result<Kind> {
+		if this.pos >= this.input.len {
+			return_err CommonError.InvalidValue
+		}
+		start := this.pos
+		c := this.input[start]
+		if c == 0xe2 && line_end(this.input[this.pos..]) {
+			this.pos = checked(this.pos + 3)?
+			return Kind.relaxed
+		}
+		this.pos++
+		switch c {
+			case 'u':
+				if this.hex(4) is Result.Err {
+					this.pos = start
+					return_err CommonError.InvalidValue
+				}
+				return Kind.escaped
+			case '"', '\\', '/', 'r', 'n', 't', 'b', 'f':
+				return Kind.escaped
+			case 'x':
+				if this.hex(2) is Result.Err {
+					this.pos = start
+					return_err CommonError.InvalidValue
+				}
+			case '\r':
+				_ = this.accept('\n')
+			case '0':
+				if this.peek().is_ascii_digit() {
+					this.pos = start
+					return_err CommonError.InvalidValue
+				}
+			case 39, 'v', '\n':
+			default:
+				this.pos = start
+				return_err CommonError.InvalidValue
+		}
+		return Kind.relaxed
+	}
+
+	@no_heap
+	func quoted(delimiter byte) Result<Token> {
+		if !this.accept(delimiter) {
+			return_err CommonError.InvalidValue
+		}
+		start := this.pos
+		kind := Kind.text
+		for this.pos < this.input.len {
+			c := this.input[this.pos]
+			end := this.pos
+			this.pos++
+			if c == delimiter {
+				if delimiter != '"' || kind == Kind.relaxed {
+					this.relaxed = true
+				}
+				return Token{kind: kind, first: start, end: end}
+			}
+			if c == '\\' {
+				escape_kind := this.escape()?
+				if kind != Kind.relaxed {
+					kind = escape_kind
+				}
+			} else if c == 0 {
+				this.pos = end
+				break
+			} else if c == '"' || c < 32 {
+				kind = Kind.relaxed
+			}
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@no_heap
+	func label() Result<Token> {
+		first := this.peek()
+		if first == '"' || first == 39 {
+			return this.quoted(first)
+		}
+		start := this.pos
+		this.fallback = start
+		if this.word("true") || this.word("false") || this.word("null") ||
+			this.word("inf", true) || this.word("infinity", true) ||
+			this.word("nan", true) || this.word("qnan", true) || this.word("snan", true) {
+			this.pos = this.previous
+			return_err CommonError.InvalidValue
+		}
+		kind := Kind.text
+		for this.pos < this.input.len {
+			c := this.input[this.pos]
+			if c == '\\' {
+				escape_start := this.pos
+				this.pos++
+				if !this.accept('u') {
+					this.pos = escape_start
+					return_err CommonError.InvalidValue
+				}
+				if this.hex(4) is Result.Err {
+					this.pos = escape_start
+					return_err CommonError.InvalidValue
+				}
+				kind = Kind.escaped
+			} else if c.is_ascii_letter() || c == '_' || c == '$' ||
+					(c.is_ascii_digit() && this.pos > start) {
+				this.pos++
+			} else if c >= 128 && extra_space(this.input, this.pos)? == 0 {
+				point := decode(this.input, this.pos)?
+				this.pos = checked(this.pos + usize(point.width))?
+			} else {
+				break
+			}
+		}
+		if this.pos == start {
+			if first.is_ascii_digit() {
+				this.pos = this.previous
+			}
+			return_err CommonError.InvalidValue
+		}
+		this.relaxed = true
+		return Token{kind: kind, first: start, end: this.pos}
+	}
+
+	@no_heap
+	func atom() Result<Token> {
+		first := this.peek()
+		if first == '"' || first == 39 {
+			return this.quoted(first)
+		}
+		if this.word("null") {
+			return Token{}
+		}
+		if this.word("true") {
+			return Token{kind: Kind.true_value}
+		}
+		if this.word("false") {
+			return Token{kind: Kind.false_value}
+		}
+		if this.word("nan", true) || this.word("qnan", true) || this.word("snan", true) {
+			this.relaxed = true
+			return Token{}
+		}
+		if first == ']' || first == '}' || first == ',' || first == ':' || first == 0 {
+			this.pos = this.previous
+			return_err CommonError.InvalidValue
+		}
+		return this.number()
+	}
+}

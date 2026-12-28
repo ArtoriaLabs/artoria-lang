@@ -40,6 +40,10 @@ attached to handles and access tokens. No global registration is needed.
 - `@depends(source, symbols)` on a constructor or factory permits the
   returned owner to retain those borrows. Persistent borrowed fields are
   readonly. `@borrow(left, right)` on a return lists its possible origins.
+- `@required @readonly @borrow var items List<int32>` in a view stores a
+  shared reference to the owning struct. Copies keep the same owner
+  borrowed. Use `@borrow(view.items)` for a result derived from that field.
+  A temporary owner cannot initialize the field.
 - `struct Table<@borrow T BorrowDescriptor>` stores readonly descriptors.
   Use `Table<string>` with no ownership marker. The storage can outlive a
   copied descriptor, but never its source. An owning table with this parameter

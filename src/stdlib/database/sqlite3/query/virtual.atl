@@ -1,0 +1,157 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/vtab.html#tabfunc2
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L5458-L5526
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout, Batch
+from std.database.sqlite3.json.table.columns import Mode, Needed, describe
+from std.database.sqlite3.json.table.scan import Scan
+from std.database.sqlite3.query.join import JoinPlan, combine
+from std.database.sqlite3.query.sources import qualifier
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.tree import Tree, Op, Relation
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.nested import Demand, Queries
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+
+@pure
+func mode(tree Tree, catalog Catalog, relation Relation) Result<Mode> {
+	if relation.query != 0 || relation.common != 0 ||
+		(relation.schema != 0 && !tree.text(relation.schema).equal_fold_ascii("main")) {
+		return Mode.none
+	}
+	name := tree.text(relation.name)
+	kind := Mode.of(name)
+	if !relation.invoked && kind != Mode.none && catalog.lookup(name)? != null {
+		return Mode.none
+	}
+	if kind == Mode.none && relation.invoked {
+		return_err CommonError.NotFound
+	}
+	return kind
+}
+
+@private @pure
+func column(tree Tree, id usize, table, name string) bool {
+	n := tree.node(id)
+	return n.op == Op.column && (n.left == 0 || tree.text(n.left).equal_fold_ascii(table)) &&
+		tree.text(n.token).equal_fold_ascii(name)
+}
+
+// SQLite table arguments are equality constraints on hidden columns.
+// A WHERE clause on the same columns is an alternative spelling.
+@private @pure
+func constraint(tree Tree, id usize, table, name string, depth usize = 0) usize {
+	n := tree.node(id)
+	if n.op != Op.binary || depth >= 1000 {
+		return 0
+	}
+	op := tree.source.at(n.token)
+	if op == K.and_kw {
+		found := constraint(tree, n.left, table, name, depth + 1)
+		return found == 0 ? constraint(tree, n.right, table, name, depth + 1) : found
+	}
+	if op == K.equal {
+		if column(tree, n.left, table, name) {
+			return n.right
+		}
+		if column(tree, n.right, table, name) {
+			return n.left
+		}
+	}
+	return 0
+}
+
+@private struct Table {
+	var scan Scan
+	var storage bytes
+	var document, root usize
+	var default_root Cell
+	var correlated bool
+
+	func prepare(@borrow_mut frame Frame, tree Tree, relation Relation, filter usize, kind Mode,
+		left Layout, @borrow_mut right Layout, demand Demand) Result {
+		name := qualifier(tree, relation)
+		describe(right, name)?
+		this.scan.mode = kind
+		this.scan.needed = Needed.of(tree)
+		this.document = relation.arguments
+		if this.document == 0 {
+			this.document = constraint(tree, filter, name, "json")
+		} else {
+			this.root = tree.node(this.document).next
+			if tree.node(this.root).next != 0 {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		if this.root == 0 {
+			this.root = constraint(tree, filter, name, "root")
+			if this.root == 0 && demand != Demand.description {
+				this.default_root = frame.string_value("$")?
+			}
+		}
+		previous := frame.track_columns
+		mark := frame.references.len
+		aggregates := frame.aggregates.len
+		windows := frame.windows.len
+		frame.track_columns = true
+		bind(frame, tree, this.document, left)?
+		bind(frame, tree, this.root, left)?
+		frame.track_columns = previous
+		this.correlated = frame.references.len != mark ||
+			frame.get(this.document).source == Input.subquery || frame.get(this.root).source == Input.subquery
+		frame.references.truncate(mark)?
+		if aggregates != frame.aggregates.len || windows != frame.windows.len {
+			return_err CommonError.InvalidArgument
+		}
+	}
+
+	func fill(@borrow_mut frame Frame, tree Tree, row Cell[], @borrow_mut output Batch, queries Queries) Result {
+		if this.document == 0 {
+			return
+		}
+		doc := evaluate(frame, tree, this.document, row, queries)?
+		selector := this.default_root
+		if this.root != 0 {
+			selector = evaluate(frame, tree, this.root, row, queries)?
+		}
+		this.scan.read(frame.data, output, doc, selector, this.storage)?
+	}
+}
+
+func read(@borrow_mut frame Frame, tree Tree, relation Relation, filter usize, kind Mode,
+	@borrow_mut output Batch, queries Queries, demand Demand) Result {
+	scoped empty := Batch.new()?
+	scoped table := Table.new()?
+	table.prepare(frame, tree, relation, filter, kind, empty.layout, output.layout, demand)?
+	if demand != Demand.description {
+		table.fill(frame, tree, empty.values.view(), output, queries)?
+	}
+}
+
+func join(@borrow_mut frame Frame, tree Tree, relation Relation, filter usize, kind Mode,
+	left Batch, @borrow_mut output Batch, queries Queries, demand Demand) Result {
+	scoped right := Batch.new()?
+	scoped table := Table.new()?
+	table.prepare(frame, tree, relation, filter, kind, left.layout, right.layout, demand)?
+	if !table.correlated {
+		if demand != Demand.description {
+			scoped empty := List<Cell>.new()?
+			table.fill(frame, tree, empty.view(), right, queries)?
+		}
+		return combine(frame, tree, relation, left, right, output, queries, filter)
+	}
+	scoped plan := JoinPlan.new()?
+	plan.prepare(frame, tree, relation, left, right, output.layout, filter: filter, correlated: true)?
+	if demand != Demand.description {
+		for i in usize(0)..left.count {
+			table.fill(frame, tree, left.row(i)?, right, queries)?
+			plan.execute(frame, tree, left, right, output, queries, related: i)?
+		}
+	}
+}

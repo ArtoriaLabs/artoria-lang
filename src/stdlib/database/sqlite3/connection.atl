@@ -5,8 +5,12 @@
 
 from std.database.sqlite3.batch import CommandBatch
 from std.database.sqlite3.data.cells import Cell
-from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.disk.database import Disk
+import std.database.sqlite3.disk.export as snapshot
+from std.database.sqlite3.schema.vacuum import rebuild
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.format.header import Encoding, Journal
 from std.database.sqlite3.disk.wal.checkpoint import Checkpoint, Progress
 from std.database.sqlite3.pager.backing import Backing
@@ -18,7 +22,10 @@ from std.database.sqlite3.relations.enforce import Policy
 from std.database.sqlite3.relations.verify import Pending
 from std.database.sqlite3.rows import Rows
 import std.database.sqlite3.pragma.run as pragma
+import std.database.sqlite3.pragma.vacuum
+from std.database.sqlite3.btree.vacuum.pages import compact
 import std.database.sqlite3.pragma.foreign as foreign
+import std.database.sqlite3.pragma.integrity.run as integrity
 from std.database.sqlite3.schema.catalog import Catalog
 import std.database.sqlite3.schema.change
 import std.database.sqlite3.mutation.run as mutation
@@ -59,7 +66,8 @@ struct Database {
 	@private var counters Context
 	@private var references Policy
 	@private var deferred Pending
-	@private var recursive_triggers bool
+	@private var recursive_triggers, legacy_alter_table bool
+	@private var options vacuum.Options
 	@private var auto_checkpoint uint32 = 1000
 
 	@private
@@ -190,7 +198,7 @@ struct Database {
 		}
 		writing := this.pager.dirty().len != 0
 		if writing {
-			this.backing.commit(this.pager)?
+			this.commit_pages()?
 		}
 		this.transactions.clear()
 		this.deferred.issues.clear()
@@ -198,6 +206,25 @@ struct Database {
 		this.backing.release()?
 		if writing && this.auto_checkpoint != 0 && this.backing.frames() >= this.auto_checkpoint {
 			_ = this.backing.checkpoint(Checkpoint.passive)?
+		}
+	}
+
+	@private
+	func commit_pages() Result {
+		header := this.pager.header
+		if header.largest_root == 0 || header.incremental || header.free_count == 0 {
+			return this.backing.commit(this.pager)
+		}
+		// A busy disk can reject COMMIT. Keep the original transaction
+		// usable so the caller can retry or roll back to a savepoint.
+		mark := this.pager.begin()?
+		if compact(this.pager) is Result.Err(problem) {
+			this.pager.rollback(mark)?
+			return_err problem
+		}
+		if this.backing.commit(this.pager) is Result.Err(problem) {
+			this.pager.rollback(mark)?
+			return_err problem
 		}
 	}
 
@@ -257,6 +284,15 @@ struct Database {
 	func write(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		switch plan.statement.kind {
 			case K.pragma_kw:
+				name := plan.table_name()
+				if name.equal_fold_ascii("auto_vacuum") {
+					mode := vacuum.Mode.parse(pragma.argument(plan))
+					this.options.mode = mode
+					return vacuum.configure(this.pager, mode)
+				}
+				if name.equal_fold_ascii("incremental_vacuum") {
+					return vacuum.reclaim(this.pager, pragma.argument(plan))
+				}
 				return pragma.write(plan, this.pager)
 			case K.insert_kw, K.update_kw, K.delete_kw:
 				scoped triggers := mutation.Triggers.new()?
@@ -281,7 +317,8 @@ struct Database {
 				if plan.statement.kind == K.create_kw {
 					change.create(this.pager, edited, frame, plan)?
 				} else if plan.statement.kind == K.alter_kw {
-					alter.execute(this.pager, edited, frame, plan)?
+					alter.execute(this.pager, this.catalog, edited, frame, plan,
+						this.legacy_alter_table, this.references.enabled)?
 				} else {
 					if this.references.enabled && plan.statement.definition.kind == K.table_kw &&
 							edited.lookup(plan.table_name(), K.table_kw)? != null {
@@ -376,6 +413,13 @@ struct Database {
 			}
 			return pragma.single(result, "defer_foreign_keys", Cell.boolean(this.references.defer_all))
 		}
+		if name.equal_fold_ascii("legacy_alter_table") {
+			if plan.statement.argument != 0 {
+				this.legacy_alter_table = pragma.enabled(value)
+				return
+			}
+			return pragma.single(result, "legacy_alter_table", Cell.boolean(this.legacy_alter_table))
+		}
 		if name.equal_fold_ascii("recursive_triggers") {
 			if plan.statement.argument != 0 {
 				this.recursive_triggers = pragma.enabled(value)
@@ -395,6 +439,13 @@ struct Database {
 		}
 		this.acquire()?
 		frame.context.encoding = this.pager.header.encoding
+		if name.equal_fold_ascii("page_size") && plan.statement.argument != 0 {
+			active := this.in_transaction()
+			return this.options.page_size(this.pager, value, active)
+		}
+		if name.equal_fold_ascii("integrity_check") || name.equal_fold_ascii("quick_check") {
+			return integrity.check(frame, this.catalog, this.pager, value, name.equal_fold_ascii("quick_check"), result)
+		}
 		if name.equal_fold_ascii("foreign_key_list") {
 			return foreign.list(frame, this.catalog, value, result)
 		}
@@ -406,6 +457,42 @@ struct Database {
 			return pragma.single(result, "journal_mode", frame.string_value(label)?)
 		}
 		return pragma.read(plan, this.catalog, this.pager.header, frame, result)
+	}
+
+	@private
+	func reorganize(plan Plan, @borrow_mut frame Frame) Result {
+		if this.in_transaction() {
+			return_err CommonError.InvalidArgument
+		}
+		if plan.statement.relation.name != 0 && !plan.table_name().equal_fold_ascii("main") {
+			return_err CommonError.NotFound
+		}
+		into := plan.statement.argument != 0
+		if into {
+			this.acquire()?
+		} else {
+			this.start_writer(false)?
+		}
+		initial := this.options.initial(this.pager.header, into)
+		if into {
+			var empty Cell[0]
+			frame.context.encoding = initial.encoding
+			scoped layout := Layout.new()?
+			bind(frame, plan.tree, plan.statement.argument, layout)?
+			name := evaluate(frame, plan.tree, plan.statement.argument, empty[..])?
+			path_value := name.read(frame.data.view())?
+			text := path_value.as_text()?
+			if text.len == 0 || text.view().index_byte(0) != null {
+				return_err CommonError.InvalidArgument
+			}
+			scoped output := rebuild(this.pager, initial)?
+			output.commit()?
+			return snapshot.save(Path(text), output)
+		}
+		scoped fresh := rebuild(this.pager, initial)?
+		this.backing.replace(this.pager, fresh)?
+		swap_storage(this.pager, fresh)
+		this.stale = true
 	}
 
 	@private
@@ -421,6 +508,8 @@ struct Database {
 			return this.setting(plan, frame, result)
 		}
 		switch item.kind {
+			case K.vacuum_kw:
+				return this.reorganize(plan, frame)
 			case K.begin_kw:
 				mode := switch item.mode {
 					K.exclusive_kw => TransactionMode.exclusive,

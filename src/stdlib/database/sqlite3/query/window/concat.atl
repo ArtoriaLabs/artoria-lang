@@ -4,27 +4,56 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L2340-L2477
 
 from std.database.sqlite3.data.affinity import as_text
-from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.cells import Cell, Subtype
+from std.database.sqlite3.json.construct import append_item
+from std.database.sqlite3.json.document import result
 from std.database.sqlite3.query.window.arguments import Arguments
 from std.database.sqlite3.query.window.frame import Selection
 from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.routines import Routine as R
 from std.math.statistics.rolling.bounds import Bounds
+import std.encoding.jsonb
 
 @private struct Segment {
 	var start, content, end usize
 }
 
 // Serialize each argument and its leading separator once. Prefix counts
-// skip NULLs in constant time. A frame then needs at most three copies.
+// skip filtered rows in constant time. A frame needs at most three copies.
 struct Join {
 	@private var text bytes
 	@private var segments List<Segment>
 	@private var counts List<usize>
+	@private var json, object, binary bool
+	@private var last Selection
+	@private var saved Cell?
+
+	@private
+	func json_segment(@borrow_mut data bytes, item Cell, args Arguments, i usize) Result {
+		if (args.filtered.get(i) ?? false) || (this.object && item.is_null()) {
+			return
+		}
+		start := this.text.len
+		this.text.append(',')?
+		content := this.text.len
+		if this.object {
+			key := as_text(data, item)?
+			append_item(this.text, data.view(), args.second.at(i)?, key)?
+		} else {
+			append_item(this.text, data.view(), item, Cell{})?
+		}
+		this.segments.append(Segment{start: start, content: content, end: this.text.len})?
+	}
 
 	func prepare(args Arguments, @borrow_mut data bytes) Result {
+		this.json = args.op.json_aggregate()
+		this.object = args.op == R.json_group_object || args.op == R.jsonb_group_object
+		this.binary = args.op == R.jsonb_group_array || args.op == R.jsonb_group_object
 		this.counts.append(0)?
 		for i, item in args.first {
-			if !item.is_null() {
+			if this.json {
+				this.json_segment(data, item, args, i)?
+			} else if !item.is_null() {
 				start := this.text.len
 				if args.second.len == 0 {
 					this.text.append(',')?
@@ -59,18 +88,41 @@ struct Join {
 		}
 	}
 
-	@readonly
-	func value(@borrow_mut data bytes, selection Selection) Result<Cell> {
+	@private @readonly
+	func assemble(@borrow_mut data bytes, selection Selection) Result<Cell> {
 		var seen bool
 		start := data.len
+		if this.json {
+			data.append(this.object ? byte('{') : byte('['))?
+		}
 		this.append(data, selection.left, seen)?
 		if i := selection.single {
 			this.append(data, Bounds.between(i, checked(i + 1)?), seen)?
 		}
 		this.append(data, selection.right, seen)?
-		if !seen {
+		if this.json {
+			data.append(this.object ? byte('}') : byte(']'))?
+			if this.binary {
+				scoped encoded := jsonb.encode(string.from_utf8(data.drop(start))?)?
+				data.truncate(start)?
+				return result(data, encoded.view(), true, this.object)
+			}
+		} else if !seen {
 			return Cell{}
 		}
-		return Cell{kind: Kind.text, bits: int64.try_from(start)?, length: uint32.try_from(checked(data.len - start)?)?}
+		tag := this.json ? Subtype.json : Subtype.none
+		return Cell{kind: Kind.text, bits: int64.try_from(start)?, length: uint32.try_from(checked(data.len - start)?)?, subtype: tag}
+	}
+
+	func value(@borrow_mut data bytes, selection Selection) Result<Cell> {
+		if previous := this.saved {
+			if this.last.same(selection) {
+				return previous
+			}
+		}
+		current := this.assemble(data, selection)?
+		this.saved = current
+		this.last = selection
+		return current
 	}
 }

@@ -1,0 +1,156 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L1530-L1902
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L2176-L2316
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.run import Reader
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.rewrite.bindings import collect
+from std.database.sqlite3.schema.rewrite.scopes import Change
+from std.database.sqlite3.schema.rewrite.source import renamed, quote_literals
+from std.database.sqlite3.schema.rewrite.link import resolve
+from std.database.sqlite3.syntax.parse import prepare
+import std.database.sqlite3.schema.rewrite.columns
+from std.database.sqlite3.schema.table import Table
+import std.database.sqlite3.storage.columns as records
+import std.database.sqlite3.storage.sequence
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private @pure
+func removable(table Table, slot usize) Result {
+	if alias := table.identity {
+		if alias == slot {
+			return_err CommonError.InvalidArgument
+		}
+	}
+	for key in table.keys {
+		if key.index == slot {
+			return_err CommonError.InvalidArgument
+		}
+	}
+	for i, field in table.fields {
+		if i != slot && field.generated == 0 {
+			return
+		}
+	}
+	return_err CommonError.InvalidArgument
+}
+
+// Link the rewritten definitions before touching any table cells. A view
+// can become ambiguous even if none of its own tokens needed replacing.
+@private
+func validate(store Pager, catalog Catalog, frame Frame, legacy bool) Result {
+	reader := Reader{store: store, catalog: catalog}
+	scoped unused := BitSet.new()?
+	for entry in catalog.entries {
+		if entry.plan != 0 && (!legacy || entry.kind == K.table_kw || entry.kind == K.index_kw) {
+			resolve(reader, entry, catalog.definition(entry)?, frame.context, unused)?
+		}
+	}
+}
+
+@private @pure
+func check_drop(plan Plan, slot usize, edits BitSet, own_table bool) Result {
+	if !own_table {
+		if !edits.is_empty() {
+			return_err CommonError.InvalidArgument
+		}
+		return
+	}
+	col := plan.columns.at(slot)?
+	for token in edits {
+		if token < col.name || token >= col.after {
+			return_err CommonError.InvalidArgument
+		}
+	}
+}
+
+@private
+func revise(original Catalog, @borrow_mut edited Catalog, position usize, entry Entry, plan Plan,
+		change Change, slot usize, replacement string, quote, converted bool, @borrow_mut edits BitSet) Result {
+	collect(original, plan, entry, change, slot, edits)?
+	if change.dropping {
+		own_table := entry.kind == K.table_kw && plan.table_name().equal_fold_ascii(change.table)
+		if entry.kind != K.view_kw {
+			check_drop(plan, slot, edits, own_table)?
+		}
+		if own_table {
+			scoped declaration := columns.omit(plan, slot)?
+			return edited.revise_at(position, declaration)
+		}
+	} else if !edits.is_empty() {
+		scoped updated := renamed(plan, edits, replacement, quote)?
+		return edited.revise_at(position, updated)
+	}
+	if converted {
+		edited.revise_at(position, plan.sql())?
+	}
+}
+
+@private
+func rewrite(reader Reader, @borrow_mut edited Catalog, frame Frame, change Change, slot usize,
+		replacement string, quote bool) Result {
+	scoped edits := BitSet.new()?
+	scoped strings := BitSet.new()?
+	for position, entry in reader.catalog.entries {
+		if change.table_name && (reader.catalog.text(entry.table)?).equal_fold_ascii(change.table) {
+			edited.retarget(position, replacement)?
+		}
+		if entry.plan == 0 {
+			continue
+		}
+		@borrow plan := reader.catalog.definition(entry)?
+		if !change.legacy {
+			resolve(reader, entry, plan, frame.context, strings, capture: !change.table_name)?
+		}
+		if strings.is_empty() {
+			revise(reader.catalog, edited, position, entry, plan, change, slot, replacement, quote, false, edits)?
+		} else {
+			scoped fixed := quote_literals(plan, strings)?
+			scoped parsed := prepare(fixed)?
+			revise(reader.catalog, edited, position, entry, parsed, change, slot, replacement, quote, true, edits)?
+		}
+	}
+}
+
+func migrate(@borrow_mut store Pager, original Catalog, @borrow_mut edited Catalog, @borrow_mut frame Frame,
+		command Plan, entry Entry, legacy, foreign_keys bool) Result {
+	@borrow plan := original.definition(entry)?
+	name := original.text(entry.name)?
+	arg := command.statement.argument
+	drop := command.statement.mode == K.drop_kw
+	change := Change{table: name, column: command.name(arg), table_name: arg == 0,
+		dropping: drop, legacy: legacy && arg == 0, foreign_keys: foreign_keys}
+	dest := command.statement.destination
+	replacement := command.name(dest)
+	kind := command.tree.source.at(dest)
+	quote := change.table_name || kind == K.quoted || kind == K.literal
+	scoped table := Table.new()?
+	scoped rows := Batch.new()?
+	table.describe_table(plan, name, rows.layout)?
+	var slot usize
+	if change.table_name {
+		if replacement.prefix(7).equal_fold_ascii("sqlite_") || original.lookup(replacement)? != null {
+			return_err CommonError.InvalidArgument
+		}
+	} else {
+		slot = columns.locate(plan, change.column)?
+		if drop {
+			removable(table, slot)?
+		}
+	}
+	rewrite(Reader{store: store, catalog: original}, edited, frame, change, slot, replacement, quote)?
+	validate(store, edited, frame, change.legacy)?
+	if drop {
+		records.omit(store, entry.root, table, slot)?
+	} else if change.table_name && table.auto {
+		sequence.rename(frame, original, store, name, replacement)?
+	}
+}

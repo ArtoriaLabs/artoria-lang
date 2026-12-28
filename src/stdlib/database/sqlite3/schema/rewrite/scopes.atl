@@ -1,0 +1,176 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L1530-L1902
+
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Relation, Node
+
+struct Change {
+	@required @readonly @borrow var table, column string
+	var table_name, dropping, legacy, foreign_keys bool
+
+	@pure
+	func refers_to(plan Plan, source Relation) bool =>
+		source.name != 0 && source.common == 0 && !source.invoked &&
+		plan.name(source.name).equal_fold_ascii(this.table)
+}
+
+// Unqualified references in a nested SELECT may resolve to an outer query.
+// Only cross a scope if none of its sources exposes the old column.
+@private @pure
+func exposes(catalog Catalog, plan Plan, relation Relation, name string) Result<bool> {
+	if relation.query != 0 || relation.invoked {
+		return true
+	}
+	if relation.common != 0 {
+		item := plan.tree.definitions.at(relation.common - 1)?
+		if item.columns == 0 {
+			return true
+		}
+		id := item.columns
+		for id != 0 {
+			node := plan.tree.node(id)
+			if plan.name(node.token).equal_fold_ascii(name) {
+				return true
+			}
+			id = node.next
+		}
+		return false
+	}
+	if entry := catalog.lookup(plan.name(relation.name))? {
+		if entry.kind != K.table_kw {
+			return true
+		}
+		@borrow target := catalog.definition(entry)?
+		for field in target.columns {
+			if target.name(field.name).equal_fold_ascii(name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@private struct Scope {
+	var parent, after, tables usize
+	var target Relation
+	var matches, blocks bool
+
+	@no_heap
+	func include(catalog Catalog, plan Plan, change Change, source Relation) Result {
+		if change.refers_to(plan, source) {
+			this.matches = true
+		} else if !change.table_name && !this.blocks && !this.matches {
+			this.blocks = exposes(catalog, plan, source, change.column)?
+		}
+	}
+
+	@no_heap
+	func bind(catalog Catalog, plan Plan, change Change) Result {
+		if this.target.name != 0 {
+			this.include(catalog, plan, change, this.target)?
+		}
+		id := this.tables
+		for id != 0 {
+			item := plan.tree.relation(id)?
+			this.include(catalog, plan, change, item)?
+			id = item.next
+		}
+	}
+}
+
+@private @pure
+func qualified(plan Plan, change Change, item Relation, label string) bool? {
+	token := item.alias != 0 ? item.alias : item.name
+	if token == 0 || !plan.name(token).equal_fold_ascii(label) {
+		return null
+	}
+	return (!change.table_name || item.alias == 0) && change.refers_to(plan, item)
+}
+
+// Enter SELECT and trigger action intervals once in lexical order. This
+// gives each token its innermost scope without walking the syntax tree for
+// each name, including when the subqueries were parsed in postorder.
+struct Scopes {
+	@private var owners List<usize>
+	@private var items List<Scope>
+
+	@private
+	func start(first usize, scope Scope) Result {
+		this.items.append(scope)?
+		this.owners.set(first, this.items.len)?
+	}
+
+	func prepare(catalog Catalog, plan Plan, change Change) Result {
+		this.owners.resize(plan.statement.after)?
+		for action in plan.actions {
+			if action.relation.name != 0 {
+				this.start(action.first, Scope{after: action.after, target: action.relation,
+					tables: action.selection.tables})?
+			}
+		}
+		for query in plan.tree.queries {
+			if query.first != 0 {
+				this.start(query.first, Scope{after: query.after, tables: query.tables})?
+			}
+		}
+		var active usize
+		for index, (@borrow_mut owner) in this.owners {
+			for active != 0 {
+				current := this.items.at(active - 1)?
+				if index < current.after {
+					break
+				}
+				active = current.parent
+			}
+			if owner != 0 {
+				@borrow_mut child := this.items.at_mut(owner - 1)?
+				child.bind(catalog, plan, change)?
+				child.parent = active
+				active = owner
+			} else {
+				owner = active
+			}
+		}
+	}
+
+	@pure
+	func resolves(plan Plan, change Change, node Node, attached bool) Result<bool> {
+		label := plan.name(node.left)
+		id := this.owners.at(node.token)?
+		for id != 0 {
+			scope := this.items.at(id - 1)?
+			if node.left == 0 {
+				if scope.matches || scope.blocks {
+					return scope.matches
+				}
+			} else {
+				if found := qualified(plan, change, scope.target, label) {
+					return found
+				}
+				if scope.target.name != 0 && label.equal_fold_ascii("excluded") {
+					return !change.table_name && change.refers_to(plan, scope.target)
+				}
+				source := scope.tables
+				for source != 0 {
+					item := plan.tree.relation(source)?
+					if found := qualified(plan, change, item, label) {
+						return found
+					}
+					source = item.next
+				}
+			}
+			id = scope.parent
+		}
+		if !attached {
+			return false
+		}
+		if plan.statement.definition.kind == K.trigger_kw {
+			return !change.table_name && (label.equal_fold_ascii("old") || label.equal_fold_ascii("new"))
+		}
+		return node.left == 0 || label.equal_fold_ascii(change.table)
+	}
+}

@@ -146,19 +146,39 @@ def test(target, config):
     print(f"{target} passed")
 
 
-class Upload:
-    """A lost SSH connection can leave the remote pipe open indefinitely."""
-
-    def read(self, size):
-        fd = sys.stdin.fileno()
-        if not select.select([fd], [], [], 75)[0]:
-            raise TimeoutError("VM upload stalled for 75 seconds")
-        return os.read(fd, size)
+def receive(config):
+    """Resume only a matching archive. No tests run until its digest agrees."""
+    offset = config["offset"]
+    size = config["size"]
+    archive = ROOT / f"upload-{config['sha256']}.partial"
+    if offset and (not archive.is_file() or archive.stat().st_size != offset):
+        raise RuntimeError("Previous VM upload is no longer available")
+    fd = sys.stdin.fileno()
+    with archive.open("ab" if offset else "xb") as output:
+        while offset < size:
+            # A lost connection can leave the SSH pipe open indefinitely.
+            chunk = b""
+            if select.select([fd], [], [], 18)[0]:
+                chunk = os.read(fd, min(65536, size - offset))
+            if not chunk:
+                output.flush()
+                print(f"ATL-RESUME {offset}", flush=True)
+                raise SystemExit(75)
+            output.write(chunk)
+            offset += len(chunk)
+    try:
+        with archive.open("rb") as source:
+            if hashlib.file_digest(source, "sha256").hexdigest() != config["sha256"]:
+                raise RuntimeError("VM upload checksum mismatch")
+            source.seek(0)
+            with tarfile.open(fileobj=source, mode="r|gz") as tar:
+                tar.extractall(WORK, filter="data")
+    finally:
+        archive.unlink()
 
 
 def run_suite(config):
-    with tarfile.open(fileobj=Upload(), mode="r|gz") as tar:
-        tar.extractall(WORK, filter="data")
+    receive(config)
     os.chdir(WORK)
     sys.path.insert(0, str(WORK / "tests/toolchain"))
     for target in config["targets"]:
@@ -230,6 +250,9 @@ def main(config):
         except BlockingIOError:
             raise SystemExit("Another ATL test run owns the VM workspace") from None
         close_darling()
+        if not config["offset"]:
+            for archive in ROOT.glob("upload-*.partial"):
+                archive.unlink()
         if WORK.exists():
             shutil.rmtree(WORK)
         if config["clean"]:

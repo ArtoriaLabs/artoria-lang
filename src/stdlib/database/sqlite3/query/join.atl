@@ -5,33 +5,16 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L493-L567
 
 from std.collections.bitset import BitSet
-from std.database.sqlite3.data.lookup import IntegerIndex, integer_keys
+from std.database.sqlite3.query.join.index import Pair, Lookup
 from std.database.sqlite3.data.cells import Cell
-from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.data.layout import Batch, Layout, Column
 from std.database.sqlite3.syntax.keywords import Kind as K
-from std.database.sqlite3.syntax.tree import Tree, Op, Relation, Join
+from std.database.sqlite3.syntax.tree import Tree, Relation, Join
 from std.database.sqlite3.vm.compare import test
-from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.nested import Queries
+from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.evaluate import accepts
 from std.database.sqlite3.vm.resolve import bind
-
-@private struct Pair {
-	var left, right usize
-}
-
-func extend(@borrow_mut layout Layout, source Layout) Result {
-	offset := layout.origins.len
-	for origin in source.origins {
-		_ = layout.source(origin)?
-	}
-	for i, field in source.columns {
-		info := field
-		if info.origin != 0 {
-			info.origin = checked(info.origin + offset)?
-		}
-		layout.add(source.labels.at(i)?, info)?
-	}
-}
 
 @private
 func using_columns(tree Tree, target Relation, left, right Layout, @borrow_mut keys List<Pair>) Result {
@@ -66,119 +49,153 @@ func same(@borrow_mut frame Frame, keys Pair[], left, right Layout, a, b Cell[])
 	return true
 }
 
-// An equality between two integer columns can probe a chained index.
-// Keep the residual ON predicate, and use nested loops for other kinds.
-@private @pure
-func probe_key(tree Tree, id usize, frame Frame, width usize) Result<Pair?> {
-	item := tree.node(id)
-	if item.op != Op.binary {
-		return null
-	}
-	op := tree.source.at(item.token)
-	if op == K.and_kw {
-		if found := probe_key(tree, item.left, frame, width)? {
-			return found
-		}
-		return probe_key(tree, item.right, frame, width)
-	}
-	if op != K.equal {
-		return null
-	}
-	a := frame.get(item.left)
-	b := frame.get(item.right)
-	if a.source != Input.column || b.source != Input.column {
-		return null
-	}
-	if a.offset < width && b.offset >= width {
-		return Pair{left: a.offset, right: b.offset - width}
-	}
-	if b.offset < width && a.offset >= width {
-		return Pair{left: b.offset, right: a.offset - width}
-	}
-	return null
-}
-
 @private
-func index_pair(@borrow_mut matches IntegerIndex, pair Pair, left, right Batch) Result {
-	if integer_keys(left, pair.left)? {
-		matches.prepare(pair.left, right, pair.right)?
-	}
-}
-
-@private
-func append(@borrow_mut output Batch, a, b Cell[]) Result {
-	output.values.extend(a)?
-	output.values.extend(b)?
-	output.count = checked(output.count + 1)?
-}
-
-func combine(@borrow_mut frame Frame, tree Tree, target Relation,
-	left, right Batch, @borrow_mut output Batch) Result {
-	extend(output.layout, left.layout)?
-	extend(output.layout, right.layout)?
-	width := left.layout.len()
-	scoped keys := List<Pair>.new()?
-	using_columns(tree, target, left.layout, right.layout, keys)?
-	for key in keys {
-		@borrow_mut column := output.layout.columns.at_mut(checked(width + key.right)?)?
-		column.merged = true
-	}
-	bind(frame, tree, target.condition, output.layout)?
-	scoped matches := IntegerIndex.new()?
-	if keys.len != 0 {
-		index_pair(matches, keys[0], left, right)?
-	} else if pair := probe_key(tree, target.condition, frame, width)? {
-		index_pair(matches, pair, left, right)?
-	}
-	preserve := target.join == Join.right || target.join == Join.full
-	scoped included := BitSet.new(preserve ? right.count : usize(0))?
-	scoped row := List<Cell>.new(output.layout.len())?
-	scoped blank := List<Cell>.new()?
-	blank.resize(output.layout.len())?
-	for i in usize(0)..left.count {
-		a := left.row(i)?
-		var found bool
-		var next usize
-		if matches.indexed {
-			next = matches.lookup(a.at(matches.slot)?)?
-		} else if right.count != 0 {
-			next = 1
+func assemble(@borrow_mut row List<Cell>, keys Pair[], kind Join, a, b Cell[], layout Layout, missing bool = false) Result {
+	row.clear()
+	row.extend(a)?
+	row.extend(b)?
+	if kind == Join.right || kind == Join.full {
+		for key in keys {
+			original := (layout.columns.at(key.left)?).original
+			if original > a.len {
+				row.append(a.at(key.left)?)?
+			}
+			if missing || kind == Join.right {
+				row.set(key.left, b.at(key.right)?)?
+			}
 		}
-		for next != 0 {
-			j := next - 1
-			if matches.indexed {
-				next = matches.links.at(j)?
-			} else {
-				next = next < right.count ? next + 1 : usize(0)
+	}
+}
+
+enum Retention: byte {
+	@default rows
+	track_left, last_per_left
+}
+
+// The layout and the join index can outlive a single probe batch.
+// Recursive queries build once on the side independent of the current row.
+struct JoinPlan {
+	@private var keys List<Pair>
+	@private var matches Lookup
+	@private var included BitSet
+	@private var blank, row List<Cell>
+	@private var target Relation
+	// UPDATE FROM needs one source row per target. Keep only the
+	// last matching pair and its target position, even for a cross join.
+	var retention Retention
+	var positions List<usize>
+
+	func prepare(@borrow_mut frame Frame, tree Tree, relation Relation,
+			left, right Batch, @borrow_mut layout Layout, dynamic_right bool = false, filter usize = 0, correlated bool = false) Result {
+		this.target = relation
+		layout.extend(left.layout)?
+		layout.extend(right.layout)?
+		width := left.layout.len()
+		using_columns(tree, relation, left.layout, right.layout, this.keys)?
+		inner := relation.join == Join.inner || relation.join == Join.cross
+		this.matches.reversed = inner && dynamic_right
+		for key in this.keys {
+			(layout.columns.at_mut(checked(width + key.right)?)?).merged = true
+			if this.preserve_right() && (layout.columns.at(key.left)?).original == 0 {
+				layout.add("", Column{hidden: true, merged: true})?
+				original := layout.len()
+				(layout.columns.at_mut(key.left)?).original = original
 			}
-			b := right.row(j)?
-			if !same(frame, keys.view(), left.layout, right.layout, a, b)? {
-				continue
+		}
+		bind(frame, tree, relation.condition, layout)?
+		if inner && filter != 0 {
+			bind(frame, tree, filter, layout)?
+		}
+		if !correlated && (inner || !dynamic_right) {
+			for key in this.keys {
+				this.matches.add(left.layout, right.layout, key)?
 			}
-			row.clear()
-			row.extend(a)?
-			row.extend(b)?
-			if accepts(frame, tree, target.condition, row.view())? {
-				output.append(row.view())?
-				found = true
-				if preserve {
-					_ = included.insert(j)?
+			this.matches.collect(frame, tree, relation.condition, left.layout, right.layout)?
+			if inner && filter != 0 {
+				this.matches.collect(frame, tree, filter, left.layout, right.layout)?
+			}
+		}
+		if this.matches.reversed {
+			this.matches.build(frame.data, left)?
+		} else {
+			this.matches.build(frame.data, right)?
+		}
+		if !inner {
+			this.blank.resize(layout.len())?
+		}
+		this.row.reserve(layout.len())?
+	}
+
+	@private @pure
+	func preserve_right() bool => this.target.join == Join.right || this.target.join == Join.full
+
+	func execute(@borrow_mut frame Frame, tree Tree, left, right Batch,
+			@borrow_mut output Batch, queries Queries? = null, related usize? = null) Result {
+		// A correlated right relation is produced anew for one left row.
+		// There is no independent right side to emit after the probe.
+		if related == null {
+			output.clear_rows()
+			this.positions.clear()
+		}
+		preserve := related == null && this.preserve_right()
+		if preserve {
+			this.included.reset(right.count)?
+		}
+		reversed := this.matches.reversed
+		count := reversed ? right.count : left.count
+		size := reversed ? left.count : right.count
+		first := related ?? 0
+		if related != null {
+			count = checked(first + 1)?
+		}
+		for i in first..count {
+			probe := reversed ? right.row(i)? : left.row(i)?
+			var found bool
+			next := this.matches.start(frame.data, probe, size)?
+			for next != 0 {
+				j := next - 1
+				next = this.matches.next(next, size)?
+				a := reversed ? left.row(j)? : probe
+				b := reversed ? probe : right.row(j)?
+				if !same(frame, this.keys.view(), left.layout, right.layout, a, b)? {
+					continue
+				}
+				assemble(this.row, this.keys.view(), this.target.join, a, b, output.layout)?
+				if accepts(frame, tree, this.target.condition, this.row.view(), queries)? {
+					if this.retention == Retention.last_per_left && found {
+						start := checked(output.values.len - this.row.len)?
+						output.values.view_mut().copy_at(start, this.row.view())?
+					} else {
+						output.append(this.row.view())?
+						if this.retention != Retention.rows {
+							this.positions.append(reversed ? j : i)?
+						}
+					}
+					found = true
+					if preserve {
+						_ = this.included.insert(j)?
+					}
+				}
+			}
+			if !found && (this.target.join == Join.left || this.target.join == Join.full) {
+				assemble(this.row, this.keys.view(), this.target.join, probe, this.blank.view().prefix(right.layout.len()), output.layout)?
+				output.append(this.row.view())?
+			}
+		}
+		if preserve {
+			for j in usize(0)..right.count {
+				if !this.included.contains(j) {
+					assemble(this.row, this.keys.view(), this.target.join, this.blank.view().prefix(left.layout.len()), right.row(j)?, output.layout, true)?
+					output.append(this.row.view())?
 				}
 			}
 		}
-		if !found && (target.join == Join.left || target.join == Join.full) {
-			append(output, a, blank.view().drop(width))?
-		}
 	}
-	if preserve {
-		for j in usize(0)..right.count {
-			if !included.contains(j) {
-				b := right.row(j)?
-				for key in keys {
-					blank.set(key.left, b.at(key.right)?)?
-				}
-				append(output, blank.view().prefix(width), b)?
-			}
-		}
-	}
+}
+
+func combine(@borrow_mut frame Frame, tree Tree, target Relation, left, right Batch,
+		@borrow_mut output Batch, queries Queries? = null, filter usize = 0) Result {
+	scoped plan := JoinPlan.new()?
+	plan.prepare(frame, tree, target, left, right, output.layout, filter: filter)?
+	plan.execute(frame, tree, left, right, output, queries)?
 }

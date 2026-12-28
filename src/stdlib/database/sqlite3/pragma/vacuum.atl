@@ -1,0 +1,101 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/pragma.html#pragma_auto_vacuum
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L795-L905
+
+from std.database.sqlite3.btree.vacuum.pages import compact
+from std.database.sqlite3.format.header import Header, Journal, valid_page_size
+from std.memory.ownership import swap_storage
+from std.database.sqlite3.pager.core import Pager
+
+enum Mode: byte {
+	@default none
+	full
+	incremental
+
+	@pure
+	static func parse(value string) Mode {
+		if value.equal_fold_ascii("full") || value == "1" {
+			return Mode.full
+		}
+		if value.equal_fold_ascii("incremental") || value == "2" {
+			return Mode.incremental
+		}
+		return Mode.none
+	}
+
+	@pure
+	static func current(header Header) Mode =>
+		header.largest_root == 0 ? Mode.none : (header.incremental ? Mode.incremental : Mode.full)
+}
+
+struct Options {
+	var mode Mode?
+	@private var size usize
+
+	func page_size(@borrow_mut pager Pager, value string, active bool) Result {
+		switch usize.parse(value) {
+			case .Success(width):
+				if !valid_page_size(width) {
+					return
+				}
+				this.size = width
+				if !active && pager.header.schema_format == 0 && pager.header.generation == 0 &&
+						pager.header.pages == 1 && pager.dirty().len == 0 {
+					initial := pager.header
+					initial.page_size = width
+					scoped fresh := Pager.empty(initial)?
+					swap_storage(pager, fresh)
+				}
+			case .Err(_):
+				return
+		}
+	}
+
+	@pure
+	func initial(source Header, into bool) Header {
+		header := source
+		header.pages = 1
+		header.first_free = 0
+		header.free_count = 0
+		if into {
+			header.journal = Journal.rollback
+		}
+		if this.size != 0 && header.journal != Journal.wal {
+			header.page_size = this.size
+		}
+		selected := this.mode ?? Mode.current(source)
+		header.largest_root = selected == Mode.none ? uint32(0) : uint32(1)
+		header.incremental = selected == Mode.incremental
+		return header
+	}
+}
+
+// Enabling or removing pointer maps on a populated database requires
+// VACUUM. The connection retains that preference until a rebuild.
+func configure(@borrow_mut pager Pager, mode Mode) Result {
+	if mode == Mode.none || mode == Mode.current(pager.header) {
+		return
+	}
+	if pager.header.largest_root == 0 {
+		if pager.header.pages != 1 || pager.header.schema_format != 0 {
+			return
+		}
+		pager.header.largest_root = 1
+	}
+	pager.header.incremental = mode == Mode.incremental
+	next := pager.header
+	next.write(pager.edit(1)?)?
+}
+
+func reclaim(@borrow_mut pager Pager, value string) Result {
+	if !pager.header.incremental {
+		return
+	}
+	steps := switch int64.parse(value) {
+		.Success(n) => n > 0 && n < 0x80000000 ? uint32(n) : uint32(0),
+		.Err(_) => uint32(0),
+	}
+	compact(pager, steps)?
+}

@@ -5,13 +5,16 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L313-L463
 
 from std.database.sqlite3.btree.cursor import Cursor
-from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch
-from std.database.sqlite3.mutation.values import Validation
+from std.database.sqlite3.data.affinity import apply
+from std.database.sqlite3.mutation.values import Validation, compatible
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.schema.rewrite.apply import migrate
+import std.database.sqlite3.schema.rewrite.columns
+import std.database.sqlite3.schema.rewrite.constraints
 from std.database.sqlite3.schema.table import Table
-from std.database.sqlite3.storage.scan import Bounds, scan
+import std.database.sqlite3.storage.columns as records
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.syntax.tree import Op
@@ -42,7 +45,7 @@ func constant_default(plan Plan, id usize) bool {
 		return true
 	}
 	node := plan.tree.node(id)
-	if node.op == Op.unary {
+	for node.op == Op.unary {
 		node = plan.tree.node(node.left)
 	}
 	kind := plan.tree.source.at(node.token)
@@ -54,7 +57,7 @@ func constant_default(plan Plan, id usize) bool {
 // read their absent trailing field from the column's constant default.
 // CHECK and NOT NULL on a generated column require validating old rows.
 @private
-func validate_added(pager Pager, @borrow_mut frame Frame, root uint32, plan Plan, command Plan) Result {
+func validate_added(pager Pager, @borrow_mut frame Frame, root uint32, plan Plan, command Plan, foreign_keys bool) Result {
 	scoped table := Table.new()?
 	scoped rows := Batch.new()?
 	table.describe_table(plan, plan.table_name(), rows.layout)?
@@ -79,36 +82,65 @@ func validate_added(pager Pager, @borrow_mut frame Frame, root uint32, plan Plan
 	if field.stored || !constant_default(plan, field.initial) {
 		return_err CommonError.InvalidArgument
 	}
-	if field.required && field.generated == 0 {
+	if field.generated == 0 {
 		initial := validation.initial(frame.data, plan, field)?
-		if initial.is_null() {
+		if field.required && initial.is_null() {
+			return_err CommonError.InvalidValue
+		}
+		if foreign_keys && command.references.len != 0 && !initial.is_null() {
+			return_err CommonError.InvalidArgument
+		}
+		if table.strict && !compatible(apply(frame.data, initial, field.property.affinity)?, field) {
 			return_err CommonError.InvalidValue
 		}
 	}
 	if verify || (field.required && field.generated != 0) {
-		scan(frame, pager, root, plan, table, Bounds{}, rows)?
-		scoped copy := List<Cell>.new(rows.layout.len())?
-		for i in usize(0)..rows.count {
-			copy.clear()
-			copy.extend(rows.row(i)?)?
-			_ = validation.check(frame.data, plan, table, copy.view_mut(), K.abort_kw)?
+		var required usize?
+		index := table.fields.len - 1
+		if field.required {
+			required = index
 		}
+		records.verify(pager, root, plan, frame.context, required, (plan.columns.at(index)?).rules)?
 	}
 }
 
-func execute(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame, command Plan) Result {
+func execute(@borrow_mut pager Pager, original Catalog, @borrow_mut catalog Catalog,
+		@borrow_mut frame Frame, command Plan, legacy, foreign_keys bool) Result {
 	entry := catalog.find(command.table_name(), K.table_kw)?
 	if command.table_name().prefix(7).equal_fold_ascii("sqlite_") || command.tree.parameters.count != 0 {
 		return_err CommonError.InvalidArgument
 	}
 	switch command.statement.mode {
 		case K.add_kw:
+			if command.statement.definition.kind == K.check_kw {
+				scoped updated := constraints.add_check(original.definition(entry)?, command)?
+				catalog.revise(entry, updated)?
+				@borrow revised := catalog.definition(entry)?
+				records.verify(pager, entry.root, revised, frame.context, rules: revised.rules.len, require_true: true)?
+				return catalog.save_to(pager)
+			}
 			scoped sql := append_column(catalog.definition(entry)?, command)?
 			if pager.header.legacy_schema() && pager.header.schema_format < 3 {
 				pager.header.schema_format = 3
 			}
 			catalog.revise(entry, sql)?
-			validate_added(pager, frame, entry.root, catalog.definition(entry)?, command)?
+			validate_added(pager, frame, entry.root, catalog.definition(entry)?, command, foreign_keys)?
+		case K.alter_kw:
+			@borrow plan := original.definition(entry)?
+			slot := columns.locate(plan, command.name(command.statement.argument))?
+			if command.statement.definition.kind == K.set_kw {
+				records.verify(pager, entry.root, plan, frame.context, required: slot)?
+			}
+			scoped updated := columns.nullability(plan, slot, command)?
+			catalog.revise(entry, updated)?
+		case K.rename_kw, K.drop_kw:
+			if command.statement.definition.kind == K.constraint_kw {
+				name := command.name(command.statement.argument)
+				scoped updated := constraints.remove(original.definition(entry)?, name)?
+				catalog.revise(entry, updated)?
+			} else {
+				migrate(pager, original, catalog, frame, command, entry, legacy, foreign_keys)?
+			}
 		default:
 			return_err CommonError.Unsupported
 	}

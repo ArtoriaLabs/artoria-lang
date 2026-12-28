@@ -4,10 +4,12 @@
 """Cross-build a seed and run ATL tests on the Linux VM and under Darling."""
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
 import subprocess
+import sys
 import tarfile
 import tempfile
 from pathlib import Path
@@ -65,6 +67,34 @@ def package(stream, build, compiler, targets):
     stream.seek(0)
 
 
+def transfer(ssh, config, stream):
+    """Resume a stalled upload only when the remote runner confirms its offset."""
+    if not config["clean"]:
+        config["sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
+        config["size"] = stream.seek(0, os.SEEK_END)
+    runner = RUNNER.read_text(encoding="utf-8")
+    command = 'if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi\n'
+    offset = 0
+    for attempt in range(4):
+        stream.seek(offset)
+        guest = shlex.join(["python3", "-B", "-u", "-c", runner, json.dumps(dict(config, offset=offset))])
+        args = [*ssh, command + 'exec "$@" ' + guest]
+        resume = None
+        with subprocess.Popen(args, stdin=stream, stdout=subprocess.PIPE) as process:
+            for line in process.stdout:
+                if line.startswith(b"ATL-RESUME ") and line[11:].strip().isdigit():
+                    resume = int(line[11:])
+                else:
+                    sys.stdout.buffer.write(line)
+                    sys.stdout.buffer.flush()
+        if process.returncode != 75 or resume is None:
+            return process.returncode
+        if attempt == 3 or not offset <= resume < config["size"]:
+            raise SystemExit(f"VM upload stopped at {resume} of {config['size']} bytes")
+        offset = resume
+        print(f"Resuming VM upload at {offset} of {config['size']} bytes", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", help="ATL paths or native checks like tests/toolchain/objects.py, default full suite")
@@ -108,10 +138,8 @@ def main():
         flags.append("-verify-ir")
     config = dict(targets=targets, cross=cross, modes=modes, paths=paths, flags=flags,
                   force=args.force, clean=args.clean, fetch_android=args.fetch_android)
-    guest = shlex.join(["python3", "-B", "-u", "-c", RUNNER.read_text(encoding="utf-8"), json.dumps(config)])
     # Execute tests as an ordinary account even on VMs reached via a root login.
-    command = 'if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi\n'
-    ssh = [*ssh_command(args.host), command + 'exec "$@" ' + guest]
+    ssh = ssh_command(args.host)
     scratch = ROOT / ".local-tmp"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
@@ -121,9 +149,7 @@ def main():
                 if os.name == "nt" and not compiler.suffix:
                     compiler = compiler.with_suffix(".exe")
                 package(stream, Path(directory), compiler, targets)
-            # A single SSH stream leaves no archive to clean up on the VM.
-            result = subprocess.run(ssh, stdin=stream)
-            raise SystemExit(result.returncode)
+            raise SystemExit(transfer(ssh, config, stream))
 
 
 if __name__ == "__main__":

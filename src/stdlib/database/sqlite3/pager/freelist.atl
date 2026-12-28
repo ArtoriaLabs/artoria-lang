@@ -6,14 +6,16 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L6836-L6961
 
 from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.pointers import Role
+import std.database.sqlite3.pager.pointers
 from std.errors import CommonError
+from std.encoding.endian import append_be
 
 @pure @inline
 func data_page(store Pager, id uint32) bool =>
-	id > 1 && id <= store.header.pages && store.header.page_size != 0 &&
-	usize(id) != 1 + (0x40000000 / store.header.page_size)
+	id > 1 && id <= store.header.pages && !pointers.reserved(store, id)
 
-@private @pure
+@pure
 func leaf_count(store Pager, trunk uint32) Result<uint32> {
 	if !data_page(store, trunk) {
 		return_err CommonError.InvalidValue
@@ -25,12 +27,17 @@ func leaf_count(store Pager, trunk uint32) Result<uint32> {
 	return count
 }
 
-func allocate(@borrow_mut store Pager) Result<uint32> {
-	if store.header.largest_root != 0 {
-		return_err CommonError.Unsupported
+func extend_file(@borrow_mut store Pager) Result<uint32> {
+	id := store.grow()?
+	if pointers.page_of(store, id) == id {
+		id = store.grow()?
 	}
+	return id
+}
+
+func allocate(@borrow_mut store Pager) Result<uint32> {
 	if store.header.free_count == 0 {
-		return store.grow()
+		return extend_file(store)
 	}
 	head := store.header.first_free
 	count := leaf_count(store, head)?
@@ -50,19 +57,91 @@ func allocate(@borrow_mut store Pager) Result<uint32> {
 		}
 		(store.edit(head)?).write_be(4, count - 1)?
 	}
+	pointers.verify(store, id, Role.free)?
 	store.header.free_count = checked(store.header.free_count - 1)?
 	(store.edit(id)?).fill(0)
 	return id
 }
 
-func free(@borrow_mut store Pager, id uint32) Result {
-	if store.header.largest_root != 0 {
-		return_err CommonError.Unsupported
+@private
+func set_next(@borrow_mut store Pager, previous, target uint32) Result {
+	if previous == 0 {
+		store.header.first_free = target
+	} else {
+		(store.edit(previous)?).write_be(0, target)?
 	}
+}
+
+// Remove a range from the singly linked freelist in one pass. Only
+// rewrite affected trunks. If the trunk itself is going away, one of
+// its retained leaves becomes the replacement, or the trunk disappears.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L6532-L6832
+func unlink(@borrow_mut store Pager, first, last, amount uint32) Result {
+	if first > last || amount > store.header.free_count {
+		return_err CommonError.InvalidValue
+	}
+	scoped scratch := bytes.new()?
+	remaining := store.header.free_count
+	trunk := store.header.first_free
+	var previous, removed uint32
+	for removed < amount && remaining != 0 {
+		count := leaf_count(store, trunk)?
+		if count >= remaining {
+			return_err CommonError.InvalidValue
+		}
+		remaining = checked(remaining - count - 1)?
+		@borrow source := store.read(trunk)?
+		next := source.read_be<uint32>(0)?
+		scratch.clear()
+		scratch.extend(source.prefix(8))?
+		var retained uint32
+		for i in uint32(0)..count {
+			pos := checked(usize(i) * 4 + 8)?
+			id := source.read_be<uint32>(pos)?
+			if !data_page(store, id) || id == trunk {
+				return_err CommonError.InvalidValue
+			}
+			if id >= first && id <= last {
+				removed = checked(removed + 1)?
+			} else {
+				append_be(scratch, id)?
+				retained = checked(retained + 1)?
+			}
+		}
+		replacement := trunk
+		if trunk >= first && trunk <= last {
+			removed = checked(removed + 1)?
+			if retained == 0 {
+				set_next(store, previous, next)?
+				trunk = next
+				continue
+			}
+			retained--
+			pos := checked(usize(retained) * 4 + 8)?
+			replacement = scratch.read_be<uint32>(pos)?
+			pointers.verify(store, replacement, Role.free)?
+			scratch.truncate(pos)?
+			set_next(store, previous, replacement)?
+		}
+		if retained != count {
+			scratch.write_be(4, retained)?
+			(store.edit(replacement)?).copy_at(0, scratch.view())?
+		}
+		previous = replacement
+		trunk = next
+	}
+	if removed != amount {
+		return_err CommonError.InvalidValue
+	}
+	store.header.free_count = checked(store.header.free_count - removed)?
+}
+
+func free(@borrow_mut store Pager, id uint32) Result {
 	head := store.header.first_free
 	if id == head || !data_page(store, id) || checked(store.header.free_count + 1)? >= store.header.pages {
 		return_err CommonError.InvalidValue
 	}
+	pointers.write(store, id, Role.free)?
 	(store.edit(id)?).fill(0)
 	if head != 0 {
 		count := leaf_count(store, head)?

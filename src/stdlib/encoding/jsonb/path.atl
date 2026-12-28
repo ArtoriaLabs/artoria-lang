@@ -1,0 +1,215 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/json1.html#path_arguments
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L2979-L3186
+
+from std.encoding.jsonb.element import Element, Kind, max_depth, root
+from std.encoding.jsonb.syntax.string import append_unquoted
+from std.encoding.jsonb.walk import Entry, children
+from std.errors import CommonError
+
+struct Step {
+	var label Element
+	var distance uint64
+	var from_end bool
+
+	@pure
+	func named() bool => this.label.kind.label()
+
+	@pure
+	func group() Kind => this.named() ? Kind.object : Kind.array
+}
+
+struct Cursor {
+	@required @readonly @borrow var input byte[]
+	var pos, depth usize
+
+	@private @pure
+	func peek() byte => this.input.get(this.pos) ?? 0
+
+	@private @no_heap
+	func accept(c byte) bool {
+		if this.pos < this.input.len && this.input[this.pos] == c {
+			this.pos++
+			return true
+		}
+		return false
+	}
+
+	@private @no_heap
+	func key() Result<Step> {
+		if !this.accept('"') {
+			start := this.pos
+			for this.pos < this.input.len && this.peek() != '.' && this.peek() != '[' {
+				this.pos++
+			}
+			if start == this.pos {
+				return_err CommonError.InvalidArgument
+			}
+			return Step{label: Element{kind: Kind.raw, first: start, end: this.pos}}
+		}
+		start := this.pos
+		style := Kind.raw
+		for this.pos < this.input.len {
+			offset := this.pos
+			c := this.input[offset]
+			this.pos++
+			if c == '"' {
+				return Step{label: Element{kind: style, first: start, end: offset}}
+			}
+			if c == '\\' && this.pos < this.input.len {
+				style = Kind.relaxed
+				this.pos++
+			}
+		}
+		return_err CommonError.InvalidArgument
+	}
+
+	@private @no_heap
+	func subscript() Result<Step> {
+		reverse := this.accept('#')
+		if reverse && this.accept(']') {
+			return Step{from_end: true}
+		}
+		if (reverse && !this.accept('-')) || !this.peek().is_ascii_digit() {
+			return_err CommonError.InvalidArgument
+		}
+		var value uint64
+		for this.pos < this.input.len && this.input[this.pos].is_ascii_digit() {
+			c := this.input[this.pos]
+			// Consume arbitrarily long indices. A document cannot contain
+			// more entries than bytes in SQLite's largest blob.
+			if value < 0xffffffff {
+				value = checked(value * 10 + uint64(c - '0'))?
+			}
+			this.pos++
+		}
+		if !this.accept(']') {
+			return_err CommonError.InvalidArgument
+		}
+		return Step{distance: value, from_end: reverse}
+	}
+
+	@no_heap
+	func next() Result<Step> {
+		if this.depth >= max_depth {
+			return_err CommonError.InvalidValue
+		}
+		this.depth++
+		if this.accept('.') {
+			return this.key()
+		}
+		if this.accept('[') {
+			return this.subscript()
+		}
+		return_err CommonError.InvalidArgument
+	}
+
+	@pure
+	func more() bool => this.pos < this.input.len
+
+	@pure
+	func array_step() bool => this.peek() == '['
+}
+
+@pure
+func path(input byte[]) Result<@borrow(input) Cursor> {
+	if !input.starts_with(b"$") {
+		return_err CommonError.InvalidArgument
+	}
+	return Cursor{input: input, pos: 1}
+}
+
+@pure
+func count(input byte[], item Element) Result<usize> {
+	if item.kind != Kind.array {
+		return 0
+	}
+	rows := children(item)
+	for rows.pos < item.end {
+		_ = rows.next(input)?
+	}
+	return rows.count
+}
+
+struct Match {
+	var entry Entry
+	var found, appendable bool
+}
+
+@private @pure
+func array_match(input byte[], item Element, step Step) Result<Match> {
+	index := step.distance
+	if step.from_end {
+		length := uint64(count(input, item)?)
+		if index > length {
+			return Match{}
+		}
+		index = length - index
+	}
+	rows := children(item)
+	for row := rows.next(input)? {
+		if uint64(row.index) == index {
+			return Match{entry: row, found: true}
+		}
+	}
+	return Match{appendable: uint64(rows.count) == index}
+}
+
+@pure
+func plain(kind Kind) bool => kind == Kind.text || kind == Kind.raw
+
+// Compare the decoded Unicode names only when at least one is escaped.
+// Reuse one buffer across all comparisons in the path.
+func same_name(a byte[], left Element, b byte[], right Element, @borrow_mut scratch bytes) Result<bool> {
+	@borrow key := left.payload(a)?
+	@borrow name := right.payload(b)?
+	if plain(left.kind) && plain(right.kind) {
+		return key.equal(name)
+	}
+	scratch.clear()
+	append_unquoted(scratch, left.kind, key)?
+	middle := scratch.len
+	append_unquoted(scratch, right.kind, name)?
+	return scratch.prefix(middle).equal(scratch.drop(middle))
+}
+
+func locate(input byte[], item Element, source byte[], step Step, @borrow_mut scratch bytes) Result<Match> {
+	if item.kind != step.group() {
+		return Match{}
+	}
+	if !step.named() {
+		return array_match(input, item, step)
+	}
+	rows := children(item)
+	for row := rows.next(input)? {
+		if same_name(input, row.label, source, step.label, scratch)? {
+			return Match{entry: row, found: true}
+		}
+	}
+	return Match{appendable: true}
+}
+
+func follow(input byte[], @borrow_mut cursor Cursor, @borrow_mut scratch bytes) Result<Entry?> {
+	current := Entry{value: root(input)?}
+	for cursor.more() {
+		if cursor.array_step() && current.value.kind != Kind.array {
+			return null
+		}
+		step := cursor.next()?
+		match := locate(input, current.value, cursor.input, step, scratch)?
+		if !match.found {
+			return null
+		}
+		current = match.entry
+		current.depth = cursor.depth
+	}
+	return current
+}
+
+func find(input byte[], selector string) Result<Entry?> {
+	cursor := path(selector.view())?
+	scoped scratch := bytes.new()?
+	return follow(input, cursor, scratch)
+}

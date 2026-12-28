@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/fileformat2.html#ptrmap
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L1030-L1149
+
+from std.database.sqlite3.pager.core import Pager
+from std.errors import CommonError
+
+enum Role: byte {
+	@default root = 1
+	free = 2
+	overflow_head = 3
+	overflow_link = 4
+	child = 5
+}
+
+struct Pointer {
+	var role Role
+	var parent uint32
+}
+
+@pure @inline
+func pending_page(store Pager, id uint32) bool =>
+	store.header.page_size != 0 && usize(id) == 1 + 0x40000000 / store.header.page_size
+
+// Each map page precedes a group of pages. The byte-range lock page
+// takes precedence, without moving the start of the next group.
+@pure
+func page_of(store Pager, id uint32) uint32 {
+	if id < 2 || store.header.largest_root == 0 {
+		return 0
+	}
+	width := store.layout.usable
+	if width > 65536 {
+		return 0
+	}
+	span := uint32(width / 5) + 1
+	first := id - ((id - 2) % span)
+	if first < 0xffffffff && pending_page(store, first) {
+		return first + 1
+	}
+	return first
+}
+
+@pure @inline
+func reserved(store Pager, id uint32) bool => pending_page(store, id) || page_of(store, id) == id
+
+@private @pure
+func slot(store Pager, page, id uint32) Result<usize> {
+	if page < 2 || id <= page || id > store.header.pages || pending_page(store, id) {
+		return_err CommonError.InvalidValue
+	}
+	offset := checked(usize(id - page - 1) * 5)?
+	if checked(offset + 5)? > store.layout.usable {
+		return_err CommonError.InvalidValue
+	}
+	return offset
+}
+
+@pure
+func read(store Pager, id uint32) Result<Pointer> {
+	page := page_of(store, id)
+	offset := slot(store, page, id)?
+	@borrow data := store.read(page)?
+	var role Role
+	switch data.at(offset)? {
+		case 1:
+			role = Role.root
+		case 2:
+			role = Role.free
+		case 3:
+			role = Role.overflow_head
+		case 4:
+			role = Role.overflow_link
+		case 5:
+			role = Role.child
+		default:
+			return_err CommonError.InvalidValue
+	}
+	parent := data.read_be<uint32>(checked(offset + 1)?)?
+	if (role == Role.root || role == Role.free) != (parent == 0) ||
+			parent > store.header.pages || parent == id || (parent != 0 && reserved(store, parent)) {
+		return_err CommonError.InvalidValue
+	}
+	return Pointer{role: role, parent: parent}
+}
+
+@pure
+func verify(store Pager, id uint32, role Role, parent uint32 = 0) Result {
+	if store.header.largest_root != 0 && id != 1 {
+		link := read(store, id)?
+		if link.role != role || link.parent != parent {
+			return_err CommonError.InvalidValue
+		}
+	}
+}
+
+func write(@borrow_mut store Pager, id uint32, role Role, parent uint32 = 0) Result {
+	if store.header.largest_root == 0 {
+		return
+	}
+	page := page_of(store, id)
+	offset := slot(store, page, id)?
+	next := checked(offset + 1)?
+	@borrow existing := store.read(page)?
+	if existing.at(offset)? == byte(role) && existing.read_be<uint32>(next)? == parent {
+		return
+	}
+	@borrow_mut data := store.edit(page)?
+	data.set(offset, byte(role))?
+	data.write_be(next, parent)?
+}

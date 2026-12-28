@@ -6,71 +6,15 @@
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Layout
 from std.database.sqlite3.mutation.target import Target
-from std.database.sqlite3.schema.catalog import Catalog
-from std.database.sqlite3.syntax.plans import Statement
 from std.database.sqlite3.syntax.tree import Tree, Op
+from std.database.sqlite3.vm.nested import Queries, first_row
 from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.vm.evaluate import evaluate
-from std.database.sqlite3.query.join import extend
 from std.errors import CommonError
 
-struct InputMap {
-	var slots, defaults List<usize>
-
-	func prepare(tree Tree, statement Statement, target Target, width usize) Result {
-		scoped filled := List<bool>.new()?
-		filled.resize(target.rows.layout.len())?
-		if statement.columns != 0 {
-			id := statement.columns
-			for id != 0 {
-				item := tree.node(id)
-				slot := target.slot(tree.text(item.token))?
-				if filled.at(slot)? {
-					return_err CommonError.InvalidArgument
-				}
-				filled.set(slot, true)?
-				this.slots.append(slot)?
-				id = item.next
-			}
-		} else if statement.query != 0 {
-			for i, info in target.table.fields {
-				if info.generated == 0 {
-					filled.set(i, true)?
-					this.slots.append(i)?
-				}
-			}
-		}
-		if this.slots.len != width {
-			return_err CommonError.LengthMismatch
-		}
-		for i, info in target.table.fields {
-			if !filled.at(i)? && info.initial != 0 {
-				this.defaults.append(i)?
-			}
-		}
-	}
-
-	@readonly
-	func populate(@borrow_mut frame Frame, catalog Catalog, @borrow_mut target Target,
-		values Cell[], @borrow_mut row Cell[]) Result {
-		row.fill(Cell{})
-		for i, slot in this.slots {
-			row.set(slot, values.at(i)?)?
-		}
-		if this.defaults.len != 0 {
-			@borrow schema := catalog.definition(target.entry)?
-			for slot in this.defaults {
-				field := target.table.fields.at(slot)?
-				value := target.validation.initial(frame.data, schema, field)?
-				row.set(slot, value)?
-			}
-		}
-	}
-}
-
 struct Assignment {
-	var slot, expr usize
+	var slot, expr, width usize
 }
 
 func assignments(@borrow_mut frame Frame, tree Tree, first usize, target Target,
@@ -85,6 +29,20 @@ func assignments(@borrow_mut frame Frame, tree Tree, first usize, target Target,
 		} else {
 			tuple := tree.node(part.right)
 			column := part.left
+			if tuple.op == Op.subquery {
+				bind(frame, tree, part.right, layout)?
+				start := output.len
+				for column != 0 {
+					name := tree.node(column)
+					slot := target.slot(tree.text(name.token))?
+					output.append(Assignment{slot: slot, expr: part.right})?
+					column = name.next
+				}
+				width := checked(output.len - start)?
+				(output.at_mut(start)?).width = width
+				id = part.next
+				continue
+			}
 			value := tuple.op == Op.tuple ? tuple.left : part.right
 			for column != 0 && value != 0 {
 				name := tree.node(column)
@@ -103,20 +61,37 @@ func assignments(@borrow_mut frame Frame, tree Tree, first usize, target Target,
 }
 
 // Every right-hand side observes the same old row, including swaps.
-func assign(@borrow_mut frame Frame, tree Tree, items Assignment[], source Cell[], @borrow_mut row Cell[]) Result {
+func assign(@borrow_mut frame Frame, tree Tree, items Assignment[], source Cell[], @borrow_mut row Cell[], queries Queries) Result {
 	row.copy_at(0, source.prefix(row.len))?
-	for item in items {
-		row.set(item.slot, evaluate(frame, tree, item.expr, source)?)?
+	var index usize
+	for index < items.len {
+		item := items[index]
+		if item.width == 0 {
+			row.set(item.slot, evaluate(frame, tree, item.expr, source, queries)?)?
+			index++
+			continue
+		}
+		slot := first_row(frame, tree, item.expr, source, queries)?
+		@borrow query := frame.scopes.queries.at(slot)?
+		if item.width != query.result.layout.len() {
+			return_err CommonError.LengthMismatch
+		}
+		end := checked(index + item.width)?
+		for i, field in items.slice(index, end)? {
+			value := query.result.count == 0 ? Cell{} : query.result.values.at(i)?
+			row.set(field.slot, value)?
+		}
+		index = end
 	}
 }
 
-func excluded(target Target, @borrow_mut layout Layout) Result {
-	extend(layout, target.rows.layout)?
+func excluded_columns(source Layout, @borrow_mut layout Layout) Result {
+	layout.extend(source)?
 	owner := layout.source("excluded")?
-	for i, info in target.rows.layout.columns {
+	for i, info in source.columns {
 		item := info
 		item.origin = owner
 		item.merged = true
-		layout.add(target.rows.layout.labels.at(i)?, item)?
+		layout.add(source.labels.at(i)?, item)?
 	}
 }

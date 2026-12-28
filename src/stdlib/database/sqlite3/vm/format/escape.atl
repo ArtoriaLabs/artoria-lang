@@ -1,0 +1,146 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L1183-L1321
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/printf.c#L870-L977
+
+from std.database.sqlite3.vm.format.fields import Field, Flags, fill, limit
+from std.encoding.hex import decode_digit
+from std.errors import CommonError
+from std.text.utf8 import encode
+
+@private @pure
+func has_control(src byte[]) bool {
+	for c in src {
+		if c <= 31 {
+			return true
+		}
+	}
+	return false
+}
+
+func escaped(@borrow_mut out bytes, input byte[], code byte, alternate bool) Result {
+	quoted := code == 'Q'
+	delimiter := code == 'w' ? byte('"') : byte(39)
+	controls := alternate && (code == 'q' || (quoted && has_control(input)))
+	if quoted {
+		out.extend(controls ? "unistr('" : "'")?
+	}
+	const hex = b"0123456789abcdef"
+	var start usize
+	for i, c in input {
+		if c == delimiter || (controls && (c == '\\' || c <= 31)) {
+			out.extend(input[..i].drop(start))?
+			if c <= 31 {
+				out.extend("\\u00")?
+				out.append(hex[c >> 4])?
+				out.append(hex[c & 15])?
+			} else {
+				out.append(c)?
+				out.append(c)?
+			}
+			start = i + 1
+		}
+	}
+	out.extend(input.drop(start))?
+	if quoted {
+		out.extend(controls ? "')" : "'")?
+	}
+}
+
+// SQL TEXT cells can contain non-scalar encodings. Preserve their bytes
+// for hex(), casts and storage. Cell.read validates UTF-8 before any
+// such cell can be exposed to ATL as a string.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/utf.c#L114-L135
+func append_character(@borrow_mut out bytes, scalar uint32) Result {
+	if scalar > 0x10ffff {
+		out.append(0xf0 | byte((scalar >> 18) & 7))?
+		out.append(0x80 | byte((scalar >> 12) & 63))?
+	} else if scalar >= 0xd800 && scalar <= 0xdfff {
+		out.append(0xed)?
+	} else {
+		return encode(scalar, out)
+	}
+	out.append(0x80 | byte((scalar >> 6) & 63))?
+	out.append(0x80 | byte(scalar & 63))?
+}
+
+func unistr(@borrow_mut out bytes, input byte[]) Result {
+	var pos, first usize
+	for pos < input.len {
+		if input[pos] == 0 {
+			break
+		}
+		if input[pos] != '\\' {
+			pos++
+			continue
+		}
+		out.extend(input[..pos].drop(first))?
+		pos++
+		c := input.at(pos)?
+		if c == '\\' {
+			out.append(c)?
+			pos = checked(pos + 1)?
+		} else {
+			var count usize = 4
+			if c == '+' || c == 'U' || c == 'u' {
+				pos = checked(pos + 1)?
+				count = c == '+' ? usize(6) : (c == 'U' ? usize(8) : usize(4))
+			}
+			var scalar uint32
+			for _ in usize(0)..count {
+				digit := decode_digit(input.at(pos)?)?
+				scalar = (scalar << 4) | uint32(digit)
+				pos = checked(pos + 1)?
+			}
+			append_character(out, scalar)?
+		}
+		first = pos
+	}
+	out.extend(input.drop(first))?
+}
+
+@private @pure
+func length(input byte[], maximum usize, runes bool) usize {
+	var remaining usize = maximum
+	for i, c in input {
+		if c == 0 {
+			return i
+		}
+		if !runes || (c & 0xc0) != 0x80 {
+			if remaining == 0 {
+				return i
+			}
+			remaining--
+		}
+	}
+	return input.len
+}
+
+func formatted(@borrow_mut out bytes, field Field, input byte[], absent bool) Result {
+	code := field.code
+	if code == 'c' {
+		n := length(input, 1, true)
+		count := field.precision ?? 1
+		if n == 0 {
+			return fill(out, 0, count > 1 ? count : usize(1))
+		}
+		if count > limit / n {
+			return_err CommonError.CapacityExceeded
+		}
+		if count <= 1 {
+			return out.extend(input.prefix(n))
+		}
+		scoped repeated := input.prefix(n).repeat(count)?
+		return out.extend(repeated.view())
+	}
+	if absent && code != 's' && code != 'z' {
+		placeholder := code == 'Q' ? "NULL" : "(NULL)"
+		return out.extend(placeholder.prefix(field.precision ?? limit))
+	}
+	n := length(input, field.precision ?? limit, field.flags.has(Flags.extended))
+	if code == 's' || code == 'z' {
+		return out.extend(input.prefix(n))
+	}
+	return escaped(out, input.prefix(n), code, field.flags.has(Flags.alternate))
+}

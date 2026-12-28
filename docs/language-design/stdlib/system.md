@@ -60,6 +60,41 @@ before retrying. `db.wal_checkpoint()?` reports how many log frames have
 been copied. Use `db.close()?` to report cleanup errors. Keep the log
 with its database until the last connection closes successfully.
 
+Enable `PRAGMA foreign_keys=ON` per connection before starting a transaction.
+A deferred constraint can make `commit` fail. Correct the rows and try again
+or roll back. Use `PRAGMA foreign_key_check` to inspect existing violations.
+
+Queries support correlated subqueries and recursive `WITH`. Use `UNION` to
+visit each distinct row once. `UNION ALL` retains repeated paths. Within
+a recursive term, `ORDER BY` selects the next row to expand and `LIMIT`
+bounds the traversal. An outer sort or aggregate can require all rows,
+so put the bound inside the recursion for a potentially infinite graph.
+
+Window functions support named windows, `ROWS`, `RANGE`, `GROUPS`,
+`FILTER` on aggregates and `EXCLUDE`. `percentile(y,p)` takes 0 to 100.
+`percentile_cont` and `percentile_disc` take 0 to 1.
+
+Use `json(...)` for text and `jsonb(...)` for an opaque SQLite BLOB.
+Bind binary JSON with `Value.Blob`. Check untrusted binary data with
+`json_valid(value,8)`. Use `json_tree` to walk nested documents.
+
+Choose `PRAGMA auto_vacuum=FULL` or `INCREMENTAL` before creating tables.
+Run `VACUUM` outside a transaction to add or remove pointer maps from an
+existing database. `VACUUM INTO ?` writes a compact snapshot to a new or
+empty file. In WAL mode the original keeps its page size.
+
+## Rolling statistics
+
+`std.math.statistics.rolling` provides `mean`, `sum`, `count`, `min`,
+`max`, `variance`, `stddev`, `median` and `quantile`. A trailing window
+requires its full width unless you specify `min_periods`. Numeric measures
+skip nonfinite values and report NaN for insufficient samples. `count`
+counts non-NaN values and uses the frame length for `min_periods`.
+
+Use `Measure.over` for half-open `Bounds` on irregular series. Use
+`over_into` or `trailing_into` to reuse an output slice. `Quantiles`
+keeps a rank index across selections, including disjoint ranges.
+
 ## HTTP and HTTPS
 
 ```atl

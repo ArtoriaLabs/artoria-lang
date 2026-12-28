@@ -1,0 +1,76 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_update.html#update_from
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/update.c#L164-L274
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.mutation.assign import Assignment, assignments, assign
+from std.database.sqlite3.mutation.selection import restrict_rows
+from std.database.sqlite3.mutation.target import Target
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.aggregate.groups import summarize
+from std.database.sqlite3.query.join import JoinPlan, Retention
+from std.database.sqlite3.query.run import Reader, sources
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Relation
+from std.database.sqlite3.syntax.plans import Plan, Statement
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Queries
+from std.errors import CommonError
+
+// Snapshot the SET results before any write. Position numbers are stable
+// for the duration of a mutation, including WITHOUT ROWID tables.
+struct Updates {
+	var positions List<usize>
+	var edits List<Assignment>
+	var replacements Batch
+
+	func prepare(@borrow_mut frame Frame, plan Plan, statement Statement, catalog Catalog,
+			pager Pager, target Target) Result {
+		query := statement.selection
+		scoped input := Batch.new()?
+		sources(frame, plan.tree, pager, catalog, query.tables, input)?
+		scoped joined := Batch.new()?
+		scoped join := JoinPlan.new()?
+		projected := target.entry.kind == K.view_kw
+		reader := Reader{store: pager, catalog: catalog}
+		@borrow var queries Queries = reader
+		aggregates := frame.aggregates.len
+		windows := frame.windows.len
+		join.prepare(frame, plan.tree, Relation{condition: query.filter}, target.rows, input,
+			joined.layout, dynamic_right: projected)?
+		if frame.aggregates.len != aggregates || frame.windows.len != windows {
+			return_err CommonError.InvalidArgument
+		}
+		assignments(frame, plan.tree, statement.assignments, target, joined.layout, this.edits)?
+		if frame.windows.len != windows {
+			return_err CommonError.InvalidArgument
+		}
+		reducing := frame.aggregates.len != aggregates
+		join.retention = projected || reducing ? Retention.track_left : Retention.last_per_left
+		join.execute(frame, plan.tree, target.rows, input, joined, queries)?
+		scoped selected := List<usize>.new(joined.count)?
+		for i in usize(0)..joined.count {
+			selected.append_reserved(i)?
+		}
+		if reducing && selected.len != 0 {
+			index := summarize(frame, plan.tree, joined, selected.view(), aggregates, queries)? ?? usize(0)
+			selected.clear()
+			selected.append(index)?
+		}
+		restrict_rows(frame, plan.tree, joined, query, selected, reader)?
+		this.replacements.layout.extend(target.rows.layout)?
+		width := target.rows.layout.len()
+		this.replacements.values.reserve(checked(selected.len * width)?)?
+		scoped replacement := List<Cell>.new()?
+		replacement.resize(width)?
+		for index in selected {
+			assign(frame, plan.tree, this.edits.view(), joined.row(index)?, replacement.view_mut(), reader)?
+			this.replacements.append(replacement.view())?
+			this.positions.append(join.positions.at(index)?)?
+		}
+	}
+}

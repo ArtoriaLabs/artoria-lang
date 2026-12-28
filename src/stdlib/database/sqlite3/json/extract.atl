@@ -1,0 +1,206 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L3211-L3371
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L4001-L4180
+
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.data.cells import Cell, Subtype, store
+from std.database.sqlite3.data.numbers import Conversion, number
+from std.database.sqlite3.json.document import document, source, text, result
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.routines import Routine as R
+from std.encoding.jsonb.element import Element, Kind as Tag, root
+from std.encoding.jsonb.path import Cursor, Step, path, follow, count, locate
+from std.encoding.jsonb.render import append_json
+from std.encoding.jsonb.syntax.parse import encode
+from std.encoding.jsonb.syntax.string import append_unquoted
+from std.encoding.jsonb.walk import Entry
+from std.encoding.hex import decode_digit
+from std.errors import CommonError
+
+enum Output: byte {
+	@default normal
+	binary, quoted, sql
+}
+
+@private @pure
+func hexadecimal(input byte[]) Result<Cell> {
+	negative := input.starts_with(b"-")
+	@borrow digits := input.drop(negative ? usize(1) : 0)
+	if digits.len < 3 || digits[0] != '0' || digits[1].lower_ascii() != 'x' {
+		return_err CommonError.InvalidValue
+	}
+	var value uint64
+	for c in digits.drop(2) {
+		digit := decode_digit(c)?
+		value = checked(value * 16 + uint64(digit))?
+	}
+	if value > 0x7fffffffffffffff {
+		return Cell.real(negative ? -float64(value) : float64(value))
+	}
+	return Cell.integer(negative ? -int64(value) : int64(value))
+}
+
+@private @pure
+func scalar(kind Tag, input byte[]) Result<Cell> {
+	switch kind {
+		case Tag.null_value, Tag.true_value, Tag.false_value:
+			if input.len != 0 {
+				return_err CommonError.InvalidValue
+			}
+			if kind == Tag.null_value {
+				return Cell{}
+			}
+			return Cell.boolean(kind == Tag.true_value)
+		case Tag.hexadecimal:
+			return hexadecimal(input)
+		default:
+			value := number(input, Conversion.whole)?
+			if value.is_null() {
+				return_err CommonError.InvalidValue
+			}
+			return value
+	}
+}
+
+func value_of(@borrow_mut out bytes, raw byte[], item Element, mode Output) Result<Cell> {
+	if mode == Output.binary && item.kind.container() {
+		return store(out, Kind.blob, item.encoded(raw)?)
+	}
+	start := out.len
+	tag := Subtype.none
+	if item.kind.container() || mode == Output.quoted {
+		append_json(out, raw, item)?
+		if mode != Output.sql {
+			tag = Subtype.json
+		}
+	} else if item.kind.label() {
+		append_unquoted(out, item.kind, item.payload(raw)?)?
+	} else {
+		return scalar(item.kind, item.payload(raw)?)
+	}
+	@borrow content := out.drop(start)
+	_ = string.from_utf8(content)?
+	return Cell{kind: Kind.text, bits: int64.try_from(start)?, length: uint32.try_from(content.len)?, subtype: tag}
+}
+
+// Integer operands count from the left or right. A text operand "0"
+// refers to an object label, even if the label contains only digits.
+func select_entry(raw byte[], data byte[], operand Cell, abbreviated bool,
+	@borrow_mut scratch bytes) Result<Entry?> {
+	if operand.is_null() {
+		return null
+	}
+	var step Step
+	if abbreviated && operand.kind == Kind.integer {
+		n := operand.bits
+		step.from_end = n < 0
+		step.distance = n == -9223372036854775808 ? uint64(0x8000000000000000) :
+			uint64.try_from(n < 0 ? checked(-n)? : n)?
+	} else {
+		selector := text(data, operand)?
+		if !abbreviated || selector.starts_with("$") {
+			cursor := path(selector.view())?
+			return follow(raw, cursor, scratch)
+		}
+		if selector.len >= 3 && selector.starts_with("[") && selector.ends_with("]") {
+			cursor := Cursor{input: selector.view()}
+			return follow(raw, cursor, scratch)
+		}
+		style := selector.index_byte('\\') == null ? Tag.raw : Tag.relaxed
+		step.label = Element{kind: style, end: selector.len}
+		return direct(raw, selector.view(), step, scratch)
+	}
+	return direct(raw, b"", step, scratch)
+}
+
+@private
+func direct(raw byte[], label byte[], step Step, @borrow_mut scratch bytes) Result<Entry?> {
+	found := locate(raw, root(raw)?, label, step, scratch)?
+	if found.found {
+		return found.entry
+	}
+	return null
+}
+
+@private
+func one(@borrow_mut out bytes, raw byte[], op R, mode Output, data byte[], operand Cell,
+	has_path bool, @borrow_mut scratch bytes) Result<Cell> {
+	value := root(raw)?
+	if has_path {
+		abbreviated := mode == Output.quoted || mode == Output.sql
+		if row := select_entry(raw, data, operand, abbreviated, scratch)? {
+			value = row.value
+		} else {
+			return Cell{}
+		}
+	}
+	if op == R.json_array_length {
+		return Cell.integer(int64.try_from(count(raw, value)?)?)
+	}
+	if op == R.json_type {
+		return store(out, Kind.text, value.kind.type_label().view())
+	}
+	return value_of(out, raw, value, mode)
+}
+
+@private
+func many(@borrow_mut out bytes, raw byte[], data byte[], paths Cell[], binary bool,
+	@borrow_mut scratch bytes) Result<Cell> {
+	out.append('[')?
+	for i, operand in paths {
+		if operand.is_null() {
+			return Cell{}
+		}
+		if i != 0 {
+			out.append(',')?
+		}
+		if row := select_entry(raw, data, operand, false, scratch)? {
+			append_json(out, raw, row.value)?
+		} else {
+			out.extend("null")?
+		}
+	}
+	out.append(']')?
+	if binary {
+		scoped encoded := encode(string.from_utf8(out.view())?)?
+		out.clear()
+		return store(out, Kind.blob, encoded.view())
+	}
+	return Cell{kind: Kind.text, length: uint32.try_from(out.len)?, subtype: Subtype.json}
+}
+
+func run(@borrow_mut data bytes, op R, args Cell[], mode Output = Output.normal) Result<Cell> {
+	if args.len == 0 || args[0].is_null() ||
+		((op == R.json_extract || op == R.jsonb_extract) && args.len < 2) {
+		return Cell{}
+	}
+	doc := source(data, args[0])?
+	scoped paths := List<Cell>.new()?
+	var operand Cell
+	if args.len > 2 {
+		for path_arg in args.drop(1) {
+			paths.append(as_text(data, path_arg)?)?
+		}
+	} else if args.len == 2 {
+		operand = args[1]
+		if operand.kind != Kind.integer || (mode != Output.sql && mode != Output.quoted) {
+			operand = as_text(data, operand)?
+		}
+	}
+	scoped out := bytes.new()?
+	scoped storage := bytes.new()?
+	scoped scratch := bytes.new()?
+	@borrow raw := document(storage, data.view(), doc)?
+	var value Cell
+	if args.len > 2 {
+		value = many(out, raw, data.view(), paths.view(), mode == Output.binary, scratch)?
+	} else {
+		value = one(out, raw, op, mode, data.view(), operand, args.len == 2, scratch)?
+	}
+	if value.kind == Kind.blob || value.kind == Kind.text {
+		return result(data, out.view(), value.kind == Kind.blob, value.subtype == Subtype.json)
+	}
+	return value
+}

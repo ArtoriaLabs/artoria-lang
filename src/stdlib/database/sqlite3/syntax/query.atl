@@ -5,7 +5,8 @@
 // https://sqlite.org/windowfunctions.html
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L565-L829
 
-from std.database.sqlite3.syntax.tree import Chain, Node, Op, Flags, Tree, Relation, Join, Query, Window
+from std.database.sqlite3.syntax.tree import Chain, Node, Op, Flags, Tree, Relation, Join, Query, Window, Common
+from std.database.sqlite3.syntax.common import bind_common
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.precedence import query_start
 from std.database.sqlite3.syntax.expressions import names, expression, expressions, order_by
@@ -43,35 +44,55 @@ func projection(@borrow_mut tree Tree) Result<usize> {
 	}
 }
 
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L203-L312
+// SQLite treats up to three join modifiers as an unordered set.
+@private
+bitflags Modifier: byte {
+	none = 0
+	natural, inner, outer, left, right, cross
+}
+
 @private @no_heap
 func join_operator(@borrow_mut tree Tree, @borrow_mut relation Relation) Result<bool> {
 	if tree.source.consume(K.comma) || tree.source.consume(K.join_kw) {
 		return true
 	}
-	relation.natural = tree.source.consume(K.natural_kw)
-	switch tree.kind() {
-		case K.inner_kw:
-			relation.join = Join.inner
-		case K.left_kw:
-			relation.join = Join.left
-		case K.right_kw:
-			relation.join = Join.right
-		case K.full_kw:
-			relation.join = Join.full
-		case K.cross_kw:
-			relation.join = Join.cross
-		default:
-			if relation.natural {
-				tree.source.require(K.join_kw)?
-				return true
-			}
-			return false
+	var flags Modifier
+	for _ in 0..3 {
+		next := switch tree.kind() {
+			K.natural_kw => Modifier.natural,
+			K.inner_kw => Modifier.inner,
+			K.cross_kw => Modifier.cross,
+			K.left_kw => Modifier.left,
+			K.right_kw => Modifier.right,
+			K.full_kw => Modifier.left | Modifier.right,
+			K.outer_kw => Modifier.outer,
+			_ => Modifier.none,
+		}
+		if next == Modifier.none {
+			break
+		}
+		flags |= next
+		_ = tree.source.take()
 	}
-	_ = tree.source.take()
-	if relation.join != Join.inner && relation.join != Join.cross {
-		_ = tree.source.consume(K.outer_kw)
+	if flags == Modifier.none {
+		return false
 	}
 	tree.source.require(K.join_kw)?
+	outer := flags.has_any(Modifier.left | Modifier.right)
+	if (outer && flags.has_any(Modifier.inner | Modifier.cross)) || (!outer && flags.has(Modifier.outer)) {
+		return_err CommonError.InvalidArgument
+	}
+	relation.natural = flags.has(Modifier.natural)
+	if flags.has(Modifier.left | Modifier.right) {
+		relation.join = Join.full
+	} else if flags.has(Modifier.left) {
+		relation.join = Join.left
+	} else if flags.has(Modifier.right) {
+		relation.join = Join.right
+	} else if flags.has(Modifier.cross) {
+		relation.join = Join.cross
+	}
 	return true
 }
 
@@ -118,6 +139,7 @@ func sources(@borrow_mut tree Tree) Result<usize> {
 		} else {
 			target(tree, entry)?
 			if tree.source.consume(K.open) {
+				entry.invoked = true
 				if !tree.source.consume(K.close) {
 					entry.arguments = expressions(tree)?
 					tree.source.require(K.close)?
@@ -231,9 +253,9 @@ func with_clause(@borrow_mut tree Tree) Result<usize> {
 	var entries Chain
 	for {
 		name := tree.source.name()?
-		item := Node{op: Op.cte, token: name}
+		item := Common{name: name, first: tree.tables.len}
 		if tree.source.consume(K.open) {
-			item.left = names(tree)?
+			item.columns = names(tree)?
 			tree.source.require(K.close)?
 		}
 		tree.source.require(K.as_kw)?
@@ -244,9 +266,16 @@ func with_clause(@borrow_mut tree Tree) Result<usize> {
 			item.flags = Flags.materialized
 		}
 		tree.source.require(K.open)?
-		item.right = select_query(tree)?
+		item.query = select_query(tree)?
 		tree.source.require(K.close)?
-		tree.push(entries, item)?
+		item.after = tree.tables.len
+		tree.definitions.append(item)?
+		if entries.last == 0 {
+			entries.first = tree.definitions.len
+		} else {
+			(tree.definitions.at_mut(entries.last - 1)?).next = tree.definitions.len
+		}
+		entries.last = tree.definitions.len
 		if !tree.source.consume(K.comma) {
 			return entries.first
 		}
@@ -314,7 +343,9 @@ func select_query(@borrow_mut tree Tree, leading usize = 0) Result<usize> {
 	}
 	var current Query
 	for {
+		current.first = tree.source.pos
 		core(tree, current)?
+		current.after = tree.source.pos
 		next := tree.kind()
 		if next != K.union_kw && next != K.except_kw && next != K.intersect_kw {
 			break
@@ -325,7 +356,8 @@ func select_query(@borrow_mut tree Tree, leading usize = 0) Result<usize> {
 		current = Query{previous: previous, compound: next, all: all}
 	}
 	limits(tree, current)?
-	current.with_clause = ctes
+	current.after = tree.source.pos
+	current.with_clause = bind_common(tree, ctes)?
 	tree.source.leave()
 	return tree.save(current)
 }

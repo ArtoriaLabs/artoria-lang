@@ -8,9 +8,11 @@
 
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch, Layout
-from std.database.sqlite3.mutation.assign import InputMap, Assignment, assignments, assign, excluded
+from std.database.sqlite3.mutation.assign import Assignment, assignments, assign, excluded_columns
 import std.database.sqlite3.mutation.conflict as conflicts
-from std.database.sqlite3.mutation.events import Event, matches, bind_event
+from std.database.sqlite3.mutation.events import Event, matches, bind_event, writable
+from std.database.sqlite3.mutation.input import Insertion
+from std.database.sqlite3.mutation.update import Updates
 from std.database.sqlite3.mutation.selection import select_rows, index_deletes
 from std.database.sqlite3.mutation.target import Target, Probe, Collision
 from std.database.sqlite3.pager.core import Pager
@@ -23,6 +25,7 @@ from std.database.sqlite3.storage.range import Terms
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan, Statement
 from std.database.sqlite3.syntax.tree import Query
+from std.database.sqlite3.vm.nested import Queries
 from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.vm.evaluate import accepts
@@ -47,6 +50,16 @@ struct Triggers {
 		}
 		return true
 	}
+}
+
+@private
+func predicate(@borrow_mut frame Frame, plan Plan, id usize, row Cell[], catalog Catalog, pager Pager) Result<bool> {
+	if id == 0 {
+		return true
+	}
+	reader := select_query.Reader{store: pager, catalog: catalog}
+	@borrow var queries Queries = reader
+	return accepts(frame, plan.tree, id, row, queries)
 }
 
 @private
@@ -75,7 +88,7 @@ func fire(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
 		scoped empty := Layout.new()?
 		bind(child, plan.tree, def.when, empty)?
 		var row Cell[0]
-		if accepts(child, plan.tree, def.when, row[..])? {
+		if predicate(child, plan, def.when, row[..], catalog, pager)? {
 			for statement in plan.actions.slice(def.body, def.body_end)? {
 				scoped output := Batch.new()?
 				if statement.kind == K.select_kw {
@@ -100,11 +113,12 @@ struct Action {
 	var order List<Probe>
 	var count int64
 
-	func changed(@borrow_mut frame Frame, plan Plan, row Cell[], @borrow_mut output Batch) Result {
+	func changed(@borrow_mut frame Frame, plan Plan, row Cell[], @borrow_mut output Batch, catalog Catalog, pager Pager) Result {
 		this.count = checked(this.count + 1)?
-		frame.context.total_changes = checked(frame.context.total_changes + 1)?
 		if this.statement.returning != 0 {
-			this.returning.emit(frame, plan.tree, row, output)?
+			reader := select_query.Reader{store: pager, catalog: catalog}
+			@borrow var queries Queries = reader
+			this.returning.emit(frame, plan.tree, row, output, queries)?
 		}
 	}
 
@@ -119,17 +133,20 @@ struct Action {
 			return true
 		}
 		scoped layout := Layout.new()?
-		excluded(target, layout)?
+		excluded_columns(target.rows.layout, layout)?
 		scoped changes := List<Assignment>.new()?
 		assignments(frame, plan.tree, clause.assignments, target, layout, changes)?
 		bind(frame, plan.tree, clause.filter, layout)?
 		scoped original := List<Cell>.copy_of(target.rows.row(conflict.row)?)?
 		scoped combined := List<Cell>.copy_of(original.view())?
 		combined.extend(candidate)?
-		if accepts(frame, plan.tree, clause.filter, combined.view())? {
+		if predicate(frame, plan, clause.filter, combined.view(), catalog, pager)? {
 			scoped updated := List<Cell>.new()?
 			updated.resize(original.len)?
-			assign(frame, plan.tree, changes.view(), combined.view(), updated.view_mut())?
+			{
+				reader := select_query.Reader{store: pager, catalog: catalog}
+				assign(frame, plan.tree, changes.view(), combined.view(), updated.view_mut(), reader)?
+			}
 			change(stack, frame, catalog, pager, target, plan, this, conflict.row,
 				original.view(), updated.view_mut(), changes.view(), output)?
 		}
@@ -144,6 +161,12 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 	inserting := old.len == 0
 	mode := inserting || action.statement.kind == K.update_kw ? action.statement.mode : K.abort_kw
 	kind := inserting ? K.insert_kw : K.update_kw
+	if target.entry.kind == K.view_kw {
+		fire(stack, frame, catalog, pager, target, Event{
+			kind: kind, timing: K.instead_kw, before: old, after: row, assignments: edits,
+		})?
+		return action.changed(frame, plan, row, output, catalog, pager)
+	}
 	target.normalize_id(frame.data, row, inserting)?
 	@borrow schema := catalog.definition(target.entry)?
 	if !target.validation.check(frame.data, schema, target.table, row, mode)? {
@@ -173,34 +196,56 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 	if inserting && !target.table.without_rowid {
 		frame.context.last_rowid = (row.at(target.table.fields.len)?).bits
 	}
-	action.changed(frame, plan, row, output)?
+	action.changed(frame, plan, row, output, catalog, pager)?
 	fire(stack, frame, catalog, pager, target, Event{
 		kind: kind, timing: K.after_kw, before: old, after: row, assignments: edits,
 	})?
 }
 
 @private
+func store_input(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+		@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
+		@borrow_mut input Insertion, @borrow_mut output Batch) Result {
+	var old Cell[0]
+	var edits Assignment[0]
+	input.fill_defaults(frame, catalog, target)?
+	change(stack, frame, catalog, pager, target, plan, action, 0, old[..], input.row.view_mut(), edits[..], output)?
+}
+
+@private
 func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
-	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
-	@borrow_mut output Batch) Result {
+		@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
+		@borrow_mut input Insertion, @borrow_mut output Batch) Result {
 	if target.table.auto {
 		target.counter.start(frame, catalog, pager, target.entry)?
 	}
+	if input.tuples != 0 {
+		scoped empty := Layout.new()?
+		id := input.tuples
+		for id != 0 {
+			part := plan.tree.node(id)
+			{
+				reader := select_query.Reader{store: pager, catalog: catalog}
+				input.tuple(frame, plan.tree, part.left, empty, reader)?
+			}
+			store_input(stack, frame, catalog, pager, target, plan, action, input, output)?
+			id = part.next
+		}
+		return
+	}
+	// SELECT can read the destination. Snapshot it before changing rows.
 	scoped inputs := Batch.new()?
 	if action.statement.query != 0 {
 		select_query.execute(frame, plan.tree, pager, catalog, action.statement.query, inputs)?
 	} else {
 		inputs.count = 1
 	}
-	scoped mapping := InputMap.new()?
-	mapping.prepare(plan.tree, action.statement, target, inputs.layout.len())?
-	scoped row := List<Cell>.new()?
-	row.resize(target.rows.layout.len())?
-	var old Cell[0]
-	var edits Assignment[0]
+	if input.slots.len != inputs.layout.len() {
+		return_err CommonError.LengthMismatch
+	}
 	for i in usize(0)..inputs.count {
-		mapping.populate(frame, catalog, target, inputs.row(i)?, row.view_mut())?
-		change(stack, frame, catalog, pager, target, plan, action, 0, old[..], row.view_mut(), edits[..], output)?
+		input.populate(inputs.row(i)?)?
+		store_input(stack, frame, catalog, pager, target, plan, action, input, output)?
 	}
 }
 
@@ -210,11 +255,17 @@ func erase(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
 	index usize, original Cell[], @borrow_mut output Batch) Result {
 	var empty Cell[0]
 	var changes Assignment[0]
+	if target.entry.kind == K.view_kw {
+		fire(stack, frame, catalog, pager, target, Event{
+			kind: K.delete_kw, timing: K.instead_kw, before: original, after: empty[..], assignments: changes[..],
+		})?
+		return action.changed(frame, plan, original, output, catalog, pager)
+	}
 	fire(stack, frame, catalog, pager, target, Event{
 		kind: K.delete_kw, timing: K.before_kw, before: original, after: empty[..], assignments: changes[..],
 	})?
 	target.remove(frame.data, catalog, index)?
-	action.changed(frame, plan, original, output)?
+	action.changed(frame, plan, original, output, catalog, pager)?
 	fire(stack, frame, catalog, pager, target, Event{
 		kind: K.delete_kw, timing: K.after_kw, before: original, after: empty[..], assignments: changes[..],
 	})?
@@ -224,8 +275,26 @@ func erase(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
 func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
 	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
 	@borrow_mut output Batch) Result {
+	if action.statement.selection.tables != 0 {
+		scoped updates := Updates.new()?
+		updates.prepare(frame, plan, action.statement, catalog, pager, target)?
+		scoped prior := List<Cell>.new()?
+		for i, index in updates.positions {
+			if !target.removed.at(index)? {
+				prior.clear()
+				prior.extend(target.rows.row(index)?)?
+				@borrow_mut replacement := updates.replacements.row_mut(i)?
+				change(stack, frame, catalog, pager, target, plan, action, index,
+					prior.view(), replacement, updates.edits.view(), output)?
+			}
+		}
+		return
+	}
 	scoped selected := List<usize>.new()?
-	select_rows(frame, plan.tree, target, action.statement.selection, selected)?
+	{
+		reader := select_query.Reader{store: pager, catalog: catalog}
+		select_rows(frame, plan.tree, target, action.statement.selection, selected, reader)?
+	}
 	scoped changes := List<Assignment>.new()?
 	assignments(frame, plan.tree, action.statement.assignments, target, target.rows.layout, changes)?
 	scoped row := List<Cell>.new()?
@@ -242,7 +311,10 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 		if action.statement.kind == K.delete_kw {
 			erase(stack, frame, catalog, pager, target, plan, action, index, original.view(), output)?
 		} else {
-			assign(frame, plan.tree, changes.view(), original.view(), row.view_mut())?
+			{
+				reader := select_query.Reader{store: pager, catalog: catalog}
+				assign(frame, plan.tree, changes.view(), original.view(), row.view_mut(), reader)?
+			}
 			change(stack, frame, catalog, pager, target, plan, action, index,
 				original.view(), row.view_mut(), changes.view(), output)?
 		}
@@ -250,23 +322,54 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 }
 
 @private
+struct Operation {
+	var action Action
+	var input Insertion
+
+	func prepare(plan Plan, statement Statement, catalog Catalog, target Target) Result {
+		if target.entry.kind == K.view_kw && !writable(plan, statement, catalog, target)? {
+			return_err CommonError.PermissionDenied
+		}
+		this.action.statement = statement
+		if statement.kind != K.delete_kw {
+			conflicts.prepare(plan, statement.upsert, catalog, target, this.action.order)?
+		}
+		if statement.kind == K.insert_kw {
+			this.input.prepare(plan.tree, statement, catalog, target)?
+		}
+	}
+
+	func run(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
+			@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, @borrow_mut output Batch) Result {
+		statement := this.action.statement
+		this.action.count = 0
+		select_query.prepare_common(frame, plan.tree, pager, catalog, statement.ctes)?
+		if statement.returning != 0 {
+			query := Query{columns: statement.returning}
+			this.action.returning.prepare(frame, plan.tree, query, target.rows.layout, output.layout)?
+		}
+		if statement.kind == K.insert_kw {
+			insert(stack, frame, catalog, pager, target, plan, this.action, this.input, output)?
+		} else {
+			modify(stack, frame, catalog, pager, target, plan, this.action, output)?
+		}
+		// Changes made by this statement become visible to SQL only on
+		// completion. Any trigger substatements have already finished.
+		if target.entry.kind == K.view_kw {
+			// Only writes made by the trigger body contribute to the counters.
+			this.action.count = 0
+		}
+		frame.context.total_changes = checked(frame.context.total_changes + this.action.count)?
+		frame.context.changes = this.action.count
+	}
+}
+
+@private
 func apply(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
-	@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, statement Statement, @borrow_mut output Batch) Result {
-	scoped action := Action.new()?
-	action.statement = statement
-	if statement.kind != K.delete_kw {
-		conflicts.prepare(plan, statement.upsert, catalog, target, action.order)?
-	}
-	if statement.returning != 0 {
-		query := Query{columns: statement.returning}
-		action.returning.prepare(frame, plan.tree, query, target.rows.layout, output.layout)?
-	}
-	if statement.kind == K.insert_kw {
-		insert(stack, frame, catalog, pager, target, plan, action, output)?
-	} else {
-		modify(stack, frame, catalog, pager, target, plan, action, output)?
-	}
-	frame.context.changes = action.count
+		@borrow_mut pager Pager, @borrow_mut target Target, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+	scoped work := Operation.new()?
+	work.prepare(plan, statement, catalog, target)?
+	work.run(stack, frame, catalog, pager, target, plan, output)?
 }
 
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/fkey.c#L1217-L1445
@@ -330,6 +433,7 @@ func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalo
 				before.view(), after.view_mut(), edits.view(), output)?
 		}
 	}
+	frame.context.total_changes = checked(frame.context.total_changes + action.count)?
 	if child.history.len() != 0 {
 		stack.depth = checked(stack.depth + 1)?
 		finish(stack, frame, catalog, pager, child)?
@@ -340,6 +444,9 @@ func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalo
 @private
 func finish(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog,
 		@borrow_mut pager Pager, @borrow_mut target Target, dropping bool = false) Result {
+	if target.entry.kind == K.view_kw {
+		return
+	}
 	target.flush(frame, catalog, pager)?
 	if !target.tracking {
 		return
@@ -442,6 +549,8 @@ func repeat(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 	}
 	scoped target := Target.new()?
 	target.load(frame, catalog, pager, plan.table_name(), qualifier(plan.tree, item.relation), plan.tree, item, batch: true)?
+	scoped work := Operation.new()?
+	work.prepare(plan, item, catalog, target)?
 	reload := revisit(plan, catalog, target)?
 	if !reload && item.kind == K.delete_kw && count > 1 {
 		index_deletes(frame, plan.tree, target, item.selection.filter)?
@@ -451,7 +560,7 @@ func repeat(@borrow_mut stack Triggers, @borrow_mut frame Frame, catalog Catalog
 		if reload && i != 0 {
 			execute(stack, frame, catalog, pager, plan, item, output)?
 		} else {
-			apply(stack, frame, catalog, pager, target, plan, item, output)?
+			work.run(stack, frame, catalog, pager, target, plan, output)?
 			if reload {
 				finish(stack, frame, catalog, pager, target)?
 			}

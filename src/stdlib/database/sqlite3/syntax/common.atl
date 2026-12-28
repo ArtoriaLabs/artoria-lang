@@ -1,0 +1,139 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_with.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L5610-L5831
+
+from std.collections.byte_table import ByteTable
+from std.database.sqlite3.syntax.tree import Tree, Chain
+from std.errors import CommonError
+
+@private
+enum State: byte {
+	@default unseen
+	visiting, finished
+}
+
+@private
+struct Visit {
+	var definition, next, after usize
+	var state State
+}
+
+@private
+func fold(@borrow_mut key bytes, name string) Result {
+	key.clear()
+	key.ensure_capacity(name.len)?
+	for c in name.view() {
+		key.append_reserved(c.lower_ascii())?
+	}
+}
+
+// WITH names can be used before their declaration. Nested clauses bind
+// first, so a reference already resolved in a narrower scope stays there.
+@private
+struct Scope {
+	var names ByteTable<usize>
+	var visits List<Visit>
+	var edges List<usize>
+	var key bytes
+
+	func declare(tree Tree, first usize) Result<usize> {
+		id := first
+		var end usize
+		for id != 0 {
+			definition := tree.definitions.at(id - 1)?
+			fold(this.key, tree.text(definition.name))?
+			index := this.names.intern(this.key.view(), this.visits.len)?
+			if this.names.value(index)? != this.visits.len {
+				return_err CommonError.AlreadyExists
+			}
+			this.visits.append(Visit{definition: id})?
+			end = definition.after
+			id = definition.next
+		}
+		return end
+	}
+
+	func link(@borrow_mut tree Tree, source, first, after usize) Result {
+		for position in first..after {
+			entry := tree.tables.at(position)?
+			if entry.common != 0 || entry.schema != 0 || entry.query != 0 {
+				continue
+			}
+			fold(this.key, tree.text(entry.name))?
+			key_id := this.names.find(this.key.view())?
+			if key_id == 0 {
+				continue
+			}
+			target := this.names.value(key_id)?
+			id := (this.visits.at(target)?).definition
+			(tree.tables.at_mut(position)?).common = id
+			@borrow_mut definition := tree.definitions.at_mut(checked(id - 1)?)?
+			if target == source {
+				definition.recursive = checked(definition.recursive + 1)?
+			} else {
+				definition.uses = checked(definition.uses + 1)?
+				this.edges.append(target)?
+			}
+		}
+	}
+
+	// Walk only definitions reached from the consuming statement. The
+	// explicit work stack handles long chains in linear time and space.
+	func schedule(@borrow_mut tree Tree, root usize) Result<usize> {
+		var result Chain
+		scoped stack := List<usize>.new()?
+		stack.append(root)?
+		for stack.len != 0 {
+			index := stack[stack.len - 1]
+			node := this.visits.at(index)?
+			if node.next < node.after {
+				target := this.edges.at(node.next)?
+				(this.visits.at_mut(index)?).next = node.next + 1
+				switch (this.visits.at(target)?).state {
+					case State.visiting:
+						return_err CommonError.InvalidArgument
+					case State.unseen:
+						(this.visits.at_mut(target)?).state = State.visiting
+						stack.append(target)?
+					case State.finished:
+				}
+				continue
+			}
+			_ = stack.pop()?
+			if node.definition == 0 {
+				break
+			}
+			(this.visits.at_mut(index)?).state = State.finished
+			if result.last == 0 {
+				result.first = node.definition
+			} else {
+				(tree.definitions.at_mut(checked(result.last - 1)?)?).next = node.definition
+			}
+			result.last = node.definition
+			(tree.definitions.at_mut(checked(result.last - 1)?)?).next = 0
+		}
+		return result.first
+	}
+}
+
+func bind_common(@borrow_mut tree Tree, first usize) Result<usize> {
+	if first == 0 {
+		return 0
+	}
+	scoped scope := Scope.new()?
+	end := scope.declare(tree, first)?
+	root := scope.visits.len
+	for i in usize(0)..root {
+		id := (scope.visits.at(i)?).definition
+		entry := tree.definitions.at(checked(id - 1)?)?
+		start := scope.edges.len
+		scope.link(tree, i, entry.first, entry.after)?
+		scope.visits.set(i, Visit{definition: id, next: start, after: scope.edges.len})?
+	}
+	start := scope.edges.len
+	scope.link(tree, root, end, tree.tables.len)?
+	scope.visits.append(Visit{next: start, after: scope.edges.len})?
+	return scope.schedule(tree, root)
+}

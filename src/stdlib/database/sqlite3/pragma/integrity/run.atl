@@ -1,0 +1,121 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/pragma.html#pragma_integrity_check
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L11144-L11280
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L1671-L2140
+
+from std.database.sqlite3.btree.walk import Walk
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.pointers import reserved
+from std.database.sqlite3.pragma.integrity.report import Report
+from std.database.sqlite3.pragma.integrity.records import inspect
+from std.database.sqlite3.schema.associations import Associations
+from std.database.sqlite3.schema.catalog import Catalog, schema_table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.frame import Frame, Context
+from std.errors import CommonError
+
+@private
+func tree(@borrow_mut report Report, @borrow_mut walk Walk, store Pager, root uint32, name string) Result {
+	if walk.visit(store, root) is Result.Err(problem) {
+		if problem is CommonError.OutOfMemory {
+			return_err problem
+		}
+		report.add(f"Page {walk.page} in {name} - {walk.fault.message()}"?)?
+	}
+}
+
+@private
+func pages(@borrow_mut report Report, store Pager, catalog Catalog, selected string) Result {
+	scoped walk := Walk.new()?
+	walk.prepare(store, inspect: true)?
+	all := selected.len == 0
+	if all || schema_table(selected) {
+		if walk.check_freelist(store) is Result.Err(problem) {
+			if problem is CommonError.OutOfMemory {
+				return_err problem
+			}
+			report.add(f"Freelist page {walk.page} - {walk.fault.message()}"?)?
+		}
+		tree(report, walk, store, 1, "sqlite_schema")?
+	}
+	largest := uint32(1)
+	for entry in catalog.entries {
+		if report.full() {
+			return
+		}
+		if entry.root == 0 || (!all && !(catalog.text(entry.table)?).equal_fold_ascii(selected)) {
+			continue
+		}
+		if entry.root > largest {
+			largest = entry.root
+		}
+		tree(report, walk, store, entry.root, catalog.text(entry.name)?)?
+	}
+	if all && report.clean() {
+		if store.header.largest_root != 0 && largest != store.header.largest_root {
+			report.add(f"largest root page is {largest}, header says {store.header.largest_root}"?)?
+		}
+		walk.used.complement()
+		for i in walk.used {
+			if report.full() {
+				return
+			}
+			id := uint32.try_from(checked(i + 1)?)?
+			if !reserved(store, id) {
+				report.add(f"Page {id} is never used"?)?
+			}
+		}
+	}
+}
+
+@private
+func records(@borrow_mut report Report, store Pager, catalog Catalog, selected string, context Context) Result {
+	scoped links := Associations.new()?
+	links.build(catalog)?
+	for entry in catalog.entries {
+		if report.full() {
+			break
+		}
+		if entry.kind != K.table_kw || entry.root == 0 {
+			continue
+		}
+		name := catalog.text(entry.name)?
+		if selected.len != 0 && !name.equal_fold_ascii(selected) {
+			continue
+		}
+		if inspect(report, store, catalog, links, entry, context) is Result.Err(problem) {
+			if problem is CommonError.OutOfMemory {
+				return_err problem
+			}
+			report.add(f"malformed record in {name} or one of its indexes ({problem})"?)?
+		}
+	}
+}
+
+func check(@borrow_mut frame Frame, catalog Catalog, store Pager, argument string, quick bool, @borrow_mut output Batch) Result {
+	scoped report := Report.new()?
+	report.quick = quick
+	var partial bool
+	if argument.len != 0 {
+		switch int64.parse(argument) {
+			case .Success(n):
+				if n > 0 {
+					report.maximum = usize.try_from(n)?
+				}
+			case .Err(_):
+				partial = true
+				if !schema_table(argument) {
+					_ = catalog.find(argument, K.table_kw)?
+				}
+		}
+	}
+	selected := partial ? argument : ""
+	pages(report, store, catalog, selected)?
+	if report.clean() && !schema_table(selected) {
+		records(report, store, catalog, selected, frame.context)?
+	}
+	report.output(frame, output)?
+}

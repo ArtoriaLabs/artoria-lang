@@ -1,0 +1,234 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L2911-L3185
+
+from std.encoding.jsonb.builder import Builder
+from std.encoding.jsonb.element import Element, Kind, header, header_size, root, scalar
+from std.encoding.jsonb.path import Cursor, Step, locate, path
+from std.encoding.jsonb.walk import Entry
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+enum Action: byte {
+	@default set
+	insert, replace, remove, array_insert
+
+	@pure
+	func creates() bool => this == Action.set || this == Action.insert || this == Action.array_insert
+}
+
+@private struct Layer {
+	var group Element
+	var length usize
+}
+
+@private struct Region {
+	var first, end usize
+}
+
+@private
+func append_key(@borrow_mut out bytes, input byte[], step Step) Result {
+	if step.named() {
+		kind := step.label.kind == Kind.raw ? Kind.raw : Kind.relaxed
+		scalar(out, kind, step.label.payload(input)?)?
+	}
+}
+
+// Create a missing suffix from its outermost container down. An empty
+// array accepts only position zero or the equivalent end marker.
+@private
+func create(@borrow_mut out bytes, @borrow_mut cursor Cursor, step Step,
+	action Action, replacement byte[]) Result<bool> {
+	append_key(out, cursor.input, step)?
+	last_key := step.named()
+	if cursor.more() {
+		scoped builder := Builder.new()?
+		var depth usize
+		for cursor.more() {
+			part := cursor.next()?
+			if !part.named() && part.distance != 0 {
+				return false
+			}
+			builder.open(part.group())?
+			depth = checked(depth + 1)?
+			last_key = part.named()
+			append_key(builder.body, cursor.input, part)?
+		}
+		builder.body.extend(replacement)?
+		for depth != 0 {
+			builder.close()?
+			depth--
+		}
+		builder.finish(out)?
+	} else {
+		out.extend(replacement)?
+	}
+	if last_key && action == Action.array_insert {
+		return_err CommonError.InvalidArgument
+	}
+	return true
+}
+
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/json.c#L2578-L2636
+@pure
+func fits(item Element, available usize) Result<bool> {
+	size := checked(item.end - item.start)?
+	if size >= available {
+		return size == available
+	}
+	switch item.kind {
+		case Kind.null_value, Kind.true_value, Kind.false_value:
+			return false
+	}
+	payload := checked(item.end - item.first)?
+	if payload >= available {
+		return false
+	}
+	return switch available - payload {
+		(2, 3, 5, 9) => true,
+		_ => false,
+	}
+}
+
+// An exact fit includes a shorter payload with a legal wider length
+// prefix. The surrounding document and all ancestor offsets stay put.
+@no_heap
+func overwrite(@borrow_mut target byte[], replacement byte[]) Result<bool> {
+	if replacement.len == target.len {
+		target.copy_at(0, replacement)?
+		return true
+	}
+	if replacement.len == 0 || replacement.len > target.len || target.len - replacement.len > 8 {
+		return false
+	}
+	item := root(replacement)?
+	if !fits(item, target.len)? {
+		return false
+	}
+	@borrow raw := item.payload(replacement)?
+	width := checked(target.len - raw.len)?
+	tag := byte(item.kind)
+	switch width {
+		case 2:
+			tag |= 0xc0
+			target.set(1, byte.try_from(raw.len)?)?
+		case 3:
+			tag |= 0xd0
+			target.write_be(1, uint16.try_from(raw.len)?)?
+		case 5:
+			tag |= 0xe0
+			target.write_be(1, uint32.try_from(raw.len)?)?
+		case 9:
+			tag |= 0xf0
+			target.write_be(1, uint64(raw.len))?
+		default:
+			return false
+	}
+	target.set(0, tag)?
+	target.copy_at(width, raw)?
+	return true
+}
+
+struct Editor {
+	@private var parents List<Layer>
+	@private var scratch, patch, buffer bytes
+
+	@private
+	func plan(input byte[], selector string, action Action, replacement byte[]) Result<Region?> {
+		this.patch.clear()
+		this.parents.clear()
+		cursor := path(selector.view())?
+		current := Entry{value: root(input)?}
+		for cursor.more() {
+			if cursor.array_step() && current.value.kind != Kind.array {
+				return null
+			}
+			step := cursor.next()?
+			located := locate(input, current.value, cursor.input, step, this.scratch)?
+			this.parents.append(Layer{group: current.value})?
+			if !located.found {
+				if !located.appendable || !action.creates() ||
+					!create(this.patch, cursor, step, action, replacement)? {
+					return null
+				}
+				end := current.value.end
+				return Region{first: end, end: end}
+			}
+			current = located.entry
+		}
+		first := current.value.start
+		end := current.value.end
+		switch action {
+			case Action.insert:
+				return null
+			case Action.remove:
+				return Region{first: current.start(), end: end}
+			case Action.array_insert:
+				if this.parents.len == 0 {
+					return null
+				}
+				if current.named() {
+					return_err CommonError.InvalidArgument
+				}
+				end = first
+		}
+		this.patch.extend(replacement)?
+		return Region{first: first, end: end}
+	}
+
+	// The payload-length prefix itself may change width. Size ancestors
+	// inside out, then emit them and the unchanged spans in one forward pass.
+	@private @no_heap
+	func measure(removed usize) Result<usize> {
+		old_size := removed
+		new_size := this.patch.len
+		i := this.parents.len
+		for i > 0 {
+			i--
+			@borrow_mut layer := this.parents.at_mut(i)?
+			group := layer.group
+			layer.length = checked(group.end - group.first - old_size + new_size)?
+			old_size = checked(group.end - group.start)?
+			new_size = checked(layer.length + header_size(layer.length))?
+		}
+		return new_size
+	}
+
+	@private
+	func rewrite(input byte[], region Region, removed usize) Result {
+		size := this.measure(removed)?
+		this.buffer.clear()
+		this.buffer.reserve(size)?
+		var offset usize
+		for layer in this.parents {
+			this.buffer.extend(input.slice(offset, layer.group.start)?)?
+			header(this.buffer, layer.group.kind, layer.length)?
+			offset = layer.group.first
+		}
+		this.buffer.extend(input.slice(offset, region.first)?)?
+		this.buffer.extend(this.patch.view())?
+		this.buffer.extend(input.drop(region.end))?
+	}
+
+	// The caller supplies a single encoded replacement. Removing the root
+	// leaves an empty buffer, distinct from the encoded JSON null.
+	func apply(@borrow_mut input bytes, selector string, action Action, replacement byte[]) Result<bool> {
+		if action != Action.remove {
+			_ = root(replacement)?
+		}
+		if change := this.plan(input.view(), selector, action, replacement)? {
+			first := change.first
+			end := change.end
+			if end > input.len || first > end {
+				return_err CommonError.InvalidValue
+			}
+			if !overwrite(input.view_mut()[first..end], this.patch.view())? {
+				this.rewrite(input.view(), change, end - first)?
+				swap_storage(input, this.buffer)
+			}
+			return true
+		}
+		return false
+	}
+}

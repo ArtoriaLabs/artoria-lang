@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_with.html#recursive_common_table_expressions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L2782-L2828
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.query.finalize import Limit, finish
+from std.database.sqlite3.query.join import JoinPlan
+from std.database.sqlite3.query.project import Projection
+from std.database.sqlite3.syntax.tree import Tree, Query, Relation
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Queries
+from std.database.sqlite3.vm.evaluate import accepts
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+@private
+struct Link {
+	var right, rows Batch
+	var join JoinPlan
+	var current bool
+
+	func advance(@borrow_mut frame Frame, tree Tree, row Cell[], @borrow_mut left Batch, queries Queries) Result {
+		if this.current {
+			this.right.clear_rows()
+			this.right.append(row)?
+		}
+		this.join.execute(frame, tree, left, this.right, this.rows, queries)?
+		swap_storage(left, this.rows)
+	}
+}
+
+// Keep immutable relations and their indexes across iterations. Only
+// the one-row input and the intermediate join batches change each time.
+struct Arm {
+	var result Batch
+	@private var first bool
+	@private var input Batch
+	@private var links List<@owned Link>
+	@private var projection Projection
+	@private var filter usize
+	@private var distinct bool
+
+	func connect(@borrow_mut frame Frame, tree Tree, query Query, relation Relation,
+			dynamic bool, @borrow_mut rows Batch) Result {
+		if this.input.layout.len() == 0 {
+			this.first = dynamic
+			swap_storage(this.input, rows)
+			return
+		}
+		pending link := Link.new()?
+		link.current = dynamic
+		swap_storage(link.right, rows)
+		extra := relation.next == 0 ? query.filter : usize(0)
+		link.join.prepare(frame, tree, relation, this.input, link.right, link.rows.layout, dynamic, extra)?
+		swap_storage(this.input, link.rows)
+		this.links.append(move(link))?
+	}
+
+	func prepare(@borrow_mut frame Frame, tree Tree, query Query, width usize) Result {
+		this.filter = query.filter
+		this.distinct = query.distinct
+		bind(frame, tree, this.filter, this.input.layout)?
+		this.projection.prepare(frame, tree, query, this.input.layout, this.result.layout)?
+		if this.result.layout.len() != width {
+			return_err CommonError.LengthMismatch
+		}
+		this.rewind()?
+	}
+
+	@private @no_heap
+	func rewind() Result {
+		for i in usize(0)..this.links.len {
+			@borrow_mut link := this.links[this.links.len - 1 - i]
+			swap_storage(this.input, link.rows)
+		}
+	}
+
+	func evaluate(@borrow_mut frame Frame, tree Tree, row Cell[], queries Queries) Result {
+		if this.first {
+			this.input.clear_rows()
+			this.input.append(row)?
+		}
+		for @borrow_mut link in this.links {
+			link.advance(frame, tree, row, this.input, queries)?
+		}
+		this.result.clear_rows()
+		for i in usize(0)..this.input.count {
+			values := this.input.row(i)?
+			if accepts(frame, tree, this.filter, values, queries)? {
+				this.projection.emit(frame, tree, values, this.result, queries)?
+			}
+		}
+		this.rewind()?
+		if this.distinct && this.result.count > 1 {
+			finish(this.result, frame, this.projection.order.view(), this.projection.width, true, Limit{})?
+		}
+	}
+}

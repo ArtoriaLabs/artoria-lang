@@ -1,0 +1,132 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/optoverview.html#automatic_query_time_indexes
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L840-L957
+
+from std.collections.byte_table import ByteTable
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.key import encode
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op
+from std.database.sqlite3.vm.compare import conversion, collation
+from std.database.sqlite3.vm.frame import Frame, Input
+
+struct Pair {
+	var left, right usize
+}
+
+@private
+struct Part {
+	var probe, indexed usize
+	var input, target Affinity
+	var rule Collation
+}
+
+// One chain per composite equality key. The comparison order in SQL
+// chooses the collation independently of which side supplies the index.
+struct Lookup {
+	@private var parts List<Part>
+	@private var entries ByteTable<usize>
+	@private var key bytes
+	@private var links List<usize>
+	var reversed bool
+
+	@pure
+	func indexed() bool => this.parts.len != 0
+
+	func add(left, right Layout, pair Pair, flipped bool = false) Result {
+		a := (left.columns.at(pair.left)?).property
+		b := (right.columns.at(pair.right)?).property
+		rule := flipped ? collation(b, a) : collation(a, b)
+		x := conversion(a.affinity, b.affinity)
+		y := conversion(b.affinity, a.affinity)
+		if this.reversed {
+			this.parts.append(Part{probe: pair.right, indexed: pair.left, input: y, target: x, rule: rule})?
+		} else {
+			this.parts.append(Part{probe: pair.left, indexed: pair.right, input: x, target: y, rule: rule})?
+		}
+	}
+
+	func collect(frame Frame, tree Tree, id usize, left, right Layout) Result {
+		item := tree.node(id)
+		if item.op != Op.binary {
+			return
+		}
+		op := tree.source.at(item.token)
+		if op == K.and_kw {
+			this.collect(frame, tree, item.left, left, right)?
+			return this.collect(frame, tree, item.right, left, right)
+		}
+		if op != K.equal {
+			return
+		}
+		a := frame.get(item.left)
+		b := frame.get(item.right)
+		if a.source != Input.column || b.source != Input.column {
+			return
+		}
+		width := left.len()
+		if a.offset < width && b.offset >= width {
+			this.add(left, right, Pair{left: a.offset, right: b.offset - width})?
+		} else if b.offset < width && a.offset >= width {
+			this.add(left, right, Pair{left: b.offset, right: a.offset - width}, true)?
+		}
+	}
+
+	@private
+	func prepare(@borrow_mut data bytes, row Cell[], target bool) Result<bool> {
+		this.key.clear()
+		for part in this.parts {
+			value := row.at(target ? part.indexed : part.probe)?
+			if value.is_null() {
+				return false
+			}
+			mark := data.len
+			converted := apply(data, value, target ? part.target : part.input)?
+			encode(this.key, converted, data.view(), part.rule)?
+			data.truncate(mark)?
+		}
+		return true
+	}
+
+	func build(@borrow_mut data bytes, rows Batch) Result {
+		if !this.indexed() {
+			return
+		}
+		this.entries.reserve(rows.count)?
+		this.links.resize(rows.count)?
+		for i in usize(0)..rows.count {
+			pos := rows.count - 1 - i
+			if this.prepare(data, rows.row(pos)?, true)? {
+				id := this.entries.intern(this.key.view(), 0)?
+				this.links.set(pos, this.entries.value(id)?)?
+				this.entries.set(id, pos + 1)?
+			}
+		}
+	}
+
+	func start(@borrow_mut data bytes, row Cell[], count usize) Result<usize> {
+		if !this.indexed() {
+			return count == 0 ? usize(0) : usize(1)
+		}
+		if this.prepare(data, row, false)? {
+			id := this.entries.find(this.key.view())?
+			if id != 0 {
+				return this.entries.value(id)
+			}
+		}
+		return 0
+	}
+
+	@pure
+	func next(position, count usize) Result<usize> {
+		if this.indexed() {
+			return this.links.at(checked(position - 1)?)
+		}
+		return position < count ? position + 1 : usize(0)
+	}
+}

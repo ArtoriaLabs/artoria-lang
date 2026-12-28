@@ -8,78 +8,190 @@ from std.collections.bitset import BitSet
 from std.database.sqlite3.btree.cursor import max_depth
 from std.database.sqlite3.btree.node import Node, Cell
 from std.database.sqlite3.btree.overflow import chain_length
+from std.database.sqlite3.btree.space import verify_space
 from std.database.sqlite3.pager.core import Pager
-from std.database.sqlite3.pager.freelist import data_page, free
+from std.database.sqlite3.pager.freelist import data_page, free, leaf_count
+from std.database.sqlite3.pager.pointers import Role
+import std.database.sqlite3.pager.pointers
 from std.errors import CommonError
 
-@private @no_heap
-func mark(store Pager, id uint32, @borrow_mut used BitSet) Result {
-	if id == 0 || (id != 1 && !data_page(store, id)) || !used.insert(id - 1)? {
-		return_err CommonError.InvalidValue
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L10730-L11280
+enum Fault {
+	@default reference
+	duplicate
+	pointer
+	chain
+	layout
+	coverage
+	height
+	order
+	freelist
+
+	@pure
+	func message() string => switch this {
+		Fault.reference => "invalid page number",
+		Fault.duplicate => "page used more than once",
+		Fault.pointer => "incorrect pointer map entry",
+		Fault.chain => "wrong overflow chain length",
+		Fault.layout => "invalid B-tree page or cell",
+		Fault.coverage => "overlapping cells, free blocks or incorrect fragment count",
+		Fault.height => "child page depth differs",
+		Fault.order => "rowid out of order",
+		Fault.freelist => "invalid freelist",
 	}
 }
 
-@private @no_heap
-func overflow(store Pager, cell Cell, @borrow_mut used BitSet) Result {
-	left := checked(cell.size - cell.payload.len)?
-	id := cell.overflow
-	for _ in usize(0)..chain_length(store, left)? {
-		if id < 2 {
+@private
+struct Branch {
+	var parent uint32
+	var depth usize
+	var table bool
+	var lower, upper int64?
+}
+
+struct Walk {
+	var used BitSet
+	@private var cover BitSet
+	@private_set var page uint32
+	@private_set var fault Fault
+
+	func prepare(store Pager, inspect bool = false) Result {
+		this.used.reset(usize(store.header.pages))?
+		this.cover.reset(inspect ? store.layout.usable : usize(0))?
+	}
+
+	@private @no_heap
+	func mark(store Pager, id uint32, role Role, parent uint32 = 0) Result {
+		this.page = id
+		this.fault = Fault.reference
+		if id == 1 ? role != Role.root : !data_page(store, id) {
 			return_err CommonError.InvalidValue
 		}
-		mark(store, id, used)?
-		id = (store.read(id)?).read_be<uint32>(0)?
+		this.fault = Fault.duplicate
+		if !this.used.insert(checked(id - 1)?)? {
+			return_err CommonError.InvalidValue
+		}
+		this.fault = Fault.pointer
+		pointers.verify(store, id, role, parent)?
 	}
-	if id != 0 {
-		return_err CommonError.InvalidValue
-	}
-}
 
-// A valid tree owns each page once and all leaves are at one depth.
-@no_heap
-func visit(store Pager, root uint32, @borrow_mut used BitSet, depth usize = 0) Result<usize> {
-	if depth >= max_depth {
-		return_err CommonError.InvalidValue
-	}
-	mark(store, root, used)?
-	node := Node.open(store.read(root)?, root, store.layout)?
-	var height usize
-	var prior int64
-	for i in usize(0)..node.count {
-		cell := node.cell(i)?
-		if node.kind.table() {
-			if i != 0 && cell.key <= prior {
+	@no_heap
+	func check_freelist(store Pager) Result {
+		remaining := store.header.free_count
+		id := store.header.first_free
+		for id != 0 {
+			this.mark(store, id, Role.free)?
+			this.fault = Fault.freelist
+			count := leaf_count(store, id)?
+			if count >= remaining {
 				return_err CommonError.InvalidValue
 			}
-			prior = cell.key
+			remaining = checked(remaining - count - 1)?
+			@borrow data := store.read(id)?
+			for i in uint32(0)..count {
+				pos := checked(usize(i) * 4 + 8)?
+				this.mark(store, data.read_be<uint32>(pos)?, Role.free)?
+			}
+			id = data.read_be<uint32>(0)?
 		}
-		if !node.kind.leaf() {
-			level := visit(store, cell.child, used, depth + 1)?
-			if height != 0 && height != level {
+		if remaining != 0 {
+			this.fault = Fault.freelist
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@private @no_heap
+	func overflow(store Pager, cell Cell, source uint32) Result {
+		this.fault = Fault.chain
+		left := checked(cell.size - cell.payload.len)?
+		id := cell.overflow
+		parent := source
+		for i in usize(0)..chain_length(store, left)? {
+			this.mark(store, id, i == 0 ? Role.overflow_head : Role.overflow_link, parent)?
+			parent = id
+			id = (store.read(id)?).read_be<uint32>(0)?
+		}
+		if id != 0 {
+			this.fault = Fault.chain
+			return_err CommonError.InvalidValue
+		}
+	}
+
+	@private @no_heap
+	func descend(store Pager, id uint32, branch Branch) Result<usize> {
+		this.mark(store, id, branch.depth == 0 ? Role.root : Role.child, branch.parent)?
+		this.fault = Fault.layout
+		if branch.depth >= max_depth {
+			return_err CommonError.InvalidValue
+		}
+		node := Node.open(store.read(id)?, id, store.layout)?
+		table := node.kind.table()
+		if (branch.depth != 0 && table != branch.table) ||
+				(node.count == 0 && id != 1 && (branch.depth != 0 || !node.kind.leaf())) {
+			return_err CommonError.InvalidValue
+		}
+		if this.cover.limit != 0 {
+			this.fault = Fault.coverage
+			if !verify_space(node, this.cover)? {
 				return_err CommonError.InvalidValue
 			}
-			height = level
 		}
-		if cell.overflow != 0 {
-			overflow(store, cell, used)?
+		var height usize
+		child := Branch{parent: id, depth: branch.depth + 1, table: table, lower: branch.lower}
+		for i in usize(0)..node.count {
+			this.page = id
+			this.fault = Fault.layout
+			cell := node.cell(i)?
+			if table {
+				this.fault = Fault.order
+				if low := child.lower {
+					if cell.key <= low {
+						return_err CommonError.InvalidValue
+					}
+				}
+				if high := branch.upper {
+					if cell.key > high {
+						return_err CommonError.InvalidValue
+					}
+				}
+				child.upper = cell.key
+			}
+			if !node.kind.leaf() {
+				level := this.descend(store, cell.child, child)?
+				if height != 0 && height != level {
+					this.fault = Fault.height
+					return_err CommonError.InvalidValue
+				}
+				height = level
+			}
+			if cell.overflow != 0 {
+				this.overflow(store, cell, id)?
+			}
+			child.lower = child.upper
 		}
+		if node.kind.leaf() {
+			return branch.depth
+		}
+		child.upper = branch.upper
+		last := this.descend(store, node.right, child)?
+		if height != 0 && height != last {
+			this.fault = Fault.height
+			return_err CommonError.InvalidValue
+		}
+		return last
 	}
-	if node.kind.leaf() {
-		return depth
-	}
-	last := visit(store, node.right, used, depth + 1)?
-	if height != 0 && height != last {
-		return_err CommonError.InvalidValue
-	}
-	return last
+
+	@no_heap
+	func visit(store Pager, root uint32) Result<usize> => this.descend(store, root, Branch{})
 }
 
 // Finish reading references before freeing any of them. The caller owns
 // the savepoint that covers recycling, replacing roots and catalog edits.
 func retire(@borrow_mut store Pager, root uint32, keep_root bool) Result {
-	scoped used := BitSet.new(usize(store.header.pages))?
-	_ = visit(store, root, used)?
-	for index in used {
+	scoped walk := Walk.new()?
+	walk.prepare(store)?
+	_ = walk.visit(store, root)?
+	for index in walk.used {
 		id := uint32.try_from(checked(index + 1)?)?
 		if !keep_root || id != root {
 			free(store, id)?

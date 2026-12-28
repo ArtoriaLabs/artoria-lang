@@ -1,0 +1,120 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_insert.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L810-L874
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L1158-L1174
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.mutation.target import Target
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Statement
+from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.vm.nested import Queries
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.errors import CommonError
+
+// Triggers (including RETURNING) snapshot a multi-row input before
+// the first write. This affects expressions such as last_insert_rowid().
+@private @pure
+func snapshot(statement Statement, catalog Catalog, target Target) Result<bool> {
+	if statement.returning != 0 {
+		return true
+	}
+	for entry in target.triggers {
+		@borrow plan := catalog.definition(entry)?
+		if plan.statement.definition.event == K.insert_kw {
+			return true
+		}
+	}
+	return false
+}
+
+// Column destinations and the record buffer belong to the statement.
+// Rebinding VALUES changes the operands but never this mapping.
+struct Insertion {
+	var row List<Cell>
+	var tuples usize
+	var slots, defaults List<usize>
+
+	func prepare(tree Tree, statement Statement, catalog Catalog, target Target) Result {
+		scoped filled := List<bool>.new()?
+		filled.resize(target.rows.layout.len())?
+		if statement.columns != 0 {
+			id := statement.columns
+			for id != 0 {
+				item := tree.node(id)
+				slot := target.slot(tree.text(item.token))?
+				if filled.at(slot)? {
+					return_err CommonError.InvalidArgument
+				}
+				filled.set(slot, true)?
+				this.slots.append(slot)?
+				id = item.next
+			}
+		} else if statement.query != 0 {
+			for i, info in target.table.fields {
+				if info.generated == 0 {
+					filled.set(i, true)?
+					this.slots.append(i)?
+				}
+			}
+		}
+		for i, info in target.table.fields {
+			if !filled.at(i)? && info.initial != 0 {
+				this.defaults.append(i)?
+			}
+		}
+		if statement.query != 0 {
+			query := tree.query(statement.query)?
+			if query.previous == 0 && query.with_clause == 0 &&
+				(tree.node(query.rows).next == 0 || !snapshot(statement, catalog, target)?) {
+				this.tuples = query.rows
+			}
+		}
+		this.row.resize(target.rows.layout.len())?
+	}
+
+	// A VALUES tuple has no output column labels. Evaluate directly into
+	// the target positions without constructing a temporary result table.
+	func tuple(@borrow_mut frame Frame, tree Tree, first usize, source Layout, queries Queries) Result {
+		this.row.view_mut().fill(Cell{})
+		var empty Cell[0]
+		expr := first
+		for slot in this.slots {
+			if expr == 0 {
+				return_err CommonError.LengthMismatch
+			}
+			bind(frame, tree, expr, source)?
+			value := evaluate(frame, tree, expr, empty[..], queries)?
+			this.row.set(slot, value)?
+			expr = tree.node(expr).next
+		}
+		if expr != 0 {
+			return_err CommonError.LengthMismatch
+		}
+	}
+
+	@no_heap
+	func populate(values Cell[]) Result {
+		this.row.view_mut().fill(Cell{})
+		for i, slot in this.slots {
+			this.row.set(slot, values.at(i)?)?
+		}
+	}
+
+	func fill_defaults(@borrow_mut frame Frame, catalog Catalog, @borrow_mut target Target) Result {
+		if this.defaults.len != 0 {
+			@borrow schema := catalog.definition(target.entry)?
+			for slot in this.defaults {
+				field := target.table.fields.at(slot)?
+				value := target.validation.initial(frame.data, schema, field)?
+				this.row.set(slot, value)?
+			}
+		}
+	}
+}

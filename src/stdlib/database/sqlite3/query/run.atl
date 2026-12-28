@@ -6,32 +6,66 @@
 // arena with its caller while it runs, so returned rows remain valid.
 from std.database.sqlite3.data.layout import Batch
 from std.database.sqlite3.pager.core import Pager
-from std.database.sqlite3.query.select import project
-from std.database.sqlite3.query.sources import CommonTables, qualifier, catalog_rows, name_result, rename_columns
+from std.database.sqlite3.query.early import prefix
+from std.database.sqlite3.query.select import project, describe_nested
+from std.database.sqlite3.query.recursive.arm import Arm
+from std.database.sqlite3.query.recursive.plan import Program, streamable
+from std.database.sqlite3.query.recursive.traversal import Traversal
+from std.database.sqlite3.query.sources import read_common, qualifier, catalog_rows, name_result, rename_columns
 import std.database.sqlite3.query.join
+import std.database.sqlite3.query.virtual
+from std.database.sqlite3.json.table.columns import Mode as TableMode
 import std.database.sqlite3.query.compound
 from std.database.sqlite3.schema.catalog import Catalog, schema_table
 from std.database.sqlite3.schema.table import Table
 import std.database.sqlite3.storage.seek
 from std.database.sqlite3.syntax.tree import Tree, Query, Relation, Join
 from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.nested import Queries, Demand
 from std.memory.ownership import swap_storage
 from std.errors import CommonError
 
+// An expression borrows the read side of the current transaction.
+struct Reader {
+	@required @readonly @borrow var store Pager
+	@required @readonly @borrow var catalog Catalog
+
+	@readonly
+	func read_nested(@borrow_mut frame Frame, tree Tree, query, depth usize,
+			demand Demand, @borrow_mut output Batch) Result =>
+		run(frame, tree, this.store, this.catalog, query, depth, output, demand)
+}
+
+// A stored view has its own syntax tree and no parameters. Insert
+// triggers need only the column description, without reading the table.
+func view(@borrow_mut frame Frame, store Pager, catalog Catalog, plan Plan,
+		label string, depth usize, @borrow_mut rows Batch, demand Demand) Result {
+	scoped child := Frame.new()?
+	child.configure(plan.tree, frame.context)?
+	swap_storage(frame.data, child.data)
+	run(child, plan.tree, store, catalog, plan.statement.query, depth, rows, demand)?
+	swap_storage(frame.data, child.data)
+	rename_columns(rows, plan.tree, plan.statement.definition.columns)?
+	name_result(rows, label)?
+}
+
 @private
 func source(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
-	@borrow_mut common CommonTables, relation Relation, filter, depth usize, qualified bool, @borrow_mut rows Batch) Result {
+	relation Relation, filter, depth usize, qualified bool, @borrow_mut rows Batch,
+		@borrow_mut query Query, demand Demand, queries Queries, reuse usize? = null) Result {
 	label := qualifier(tree, relation)
+	child_demand := demand == Demand.description ? Demand.description : Demand.all
 	if relation.query != 0 {
-		run(frame, tree, store, catalog, common, relation.query, depth, rows)?
+		run(frame, tree, store, catalog, relation.query, depth, rows, child_demand)?
 		return name_result(rows, label)
 	}
 	if relation.schema != 0 && !tree.text(relation.schema).equal_fold_ascii("main") {
 		return_err CommonError.NotFound
 	}
-	if common.read(tree, relation, rows)? {
-		return
+	if relation.common != 0 {
+		return read_common(frame, tree, relation, rows)
 	}
 	name := tree.text(relation.name)
 	if schema_table(name) {
@@ -40,23 +74,32 @@ func source(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
 	entry := catalog.find(name)?
 	@borrow plan := catalog.definition(entry)?
 	if entry.kind == K.view_kw {
-		scoped child := Frame.new()?
-		child.configure(plan.tree, frame.context)?
-		scoped local := CommonTables.new()?
-		swap_storage(frame.data, child.data)
-		run(child, plan.tree, store, catalog, local, plan.statement.query, depth, rows)?
-		swap_storage(frame.data, child.data)
-		rename_columns(rows, plan.tree, plan.statement.definition.columns)?
-		return name_result(rows, label)
+		return view(frame, store, catalog, plan, label, depth, rows, child_demand)
 	}
 	scoped table := Table.new()?
-	table.describe_table(plan, label, rows.layout)?
-	_ = seek.read(frame, tree, store, catalog, relation, filter, qualified, entry, plan, table, rows)?
+	if index := reuse {
+		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
+		swap_storage(table, saved.shape)
+		swap_storage(rows, saved.rows)
+	}
+	if table.fields.len == 0 {
+		table.describe_table(plan, label, rows.layout)?
+	}
+	if demand == Demand.description {
+		return
+	}
+	if qualified || !prefix(frame, tree, store, catalog, relation, entry, plan, table, query, demand, queries, rows)? {
+		_ = seek.read(frame, tree, store, catalog, relation, filter, qualified, entry, plan, table, rows)?
+	}
+	if index := reuse {
+		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
+		swap_storage(table, saved.shape)
+	}
 }
 
 @private
 func from_clause(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
-	@borrow_mut common CommonTables, query Query, depth usize, @borrow_mut rows Batch) Result {
+	@borrow_mut query Query, depth usize, @borrow_mut rows Batch, queries Queries, demand Demand, reuse usize?) Result {
 	if query.tables == 0 {
 		rows.count = 1
 		return
@@ -73,58 +116,188 @@ func from_clause(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalo
 		}
 		next = part.next
 	}
-	source(frame, tree, store, catalog, common, first, filter, depth, first.next != 0, rows)?
+	first_mode := virtual.mode(tree, catalog, first)?
+	if first_mode != TableMode.none {
+		virtual.read(frame, tree, first, filter, first_mode, rows, queries, demand)?
+	} else {
+		source(frame, tree, store, catalog, first, filter, depth, first.next != 0, rows, query, demand, queries, reuse)?
+	}
 	id := first.next
 	for id != 0 {
 		relation := tree.relation(id)?
-		scoped right := Batch.new()?
-		source(frame, tree, store, catalog, common, relation, filter, depth, true, right)?
 		scoped combined := Batch.new()?
-		join.combine(frame, tree, relation, rows, right, combined)?
+		residual := relation.next == 0 ? query.filter : usize(0)
+		kind := virtual.mode(tree, catalog, relation)?
+		if kind != TableMode.none {
+			virtual.join(frame, tree, relation, residual, kind, rows, combined, queries, demand)?
+		} else {
+			scoped right := Batch.new()?
+			source(frame, tree, store, catalog, relation, filter, depth, true, right, query, demand, queries)?
+			join.combine(frame, tree, relation, rows, right, combined, queries, residual)?
+		}
 		swap_storage(rows, combined)
 		id = relation.next
 	}
 }
 
 @private
-func run(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
-	@borrow_mut common CommonTables, id, depth usize, @borrow_mut output Batch) Result {
+func recursive(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+		id, depth usize, consumer Query, demand Demand, @borrow_mut output Batch, queries Queries) Result<bool> {
 	if depth >= 256 {
 		return_err CommonError.CapacityExceeded
 	}
-	query := tree.query(id)?
-	start := common.names.len
-	next := query.with_clause
+	slot := checked(id - 1)?
+	part := tree.definitions.at(slot)?
+	query := tree.query(part.query)?
+	scoped program := Program.new()?
+	program.prepare(tree, id, part)?
+	mode := demand == Demand.description ? Demand.description : Demand.all
+	if query.with_clause != 0 {
+		prepare_common(frame, tree, store, catalog, query.with_clause, depth + 1, mode)?
+	}
+	scoped traversal := Traversal.new()?
+	{
+		scoped seed := Batch.new()?
+		run(frame, tree, store, catalog, program.seed, depth + 1, seed, mode)?
+		if mode != Demand.description {
+			traversal.prepare(frame, tree, query, seed, queries)?
+		}
+		rename_columns(seed, tree, part.columns)?
+		traversal.bind_columns(seed.layout)?
+		// Bind the current-row layout before preparing each arm. Its
+		// storage is supplied directly by the traversal during execution.
+		pending shape := Batch.new()?
+		shape.layout.extend(seed.layout)?
+		frame.tables.set(slot, move(shape))?
+	}
+	width := (frame.tables.at(slot)?).layout.len()
+	for i in usize(0)..program.steps.len {
+		term := program.steps[program.steps.len - 1 - i]
+		pending arm := Arm.new()?
+		aggregates := frame.aggregates.len
+		windows := frame.windows.len
+		children := frame.scopes.queries.len
+		next := term.tables
+		for next != 0 {
+			relation := tree.relation(next)?
+			scoped input := Batch.new()?
+			source(frame, tree, store, catalog, relation, 0, depth + 1, true, input, term, mode, queries)?
+			arm.connect(frame, tree, term, relation, relation.common == id, input)?
+			next = relation.next
+		}
+		arm.prepare(frame, tree, term, width)?
+		if frame.aggregates.len != aggregates || frame.windows.len != windows {
+			return_err CommonError.InvalidArgument
+		}
+		if mode == Demand.description {
+			describe_nested(frame, tree, queries, children)?
+		}
+		traversal.arms.append(move(arm))?
+	}
+	if mode == Demand.description {
+		return false
+	}
+	if consumer.tables != 0 {
+		traversal.stream(frame, tree, consumer, output, queries, demand)?
+		traversal.execute(frame, tree, output, queries)?
+		return true
+	}
+	pending result := Batch.new()?
+	traversal.execute(frame, tree, result, queries)?
+	frame.tables.set(slot, move(result))?
+	return false
+}
+
+@private
+func prepare(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog, first, depth usize,
+		consumer Query, demand Demand, @borrow_mut output Batch, queries Queries) Result<bool> {
+	var deferred usize
+	next := first
 	for next != 0 {
-		part := tree.node(next)
-		pending result := Batch.new()?
-		run(frame, tree, store, catalog, common, part.right, depth + 1, result)?
-		rename_columns(result, tree, part.left)?
-		common.names.append(part.token)?
-		common.tables.append(move(result))?
+		slot := next - 1
+		part := tree.definitions.at(slot)?
+		frame.levels.set(slot, frame.scopes.active.len)?
+		if part.recursive != 0 {
+			if demand != Demand.description && streamable(tree, next, part, consumer)? {
+				// A scalar expression of the outer query can refer to a
+				// sibling CTE. Prepare it before the first streamed row.
+				deferred = next
+			} else {
+				_ = recursive(frame, tree, store, catalog, next, checked(depth + 1)?, Query{}, demand, output, queries)?
+			}
+		} else {
+			pending result := Batch.new()?
+			run(frame, tree, store, catalog, part.query, checked(depth + 1)?, result,
+				demand == Demand.description ? demand : Demand.all)?
+			rename_columns(result, tree, part.columns)?
+			frame.tables.set(slot, move(result))?
+		}
 		next = part.next
 	}
+	return deferred != 0 && recursive(frame, tree, store, catalog, deferred, checked(depth + 1)?,
+		consumer, demand, output, queries)?
+}
+
+func prepare_common(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+		first usize, depth usize = 0, demand Demand = Demand.all) Result {
+	if first != 0 {
+		reader := Reader{store: store, catalog: catalog}
+		scoped unused := Batch.new()?
+		_ = prepare(frame, tree, store, catalog, first, depth, Query{}, demand, unused, reader)?
+	}
+}
+
+@private
+func run(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+	id, depth usize, @borrow_mut output Batch, demand Demand = Demand.all) Result {
+	if depth >= 256 {
+		return_err CommonError.CapacityExceeded
+	}
+	reader := Reader{store: store, catalog: catalog}
+	@borrow var queries Queries = reader
+	query := tree.query(id)?
+	if query.with_clause != 0 && prepare(frame, tree, store, catalog, query.with_clause, depth, query, demand, output, queries)? {
+		return
+	}
 	scoped rows := Batch.new()?
-	from_clause(frame, tree, store, catalog, common, query, depth + 1, rows)?
+	var reuse usize?
+	if query.tables != 0 && (tree.relation(query.tables)?).next == 0 {
+		reuse = frame.scopes.current(id)
+	}
+	from_clause(frame, tree, store, catalog, query, depth + 1, rows, queries, demand, reuse)?
 	if query.previous != 0 {
 		scoped left := Batch.new()?
 		scoped right := Batch.new()?
-		run(frame, tree, store, catalog, common, query.previous, depth + 1, left)?
+		branch := demand == Demand.description ? demand : Demand.all
+		run(frame, tree, store, catalog, query.previous, depth + 1, left, branch)?
 		last := query
 		last.limit = 0
 		last.order = 0
-		project(frame, tree, last, rows, right)?
+		project(frame, tree, last, rows, right, queries, branch)?
 		compound.combine(left, right, query, frame, output)?
-		compound.complete(frame, tree, query, output)?
+		compound.complete(frame, tree, query, output, queries, demand == Demand.description)?
 	} else {
-		project(frame, tree, query, rows, output)?
+		project(frame, tree, query, rows, output, queries, demand)?
 	}
-	common.tables.truncate(start)?
-	common.names.truncate(start)?
+	if index := reuse {
+		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
+		if saved.shape.fields.len != 0 {
+			rows.clear_rows()
+			swap_storage(rows, saved.rows)
+		}
+	}
+}
+
+// Resolve the FROM sources independently of an UPDATE target. Only
+// the outer WHERE and SET expressions can refer to both namespaces.
+func sources(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
+		first usize, @borrow_mut output Batch, demand Demand = Demand.all) Result {
+	reader := Reader{store: store, catalog: catalog}
+	query := Query{tables: first}
+	from_clause(frame, tree, store, catalog, query, 1, output, reader, demand, null)?
 }
 
 func execute(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog,
 	id usize, @borrow_mut output Batch) Result {
-	scoped common := CommonTables.new()?
-	run(frame, tree, store, catalog, common, id, 0, output)?
+	run(frame, tree, store, catalog, id, 0, output)?
 }
