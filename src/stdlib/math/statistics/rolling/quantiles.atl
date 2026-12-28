@@ -6,57 +6,20 @@
 // https://github.com/pandas-dev/pandas/blob/4df45fc08a4dc25364f0c97fdf080666e8060836/pandas/_libs/window/aggregations.pyx#L1237-L1339
 
 from std.collections.order import argsort
-from std.math.classify import is_nan
+from std.math.classify import is_nan, is_finite
 from std.math.statistics.quantile import Interpolation, interpolate, position
 from std.math.statistics.rolling.bounds import Bounds
-from std.memory.ownership import swap_storage
 from std.errors import CommonError
 
-// Sort once and track the active ranks in a Fenwick tree. Ties get
-// separate positions, so a row leaves without a search for its value.
-// NaNs form an unused suffix. Updates and rank lookups cost O(log n).
-struct Quantiles {
-	@private var sorted List<float64>
-	@private var ranks, counts List<usize>
-	@private var active List<Bounds>
-	@private var size, step usize
-
-	func new(values float64[]) {
-		pending this.sorted = List<float64>.new(values.len)?
-		pending this.ranks = List<usize>.new(values.len)?
-		pending this.counts = List<usize>.new(values.len)?
-		pending this.active = List<Bounds>.new()?
-		scoped order := argsort(values)?
-		this.ranks.resize(values.len)?
-		for rank, row in order {
-			value := values.at(row)?
-			this.ranks.set(row, rank)?
-			if !is_nan(value) {
-				this.sorted.append_reserved(value)?
-			}
-		}
-		this.counts.resize(this.sorted.len)?
-		this.step = 1
-		for this.step <= this.counts.len / 2 {
-			this.step = this.step << 1
-		}
-	}
-
-	@no_heap
-	func destroy() {
-		this.active.destroy()
-		this.counts.destroy()
-		this.ranks.destroy()
-		this.sorted.destroy()
-	}
-
-	@operator(len) @pure @inline
-	func len() usize => this.size
+@private
+struct Frequencies {
+	var counts List<usize>
+	var size, step usize
 
 	@private @no_heap
-	func change(first, end usize, adding bool) Result {
+	func change(ranks usize[], first, end usize, adding bool) Result {
 		for row in first..end {
-			rank := this.ranks.at(row)?
+			rank := ranks.at(row)?
 			if rank >= this.counts.len {
 				continue
 			}
@@ -71,15 +34,15 @@ struct Quantiles {
 
 	// Apply source minus overlap by merging two ordered lists of
 	// disjoint intervals. Unchanged rows never touch the frequency tree.
-	@private @no_heap
-	func difference(source, overlap Bounds[], adding bool) Result {
+	@no_heap
+	func difference(ranks usize[], source, overlap Bounds[], adding bool) Result {
 		var i usize
 		for span in source {
 			first := span.first
 			for i < overlap.len && overlap[i].first < span.end {
 				item := overlap[i]
 				if item.first > first {
-					this.change(first, item.first, adding)?
+					this.change(ranks, first, item.first, adding)?
 				}
 				if item.end > first {
 					first = item.end
@@ -90,37 +53,13 @@ struct Quantiles {
 				i++
 			}
 			if first < span.end {
-				this.change(first, span.end, adding)?
+				this.change(ranks, first, span.end, adding)?
 			}
 		}
-	}
-
-	func select_ranges(spans Bounds[]) Result {
-		var end usize
-		for span in spans {
-			if span.first < end || span.end > this.ranks.len {
-				return_err CommonError.Bounds
-			}
-			end = span.end
-		}
-		this.active.reserve(spans.len)?
-		scoped prior := List<Bounds>.new()?
-		swap_storage(prior, this.active)
-		this.difference(prior.view(), spans, false)?
-		this.difference(spans, prior.view(), true)?
-		prior.clear()
-		prior.extend(spans)?
-		swap_storage(prior, this.active)
-	}
-
-	func select(span Bounds) Result {
-		var spans Bounds[1]
-		spans[0] = span
-		this.select_ranges(spans[..])?
 	}
 
 	@pure
-	func at(rank usize) Result<float64> {
+	func find(rank usize) Result<usize> {
 		if rank >= this.size {
 			return_err CommonError.Bounds
 		}
@@ -138,12 +77,80 @@ struct Quantiles {
 			}
 			stride = stride >> 1
 		}
-		return this.sorted.at(first)
+		return first
 	}
+}
+
+// Sort once and track the active ranks in a Fenwick tree. Ties get
+// separate positions, so a row leaves without a search for its value.
+// Missing rows never receive a rank. Updates and rank lookups cost O(log n).
+struct Quantiles {
+	@private var sorted List<float64>
+	@private var ranks List<usize>
+	@private var active List<Bounds>
+	@private var tree Frequencies
+
+	func new(values float64[], finite_only bool = false) {
+		pending this.sorted = List<float64>.new(values.len)?
+		pending this.ranks = List<usize>.new(values.len)?
+		pending this.tree = Frequencies.new()?
+		pending this.active = List<Bounds>.new()?
+		scoped order := argsort(values)?
+		this.ranks.resize(values.len)?
+		for row in order {
+			value := values.at(row)?
+			if is_nan(value) || (finite_only && !is_finite(value)) {
+				this.ranks.set(row, values.len)?
+				continue
+			}
+			this.ranks.set(row, this.sorted.len)?
+			this.sorted.append_reserved(value)?
+		}
+		this.tree.counts.resize(this.sorted.len)?
+		this.tree.step = 1
+		for this.tree.step <= this.tree.counts.len / 2 {
+			this.tree.step = this.tree.step << 1
+		}
+	}
+
+	@no_heap
+	func destroy() {
+		this.active.destroy()
+		this.tree.destroy()
+		this.ranks.destroy()
+		this.sorted.destroy()
+	}
+
+	@operator(len) @pure @inline
+	func len() usize => this.tree.size
+
+	func select_ranges(spans Bounds[]) Result {
+		var end usize
+		for span in spans {
+			if span.first < end || span.end > this.ranks.len {
+				return_err CommonError.Bounds
+			}
+			end = span.end
+		}
+		this.active.reserve(spans.len)?
+		this.tree.difference(this.ranks.view(), this.active.view(), spans, false)?
+		this.tree.difference(this.ranks.view(), spans, this.active.view(), true)?
+		this.active.clear()
+		this.active.extend(spans)?
+	}
+
+	func select(span Bounds) Result {
+		var spans Bounds[1]
+		spans[0] = span
+		this.select_ranges(spans[..])?
+	}
+
+	@pure @inline
+	func at(rank usize) Result<float64> => this.sorted.at(this.tree.find(rank)?)
 
 	@pure
 	func quantile(fraction float64, method Interpolation = Interpolation.linear) Result<float64> {
-		at := position(this.size, fraction)?
+		at := position(this.tree.size, fraction)?
 		index := usize.try_from(at)?
 		left := this.at(index)?
 		if float64(index) == at || method == Interpolation.lower {

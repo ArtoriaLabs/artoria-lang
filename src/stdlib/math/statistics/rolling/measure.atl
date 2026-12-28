@@ -1,0 +1,201 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/pandas-dev/pandas/blob/4df45fc08a4dc25364f0c97fdf080666e8060836/pandas/_libs/window/aggregations.pyx#L149-L331
+// https://github.com/pandas-dev/pandas/blob/4df45fc08a4dc25364f0c97fdf080666e8060836/pandas/core/window/rolling.py#L346-L371
+// https://github.com/pandas-dev/pandas/blob/4df45fc08a4dc25364f0c97fdf080666e8060836/pandas/core/window/rolling.py#L430-L449
+
+from std.errors import CommonError
+from std.math import sqrt, is_nan, is_finite
+from std.math.statistics.quantile import Interpolation, position
+from std.math.statistics.rolling.bounds import Bounds
+from std.math.statistics.rolling.candidates import Candidates
+from std.math.statistics.rolling.moments import MovingMoments
+from std.math.statistics.rolling.quantiles import Quantiles
+from std.math.statistics.sum import CompensatedSum
+
+enum Metric: byte {
+	@default mean
+	sum, count, min, max, variance, stddev, quantile
+}
+
+@private @pure @inline
+func missing() float64 => float64.from_bits(0x7ff8000000000000)
+
+@private
+struct Windows {
+	@required @readonly @borrow var spans Bounds[]
+	var width, minimum, length usize
+
+	@pure @inline
+	func at(i usize) Result<Bounds> {
+		if this.spans.len == 0 {
+			return Bounds.trailing(checked(i + 1)?, this.width)
+		}
+		span := this.spans.at(i)?
+		if span.end > this.length {
+			return_err CommonError.Bounds
+		}
+		return span
+	}
+}
+
+@private
+struct Order {
+	@required @readonly @borrow var values float64[]
+	var maximum bool
+
+	@pure
+	func dominates(newer, older usize) Result<bool> {
+		left := this.values.at(newer)?
+		right := this.values.at(older)?
+		return this.maximum ? left >= right : left <= right
+	}
+}
+
+@private
+struct Running {
+	var valid usize
+	var total CompensatedSum
+
+	@no_heap
+	func update(value float64, adding bool, metric Metric) Result<bool> {
+		if metric == Metric.count ? is_nan(value) : !is_finite(value) {
+			return false
+		}
+		this.valid = adding ? checked(this.valid + 1)? : checked(this.valid - 1)?
+		if metric == Metric.mean || metric == Metric.sum {
+			if this.valid == 0 {
+				this.total = CompensatedSum{}
+			} else {
+				this.total.add(adding ? value : -value)
+			}
+		}
+		return true
+	}
+}
+
+// A measure can be reused over fixed trailing windows or arbitrary
+// half-open row ranges, including intervals built from timestamps.
+struct Measure {
+	var metric Metric
+	var fraction float64
+	var interpolation Interpolation
+	var ddof usize = 1
+
+	@readonly
+	func trailing_into(values float64[], width usize, @borrow_mut output float64[],
+			min_periods usize? = null) Result {
+		minimum := width
+		if n := min_periods {
+			minimum = n
+		}
+		if minimum > width || output.len != values.len {
+			return_err CommonError.InvalidArgument
+		}
+		var empty Bounds[0]
+		windows := Windows{spans: empty[..], width: width, minimum: minimum, length: values.len}
+		this.run(values, windows, output)?
+	}
+
+	@readonly
+	func over_into(values float64[], spans Bounds[], @borrow_mut output float64[],
+			min_periods usize = 1) Result {
+		if output.len != spans.len {
+			return_err CommonError.InvalidArgument
+		}
+		windows := Windows{spans: spans, minimum: min_periods, length: values.len}
+		this.run(values, windows, output)?
+	}
+
+	@readonly
+	func trailing(values float64[], width usize, min_periods usize? = null) Result<@owned List<float64>> {
+		pending output := List<float64>.new(values.len)?
+		output.resize(values.len)?
+		this.trailing_into(values, width, output.view_mut(), min_periods)?
+		return move(output)
+	}
+
+	@readonly
+	func over(values float64[], spans Bounds[], min_periods usize = 1) Result<@owned List<float64>> {
+		pending output := List<float64>.new(spans.len)?
+		output.resize(spans.len)?
+		this.over_into(values, spans, output.view_mut(), min_periods)?
+		return move(output)
+	}
+
+	@private
+	@readonly
+	func run(values float64[], windows Windows, @borrow_mut output float64[]) Result {
+		if this.metric == Metric.quantile {
+			_ = position(1, this.fraction)?
+			scoped ordered := Quantiles.new(values, finite_only: true)?
+			for i in usize(0)..output.len {
+				ordered.select(windows.at(i)?)?
+				if ordered.len == 0 || ordered.len < windows.minimum {
+					output[i] = missing()
+				} else {
+					output[i] = ordered.quantile(this.fraction, this.interpolation)?
+				}
+			}
+			return
+		}
+		if this.metric == Metric.variance || this.metric == Metric.stddev {
+			scoped moments := MovingMoments.new()?
+			for i in usize(0)..output.len {
+				state := moments.advance(values, windows.at(i)?)?
+				value := state.count < windows.minimum ? missing() : state.variance(this.ddof)
+				output[i] = this.metric == Metric.stddev ? sqrt(value) : value
+			}
+			return
+		}
+		this.linear(values, windows, output)?
+	}
+
+	@private
+	@readonly
+	func linear(values float64[], windows Windows, @borrow_mut output float64[]) Result {
+		extreme := this.metric == Metric.min || this.metric == Metric.max
+		order := Order{values: values, maximum: this.metric == Metric.max}
+		scoped choices := Candidates.new()?
+		var state Running
+		var previous Bounds
+		for i in usize(0)..output.len {
+			span := windows.at(i)?
+			change := previous.advance(span)
+			if change.reset {
+				state = Running{}
+				choices.clear()
+			}
+			if extreme {
+				choices.expire(span.first)?
+			}
+			for j in change.leaving.first..change.leaving.end {
+				_ = state.update(values.at(j)?, false, this.metric)?
+			}
+			for j in change.entering.first..change.entering.end {
+				if state.update(values.at(j)?, true, this.metric)? && extreme {
+					choices.push(j, order)?
+				}
+			}
+			previous = span
+			value := missing()
+			if this.metric == Metric.count {
+				if span.len >= windows.minimum {
+					value = float64(state.valid)
+				}
+			} else if state.valid >= windows.minimum {
+				if extreme {
+					if index := choices.front() {
+						value = values.at(index)?
+					}
+				} else if this.metric == Metric.sum {
+					value = state.total.total()
+				} else if state.valid != 0 {
+					value = state.total.total() / float64(state.valid)
+				}
+			}
+			output[i] = value
+		}
+	}
+}
