@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L9409-L9620
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L9916-L10055
+
+from std.database.sqlite3.btree.balance import finish_root, rebalance
+from std.database.sqlite3.btree.block import Block
+from std.database.sqlite3.btree.cursor import Cursor, Position
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.node import Node
+from std.database.sqlite3.btree.overflow import release_chain
+from std.database.sqlite3.pager.core import Pager
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+enum Change {
+	insert
+	replace
+	erase
+}
+
+@private
+struct Chain {
+	var head uint32
+	var length usize
+}
+
+@private @pure
+func overflow(store Pager, site Position) Result<Chain> {
+	cell := site.cell(store)?
+	return Chain{head: cell.overflow, length: checked(cell.size - cell.payload.len)?}
+}
+
+// If the payload still fits in the same slot, the content, pointer
+// array and all other records on the page can stay where they are.
+@private @pure
+func overwrite_offset(store Pager, site Position, size usize) Result<usize?> {
+	page := Node.open(store.read(site.id)?, site.id, store.layout)?
+	cell := page.cell(site.slot)?
+	if cell.overflow != 0 || cell.size != size {
+		return null
+	}
+	pos := page.slot(site.slot)?
+	return checked(pos + (cell.encoded.len - size))?
+}
+
+@private
+func unwind(@borrow_mut store Pager, path Cursor, first usize, @borrow_mut input Block,
+		@borrow_mut ancestor Block, pending_level usize?, append_only bool) Result {
+	scoped parent := Block.new()?
+	level := first
+	replacement := pending_level
+	for {
+		site := path.step(level)?
+		if level == 0 {
+			return finish_root(store, site.id, input)
+		}
+		space := checked(store.layout.usable - input.kind.prefix_size(site.id))?
+		weight := input.weight()?
+		sparse := weight < space / 3
+		if !sparse && weight <= space {
+			input.publish(store, site.id, 0, input.items.len, input.right)?
+			if higher := replacement {
+				level = higher
+				swap_storage(input, ancestor)
+				replacement = null
+				continue
+			}
+			return
+		}
+		level--
+		up := path.step(level)?
+		if (replacement ?? first) == level {
+			swap_storage(parent, ancestor)
+			replacement = null
+		} else {
+			parent.load(Node.open(store.read(up.id)?, up.id, store.layout)?)?
+		}
+		quick := append_only && input.kind == Kind.table_leaf && up.slot == parent.items.len
+		rebalance(store, parent, up.slot, site.id, input, sparse, quick)?
+		swap_storage(input, parent)
+	}
+}
+
+// The cursor must still be positioned by seek_row or seek_index.
+// Replacement preserves the search key. A changed key is a delete
+// followed by an insertion in the caller's statement savepoint.
+func edit(@borrow_mut store Pager, path Cursor, action Change, key int64, payload byte[]) Result {
+	leaf := checked(path.height() - 1)?
+	level := leaf
+	if action != Change.insert {
+		if found := path.candidate()? {
+			level = found
+		} else {
+			return_err CommonError.NotFound
+		}
+	}
+	site := path.step(level)?
+	if action == Change.replace {
+		if offset := overwrite_offset(store, site, payload.len)? {
+			(store.edit(site.id)?).copy_at(offset, payload)?
+			return
+		}
+	}
+	scoped page := Block.new()?
+	scoped ancestor := Block.new()?
+	page.load(Node.open(store.read(site.id)?, site.id, store.layout)?)?
+	append_only := action == Change.insert && site.slot == page.items.len
+	var pending_level usize?
+	var child uint32
+	if action != Change.insert {
+		child = (page.items.remove(site.slot)?).child
+		chain := overflow(store, site)?
+		if chain.head != 0 {
+			release_chain(store, chain.head, chain.length)?
+		}
+	}
+	if action != Change.erase {
+		page.insert(store, site.slot, key, payload, child)?
+	} else if level != leaf {
+		// An interior index record has a predecessor at the far right
+		// of its left subtree. Move it, including any overflow link.
+		pending_level = level
+		level = leaf
+		last := path.step(leaf)?
+		swap_storage(page, ancestor)
+		page.load(Node.open(store.read(last.id)?, last.id, store.layout)?)?
+		if page.kind != Kind.index_leaf || last.slot != page.items.len {
+			return_err CommonError.InvalidValue
+		}
+		pivot := page.items.pop()?
+		ancestor.append(pivot.key, child, page.data(pivot)?)?
+		ancestor.position(site.slot)?
+	}
+	unwind(store, path, level, page, ancestor, pending_level, append_only)?
+}

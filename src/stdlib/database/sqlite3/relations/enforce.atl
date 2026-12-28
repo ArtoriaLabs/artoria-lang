@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/foreignkeys.html#fk_actions
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/fkey.c#L889-L1065
+
+from std.collections.byte_table import ByteTable
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.relations.lookup import Lookup, unchanged
+from std.database.sqlite3.relations.model import Link
+from std.database.sqlite3.relations.verify import Pending
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.storage.history import History
+from std.database.sqlite3.storage.range import Terms
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.errors import CommonError
+
+struct Policy {
+	var enabled, defer_all bool
+}
+
+struct Enforcement {
+	var policy Policy
+	var immediate, deferred Pending
+
+	func missing(link Link, signature byte[]) Result {
+		if link.rule.deferred || this.policy.defer_all {
+			this.deferred.add(link, signature)?
+		} else {
+			this.immediate.add(link, signature)?
+		}
+	}
+
+	// Probe only the foreign keys of changed records. Other orphaned
+	// rows, if any, remain visible through foreign_key_check.
+	func children(catalog Catalog, source Entry, layout Layout, changes History,
+			@borrow_mut data bytes, store Pager) Result {
+		@borrow plan := catalog.definition(source)?
+		scoped lookup := Lookup.new()?
+		for i in usize(0)..plan.references.len {
+			scoped link := Link.new()?
+			link.resolve(catalog, source, i, layout)?
+			for j in usize(0)..changes.len() {
+				event := changes.at(j)?
+				if event.after.len == 0 || unchanged(link, event.before, event.after, data.view(), store.header.encoding, false)? {
+					continue
+				}
+				if lookup.prepare(link, event.after, data)? && !lookup.present(link, data.view(), store)? {
+					lookup.identify(link, data.view())?
+					this.missing(link, lookup.signature.view())?
+				}
+			}
+		}
+	}
+}
+
+struct Match {
+	var action K
+	var index usize
+	var deleting bool
+}
+
+// Index all changed parent keys together. Even with no index on the
+// child columns, a multi-row delete requires only one child scan.
+struct Actions {
+	var link Link
+	@private var lookup Lookup
+	@private var keys ByteTable<usize>
+
+	func prepare(changes History, @borrow_mut data bytes, store Pager) Result<bool> {
+		for i in usize(0)..changes.len() {
+			event := changes.at(i)?
+			if event.before.len == 0 || unchanged(this.link, event.before, event.after, data.view(), store.header.encoding, true)? {
+				continue
+			}
+			if this.lookup.prepare(this.link, event.before, data, parent: true)? {
+				this.lookup.identify(this.link, data.view())?
+				_ = this.keys.intern(this.lookup.signature.view(), i)?
+			}
+		}
+		return this.keys.len() != 0
+	}
+
+	// A single key can drive the child's index. Different affinities
+	// require comparing converted values, which may not be adjacent
+	// in the child's own ordering.
+	func constrain(changes History, table Table, @borrow_mut terms Terms) Result {
+		if this.keys.len() != 1 {
+			return
+		}
+		event := changes.at(this.keys.value(1)?)?
+		for pair in this.link.pairs {
+			property := (table.fields.at(pair.child)?).property
+			if property.affinity == pair.property.affinity {
+				primary := pair.child == (table.identity ?? table.fields.len)
+				terms.equality(pair.child, pair.property.collation, event.before.at(pair.parent)?, primary)?
+			}
+		}
+	}
+
+	func find(@borrow_mut state Enforcement, changes History, row Cell[], @borrow_mut data bytes,
+			store Pager) Result<Match?> {
+		if !this.lookup.prepare(this.link, row, data)? {
+			return null
+		}
+		this.lookup.identify(this.link, data.view())?
+		id := this.keys.find(this.lookup.signature.view())?
+		if id == 0 {
+			return null
+		}
+		index := this.keys.value(id)?
+		deleting := (changes.at(index)?).after.len == 0
+		action := deleting ? this.link.rule.on_delete : this.link.rule.on_update
+		switch action {
+			case K.cascade_kw, K.null_kw, K.default_kw:
+				return Match{action: action, index: index, deleting: deleting}
+			case K.restrict_kw:
+				if !state.policy.defer_all {
+					return_err CommonError.InvalidValue
+				}
+			default:
+		}
+		if !this.lookup.present(this.link, data.view(), store)? {
+			state.missing(this.link, this.lookup.signature.view())?
+		}
+		return null
+	}
+}

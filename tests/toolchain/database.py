@@ -3,6 +3,7 @@
 
 """Exchange SQLite files, writer locks and unfinished transactions."""
 
+import random
 import sqlite3
 import subprocess
 import sys
@@ -156,11 +157,54 @@ os._exit(0)
         check(db, [(1, "committed-new", bytes(10)), (9000, "🚀", b"\x00\xff")])
 
 
+def indexed_edits(program: Path, path: Path, without_rowid: bool) -> None:
+    """Use the same mixed write workload on a file from each engine."""
+    suffix = " WITHOUT ROWID" if without_rowid else ""
+    statements = [
+        "BEGIN",
+        "CREATE TABLE edits(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE, "
+        "v INTEGER, body BLOB, doubled INTEGER AS (v*2) STORED)" + suffix,
+        "CREATE INDEX ordered ON edits(v DESC,name)",
+        "CREATE INDEX filtered ON edits(lower(name),v) WHERE v>4",
+        "CREATE UNIQUE INDEX negative ON edits(doubled) WHERE v<0",
+    ]
+    for i in range(260):
+        key = i * 113 % 263
+        statements.append(f"INSERT INTO edits VALUES({key},'A{key}',{key % 49},zeroblob({key * 32 % 1340}))")
+    rng = random.Random(521)
+    for _ in range(650):
+        key, target, size = (rng.randrange(340) for _ in range(3))
+        name = f"B{target % 113}"
+        value = size % 64 - 7
+        statements.append(rng.choice([
+            f"REPLACE INTO edits VALUES({key},'{name}',{value},zeroblob({size}))",
+            f"DELETE FROM edits WHERE name=lower('{name}')",
+            f"UPDATE OR REPLACE edits SET name='{name}',v={value} WHERE id={key}",
+            f"UPDATE OR IGNORE edits SET id={key},body=zeroblob({size}) WHERE id={target}",
+            f"INSERT INTO edits VALUES({key},'{name}',{value},zeroblob(1)) "
+            "ON CONFLICT DO UPDATE SET body=excluded.body",
+        ]))
+    statements.append("COMMIT")
+    script = ";\n".join(statements) + ";"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("PRAGMA page_size=512; PRAGMA user_version=1")
+    source = path.with_suffix(".sql")
+    source.write_text(script, encoding="utf-8")
+    run([program, path, "script", source])
+    with closing(sqlite3.connect(":memory:")) as expected, closing(sqlite3.connect(path)) as actual:
+        expected.executescript(script)
+        assert actual.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        for query in ("SELECT * FROM edits ORDER BY id", "PRAGMA index_list(edits)"):
+            assert actual.execute(query).fetchall() == expected.execute(query).fetchall()
+
+
 def verify(compiler: Path, work: Path) -> None:
     program = work / ("database.exe" if sys.platform == "win32" else "database")
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
+        indexed_edits(program, root / "edits.db", False)
+        indexed_edits(program, root / "primary.db", True)
         wal_recovery(program, root / "unfinished.db")
         path = root / "created.db"
         run([program, path, "create"])

@@ -5,6 +5,7 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L5608-L5751
 
 from std.collections.map import Map
+from std.database.sqlite3.btree.cursor import Cursor
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch
 from std.database.sqlite3.data.lookup import IntegerIndex
@@ -14,17 +15,29 @@ from std.database.sqlite3.mutation.values import Validation
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.schema.catalog import Catalog, Entry
 from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.schema.index import auto_name
 from std.database.sqlite3.storage.scan import scan, Bounds
+from std.database.sqlite3.storage.history import History
+from std.database.sqlite3.storage.update import update
+from std.database.sqlite3.storage.range import Terms
 from std.database.sqlite3.storage.write import replace
+import std.database.sqlite3.storage.seek
 from std.database.sqlite3.storage.sequence import Counter
 from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Statement
+from std.database.sqlite3.syntax.tree import Tree, Relation
 from std.database.sqlite3.value import Kind
 from std.database.sqlite3.vm.frame import Frame
 from std.crypto.random import fill
 from std.errors import CommonError
 
+struct Probe {
+	var guard, clause usize
+	var policy K
+}
+
 struct Collision {
-	var row, guard usize
+	var row, clause usize
 	var policy K
 }
 
@@ -43,6 +56,10 @@ struct Target {
 	var triggers List<Entry>
 	var probe IntegerIndex
 	var dirty bool
+	@private var partial, upper_known bool
+	var tracking bool
+	var history History
+	@private var known Map<int64, bool>
 
 	@private
 	func constraints(@borrow_mut frame Frame, catalog Catalog) Result {
@@ -51,7 +68,15 @@ struct Target {
 				continue
 			}
 			pending guard := Guard.new()?
-			guard.spec.constraint_key(this.table, key)?
+			if key.primary && this.table.without_rowid {
+				guard.path.root = this.entry.root
+				guard.path.primary = true
+				guard.path.spec.constraint_key(this.table, key)?
+			} else {
+				scoped label := auto_name(catalog.text(this.entry.name)?, key.sequence)?
+				index := catalog.find(label, K.index_kw)?
+				guard.setup(frame, catalog, index, this.table, this.rows.layout)?
+			}
 			guard.policy = key.conflict
 			this.guards.append(move(guard))?
 		}
@@ -71,19 +96,90 @@ struct Target {
 		}
 	}
 
-	func load(@borrow_mut frame Frame, catalog Catalog, pager Pager, name, qualifier string) Result {
+	@private @no_heap
+	func prepare_insert(pager Pager) Result<bool> {
+		if !this.table.without_rowid {
+			var cursor Cursor
+			cursor.reset(pager, this.entry.root, descending: true)?
+			if item := cursor.next(pager)? {
+				this.upper_known = true
+				this.maximum = item.key
+				// At the upper limit the rowid allocator probes random free
+				// IDs. It needs a complete set of occupied IDs.
+				return this.maximum < 9223372036854775807 || this.table.auto
+			}
+		}
+		return true
+	}
+
+	func describe(@borrow_mut frame Frame, catalog Catalog, name, qualifier string) Result {
 		this.entry = catalog.find(name, K.table_kw)?
 		@borrow plan := catalog.definition(this.entry)?
 		this.table.describe_table(plan, qualifier, this.rows.layout)?
 		this.validation.setup(frame, plan, this.table, this.rows.layout)?
-		scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
 		this.constraints(frame, catalog)?
-		this.removed.resize(this.rows.count)?
+	}
+
+	func related(@borrow_mut frame Frame, catalog Catalog, pager Pager, terms Terms) Result {
+		@borrow plan := catalog.definition(this.entry)?
+		if this.triggers.len == 0 {
+			this.partial = seek.bounded(frame, plan.tree, pager, catalog, Relation{}, this.entry,
+				plan, this.table, terms, this.rows)?
+		} else {
+			scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
+		}
+		this.admit(frame.data, catalog)?
+	}
+
+	func load(@borrow_mut frame Frame, catalog Catalog, pager Pager, name, qualifier string,
+			tree Tree, statement Statement, batch bool = false) Result {
+		this.describe(frame, catalog, name, qualifier)?
+		@borrow plan := catalog.definition(this.entry)?
+		// Batches and triggers can revisit every previously modified row.
+		// Retain that set once. Other statements can use the SELECT planner.
+		if !batch && this.triggers.len == 0 && statement.kind != K.insert_kw {
+			this.partial = seek.read(frame, tree, pager, catalog, statement.relation,
+				statement.selection.filter, false, this.entry, plan, this.table, this.rows)?
+		} else if !batch && this.triggers.len == 0 && this.prepare_insert(pager)? {
+			this.partial = true
+		} else {
+			scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
+		}
 		if !this.table.without_rowid {
 			this.rowids.reserve(this.rows.count)?
 		}
-		for i in usize(0)..this.rows.count {
-			this.register(frame.data, catalog, i)?
+		this.admit(frame.data, catalog)?
+	}
+
+	@private
+	func admit(@borrow_mut data bytes, catalog Catalog) Result {
+		first := this.removed.len
+		this.removed.resize(this.rows.count)?
+		for i in first..this.rows.count {
+			this.register(data, catalog, i)?
+		}
+	}
+
+	// Bring in conflicting rows before choosing the conflict action.
+	// This includes the old values needed by DO UPDATE and REPLACE.
+	func discover(@borrow_mut frame Frame, catalog Catalog, pager Pager, row Cell[]) Result {
+		if !this.partial {
+			return
+		}
+		@borrow plan := catalog.definition(this.entry)?
+		if !this.table.without_rowid {
+			id := (row.at(this.table.fields.len)?).bits
+			if (!this.upper_known || id <= this.maximum) && this.known.find(id)? == null {
+				this.known.set(id, true)?
+				scan(frame, pager, this.entry.root, plan, this.table, Bounds{first: id, last: id}, this.rows)?
+				this.admit(frame.data, catalog)?
+			}
+		}
+		for i in usize(0)..this.guards.len {
+			if (this.guards.at_mut(i)?).unseen(frame.data, catalog, row)? {
+				seek.fetch(frame, pager, this.entry.root, plan, this.table, (this.guards.at(i)?).path, this.rows)?
+				this.admit(frame.data, catalog)?
+			}
 		}
 	}
 
@@ -92,7 +188,10 @@ struct Target {
 		row := this.rows.row(index)?
 		if !this.table.without_rowid {
 			key := (row.at(this.table.fields.len)?).bits
-			if this.rowids.len == 0 || key > this.maximum {
+			if this.partial {
+				this.known.set(key, true)?
+			}
+			if (!this.partial && this.rowids.len == 0) || key > this.maximum {
 				this.maximum = key
 			}
 			this.rowids.set(key, index)?
@@ -173,28 +272,24 @@ struct Target {
 		return index
 	}
 
-	func collision(@borrow_mut data bytes, catalog Catalog, row Cell[], skip usize) Result<Collision?> {
-		if !this.table.without_rowid {
-			key := (row.at(this.table.fields.len)?).bits
-			if slot := this.rowids.find(key)? {
-				index := this.rowids.values().at(slot)?
-				if index != skip {
-					var conflict K
-					if this.table.identity != null {
-						if primary := this.table.primary {
-							conflict = (this.table.constraints.at(primary)?).conflict
-						}
+	func collision(@borrow_mut data bytes, catalog Catalog, row Cell[], skip usize, order Probe[]) Result<Collision?> {
+		for item in order {
+			if item.guard == 0 {
+				key := (row.at(this.table.fields.len)?).bits
+				if slot := this.rowids.find(key)? {
+					index := this.rowids.values().at(slot)?
+					if index != skip {
+						return Collision{row: index, policy: item.policy, clause: item.clause}
 					}
-					return Collision{row: index, policy: conflict}
 				}
-			}
-		}
-		for i, (@borrow_mut guard) in this.guards {
-			id := guard.key(data, catalog, row)?
-			if id != 0 {
-				position := guard.entries.value(id)?
-				if position != 0 && position - 1 != skip {
-					return Collision{row: position - 1, guard: checked(i + 1)?, policy: guard.policy}
+			} else {
+				@borrow_mut guard := this.guards.at_mut(item.guard - 1)?
+				id := guard.key(data, catalog, row)?
+				if id != 0 {
+					position := guard.entries.value(id)?
+					if position != 0 && position - 1 != skip {
+						return Collision{row: position - 1, policy: item.policy, clause: item.clause}
+					}
 				}
 			}
 		}
@@ -202,12 +297,21 @@ struct Target {
 	}
 
 	func remove(@borrow_mut data bytes, catalog Catalog, index usize) Result {
+		if this.partial || this.tracking {
+			var empty Cell[0]
+			this.history.record(this.rows.row(index)?, empty[..])?
+		}
 		this.unregister(data, catalog, index)?
 		this.removed.set(index, true)?
 		this.dirty = true
 	}
 
 	func store(@borrow_mut data bytes, catalog Catalog, row Cell[], index usize) Result {
+		if this.partial || this.tracking {
+			var empty Cell[0]
+			before := index == this.rows.count ? empty[..] : this.rows.row(index)?
+			this.history.record(before, row)?
+		}
 		if index == this.rows.count {
 			this.rows.append(row)?
 			this.removed.append(false)?
@@ -224,6 +328,9 @@ struct Target {
 		this.counter.flush(frame, catalog, pager, this.entry)?
 		if !this.dirty {
 			return
+		}
+		if this.partial {
+			return update(frame, catalog, this.entry, this.table, this.rows.layout, this.history, pager)
 		}
 		var kept usize
 		width := this.rows.layout.len()

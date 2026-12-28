@@ -1,0 +1,181 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/foreignkeys.html#fk_indexes
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/fkey.c#L155-L299
+
+from std.database.sqlite3.data.layout import Layout, Property
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.schema.index import IndexSpec, auto_name
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Reference, Rule
+from std.database.sqlite3.syntax.tree import Flags
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+struct Pair {
+	var child, parent usize
+	var property Property
+	var descending bool
+}
+
+// The parent must be a complete, non-partial unique key using each
+// column's declared collation. Keep pairs in storage order so a lookup
+// can descend the actual index even for a permuted REFERENCES list.
+struct Link {
+	var pairs List<Pair>
+	var owner, target Entry
+	var rule Rule
+	var ordinal usize
+	var root uint32
+	var integer bool
+
+	@private
+	func sources(child Plan, ref Reference, layout Layout) Result {
+		if ref.rule.columns == 0 {
+			this.pairs.append(Pair{child: ref.column})?
+		} else {
+			id := ref.rule.columns
+			for id != 0 {
+				node := child.tree.node(id)
+				slot := layout.index(child.name(node.token))?
+				if (layout.columns.at(slot)?).rowid {
+					return_err CommonError.InvalidArgument
+				}
+				this.pairs.append(Pair{child: slot})?
+				id = node.next
+			}
+		}
+	}
+
+	@private @no_heap
+	func destinations(child Plan, parent Table, layout Layout) Result {
+		id := this.rule.referenced
+		if id == 0 {
+			keys := parent.primary_key()?
+			if keys.len != this.pairs.len {
+				return_err CommonError.InvalidArgument
+			}
+			for i, key in keys {
+				(this.pairs.at_mut(i)?).parent = key.index
+			}
+		} else {
+			for @borrow_mut pair in this.pairs {
+				if id == 0 {
+					return_err CommonError.InvalidArgument
+				}
+				node := child.tree.node(id)
+				pair.parent = layout.index(child.name(node.token))?
+				id = node.next
+			}
+			if id != 0 {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		for @borrow_mut pair in this.pairs {
+			pair.property = (parent.fields.at(pair.parent)?).property
+		}
+	}
+
+	@private @no_heap
+	func select_key(keys Key[]) Result<bool> {
+		if keys.len != this.pairs.len {
+			return false
+		}
+		for i, part in keys {
+			var found bool
+			for j in i..this.pairs.len {
+				pair := this.pairs.at(j)?
+				if pair.parent == part.index && pair.property.collation == part.rule {
+					pair.descending = part.flags.has(Flags.descending)
+					prior := this.pairs.at(i)?
+					this.pairs.set(j, prior)?
+					this.pairs.set(i, pair)?
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+
+	@private
+	func select_index(catalog Catalog, parent Table, layout Layout) Result {
+		name := catalog.text(this.target.name)?
+		if alias := parent.identity {
+			if this.pairs.len == 1 && this.pairs[0].parent == alias {
+				this.integer = true
+				this.root = this.target.root
+				return
+			}
+		}
+		for constraint in parent.constraints {
+			if constraint.sequence == 0 || !this.select_key(parent.key_parts(constraint)?)? {
+				continue
+			}
+			if constraint.primary && parent.without_rowid {
+				this.root = this.target.root
+			} else {
+				scoped label := auto_name(name, constraint.sequence)?
+				this.root = (catalog.find(label, K.index_kw)?).root
+			}
+			return
+		}
+		for index in catalog.entries {
+			if index.kind != K.index_kw || index.plan == 0 || !(catalog.text(index.table)?).equal_fold_ascii(name) {
+				continue
+			}
+			@borrow plan := catalog.definition(index)?
+			def := plan.statement.definition
+			if def.filter != 0 || !def.unique {
+				continue
+			}
+			scoped frame := Frame.new()?
+			frame.configure(plan.tree, frame.context)?
+			scoped spec := IndexSpec.new()?
+			spec.describe(frame, catalog, index, parent, layout)?
+			scoped keys := List<Key>.new(spec.prefix)?
+			for i in usize(0)..spec.prefix {
+				part := spec.parts.at(i)?
+				if part.expr != 0 {
+					break
+				}
+				key := spec.keys.at(i)?
+				key.index = part.slot
+				keys.append(key)?
+			}
+			if keys.len == spec.prefix && this.select_key(keys.view())? {
+				this.root = index.root
+				return
+			}
+		}
+		return_err CommonError.InvalidArgument
+	}
+
+	func resolve(catalog Catalog, source Entry, index usize, columns Layout, missing bool = false) Result {
+		this.owner = source
+		this.ordinal = index
+		@borrow child := catalog.definition(source)?
+		ref := child.references.at(index)?
+		this.rule = ref.rule
+		this.sources(child, ref, columns)?
+		name := child.name(this.rule.parent)
+		if entry := catalog.lookup(name, K.table_kw)? {
+			this.target = entry
+		} else if missing {
+			return
+		} else {
+			return_err CommonError.NotFound
+		}
+		scoped parent := Table.new()?
+		scoped layout := Layout.new()?
+		parent.describe_table(catalog.definition(this.target)?, name, layout)?
+		this.destinations(child, parent, layout)?
+		this.select_index(catalog, parent, layout)?
+	}
+}

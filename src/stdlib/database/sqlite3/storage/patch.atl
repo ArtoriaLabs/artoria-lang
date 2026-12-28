@@ -1,0 +1,119 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L5770-L6000
+// https://sqlite.org/fileformat2.html#representation_of_sql_tables
+// https://sqlite.org/fileformat2.html#representation_of_sql_indices
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.edit import Change, edit
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.format.encode import Encoder
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.history import History
+from std.database.sqlite3.storage.prefix import Prefix, Component
+from std.database.sqlite3.storage.write import encode_row
+from std.database.sqlite3.syntax.tree import Flags
+from std.database.sqlite3.value import Kind
+from std.errors import CommonError
+
+@private @pure
+func identical(a, b Cell, data byte[]) Result<bool> {
+	if a.kind != b.kind || a.length != b.length {
+		return false
+	}
+	if a.bits == b.bits {
+		return true
+	}
+	if a.kind == Kind.text || a.kind == Kind.blob {
+		return (a.span(data)?).compare(b.span(data)?) == 0
+	}
+	return false
+}
+
+@pure
+func unchanged(before, after Cell[], keys Key[], data byte[]) Result<bool> {
+	if before.len == 0 || after.len == 0 {
+		return false
+	}
+	for key in keys {
+		if !identical(before.at(key.index)?, after.at(key.index)?, data)? {
+			return false
+		}
+	}
+	return true
+}
+
+struct Writer {
+	var encoder Encoder
+	var payload bytes
+	@private var parts List<Component>
+	@private var overflow, scratch bytes
+
+	@private
+	func seek(store Pager, root uint32, row Cell[], keys Key[], data byte[], @borrow_mut path Cursor) Result<bool> {
+		this.parts.clear()
+		for part in keys {
+			this.parts.append(Component{
+				value: row.at(part.index)?, rule: part.rule, descending: part.flags.has(Flags.descending),
+			})?
+		}
+		key := Prefix{components: this.parts.view(), arena: data, encoding: store.header.encoding}
+		return key.locate(store, root, path, this.overflow, this.scratch)
+	}
+
+	// A missing source or unexpected duplicate means a tree is out of
+	// sync with the rows validated by the statement. Abort before editing.
+	func write(@borrow_mut pager Pager, root uint32, action Change, row Cell[], keys Key[], data byte[],
+			rowid int64? = null) Result {
+		var path Cursor
+		var found bool
+		var number int64
+		if id := rowid {
+			number = id
+			path.seek_row(pager, root, id)?
+			if level := path.candidate()? {
+				site := path.step(level)?
+				found = (site.cell(pager)?).key == id
+			}
+		} else {
+			found = this.seek(pager, root, row, keys, data, path)?
+		}
+		if found == (action == Change.insert) {
+			return_err CommonError.InvalidValue
+		}
+		this.payload.clear()
+		if action != Change.erase {
+			this.encoder.write(this.payload)?
+		}
+		edit(pager, path, action, number, this.payload.view())?
+	}
+
+	func table_rows(@borrow_mut pager Pager, root uint32, table Table, edits History, data byte[]) Result {
+		this.encoder.configure(pager.header)
+		var alias Key[1]
+		alias[0] = Key{index: table.fields.len}
+		keys := table.without_rowid ? table.primary_key()? : alias[..]
+		for i in usize(0)..edits.len() {
+			item := edits.at(i)?
+			same := unchanged(item.before, item.after, keys, data)?
+			var rowid int64?
+			if !same && item.before.len != 0 {
+				if !table.without_rowid {
+					rowid = (item.before.at(table.fields.len)?).bits
+				}
+				this.write(pager, root, Change.erase, item.before, keys, data, rowid)?
+			}
+			if item.after.len != 0 {
+				id := encode_row(this.encoder, table, item.after, data)?
+				if !table.without_rowid {
+					rowid = id
+				}
+				action := same ? Change.replace : Change.insert
+				this.write(pager, root, action, item.after, keys, data, rowid)?
+			}
+		}
+	}
+}

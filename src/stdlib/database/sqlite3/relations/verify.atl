@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/pragma.html#pragma_foreign_key_check
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/fkey.c#L23-L70
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L1510-L1608
+
+from std.collections.byte_table import ByteTable
+from std.collections.map import Map
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.relations.lookup import Lookup
+from std.database.sqlite3.relations.model import Link
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import scan, Bounds
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+// Retain the identities of missing references. Transaction entry can
+// already contain unrelated orphans left by foreign_keys=OFF.
+struct Issue {
+	var owner int64
+	var key bytes
+}
+
+struct Pending {
+	var issues List<@owned Issue>
+
+	func add(link Link, key byte[]) Result {
+		pending issue := Issue.new()?
+		issue.owner = link.owner.rowid
+		issue.key.extend(key)?
+		this.issues.append(move(issue))?
+	}
+
+	func retain(@borrow_mut other Pending) Result {
+		this.issues.ensure_capacity(checked(this.issues.len + other.issues.len)?)?
+		for other.issues.len > 0 {
+			this.issues.append_reserved(other.issues.pop()?)?
+		}
+	}
+
+	@readonly
+	func verify(catalog Catalog, store Pager) Result {
+		if this.issues.len == 0 {
+			return
+		}
+		scoped check := Inspection.new()?
+		for issue in this.issues {
+			check.owners.set(issue.owner, true)?
+			_ = check.keys.intern(issue.key.view(), true)?
+		}
+		scoped frame := Frame.new()?
+		frame.context.encoding = store.header.encoding
+		scoped unused := Batch.new()?
+		check.run(catalog, store, "", frame, unused)?
+	}
+}
+
+struct Inspection {
+	var report bool
+	var keys ByteTable<bool>
+	var owners Map<int64, bool>
+
+	@private
+	func inspect(catalog Catalog, store Pager, entry Entry, @borrow_mut frame Frame, @borrow_mut output Batch) Result {
+		@borrow plan := catalog.definition(entry)?
+		if plan.references.len == 0 {
+			return
+		}
+		scoped rows := Batch.new()?
+		scoped table := Table.new()?
+		name := catalog.text(entry.name)?
+		table.describe_table(plan, name, rows.layout)?
+		count := plan.references.len
+		scoped links := List<@owned Link>.new(count)?
+		for i in usize(0)..count {
+			pending link := Link.new()?
+			link.resolve(catalog, entry, count - 1 - i, rows.layout, missing: true)?
+			links.append(move(link))?
+		}
+		scoped reader := Frame.new()?
+		reader.context = frame.context
+		scan(reader, store, entry.root, plan, table, Bounds{}, rows)?
+		scoped lookup := Lookup.new()?
+		for i in usize(0)..rows.count {
+			row := rows.row(i)?
+			for id in usize(0)..links.len {
+				@borrow link := links.at(id)?
+				if !lookup.prepare(link, row, reader.data)? {
+					continue
+				}
+				if !this.report {
+					lookup.identify(link, reader.data.view())?
+					if this.keys.find(lookup.signature.view())? == 0 {
+						continue
+					}
+				}
+				if lookup.present(link, reader.data.view(), store)? {
+					continue
+				}
+				if !this.report {
+					return_err CommonError.InvalidValue
+				}
+				var values Cell[4]
+				values[0] = frame.string_value(name)?
+				if !table.without_rowid {
+					values[1] = row.at(table.fields.len)?
+				}
+				values[2] = frame.string_value(plan.name(link.rule.parent))?
+				values[3] = Cell.integer(int64.try_from(id)?)
+				output.append(values)?
+			}
+		}
+	}
+
+	func run(catalog Catalog, store Pager, filter string, @borrow_mut frame Frame, @borrow_mut output Batch) Result {
+		if filter.len != 0 {
+			entry := catalog.find(filter, K.table_kw)?
+			return this.inspect(catalog, store, entry, frame, output)
+		}
+		for entry in catalog.entries {
+			if entry.kind == K.table_kw && (this.report || this.owners.find(entry.rowid)? != null) {
+				this.inspect(catalog, store, entry, frame, output)?
+			}
+		}
+	}
+}

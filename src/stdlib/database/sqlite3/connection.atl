@@ -14,8 +14,11 @@ from std.fs.path import Path
 from std.fs.options import OpenMode
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.pager.transactions import Transactions
+from std.database.sqlite3.relations.enforce import Policy
+from std.database.sqlite3.relations.verify import Pending
 from std.database.sqlite3.rows import Rows
 import std.database.sqlite3.pragma.run as pragma
+import std.database.sqlite3.pragma.foreign as foreign
 from std.database.sqlite3.schema.catalog import Catalog
 import std.database.sqlite3.schema.change
 import std.database.sqlite3.mutation.run as mutation
@@ -54,6 +57,9 @@ struct Database {
 	@private var catalog Catalog
 	@private var transactions Transactions
 	@private var counters Context
+	@private var references Policy
+	@private var deferred Pending
+	@private var recursive_triggers bool
 	@private var auto_checkpoint uint32 = 1000
 
 	@private
@@ -62,6 +68,7 @@ struct Database {
 		pending this.pager = move(source)
 		pending this.catalog = Catalog.new()?
 		pending this.transactions = Transactions.new()?
+		pending this.deferred = Pending.new()?
 		this.catalog.load(this.pager)?
 	}
 
@@ -93,6 +100,7 @@ struct Database {
 
 	@no_heap
 	func destroy() {
+		this.deferred.destroy()
 		this.transactions.destroy()
 		this.catalog.destroy()
 		this.pager.destroy()
@@ -176,11 +184,17 @@ struct Database {
 
 	@private
 	func publish() Result {
+		if this.deferred.issues.len != 0 {
+			this.refresh()?
+			this.deferred.verify(this.catalog, this.pager)?
+		}
 		writing := this.pager.dirty().len != 0
 		if writing {
 			this.backing.commit(this.pager)?
 		}
 		this.transactions.clear()
+		this.deferred.issues.clear()
+		this.references.defer_all = false
 		this.backing.release()?
 		if writing && this.auto_checkpoint != 0 && this.backing.frames() >= this.auto_checkpoint {
 			_ = this.backing.checkpoint(Checkpoint.passive)?
@@ -210,6 +224,8 @@ struct Database {
 		}
 		this.pager.discard()
 		this.transactions.clear()
+		this.deferred.issues.clear()
+		this.references.defer_all = false
 		this.backing.release()?
 		this.refresh()?
 	}
@@ -219,14 +235,15 @@ struct Database {
 			this.finish_statement()?
 			return_err problem
 		}
-		if this.transactions.save(this.pager, name) is Result.Err(problem) {
+		if this.transactions.save(this.pager, name, this.deferred.issues.len) is Result.Err(problem) {
 			this.finish_statement()?
 			return_err problem
 		}
 	}
 
 	func rollback_to(name string) Result {
-		this.transactions.rollback_to(this.pager, name)?
+		count := this.transactions.rollback_to(this.pager, name)?
+		this.deferred.issues.truncate(count)?
 		this.refresh()?
 	}
 
@@ -243,10 +260,20 @@ struct Database {
 				return pragma.write(plan, this.pager)
 			case K.insert_kw, K.update_kw, K.delete_kw:
 				scoped triggers := mutation.Triggers.new()?
+				triggers.recursive = this.recursive_triggers
+				triggers.constraints.policy = this.references
 				if input is Execution.Many(sets) {
 					mutation.repeat(triggers, frame, this.catalog, this.pager, plan, sets.values, sets.count, result)?
 				} else {
 					mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
+				}
+				if this.references.enabled {
+					triggers.constraints.immediate.verify(this.catalog, this.pager)?
+					if this.in_transaction() {
+						this.deferred.retain(triggers.constraints.deferred)?
+					} else {
+						triggers.constraints.deferred.verify(this.catalog, this.pager)?
+					}
 				}
 			case K.create_kw, K.drop_kw, K.alter_kw:
 				scoped edited := Catalog.new()?
@@ -256,7 +283,23 @@ struct Database {
 				} else if plan.statement.kind == K.alter_kw {
 					alter.execute(this.pager, edited, frame, plan)?
 				} else {
-					change.drop(this.pager, edited, frame, plan)?
+					if this.references.enabled && plan.statement.definition.kind == K.table_kw &&
+							edited.lookup(plan.table_name(), K.table_kw)? != null {
+						scoped triggers := mutation.Triggers.new()?
+						triggers.recursive = this.recursive_triggers
+						triggers.constraints.policy = this.references
+						mutation.drop_rows(triggers, frame, edited, this.pager, plan)?
+						triggers.constraints.immediate.verify(edited, this.pager)?
+						if !this.in_transaction() {
+							triggers.constraints.deferred.verify(edited, this.pager)?
+						}
+						change.drop(this.pager, edited, frame, plan)?
+						if this.in_transaction() {
+							this.deferred.retain(triggers.constraints.deferred)?
+						}
+					} else {
+						change.drop(this.pager, edited, frame, plan)?
+					}
 				}
 			default:
 				return_err CommonError.Unsupported
@@ -317,6 +360,29 @@ struct Database {
 	func setting(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		name := plan.table_name()
 		value := pragma.argument(plan)
+		if name.equal_fold_ascii("foreign_keys") {
+			if plan.statement.argument != 0 {
+				if !this.in_transaction() {
+					this.references.enabled = pragma.enabled(value)
+				}
+				return
+			}
+			return pragma.single(result, "foreign_keys", Cell.boolean(this.references.enabled))
+		}
+		if name.equal_fold_ascii("defer_foreign_keys") {
+			if plan.statement.argument != 0 {
+				this.references.defer_all = pragma.enabled(value)
+				return
+			}
+			return pragma.single(result, "defer_foreign_keys", Cell.boolean(this.references.defer_all))
+		}
+		if name.equal_fold_ascii("recursive_triggers") {
+			if plan.statement.argument != 0 {
+				this.recursive_triggers = pragma.enabled(value)
+				return
+			}
+			return pragma.single(result, "recursive_triggers", Cell.boolean(this.recursive_triggers))
+		}
 		if name.equal_fold_ascii("wal_checkpoint") {
 			return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
 		}
@@ -329,6 +395,12 @@ struct Database {
 		}
 		this.acquire()?
 		frame.context.encoding = this.pager.header.encoding
+		if name.equal_fold_ascii("foreign_key_list") {
+			return foreign.list(frame, this.catalog, value, result)
+		}
+		if name.equal_fold_ascii("foreign_key_check") {
+			return foreign.check(frame, this.catalog, this.pager, value, result)
+		}
 		if name.equal_fold_ascii("journal_mode") {
 			label := this.journal_mode(value)?
 			return pragma.single(result, "journal_mode", frame.string_value(label)?)
@@ -377,6 +449,9 @@ struct Database {
 				mark := this.pager.begin()?
 				if this.write(plan, input, frame, result) is Result.Err(problem) {
 					this.pager.rollback(mark)?
+					if item.kind == K.insert_kw || item.kind == K.update_kw || item.kind == K.delete_kw {
+						this.counters.changes = 0
+					}
 					return_err problem
 				}
 				this.pager.release(mark)?

@@ -1,0 +1,124 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2106-L2227
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/upsert.c#L94-L206
+
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.mutation.target import Target, Probe
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.syntax.equivalent import same
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Upsert
+from std.database.sqlite3.syntax.tree import Op, Tree
+from std.errors import CommonError
+
+@private @pure
+func handles(tree Tree, clause Upsert, catalog Catalog, target Target, index usize) Result<bool> {
+	if index == 0 {
+		key := tree.node(clause.keys)
+		expr := tree.node(key.left)
+		name := expr.op == Op.collate ? tree.node(expr.left) : expr
+		if key.next != 0 || name.op != Op.column {
+			return false
+		}
+		slot := target.rows.layout.index(tree.text(name.token))?
+		return slot == target.table.fields.len || slot == (target.table.identity ?? target.table.fields.len)
+	}
+	@borrow guard := target.guards.at(index - 1)?
+	@borrow spec := guard.path.spec
+	if spec.filter != 0 {
+		@borrow plan := catalog.definition(guard.entry)?
+		if !same(plan.tree, spec.filter, tree, clause.predicate) {
+			return false
+		}
+	}
+	id := clause.keys
+	var count usize
+	for id != 0 {
+		count = checked(count + 1)?
+		id = tree.node(id).next
+	}
+	if count != spec.prefix {
+		return false
+	}
+	// SQLite accepts a permutation of the declared key columns.
+	for i in usize(0)..spec.prefix {
+		part := spec.parts.at(i)?
+		id = clause.keys
+		for id != 0 {
+			key := tree.node(id)
+			expr := tree.node(key.left)
+			candidate := expr.op == Op.collate ? expr.left : key.left
+			if expr.op == Op.collate && Collation.parse(tree.text(expr.right))? != (spec.keys.at(i)?).rule {
+				id = key.next
+				continue
+			}
+			if part.expr != 0 {
+				@borrow plan := catalog.definition(guard.entry)?
+				if same(plan.tree, part.expr, tree, candidate) {
+					break
+				}
+			} else {
+				name := tree.node(candidate)
+				if name.op == Op.column && target.rows.layout.index(tree.text(name.token))? == part.slot {
+					break
+				}
+			}
+			id = key.next
+		}
+		if id == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolve conflict targets once, before inspecting the input rows.
+// Targeted clauses take priority in source order. REPLACE comes last
+// so an IGNORE on another constraint can leave the old row intact.
+func prepare(plan Plan, first usize, catalog Catalog, target Target, @borrow_mut order List<Probe>) Result {
+	scoped available := List<Probe>.new()?
+	if !target.table.without_rowid {
+		var policy K
+		if target.table.identity != null {
+			if pos := target.table.primary {
+				policy = (target.table.constraints.at(pos)?).conflict
+			}
+		}
+		available.append(Probe{policy: policy})?
+	}
+	for i in usize(0)..target.guards.len {
+		position := target.guards.len - i
+		available.append(Probe{guard: position, policy: target.guards[position - 1].policy})?
+	}
+	next := first
+	for next != 0 {
+		clause := plan.conflicts.at(next - 1)?
+		if clause.keys == 0 {
+			break
+		}
+		var found bool
+		for @borrow_mut item in available {
+			if handles(plan.tree, clause, catalog, target, item.guard)? {
+				if item.clause == 0 {
+					item.clause = next
+					order.append(item)?
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			return_err CommonError.InvalidArgument
+		}
+		next = clause.next
+	}
+	for pass in 0..2 {
+		for item in available {
+			if item.clause == 0 && (item.policy == K.replace_kw) == (pass == 1) {
+				order.append(Probe{guard: item.guard, policy: item.policy, clause: next})?
+			}
+		}
+	}
+}
