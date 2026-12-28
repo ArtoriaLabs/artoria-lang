@@ -1,0 +1,155 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/queryplanner.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3161-L3478
+
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.cells import copy_cell
+from std.database.sqlite3.schema.catalog import Entry, Catalog
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.prefix import Component
+from std.database.sqlite3.storage.range import Terms, Interval
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Flags, Relation, Tree
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+@private @pure
+func constraint(terms Terms, keys IndexSpec, position usize) Result<Interval?> {
+	part := keys.parts.at(position)?
+	if part.expr != 0 {
+		return null
+	}
+	return terms.lookup(part.slot, (keys.keys.at(position)?).rule)
+}
+
+// A run of equalities fixes successive dimensions. The first range
+// limits the scan. Later constraints are residual filters only.
+@private @pure
+func score(terms Terms, keys IndexSpec) Result<usize> {
+	var value usize
+	for i in usize(0)..keys.prefix {
+		if span := constraint(terms, keys, i)? {
+			if span.exact {
+				value = checked(value + 4)?
+				continue
+			}
+			if span.first != null {
+				value = checked(value + 1)?
+			}
+			if span.last != null {
+				value = checked(value + 1)?
+			}
+		}
+		return value
+	}
+	return keys.unique ? checked(value + 2)? : value
+}
+
+struct Access {
+	var root uint32
+	var primary bool
+	var spec IndexSpec
+	var lower, upper List<Component>
+	var lower_open, upper_open bool
+	var arena bytes
+	@private var priority usize
+
+	@private @no_heap
+	func consider(terms Terms, candidate @owned IndexSpec, id uint32, main, required bool) Result {
+		scoped keys := move(candidate)
+		if keys.filter != 0 {
+			// A partial index cannot supply rows outside its predicate.
+			if required {
+				return_err CommonError.InvalidArgument
+			}
+			return
+		}
+		value := score(terms, keys)?
+		if required || value > this.priority {
+			this.root = id
+			this.primary = main
+			this.priority = value
+			swap_storage(this.spec, keys)
+		}
+	}
+
+	@private
+	func endpoints(terms Terms, data byte[]) Result {
+		for i in usize(0)..this.spec.prefix {
+			if span := constraint(terms, this.spec, i)? {
+				key := this.spec.keys.at(i)?
+				desc := key.flags.has(Flags.descending)
+				left := desc ? span.last : span.first
+				right := desc ? span.first : span.last
+				if start := left {
+					item := copy_cell(this.arena, start.value, data)?
+					this.lower.append(Component{value: item, rule: key.rule, descending: desc})?
+					this.lower_open = start.open
+				}
+				if end := right {
+					item := copy_cell(this.arena, end.value, data)?
+					this.upper.append(Component{value: item, rule: key.rule, descending: desc})?
+					this.upper_open = end.open
+				}
+				if span.exact {
+					continue
+				}
+			}
+			break
+		}
+	}
+
+	func choose(terms Terms, catalog Catalog, table Table, layout Layout, entry Entry,
+		tree Tree, relation Relation, frame Frame) Result {
+		forced := relation.index_name != 0
+		if !forced && terms.empty() {
+			return
+		}
+		if !forced {
+			if table.without_rowid {
+				if pos := table.primary {
+					pending keys := IndexSpec.new()?
+					keys.constraint_key(table, table.constraints.at(pos)?)?
+					this.consider(terms, move(keys), entry.root, true, false)?
+				}
+			} else if first := terms.rowids.first {
+				if last := terms.rowids.last {
+					if first == last {
+						return
+					}
+				}
+				this.priority = 1
+			} else if terms.rowids.last != null {
+				this.priority = 1
+			}
+		}
+		if !relation.no_index {
+			name := catalog.text(entry.name)?
+			for index in catalog.entries {
+				if index.kind != K.index_kw || !(catalog.text(index.table)?).equal_fold_ascii(name) {
+					continue
+				}
+				if forced && !(catalog.text(index.name)?).equal_fold_ascii(tree.text(relation.index_name)) {
+					continue
+				}
+				scoped child := Frame.new()?
+				if index.plan != 0 {
+					@borrow plan := catalog.definition(index)?
+					child.configure(plan.tree, frame.context)?
+				}
+				pending candidate := IndexSpec.new()?
+				candidate.describe(child, catalog, index, table, layout)?
+				this.consider(terms, move(candidate), index.root, false, forced)?
+			}
+		}
+		if this.root != 0 {
+			this.endpoints(terms, frame.data.view())?
+		} else if forced {
+			return_err CommonError.NotFound
+		}
+	}
+}

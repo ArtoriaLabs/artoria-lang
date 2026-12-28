@@ -1,0 +1,181 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/queryplanner.html#multi_column_indices
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L4780-L4930
+
+from std.database.sqlite3.btree.cursor import Cursor
+from std.database.sqlite3.btree.node import Cell as RecordCell
+from std.database.sqlite3.btree.overflow import append_payload
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.format.record import Record
+from std.database.sqlite3.format.decode import copy_field
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.access import Access
+from std.database.sqlite3.storage.prefix import Prefix, Component
+from std.database.sqlite3.storage.range import Terms
+from std.database.sqlite3.storage.scan import scan, Decoder
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Tree, Relation, Flags
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+@private @no_heap
+func rowid(payload byte[], columns usize) Result<int64> {
+	record := Record.open(payload)?
+	for _ in usize(0)..columns {
+		if record.next()? == null {
+			return_err CommonError.InvalidValue
+		}
+	}
+	id := (record.read()?).as_int()?
+	record.finish()?
+	return id
+}
+
+// A WITHOUT ROWID secondary index appends just the missing primary
+// columns. Map them once, including repeated columns and collations.
+@private struct Locator {
+	var slots List<usize?>
+	var components List<Component>
+	var data, payload, scratch bytes
+
+	func prepare(table Table, path Access) Result {
+		if !table.without_rowid || path.primary {
+			return
+		}
+		this.slots.resize(path.spec.parts.len)?
+		for i, key in table.primary_key()? {
+			var found bool
+			for pos, part in path.spec.parts {
+				if part.expr == 0 && part.slot == key.index && (path.spec.keys.at(pos)?).rule == key.rule {
+					this.slots.set(pos, i)?
+					found = true
+					break
+				}
+			}
+			if !found {
+				return_err CommonError.InvalidValue
+			}
+			this.components.append(Component{rule: key.rule, descending: key.flags.has(Flags.descending)})?
+		}
+	}
+
+	func primary(store Pager, root uint32, input byte[]) Result<@borrow(store) RecordCell> {
+		this.data.clear()
+		record := Record.open(input)?
+		for slot in this.slots {
+			if field := record.next()? {
+				if pos := slot {
+					@borrow_mut component := this.components.at_mut(pos)?
+					component.value = copy_field(this.data, field, store.header.encoding)?
+				}
+			} else {
+				return_err CommonError.InvalidValue
+			}
+		}
+		record.finish()?
+		key := Prefix{components: this.components.view(), arena: this.data.view(), encoding: store.header.encoding}
+		var cursor Cursor
+		cursor.seek_index(store, root, key)?
+		if item := cursor.next(store)? {
+			if item.overflow == 0 {
+				if key.order(item.payload, this.scratch)? == 0 {
+					return item
+				}
+			} else {
+				this.payload.clear()
+				append_payload(store, item, this.payload)?
+				if key.order(this.payload.view(), this.scratch)? == 0 {
+					return item
+				}
+			}
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	func find(store Pager, root uint32, path Access, input byte[]) Result<@borrow(store) RecordCell> {
+		if this.slots.len != 0 {
+			return this.primary(store, root, input)
+		}
+		id := rowid(input, path.spec.prefix)?
+		var cursor Cursor
+		cursor.reset(store, root, false, id)?
+		if item := cursor.next(store)? {
+			if item.key == id {
+				return item
+			}
+		}
+		return_err CommonError.InvalidValue
+	}
+}
+
+@private
+func indexed(@borrow_mut frame Frame, store Pager, root uint32, plan Plan, table Table,
+	path Access, @borrow_mut output Batch) Result {
+	var cursor Cursor
+	if path.lower.len == 0 {
+		cursor.reset(store, path.root)?
+	} else {
+		first := Prefix{
+			components: path.lower.view(), arena: path.arena.view(),
+			encoding: store.header.encoding, after_equal: path.lower_open,
+		}
+		cursor.seek_index(store, path.root, first)?
+	}
+	end := Prefix{
+		components: path.upper.view(), arena: path.arena.view(),
+		encoding: store.header.encoding, after_equal: !path.upper_open,
+	}
+	scoped locator := Locator.new()?
+	locator.prepare(table, path)?
+	scoped decoder := Decoder.new()?
+	decoder.prepare(frame, plan, table, output)?
+	scoped overflow := bytes.new()?
+	scoped scratch := bytes.new()?
+	for record := cursor.next(store)? {
+		if record.overflow != 0 {
+			overflow.clear()
+			append_payload(store, record, overflow)?
+		}
+		payload := record.overflow == 0 ? record.payload : overflow.view()
+		if path.upper.len != 0 && !end.before(payload, scratch)? {
+			break
+		}
+		if path.primary {
+			decoder.append(frame, store, plan, table, record, output)?
+		} else {
+			item := locator.find(store, root, path, payload)?
+			decoder.append(frame, store, plan, table, item, output)?
+		}
+	}
+}
+
+func read(@borrow_mut frame Frame, tree Tree, store Pager, catalog Catalog, relation Relation, filter usize,
+	qualified bool, entry Entry, plan Plan, table Table, @borrow_mut output Batch) Result {
+	scoped terms := Terms.new()?
+	terms.secondary = !relation.no_index || table.without_rowid
+	terms.qualified = qualified
+	if filter != 0 {
+		terms.collect(frame, tree, filter, output.layout, table)?
+	}
+	if terms.rowids.empty {
+		return
+	}
+	if !terms.empty() || relation.index_name != 0 {
+		scoped path := Access.new()?
+		path.choose(terms, catalog, table, output.layout, entry, tree, relation, frame)?
+		if path.root != 0 {
+			scoped child := Frame.new()?
+			child.configure(plan.tree, frame.context)?
+			swap_storage(frame.data, child.data)
+			indexed(child, store, entry.root, plan, table, path, output)?
+			swap_storage(frame.data, child.data)
+			return
+		}
+	}
+	return scan(frame, store, entry.root, plan, table, terms.rowids, output)
+}

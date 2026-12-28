@@ -1,38 +1,23 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 //
-// https://sqlite.org/queryplanner.html#lookup_by_rowid
-// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/whereexpr.c#L888-L1013
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3161-L3478
 
-from std.database.sqlite3.data.affinity import Affinity, apply
+from std.collections.map import Map
+from std.database.sqlite3.data.affinity import apply
 from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.compare import Collation
 from std.database.sqlite3.data.layout import Layout
 from std.database.sqlite3.schema.table import Table
 from std.database.sqlite3.storage.scan import Bounds
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.tree import Tree, Op, Flags
 from std.database.sqlite3.value import Kind
-from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.compare import collation, conversion
+from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.vm.evaluate import evaluate
 from std.errors import CommonError
-
-@private @pure
-func key_column(tree Tree, id usize, layout Layout, table Table) Result<bool> {
-	part := tree.node(id)
-	if part.op != Op.column {
-		return false
-	}
-	if index := layout.lookup(tree.text(part.token), tree.text(part.left))? {
-		if alias := table.identity {
-			if index == alias {
-				return true
-			}
-		}
-		return (layout.columns.at(index)?).rowid
-	}
-	return false
-}
 
 @private @no_heap
 func narrow(@borrow_mut bounds Bounds, op K, number int64) {
@@ -64,61 +49,162 @@ func narrow(@borrow_mut bounds Bounds, op K, number int64) {
 	}
 }
 
-// Only extract conjuncts equivalent to integer key bounds. Non-integral
-// and nonconstant expressions still run through the normal SQL predicate.
-@private
-func extract(@borrow_mut frame Frame, tree Tree, id usize, layout Layout,
-	table Table, @borrow_mut bounds Bounds, depth usize) Result {
-	if depth > 1000 {
-		return_err CommonError.CapacityExceeded
+struct Limit {
+	var value Cell
+	var open bool
+}
+
+struct Interval {
+	var first, last Limit?
+	var exact bool
+
+	@no_heap
+	func constrain(op K, cell Cell) {
+		if this.exact {
+			return
+		}
+		switch op {
+			case K.equal, K.is_kw:
+				this.first = Limit{value: cell}
+				this.last = this.first
+				this.exact = true
+			case K.greater, K.greater_equal:
+				this.first = Limit{value: cell, open: op == K.greater}
+			case K.less, K.less_equal:
+				this.last = Limit{value: cell, open: op == K.less}
+			default:
+		}
 	}
+}
+
+@private @pure
+func reverse(op K) K => switch op {
+	K.less => K.greater,
+	K.less_equal => K.greater_equal,
+	K.greater => K.less,
+	K.greater_equal => K.less_equal,
+	_ => op,
+}
+
+@private @pure
+func term_key(slot usize, rule Collation) Result<usize> => checked(slot * 256 + usize(rule))
+
+@private @pure
+func uncollated(tree Tree, id usize) usize {
 	part := tree.node(id)
-	if part.op != Op.binary || part.flags.has(Flags.negate) {
-		return
+	return part.op == Op.collate ? part.left : id
+}
+
+@private @pure
+func constant(tree Tree, id usize) bool {
+	if id == 0 {
+		return true
 	}
-	op := tree.source.at(part.token)
-	switch op {
-		case K.and_kw:
-			extract(frame, tree, part.left, layout, table, bounds, depth + 1)?
-			return extract(frame, tree, part.right, layout, table, bounds, depth + 1)
-		case K.equal, K.is_kw, K.less, K.less_equal, K.greater, K.greater_equal:
-		default:
-			return
-	}
-	value := part.right
-	if !key_column(tree, part.left, layout, table)? {
-		if !key_column(tree, part.right, layout, table)? {
-			return
-		}
-		value = part.left
-		op = switch op {
-			K.less => K.greater,
-			K.less_equal => K.greater_equal,
-			K.greater => K.less,
-			K.greater_equal => K.less_equal,
-			_ => op,
-		}
-	}
-	item := tree.node(value)
+	item := tree.node(uncollated(tree, id))
 	if item.op == Op.unary {
 		item = tree.node(item.left)
 	}
-	if item.op != Op.bind && item.op != Op.literal && frame.get(value).source != Input.constant {
-		return
+	return item.op == Op.bind || item.op == Op.literal
+}
+
+// Record one interval per (column, collation) in one pass over the
+// conjunction. Every candidate still goes through the SQL predicate.
+// A comparison in another collation must not narrow this interval.
+struct Terms {
+	var rowids Bounds
+	@private var keys Map<usize, Interval>
+	var secondary bool
+	var qualified bool
+
+	@pure
+	func lookup(slot usize, rule Collation) Result<Interval?> {
+		if index := this.keys.find(term_key(slot, rule)?)? {
+			return this.keys.values().at(index)?
+		}
+		return null
 	}
-	var empty Cell[0]
-	bind(frame, tree, value, layout)?
-	first := evaluate(frame, tree, value, empty[..])?
-	n := apply(frame.data, first, Affinity.integer)?
-	if n.kind == Kind.integer {
-		narrow(bounds, op, n.bits)
+
+	@pure
+	func empty() bool => this.keys.len == 0
+
+	@private
+	func add(@borrow_mut frame Frame, tree Tree, layout Layout, table Table, op K, left, right usize) Result {
+		reversed := tree.node(uncollated(tree, left)).op != Op.column
+		col := reversed ? right : left
+		param := reversed ? left : right
+		part := tree.node(uncollated(tree, col))
+		if part.op != Op.column || (this.qualified && part.left == 0) || !constant(tree, param) {
+			return
+		}
+		if slot := layout.lookup(tree.text(part.token), tree.text(part.left))? {
+			primary := (layout.columns.at(slot)?).rowid
+			if alias := table.identity {
+				primary = primary || alias == slot
+			}
+			if !primary && !this.secondary {
+				return
+			}
+			// A join gives the column a different final offset. Never
+			// cache a table-local binding in the query's operand slots.
+			property := (layout.columns.at(slot)?).property
+			if tree.node(col).op == Op.collate {
+				property.collation = Collation.parse(tree.text(tree.node(col).right))?
+				property.explicit = true
+			}
+			var value Cell
+			if param != 0 {
+				bind(frame, tree, param, layout)?
+				var row Cell[0]
+				raw := evaluate(frame, tree, param, row[..])?
+				target := conversion(frame.property(param).affinity, property.affinity)
+				value = apply(frame.data, raw, target)?
+			}
+			kind := reversed ? reverse(op) : op
+			if primary && value.kind == Kind.integer {
+				narrow(this.rowids, kind, value.bits)
+			}
+			if this.secondary && !primary {
+				other := frame.property(param)
+				rule := reversed ? collation(other, property) : collation(property, other)
+				@borrow_mut entry := this.keys.entry(term_key(slot, rule)?, Interval{})?
+				entry.constrain(kind, value)
+			}
+		}
+	}
+
+	func collect(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, table Table, depth usize = 0) Result {
+		if depth > 1000 {
+			return_err CommonError.CapacityExceeded
+		}
+		part := tree.node(id)
+		if part.flags.has(Flags.negate) {
+			return
+		}
+		switch part.op {
+			case Op.between:
+				this.add(frame, tree, layout, table, K.greater_equal, part.left, part.right)?
+				this.add(frame, tree, layout, table, K.less_equal, part.left, part.extra)?
+			case Op.missing:
+				this.add(frame, tree, layout, table, K.is_kw, part.left, 0)?
+			case Op.binary:
+				op := tree.source.at(part.token)
+				switch op {
+					case K.and_kw:
+						this.collect(frame, tree, part.left, layout, table, depth + 1)?
+						this.collect(frame, tree, part.right, layout, table, depth + 1)?
+					case K.equal, K.is_kw, K.less, K.less_equal, K.greater, K.greater_equal:
+						this.add(frame, tree, layout, table, op, part.left, part.right)?
+					default:
+				}
+			default:
+		}
 	}
 }
 
 func restrict(@borrow_mut frame Frame, tree Tree, filter usize, layout Layout, table Table) Result<Bounds> {
-	var bounds Bounds
+	scoped terms := Terms.new()?
 	if !table.without_rowid && filter != 0 {
-		extract(frame, tree, filter, layout, table, bounds, 0)?
+		terms.collect(frame, tree, filter, layout, table)?
 	}
-	return bounds
+	return terms.rowids
 }
