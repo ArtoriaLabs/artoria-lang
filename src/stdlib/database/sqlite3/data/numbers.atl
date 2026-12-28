@@ -1,0 +1,166 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_expr.html#castexpr
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L343-L426
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbemem.c#L610-L825
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.value import Kind
+from std.errors import CommonError
+
+// CAST AS INTEGER stops before a decimal point or exponent. Arithmetic
+// takes the longest numeric prefix. Column affinity requires the whole input.
+enum Conversion: byte {
+	@default prefix
+	whole
+	integer
+}
+
+@private @pure
+func digits(data byte[], offset usize) usize {
+	end := offset
+	for end < data.len && data[end].is_ascii_digit() {
+		end++
+	}
+	return end
+}
+
+@private @pure
+func after_sign(data byte[], start usize) usize {
+	if start < data.len && (data[start] == '+' || data[start] == '-') {
+		return start + 1
+	}
+	return start
+}
+
+@pure
+func number(data byte[], mode Conversion = Conversion.prefix) Result<Cell> {
+	var first usize
+	for first < data.len && data[first].is_ascii_space() {
+		first++
+	}
+	start := after_sign(data, first)
+	end := digits(data, start)
+	found := end != start
+	var fraction bool
+	if mode != Conversion.integer {
+		if end < data.len && data[end] == '.' {
+			point := end + 1
+			end = digits(data, point)
+			found = found || end != point
+			fraction = true
+		}
+		if found && end < data.len && data[end].lower_ascii() == 'e' {
+			power := after_sign(data, end + 1)
+			last := digits(data, power)
+			if last != power {
+				fraction = true
+				end = last
+			}
+		}
+	}
+	if mode == Conversion.whole {
+		tail := end
+		for tail < data.len && data[tail].is_ascii_space() {
+			tail++
+		}
+		if !found || tail != data.len {
+			return Cell{}
+		}
+	}
+	if !found {
+		return Cell.integer(0)
+	}
+	text := string.from_utf8(data.slice(first, end)?)?
+	if !fraction {
+		switch int64.parse(text) {
+			case .Success(n):
+				return Cell.integer(n)
+			case .Err(_):
+				if mode == Conversion.integer {
+					return Cell.integer(text.starts_with("-") ? int64(-9223372036854775808) : int64(9223372036854775807))
+				}
+		}
+	}
+	switch float64.parse(text) {
+		case .Success(real):
+			return Cell.real(real)
+		case .Err(_):
+			// A syntactically valid literal can exceed the finite range.
+			infinity := float64.from_bits(0x7ff0000000000000)
+			return Cell.real(text.starts_with("-") ? -infinity : infinity)
+	}
+}
+
+@pure
+func as_number(value Cell, data byte[]) Result<Cell> {
+	if value.numeric() || value.is_null() {
+		return value
+	}
+	return number(value.span(data)?)
+}
+
+@pure
+func as_integer(value Cell, data byte[]) Result<int64> {
+	switch value.kind {
+		case Kind.null_value:
+			return 0
+		case Kind.integer:
+			return value.bits
+		case Kind.real:
+			x := value.floating()
+			if x <= -9223372036854775808.0 {
+				return -9223372036854775808
+			}
+			if x >= 9223372036854775808.0 {
+				return 9223372036854775807
+			}
+			return int64.try_from(x)
+		case Kind.blob, Kind.text:
+			parsed := number(value.span(data)?, Conversion.integer)?
+			return parsed.bits
+	}
+}
+
+@pure
+func truth(value Cell, data byte[]) Result<bool> {
+	if value.is_null() {
+		return false
+	}
+	n := as_number(value, data)?
+	return n.kind == Kind.integer ? n.bits != 0 : n.floating() != 0.0
+}
+
+@pure
+func compact(value Cell, exact_only bool = false) Result<Cell> {
+	if value.kind == Kind.real {
+		x := value.floating()
+		if exact_only && (x < -2251799813685248.0 || x >= 2251799813685248.0) {
+			return value
+		}
+		if x > -9223372036854775808.0 && x < 9223372036854775808.0 {
+			n := int64.try_from(x)?
+			if float64(n) == x {
+				return Cell.integer(n)
+			}
+		}
+	}
+	return value
+}
+
+@pure
+func literal(text string) Result<Cell> {
+	if text.starts_with("0x") || text.starts_with("0X") {
+		var word uint64
+		for c in text.drop(2).view() {
+			if word > 0x0fffffffffffffff {
+				return_err CommonError.Overflow
+			}
+			value := c.is_ascii_digit() ? c - '0' : checked(c.lower_ascii() - 'a' + 10)?
+			word = (word << 4) | uint64(value)
+		}
+		return Cell.integer(int64.wrap(word))
+	}
+	return number(text.view(), Conversion.whole)
+}

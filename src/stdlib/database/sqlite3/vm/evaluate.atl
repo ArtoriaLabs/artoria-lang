@@ -1,0 +1,216 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_expr.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L4471-L4928
+
+from std.database.sqlite3.data.affinity import Affinity, cast_to
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Property
+from std.database.sqlite3.data.numbers import truth
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op, Node, Flags
+from std.database.sqlite3.vm.arithmetic import unary, arithmetic, negate, logical
+from std.database.sqlite3.vm.compare import test, concatenate
+from std.database.sqlite3.vm.frame import Frame, Operand, Input
+from std.database.sqlite3.vm.functions import invoke
+from std.database.sqlite3.vm.routines import Routine as R
+from std.errors import CommonError
+
+@private
+func binary(@borrow_mut frame Frame, tree Tree, node Node, row Cell[]) Result<Cell> {
+	op := tree.source.at(node.token)
+	a := evaluate(frame, tree, node.left, row)?
+	b := evaluate(frame, tree, node.right, row)?
+	switch op {
+		case K.and_kw, K.or_kw:
+			return logical(op, a, b, frame.data.view())
+		case K.concat:
+			return concatenate(frame.data, a, b)
+		case K.equal, K.different, K.is_kw, K.greater, K.less, K.greater_equal, K.less_equal:
+			right := tree.node(node.right)
+			if op == K.is_kw && right.op == Op.column && frame.get(node.right).source == Input.constant {
+				return Cell.boolean(!a.is_null() && truth(a, frame.data.view())? == (b.bits != 0))
+			}
+			return test(frame.data, op, a, b, frame.property(node.left), frame.property(node.right))
+		default:
+			return arithmetic(op, a, b, frame.data.view())
+	}
+}
+
+@private
+func conditional(@borrow_mut frame Frame, tree Tree, node Node, row Cell[]) Result<Cell> {
+	value := evaluate(frame, tree, node.left, row)?
+	part := node.right
+	for part != 0 {
+		arm := tree.node(part)
+		check := evaluate(frame, tree, arm.left, row)?
+		if node.left != 0 {
+			check = test(frame.data, K.equal, value, check, frame.property(node.left), frame.property(arm.left))?
+		}
+		if truth(check, frame.data.view())? {
+			return evaluate(frame, tree, arm.right, row)
+		}
+		part = arm.next
+	}
+	return evaluate(frame, tree, node.extra, row)
+}
+
+@private
+func membership(@borrow_mut frame Frame, tree Tree, node Node, row Cell[]) Result<Cell> {
+	value := evaluate(frame, tree, node.left, row)?
+	list := tree.node(node.right)
+	if list.op != Op.tuple {
+		return_err CommonError.Unsupported
+	}
+	var missing bool
+	part := list.left
+	for part != 0 {
+		candidate := evaluate(frame, tree, part, row)?
+		equal := test(frame.data, K.equal, value, candidate, frame.property(node.left), Property{})?
+		if equal.bits != 0 {
+			return equal
+		}
+		missing = missing || equal.is_null()
+		part = tree.node(part).next
+	}
+	return missing ? Cell{} : Cell.boolean(false)
+}
+
+@private
+func call(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], input Operand) Result<Cell> {
+	id := node.left
+	op := input.routine
+	if op == R.coalesce || op == R.ifnull {
+		for id != 0 {
+			item := evaluate(frame, tree, id, row)?
+			if !item.is_null() {
+				return item
+			}
+			id = tree.node(id).next
+		}
+		return Cell{}
+	}
+	if op == R.iif {
+		for id != 0 {
+			item := evaluate(frame, tree, id, row)?
+			next := tree.node(id).next
+			if next == 0 {
+				return item
+			}
+			if truth(item, frame.data.view())? {
+				return evaluate(frame, tree, next, row)
+			}
+			id = tree.node(next).next
+		}
+		return Cell{}
+	}
+	var rule Collation
+	var selected bool
+	if input.offset <= 4 {
+		var values Cell[4]
+		for i in usize(0)..input.offset {
+			if !selected {
+				prop := frame.property(id)
+				selected = prop.explicit || prop.affinity != Affinity.none
+				rule = prop.collation
+			}
+			values.set(i, evaluate(frame, tree, id, row)?)?
+			id = tree.node(id).next
+		}
+		return invoke(frame, op, values.prefix(input.offset), rule)
+	}
+	scoped args := List<Cell>.new(input.offset)?
+	for id != 0 {
+		if !selected {
+			prop := frame.property(id)
+			selected = prop.explicit || prop.affinity != Affinity.none
+			rule = prop.collation
+		}
+		args.append_reserved(evaluate(frame, tree, id, row)?)?
+		id = tree.node(id).next
+	}
+	return invoke(frame, op, args.view(), rule)
+}
+
+@private
+func expression(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], input Operand) Result<Cell> {
+	switch node.op {
+		case Op.unary:
+			child := tree.node(node.left)
+			if tree.source.at(node.token) == K.minus && child.op == Op.literal &&
+				tree.source.at(child.token) == K.integer && tree.text(child.token) == "9223372036854775808" {
+				return Cell.integer(-9223372036854775808)
+			}
+			value := evaluate(frame, tree, node.left, row)?
+			return unary(tree.source.at(node.token), value, frame.data.view())
+		case Op.collate, Op.sorting, Op.projection:
+			return evaluate(frame, tree, node.left, row)
+		case Op.cast:
+			value := evaluate(frame, tree, node.left, row)?
+			return cast_to(frame.data, value, input.property.affinity)
+		case Op.binary:
+			return binary(frame, tree, node, row)
+		case Op.missing:
+			value := evaluate(frame, tree, node.left, row)?
+			return Cell.boolean(value.is_null())
+		case Op.between:
+			value := evaluate(frame, tree, node.left, row)?
+			lower := evaluate(frame, tree, node.right, row)?
+			upper := evaluate(frame, tree, node.extra, row)?
+			prop := frame.property(node.left)
+			a := test(frame.data, K.greater_equal, value, lower, prop, frame.property(node.right))?
+			b := test(frame.data, K.less_equal, value, upper, prop, frame.property(node.extra))?
+			return logical(K.and_kw, a, b, frame.data.view())
+		case Op.membership:
+			return membership(frame, tree, node, row)
+		case Op.conditional:
+			return conditional(frame, tree, node, row)
+		case Op.pattern:
+			op := tree.source.at(node.token)
+			if op != K.like_kw && op != K.glob_kw {
+				return_err CommonError.Unsupported
+			}
+			var args Cell[3]
+			args[1] = evaluate(frame, tree, node.left, row)?
+			args[0] = evaluate(frame, tree, node.right, row)?
+			args[2] = evaluate(frame, tree, node.extra, row)?
+			size := node.extra == 0 ? usize(2) : usize(3)
+			return invoke(frame, op == K.like_kw ? R.like : R.glob, args.prefix(size), Collation.binary)
+		case Op.call:
+			return call(frame, tree, node, row, input)
+		default:
+			return_err CommonError.Unsupported
+	}
+}
+
+func evaluate(@borrow_mut frame Frame, tree Tree, id usize, row Cell[]) Result<Cell> {
+	if id == 0 {
+		return Cell{}
+	}
+	input := frame.get(id)
+	switch input.source {
+		case Input.constant:
+			return input.value
+		case Input.column:
+			return row.at(input.offset)
+		case Input.expression:
+			node := tree.node(id)
+			result := expression(frame, tree, node, row, input)?
+			if node.flags.has(Flags.negate) {
+				return negate(result, frame.data.view())
+			}
+			return result
+		default:
+			return_err CommonError.InvalidArgument
+	}
+}
+
+func accepts(@borrow_mut frame Frame, tree Tree, id usize, row Cell[]) Result<bool> {
+	if id == 0 {
+		return true
+	}
+	value := evaluate(frame, tree, id, row)?
+	return truth(value, frame.data.view())
+}

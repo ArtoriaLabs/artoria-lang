@@ -1,0 +1,155 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L1250-L1545
+
+from std.crypto.random import fill
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.data.cells import Cell, store
+from std.database.sqlite3.data.numbers import as_integer
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.routines import Routine as R
+from std.errors import CommonError
+from std.text.utf8.encoder import encode
+
+@private
+func hex_into(@borrow_mut out bytes, data byte[]) Result {
+	const digits = b"0123456789ABCDEF"
+	out.reserve(checked(out.len + data.len * 2)?)?
+	for c in data {
+		out.append_reserved(digits[c >> 4])?
+		out.append_reserved(digits[c & 15])?
+	}
+}
+
+@private @pure
+func nibble(c byte) byte {
+	if c >= '0' && c <= '9' {
+		return c - '0'
+	}
+	lower := c.lower_ascii()
+	return lower >= 'a' && lower <= 'f' ? lower - 87 : 255
+}
+
+@private
+func unhex(@borrow_mut result bytes, input byte[], ignore byte[]) Result<bool> {
+	var high byte = 255
+	for c in input {
+		n := nibble(c)
+		if n == 255 {
+			if high != 255 || ignore.index_byte(c) == null {
+				return false
+			}
+			continue
+		}
+		if high == 255 {
+			high = n
+		} else {
+			result.append((high << 4) | n)?
+			high = 255
+		}
+	}
+	return high == 255
+}
+
+@private
+func quote(@borrow_mut out bytes, value Cell, data byte[]) Result {
+	if value.kind == Kind.blob {
+		out.extend(b"X'")?
+		hex_into(out, value.span(data)?)?
+	} else {
+		out.append(39)?
+		for c in value.span(data)? {
+			if c == 0 {
+				break
+			}
+			if c == 39 {
+				out.append(c)?
+			}
+			out.append(c)?
+		}
+	}
+	out.append(39)?
+}
+
+@private
+func characters(@borrow_mut data bytes, args Cell[]) Result<Cell> {
+	start := data.len
+	for value in args {
+		n := as_integer(value, data.view())?
+		if n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff) {
+			n = 0xfffd
+		}
+		encode(uint32.try_from(n)?, data)?
+	}
+	return Cell{kind: Kind.text, bits: int64.try_from(start)?, length: uint32.try_from(checked(data.len - start)?)?}
+}
+
+func run(@borrow_mut frame Frame, op R, args Cell[]) Result<Cell> {
+	if op == R.char {
+		return characters(frame.data, args)
+	}
+	if op == R.random {
+		var raw byte[8]
+		fill(raw[..])?
+		word := raw.read_le<int64>(0)?
+		return Cell.integer(word == -9223372036854775808 ? int64(0) : word)
+	}
+	value := args.at(0)?
+	if op == R.zeroblob || op == R.randomblob {
+		n := as_integer(value, frame.data.view())?
+		if n < 1 {
+			n = op == R.zeroblob ? int64(0) : int64(1)
+		}
+		if n > 1000000000 {
+			return_err CommonError.CapacityExceeded
+		}
+		start := frame.data.len
+		size := usize.try_from(n)?
+		frame.data.resize(checked(start + size)?)?
+		if op == R.randomblob {
+			if start > frame.data.len {
+				return_err CommonError.Bounds
+			}
+			fill(frame.data[start..])?
+		}
+		return Cell{kind: Kind.blob, bits: int64.try_from(start)?, length: uint32.try_from(size)?}
+	}
+	if value.is_null() {
+		switch op {
+			case R.hex:
+				return frame.string_value("")
+			case R.quote:
+				return frame.string_value("NULL")
+			default:
+				return Cell{}
+		}
+	}
+	if value.numeric() {
+		value = as_text(frame.data, value)?
+		if op == R.quote {
+			return value
+		}
+	}
+	scoped out := bytes.new()?
+	switch op {
+		case R.quote:
+			quote(out, value, frame.data.view())?
+		case R.hex:
+			hex_into(out, value.span(frame.data.view())?)?
+		case R.unhex:
+			if args.len == 2 {
+				extra := as_text(frame.data, args[1])?
+				if extra.is_null() || !unhex(out, value.span(frame.data.view())?, extra.span(frame.data.view())?)? {
+					return Cell{}
+				}
+			} else if !unhex(out, value.span(frame.data.view())?, b"")? {
+				return Cell{}
+			}
+			return store(frame.data, Kind.blob, out.view())
+		default:
+			return_err CommonError.Unsupported
+	}
+	return store(frame.data, Kind.text, out.view())
+}

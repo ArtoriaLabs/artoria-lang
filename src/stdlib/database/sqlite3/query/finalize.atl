@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_select.html#removal_of_duplicate_rows_distinct_processing
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L883-L1001
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.data.affinity import Affinity, apply
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.data.order import Key, ordering, all_columns
+from std.database.sqlite3.syntax.tree import Tree, Query
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+
+struct Limit {
+	var skip, take usize
+	var unbounded bool = true
+
+	@pure
+	func done() bool => !this.unbounded && this.take == 0
+
+	@no_heap
+	func include() bool {
+		if this.skip > 0 {
+			this.skip--
+			return false
+		}
+		if this.unbounded {
+			return true
+		}
+		if this.take == 0 {
+			return false
+		}
+		this.take--
+		return true
+	}
+}
+
+@private
+func amount(@borrow_mut frame Frame, tree Tree, id usize, empty Layout) Result<int64> {
+	bind(frame, tree, id, empty)?
+	var row Cell[0]
+	cell := evaluate(frame, tree, id, row[..])?
+	n := apply(frame.data, cell, Affinity.integer)?
+	if n.kind != Kind.integer {
+		return_err CommonError.InvalidArgument
+	}
+	return n.bits
+}
+
+func limits(@borrow_mut frame Frame, tree Tree, query Query) Result<Limit> {
+	var result Limit
+	if query.limit != 0 {
+		scoped empty := Layout.new()?
+		size := amount(frame, tree, query.limit, empty)?
+		if size >= 0 {
+			result.unbounded = false
+			result.take = usize.try_from(size)?
+		}
+		if query.offset != 0 {
+			start := amount(frame, tree, query.offset, empty)?
+			if start > 0 {
+				result.skip = usize.try_from(start)?
+			}
+		}
+	}
+	return result
+}
+
+func mark_duplicates(batch Batch, data byte[], width usize, @borrow_mut duplicates BitSet) Result {
+	if batch.count < 2 {
+		return
+	}
+	scoped columns := all_columns(batch.layout, width)?
+	index := ordering(batch, data, columns.view())
+	scoped sorted := index.sort(batch.count)?
+	for i in 1..sorted.len {
+		first := sorted[i - 1]
+		second := sorted[i]
+		if index.difference(first, second)? == 0 {
+			_ = duplicates.insert(second)?
+		}
+	}
+}
+
+@private
+func gather(batch Batch, order usize[], skip BitSet, width usize, limit Limit) Result<@owned List<Cell>> {
+	filter := limit
+	var count usize = batch.count
+	if !limit.unbounded && count > limit.take {
+		count = limit.take
+	}
+	pending result := List<Cell>.new(checked(count * width)?)?
+	for i in usize(0)..batch.count {
+		if filter.done() {
+			break
+		}
+		row := order.len == 0 ? i : order.at(i)?
+		if !skip.contains(row) && filter.include() {
+			result.extend((batch.row(row)?).prefix(width))?
+		}
+	}
+	return move(result)
+}
+
+@private
+func collect(batch Batch, data byte[], keys Key[], width usize,
+	distinct bool, limit Limit) Result<@owned List<Cell>> {
+	scoped duplicates := BitSet.new(distinct ? batch.count : usize(0))?
+	if distinct {
+		mark_duplicates(batch, data, width, duplicates)?
+	}
+	if keys.len != 0 {
+		index := ordering(batch, data, keys)
+		scoped sorted := index.sort(batch.count)?
+		return gather(batch, sorted.view(), duplicates, width, limit)
+	}
+	var empty usize[0]
+	return gather(batch, empty[..], duplicates, width, limit)
+}
+
+func finish(@borrow_mut batch Batch, data byte[], keys Key[], width usize, distinct bool, limit Limit) Result {
+	if width == 0 || batch.layout.len() < width {
+		return_err CommonError.LengthMismatch
+	}
+	if keys.len == 0 && !distinct && limit.skip == 0 && batch.layout.len() == width {
+		if !limit.unbounded && batch.count > limit.take {
+			batch.count = limit.take
+			batch.values.truncate(checked(batch.count * width)?)?
+		}
+		return
+	}
+	batch.values = collect(batch, data, keys, width, distinct, limit)?
+	batch.count = batch.values.len / width
+	batch.layout.labels.truncate(width)?
+	batch.layout.columns.truncate(width)?
+}

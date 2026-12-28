@@ -1,0 +1,215 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_datefunc.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/date.c#L140-L389
+
+from std.database.sqlite3.data.numbers import number, Conversion
+from std.time import Date, Time
+from std.math.rounding import round
+from std.errors import CommonError
+
+const day_ms int64 = 86400000
+const epoch_ms int64 = 210866760000000
+const max_ms int64 = 253402300799999
+
+enum Scale: byte {
+	@default normal
+	julian, epoch, automatic
+}
+
+@pure
+func ticks(date Date) Result<int64> {
+	stamp := Time.from_date(date)?
+	return stamp.unix_ms()
+}
+
+@pure
+func from_number(value float64, scale Scale) Result<int64> {
+	if scale == Scale.epoch || (scale == Scale.automatic && (value < 0.0 || value >= 5373484.5)) {
+		return int64.try_from(round(value * 1000.0))
+	}
+	if value < 0.0 || value >= 5373484.5 {
+		return_err CommonError.InvalidValue
+	}
+	total := int64.try_from(round(value * 86400000.0))?
+	return checked(total - epoch_ms)
+}
+
+struct Scanner {
+	var i usize
+
+	@no_heap
+	func take(data byte[], symbol byte) bool {
+		if this.i < data.len && data[this.i] == symbol {
+			this.i++
+			return true
+		}
+		return false
+	}
+
+	@no_heap
+	func skip(data byte[], separator bool) {
+		for this.i < data.len && (data[this.i].is_ascii_space() || (separator && data[this.i] == 'T')) {
+			this.i++
+		}
+	}
+
+	@no_heap
+	func digits(data byte[], width usize) Result<int64> {
+		var result int64
+		for _ in usize(0)..width {
+			if this.i >= data.len || !data[this.i].is_ascii_digit() {
+				return_err CommonError.InvalidValue
+			}
+			result = checked(result * 10 + int64(data[this.i]) - 48)?
+			this.i++
+		}
+		return result
+	}
+
+	@no_heap
+	func colon(data byte[], maximum int64) Result<int64> {
+		if !this.take(data, ':') {
+			return_err CommonError.InvalidValue
+		}
+		result := this.digits(data, 2)?
+		if result > maximum {
+			return_err CommonError.InvalidValue
+		}
+		return result
+	}
+
+	@no_heap
+	func fraction(data byte[]) Result<int64> {
+		if !this.take(data, '.') {
+			return 0
+		}
+		start := this.i
+		var millis int64
+		var scale int64 = 100
+		var rounded bool
+		for this.i < data.len && data[this.i].is_ascii_digit() {
+			digit := int64(data[this.i]) - 48
+			if scale != 0 {
+				millis = checked(millis + digit * scale)?
+				scale = scale / 10
+			} else if !rounded {
+				if digit >= 5 && millis < 999 {
+					millis = checked(millis + 1)?
+				}
+				rounded = true
+			}
+			this.i++
+		}
+		if this.i == start {
+			return_err CommonError.InvalidValue
+		}
+		return millis
+	}
+
+	@no_heap
+	func duration(data byte[], limit int64 = 24) Result<int64> {
+		hour := this.digits(data, 2)?
+		minute := this.colon(data, 59)?
+		if hour > limit {
+			return_err CommonError.InvalidValue
+		}
+		var second, millis int64
+		if this.i < data.len && data[this.i] == ':' {
+			second = this.colon(data, 59)?
+			millis = this.fraction(data)?
+		}
+		return checked(((hour * 60 + minute) * 60 + second) * 1000 + millis)
+	}
+
+	@no_heap
+	func zone(data byte[]) Result<int64> {
+		this.skip(data, false)
+		if this.i >= data.len || this.take(data, 'z') || this.take(data, 'Z') {
+			return 0
+		}
+		negative := this.take(data, '-')
+		if !negative && !this.take(data, '+') {
+			return_err CommonError.InvalidValue
+		}
+		hour := this.digits(data, 2)?
+		minute := this.colon(data, 59)?
+		if hour > 14 {
+			return_err CommonError.InvalidValue
+		}
+		ms := checked((hour * 60 + minute) * 60000)?
+		return negative ? checked(-ms)? : ms
+	}
+}
+
+// A date and its instant can differ. For example 24:00 is a valid
+// spelling of the following midnight. Calendar shifts operate on the
+// supplied fields until a modifier asks for a normalized instant.
+struct Parsed {
+	var ms int64
+	var fields Date
+	var retain bool
+}
+
+@pure
+func normalized(fields Date) Result<int64> {
+	first := ticks(Date{year: fields.year, month: fields.month, day: 1})?
+	delta := checked((fields.day - 1) * day_ms)?
+	ms := checked(((fields.hour * 60 + fields.minute) * 60 + fields.second) * 1000)?
+	return checked(first + delta + ms + fields.nanosecond / 1000000)
+}
+
+@private @pure
+func calendar(data byte[]) Result<Parsed> {
+	var scan Scanner
+	date := Date{year: 2000, month: 1, day: 1}
+	if (data.get(2) ?? 0) != ':' {
+		negative := scan.take(data, '-')
+		year := scan.digits(data, 4)?
+		date.year = negative ? checked(-year)? : year
+		if !scan.take(data, '-') {
+			return_err CommonError.InvalidValue
+		}
+		date.month = scan.digits(data, 2)?
+		if !scan.take(data, '-') {
+			return_err CommonError.InvalidValue
+		}
+		day := scan.digits(data, 2)?
+		if day < 1 || day > 31 {
+			return_err CommonError.InvalidValue
+		}
+		date.day = day
+		scan.skip(data, true)
+		if scan.i == data.len {
+			return Parsed{ms: normalized(date)?, fields: date, retain: true}
+		}
+	}
+	time := scan.duration(data)?
+	zone := scan.zone(data)?
+	scan.skip(data, false)
+	if scan.i != data.len {
+		return_err CommonError.InvalidValue
+	}
+	date.hour = time / 3600000
+	date.minute = time / 60000 % 60
+	date.second = time / 1000 % 60
+	date.nanosecond = checked((time % 1000) * 1000000)?
+	first := normalized(date)?
+	return Parsed{ms: checked(first - zone)?, fields: date, retain: zone == 0}
+}
+
+@pure
+func parse(text string, scale Scale, now_ms int64) Result<Parsed> {
+	if text.equal_fold_ascii("now") {
+		return Parsed{ms: now_ms}
+	}
+	parsed := number(text.view(), Conversion.whole)?
+	if !parsed.is_null() {
+		return Parsed{ms: from_number(parsed.floating(), scale)?}
+	}
+	if scale == Scale.epoch || scale == Scale.julian {
+		return_err CommonError.InvalidValue
+	}
+	return calendar(text.view())
+}

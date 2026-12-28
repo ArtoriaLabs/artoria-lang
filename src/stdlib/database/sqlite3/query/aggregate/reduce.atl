@@ -1,0 +1,159 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_aggfunc.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L2076-L2359
+
+from std.collections.bitset import BitSet
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.data.cells import Cell, store
+from std.database.sqlite3.data.compare import Collation, compare
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.query.aggregate.numeric import Sum
+from std.database.sqlite3.query.keys import Terms
+from std.database.sqlite3.syntax.tree import Tree, Node, Op, Flags
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.evaluate import evaluate, accepts
+from std.database.sqlite3.vm.routines import Routine as R
+from std.errors import CommonError
+
+struct Reduction {
+	var value Cell
+	var row usize?
+}
+
+@private
+func distinct_rows(@borrow_mut frame Frame, tree Tree, first usize, source Batch,
+	@borrow_mut selected List<usize>) Result {
+	if first == 0 || tree.node(first).next != 0 || tree.node(first).op == Op.star {
+		return_err CommonError.InvalidArgument
+	}
+	scoped terms := Terms.new()?
+	terms.add(frame, first, 0, Flags.none)?
+	terms.collect(frame, tree, source, selected.view())?
+	index := terms.ordering(frame.data.view())
+	scoped sorted := index.sort(selected.len)?
+	scoped skip := BitSet.new(selected.len)?
+	for i in 1..sorted.len {
+		if index.difference(sorted[i - 1], sorted[i])? == 0 {
+			_ = skip.insert(sorted[i])?
+		}
+	}
+	var keep usize
+	for i in usize(0)..selected.len {
+		if !skip.contains(i) {
+			row := selected.at(i)?
+			selected.set(keep, row)?
+			keep = checked(keep + 1)?
+		}
+	}
+	selected.truncate(keep)?
+}
+
+@private
+func subset(@borrow_mut frame Frame, tree Tree, call Node, source Batch, rows usize[]) Result<@owned List<usize>> {
+	pending selected := List<usize>.new(rows.len)?
+	for row in rows {
+		if accepts(frame, tree, call.right, source.row(row)?)? {
+			selected.append_reserved(row)?
+		}
+	}
+	if call.flags.has(Flags.distinct) {
+		distinct_rows(frame, tree, call.left, source, selected)?
+	}
+	if call.order != 0 {
+		scoped terms := Terms.new()?
+		terms.bind_list(frame, tree, call.order, source.layout)?
+		terms.collect(frame, tree, source, selected.view())?
+		terms.sort(frame.data.view(), selected.view_mut())?
+	}
+	return move(selected)
+}
+
+@private
+func concatenate(@borrow_mut frame Frame, tree Tree, row Cell[], value Cell,
+	separator usize, @borrow_mut data bytes, first bool) Result {
+	if !first {
+		if separator == 0 {
+			data.append(',')?
+		} else {
+			sep := evaluate(frame, tree, separator, row)?
+			if !sep.is_null() {
+				text := as_text(frame.data, sep)?
+				data.extend(text.span(frame.data.view())?)?
+			}
+		}
+	}
+	part := as_text(frame.data, value)?
+	data.extend(part.span(frame.data.view())?)?
+}
+
+@private @pure
+func better(op R, value, best Cell, data byte[], rule Collation) Result<bool> {
+	if best.is_null() {
+		return true
+	}
+	order := compare(value, data, best, data, rule)?
+	return op == R.min ? order < 0 : order > 0
+}
+
+@private
+func fold(@borrow_mut frame Frame, tree Tree, id usize, source Batch, selected usize[]) Result<Reduction> {
+	part := tree.node(id)
+	op := frame.get(id).routine
+	first := tree.node(part.left)
+	if part.left == 0 || first.op == Op.star {
+		if op != R.count {
+			return_err CommonError.InvalidArgument
+		}
+		return Reduction{value: Cell.integer(int64.try_from(selected.len)?)}
+	}
+	rule := frame.property(part.left).collation
+	var result Reduction
+	var count int64
+	var sum Sum
+	scoped data := bytes.new()?
+	for index in selected {
+		row := source.row(index)?
+		value := evaluate(frame, tree, part.left, row)?
+		if value.is_null() {
+			continue
+		}
+		count = checked(count + 1)?
+		switch op {
+			case R.count:
+			case R.sum, R.total, R.avg:
+				sum.add(value, frame.data.view())?
+			case R.min, R.max:
+				if better(op, value, result.value, frame.data.view(), rule)? {
+					result.value = value
+					result.row = index
+				}
+			case R.group_concat, R.string_agg:
+				concatenate(frame, tree, row, value, first.next, data, count == 1)?
+			default:
+				return_err CommonError.Unsupported
+		}
+	}
+	switch op {
+		case R.count:
+			result.value = Cell.integer(count)
+		case R.sum, R.total, R.avg:
+			result.value = sum.result(op, count)?
+		case R.group_concat, R.string_agg:
+			if count > 0 {
+				result.value = store(frame.data, Kind.text, data.view())?
+			}
+	}
+	return result
+}
+
+func reduce(@borrow_mut frame Frame, tree Tree, id usize, source Batch, rows usize[]) Result<Reduction> {
+	node := tree.node(id)
+	if node.right == 0 && node.order == 0 && !node.flags.has(Flags.distinct) {
+		return fold(frame, tree, id, source, rows)
+	}
+	scoped selected := subset(frame, tree, node, source, rows)?
+	return fold(frame, tree, id, source, selected.view())
+}

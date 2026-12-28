@@ -1,0 +1,136 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/datatype3.html#determination_of_column_affinity
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L1651-L1686
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L397-L426
+
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.data.cells import Cell, store
+from std.database.sqlite3.data.numbers import Conversion, number, compact, as_integer, as_number
+from std.text.digits import decimal_start
+
+enum Affinity: byte {
+	@default none
+	blob, text, numeric, integer, real
+
+	@pure @inline
+	func numerical() bool =>
+		this == Affinity.integer || this == Affinity.real || this == Affinity.numeric
+
+	@pure
+	static func of(declaration string, strict bool = false) Affinity {
+		if declaration.len == 0 || (strict && declaration.equal_fold_ascii("any")) {
+			return Affinity.blob
+		}
+		// Keep the last four letters. The priority applies to the entire
+		// declaration, so even FLOATING POINT has integer affinity.
+		var suffix uint32
+		result := Affinity.numeric
+		for c in declaration.view() {
+			suffix = (suffix << 8) | uint32(c.lower_ascii())
+			if (suffix & 0xffffff) == 0x696e74 { // int
+				return Affinity.integer
+			}
+			switch suffix {
+				case 0x63686172, 0x636c6f62, 0x74657874: // char, clob, text
+					result = Affinity.text
+				case 0x626c6f62: // blob
+					if result != Affinity.text {
+						result = Affinity.blob
+					}
+				case 0x7265616c, 0x666c6f61, 0x646f7562: // real, floa, doub
+					if result == Affinity.numeric {
+						result = Affinity.real
+					}
+			}
+		}
+		return result
+	}
+}
+
+@private
+func real_text(@borrow_mut data bytes, value float64) Result<Cell> {
+	if value == 0.0 {
+		return store(data, Kind.text, b"0.0")
+	}
+	if (value.bits() << 1) == 0xffe0000000000000 {
+		return store(data, Kind.text, value < 0.0 ? "-Inf".view() : "Inf".view())
+	}
+	scoped text := f"{value}"?
+	if text.index_byte('.') != null {
+		return store(data, Kind.text, text.view())
+	}
+	point := text.index_byte('e') ?? text.len
+	start := data.len
+	data.extend(text.prefix(point).view())?
+	data.extend(b".0")?
+	data.extend(text.drop(point).view())?
+	return Cell{kind: Kind.text, bits: int64.try_from(start)?, length: uint32.try_from(checked(data.len - start)?)?}
+}
+
+func as_text(@borrow_mut data bytes, value Cell) Result<Cell> {
+	switch value.kind {
+		case Kind.null_value, Kind.text:
+			return value
+		case Kind.real:
+			return real_text(data, value.floating())
+		case Kind.integer:
+			var buffer byte[21]
+			n := value.bits
+			magnitude := n < 0 ? unchecked(uint64(0) - uint64.wrap(n)) : uint64.wrap(n)
+			first := decimal_start(buffer, magnitude, n < 0)
+			return store(data, Kind.text, buffer[first..])
+		case Kind.blob:
+			_ = string.from_utf8(value.span(data.view())?)?
+			return Cell{kind: Kind.text, bits: value.bits, length: value.length}
+	}
+}
+
+func apply(@borrow_mut data bytes, value Cell, target Affinity) Result<Cell> {
+	if target == Affinity.text && value.numeric() {
+		return as_text(data, value)
+	}
+	if !target.numerical() || value.is_null() || value.kind == Kind.blob {
+		return value
+	}
+	n := value
+	if value.kind == Kind.text {
+		n = number(value.span(data.view())?, Conversion.whole)?
+		if n.is_null() {
+			return value
+		}
+	}
+	if target == Affinity.real {
+		return Cell.real(n.floating())
+	}
+	return compact(n)
+}
+
+func cast_to(@borrow_mut data bytes, value Cell, target Affinity) Result<Cell> {
+	if value.is_null() {
+		return value
+	}
+	switch target {
+		case Affinity.none:
+			return value
+		case Affinity.integer:
+			return Cell.integer(as_integer(value, data.view())?)
+		case Affinity.real:
+			n := as_number(value, data.view())?
+			return Cell.real(n.floating())
+		case Affinity.numeric:
+			if value.numeric() {
+				return value
+			}
+			return compact(as_number(value, data.view())?, true)
+		case Affinity.text:
+			return as_text(data, value)
+		case Affinity.blob:
+			if value.kind == Kind.blob {
+				return value
+			}
+			x := as_text(data, value)?
+			return Cell{kind: Kind.blob, bits: x.bits, length: x.length}
+	}
+}

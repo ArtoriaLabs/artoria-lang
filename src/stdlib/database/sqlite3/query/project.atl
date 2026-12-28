@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_select.html#resultset
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L6163-L6460
+
+from std.database.sqlite3.syntax.tree import Tree, Node, Op, Query
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout, Column, Batch
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.vm.frame import Frame, Input
+from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.errors import CommonError
+
+struct Item {
+	var expr, slot usize
+}
+
+@private @pure
+func label(tree Tree, term Node) @borrow(tree) string {
+	if term.token != 0 {
+		return tree.text(term.token)
+	}
+	value := tree.node(term.left)
+	if value.op == Op.column {
+		return tree.text(value.token)
+	}
+	return tree.source.span(term.right, term.extra)
+}
+
+@private
+func column(@borrow_mut items List<Item>, @borrow_mut output Layout,
+	frame Frame, id usize, name string) Result {
+	input := frame.get(id)
+	if input.source == Input.column {
+		items.append(Item{slot: input.offset})?
+	} else {
+		items.append(Item{expr: id})?
+	}
+	output.add(name, Column{property: input.property})?
+}
+
+// A position or result alias reuses the computed result. Other ORDER BY
+// expressions use temporary columns, removed when publishing the batch.
+@pure
+func position(tree Tree, expr usize, output Layout, width usize) Result<usize?> {
+	part := tree.node(expr)
+	if part.op == Op.literal && tree.source.at(part.token) == K.integer {
+		index := usize.parse(tree.text(part.token))?
+		if index == 0 || index > width {
+			return_err CommonError.Bounds
+		}
+		return index - 1
+	}
+	if part.op == Op.column && part.left == 0 {
+		for i, name in output.labels {
+			if i < width && name.equal_fold_ascii(tree.text(part.token)) {
+				return i
+			}
+		}
+	}
+	return null
+}
+
+struct Projection {
+	var items List<Item>
+	var order List<Key>
+	var width usize
+
+	@private
+	func expand(tree Tree, star Node, source Layout, @borrow_mut output Layout) Result {
+		qualifier := tree.text(star.left)
+		before := this.items.len
+		for index, info in source.columns {
+			if info.hidden || info.rowid || !source.matches(info, qualifier)? {
+				continue
+			}
+			this.items.append(Item{slot: index})?
+			output.add(source.labels.at(index)?, Column{property: info.property})?
+		}
+		if this.items.len == before {
+			return_err CommonError.NotFound
+		}
+	}
+
+	func prepare(@borrow_mut frame Frame, tree Tree, query Query, source Layout, @borrow_mut output Layout) Result {
+		id := query.columns
+		for id != 0 {
+			term := tree.node(id)
+			child := tree.node(term.left)
+			if child.op == Op.star {
+				this.expand(tree, child, source, output)?
+			} else {
+				bind(frame, tree, term.left, source)?
+				column(this.items, output, frame, term.left, label(tree, term))?
+			}
+			id = term.next
+		}
+		this.width = this.items.len
+		if this.width > 2000 {
+			return_err CommonError.CapacityExceeded
+		}
+		this.sort_keys(frame, tree, query.order, source, output)?
+	}
+
+	func sort_keys(@borrow_mut frame Frame, tree Tree, first usize, source Layout, @borrow_mut output Layout) Result {
+		id := first
+		for id != 0 {
+			part := tree.node(id)
+			item := tree.node(part.left)
+			expr := item.op == Op.collate ? item.left : part.left
+			var key Key
+			key.flags = part.flags
+			if index := position(tree, expr, output, this.width)? {
+				key.index = index
+				key.rule = (output.columns.at(index)?).property.collation
+			} else {
+				bind(frame, tree, expr, source)?
+				key.index = this.items.len
+				key.rule = frame.property(expr).collation
+				column(this.items, output, frame, expr, "")?
+			}
+			if item.op == Op.collate {
+				key.rule = Collation.parse(tree.text(item.right))?
+			}
+			this.order.append(key)?
+			id = part.next
+		}
+	}
+
+	@readonly
+	func emit(@borrow_mut frame Frame, tree Tree, row Cell[], @borrow_mut output Batch) Result {
+		for item in this.items {
+			if item.expr == 0 {
+				output.values.append(row.at(item.slot)?)?
+			} else {
+				output.values.append(evaluate(frame, tree, item.expr, row)?)?
+			}
+		}
+		output.count = checked(output.count + 1)?
+	}
+}
+
+func values(@borrow_mut frame Frame, tree Tree, rows usize, source Layout,
+	input Cell[], @borrow_mut output Batch) Result {
+	id := rows
+	for id != 0 {
+		part := tree.node(id)
+		next := part.left
+		var count usize
+		for next != 0 {
+			bind(frame, tree, next, source)?
+			output.values.append(evaluate(frame, tree, next, input)?)?
+			count = checked(count + 1)?
+			if id == rows {
+				scoped name := f"column{count}"?
+				output.layout.add(name, Column{property: frame.property(next)})?
+			}
+			next = tree.node(next).next
+		}
+		if count != output.layout.len() {
+			return_err CommonError.LengthMismatch
+		}
+		output.count = checked(output.count + 1)?
+		id = part.next
+	}
+}

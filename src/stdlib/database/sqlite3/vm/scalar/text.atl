@@ -1,0 +1,230 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/func.c#L242-L451
+// https://sqlite.org/lang_corefunc.html
+
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.data.cells import Cell, store
+from std.database.sqlite3.data.numbers import as_integer
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.routines import Routine as R
+from std.database.sqlite3.vm.pattern import matches
+from std.text.utf8.scalars import Rune
+from std.errors import CommonError
+
+@private @pure
+func count(data byte[]) Result<int64> {
+	var total int64
+	for c in data {
+		if c == 0 {
+			break
+		}
+		if (c & 0xc0) != 0x80 {
+			total = checked(total + 1)?
+		}
+	}
+	return total
+}
+
+@private @pure
+func offset(data byte[], start usize, units int64) Result<usize> {
+	if units <= 0 {
+		return start
+	}
+	var seen int64
+	for i, c in data.drop(start) {
+		if c == 0 {
+			return checked(start + i)?
+		}
+		if (c & 0xc0) != 0x80 {
+			if seen == units {
+				return checked(start + i)?
+			}
+			seen = checked(seen + 1)?
+		}
+	}
+	return data.len
+}
+
+@private @pure
+func boundary(data byte[], binary bool, units int64) Result<usize> {
+	if units <= 0 {
+		return 0
+	}
+	if !binary {
+		return offset(data, 0, units)
+	}
+	return data.prefix(units).len
+}
+
+// Retain the original span. Positive positions need a single scan up
+// to the end of the requested slice, even for very long UTF-8 strings.
+@private @pure
+func substring(value Cell, data byte[], position, length int64) Result<Cell> {
+	binary := value.kind == Kind.blob
+	first := position
+	size := length
+	if first < 0 {
+		total := binary ? int64.try_from(data.len)? : count(data)?
+		first = checked(first + total)?
+		if first < 0 {
+			size = size < 0 ? int64(0) : checked(size + first)?
+			first = 0
+		}
+	} else if first > 0 {
+		first--
+	} else if size > 0 {
+		size--
+	}
+	if size < 0 {
+		size = size < checked(-first)? ? first : checked(-size)?
+		first = checked(first - size)?
+	}
+	start := boundary(data, binary, first)?
+	var end usize
+	if binary {
+		width := data.drop(start).prefix(size).len
+		end = checked(start + width)?
+	} else {
+		end = offset(data, start, size)?
+	}
+	origin := int64.try_from(start)?
+	return Cell{kind: value.kind, bits: checked(value.bits + origin)?, length: uint32.try_from(checked(end - start)?)?}
+}
+
+@private @pure
+func locate(first, second Cell, data byte[]) Result<Cell> {
+	haystack := first.span(data)?
+	needle := second.span(data)?
+	if index := haystack.index_of(needle) {
+		if first.kind == Kind.blob {
+			return Cell.integer(int64.try_from(checked(index + 1)?)?)
+		}
+		before := count(haystack.prefix(index))?
+		return Cell.integer(checked(before + 1)?)
+	}
+	return Cell.integer(0)
+}
+
+@private @pure
+func trim(value Cell, text, chars string, left, right bool) Result<Cell> {
+	start := usize(0)
+	end := text.len
+	var found bool
+	for i, scalar in text {
+		size := usize(scalar.width)
+		after := checked(i + size)?
+		if !chars.contains(text.slice(i, after)?) {
+			if !found && left {
+				start = i
+			}
+			if right {
+				end = after
+			}
+			found = true
+		}
+	}
+	if !found {
+		return Cell{kind: Kind.text, bits: value.bits}
+	}
+	origin := int64.try_from(start)?
+	return Cell{kind: Kind.text, bits: checked(value.bits + origin)?, length: uint32.try_from(checked(end - start)?)?}
+}
+
+@private
+func replace(text, needle, replacement string) Result<@owned bytes> {
+	pending result := bytes.new()?
+	if needle.len == 0 {
+		result.extend(text.view())?
+		return move(result)
+	}
+	var position usize
+	for index := text.drop(position).index_of(needle) {
+		first := checked(position + index)?
+		result.extend(text.view().slice(position, first)?)?
+		result.extend(replacement.view())?
+		position = checked(first + needle.len)?
+	}
+	result.extend(text.drop(position).view())?
+	return move(result)
+}
+
+@private
+func change_case(text string, upper bool) Result<@owned string> {
+	if upper {
+		return text.upper_ascii()
+	}
+	return text.lower_ascii()
+}
+
+@private
+func mapped(@borrow_mut frame Frame, op R, items Cell[]) Result<Cell> {
+	if op == R.lower || op == R.upper {
+		scoped text := change_case(frame.text(items.at(0)?)?, op == R.upper)?
+		return frame.string_value(text)
+	}
+	if op == R.replace {
+		scoped text := replace(frame.text(items.at(0)?)?, frame.text(items.at(1)?)?, frame.text(items.at(2)?)?)?
+		return store(frame.data, Kind.text, text.view())
+	}
+	first := frame.text(items.at(0)?)?
+	switch op {
+		case R.unicode:
+			if first.len == 0 {
+				return Cell{}
+			}
+			return Cell.integer(int64((Rune.first(first.view())?).point))
+		case R.trim, R.ltrim, R.rtrim:
+			chars := items.len == 2 ? frame.text(items[1])? : " "
+			return trim(items.at(0)?, first, chars, op != R.rtrim, op != R.ltrim)
+		case R.like, R.glob:
+			item := frame.text(items.at(1)?)?
+			if items.len == 3 {
+				return Cell.boolean(matches(first, item, op == R.glob, frame.text(items[2])?, true)?)
+			}
+			return Cell.boolean(matches(first, item, op == R.glob)?)
+		default:
+			return_err CommonError.Unsupported
+	}
+}
+
+func run(@borrow_mut frame Frame, op R, items Cell[]) Result<Cell> {
+	for item in items {
+		if item.is_null() || ((op == R.like || op == R.glob) && item.kind == Kind.blob) {
+			return Cell{}
+		}
+	}
+	value := items.at(0)?
+	switch op {
+		case R.length, R.octet_length:
+			if value.numeric() {
+				value = as_text(frame.data, value)?
+			}
+			if value.kind == Kind.blob || op == R.octet_length {
+				return Cell.integer(int64(value.length))
+			}
+			return Cell.integer(count(value.span(frame.data.view())?)?)
+		case R.substr:
+			if value.kind != Kind.blob {
+				value = as_text(frame.data, value)?
+			}
+			position := as_integer(items.at(1)?, frame.data.view())?
+			size := items.len == 3 ? as_integer(items[2], frame.data.view())? : int64(0x7fffffff)
+			return substring(value, value.span(frame.data.view())?, position, size)
+		case R.instr:
+			second := items.at(1)?
+			if value.kind != Kind.blob || second.kind != Kind.blob {
+				value = as_text(frame.data, value)?
+				second = as_text(frame.data, second)?
+			}
+			return locate(value, second, frame.data.view())
+		default:
+			var converted Cell[3]
+			for i, item in items {
+				converted.set(i, as_text(frame.data, item)?)?
+			}
+			return mapped(frame, op, converted.prefix(items.len))
+	}
+}

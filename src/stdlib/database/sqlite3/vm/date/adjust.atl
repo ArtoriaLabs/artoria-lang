@@ -1,0 +1,161 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/date.c#L730-L1094
+
+from std.database.sqlite3.vm.date.parse import Scanner, normalized, day_ms
+from std.time import Time, Date, days_in
+from std.math.rounding import round
+from std.database.sqlite3.data.numbers import number, Conversion
+from std.errors import CommonError
+
+@pure @inline
+func subsecond(text string) bool => text.equal_fold_ascii("subsec") || text.equal_fold_ascii("subsecond")
+
+struct Moment {
+	var ms, overflow_days int64
+	var precise, retain bool
+	var fields Date
+
+	@pure
+	func date() Date => this.retain ? this.fields : Time.from_unix_ms(this.ms).date()
+
+	@no_heap
+	func remember(date_fields Date) Result {
+		this.fields = date_fields
+		this.retain = true
+		last := days_in(date_fields.year, date_fields.month)
+		if date_fields.day > last {
+			this.overflow_days = checked(date_fields.day - last)?
+		}
+	}
+
+	@no_heap
+	func shift(months int64) Result {
+		old := this.date()
+		first := Date{year: old.year, month: old.month, day: 1}
+		target := first.add(0, months, 0)?
+		old.year = target.year
+		old.month = target.month
+		last := days_in(old.year, old.month)
+		if old.day > last {
+			this.overflow_days = checked(old.day - last)?
+		}
+		this.ms = normalized(old)?
+		this.retain = false
+	}
+
+	@private @no_heap
+	func relative(text string) Result {
+		if pair := text.cut(" ") {
+			amount := number(pair.before.view(), Conversion.whole)?
+			if amount.is_null() {
+				return_err CommonError.InvalidValue
+			}
+			n := amount.floating()
+			unit := pair.after.trim_ascii()
+			scale := int64(0)
+			if unit.equal_fold_ascii("day") || unit.equal_fold_ascii("days") {
+				scale = day_ms
+			} else if unit.equal_fold_ascii("hour") || unit.equal_fold_ascii("hours") {
+				scale = 3600000
+			} else if unit.equal_fold_ascii("minute") || unit.equal_fold_ascii("minutes") {
+				scale = 60000
+			} else if unit.equal_fold_ascii("second") || unit.equal_fold_ascii("seconds") {
+				scale = 1000
+			} else if unit.equal_fold_ascii("month") || unit.equal_fold_ascii("months") {
+				whole := int64.try_from(n)?
+				this.shift(whole)?
+				n -= float64(whole)
+				scale = day_ms * 30
+			} else if unit.equal_fold_ascii("year") || unit.equal_fold_ascii("years") {
+				whole := int64.try_from(n)?
+				this.shift(checked(whole * 12)?)?
+				n -= float64(whole)
+				scale = day_ms * 365
+			} else {
+				return_err CommonError.InvalidValue
+			}
+			delta := int64.try_from(round(n * float64(scale)))?
+			this.ms = checked(this.ms + delta)?
+			this.retain = false
+			return
+		}
+		return_err CommonError.InvalidValue
+	}
+
+	@private @no_heap
+	func interval(data byte[]) Result {
+		var scan Scanner
+		negative := scan.take(data, '-')
+		if !negative && !scan.take(data, '+') {
+			return_err CommonError.InvalidValue
+		}
+		var days, time int64
+		if (data.get(5) ?? 0) == '-' {
+			years := scan.digits(data, 4)?
+			_ = scan.take(data, '-')
+			months := scan.digits(data, 2)?
+			if !scan.take(data, '-') || months > 11 {
+				return_err CommonError.InvalidValue
+			}
+			days = scan.digits(data, 2)?
+			if days > 30 || (scan.i < data.len && !scan.take(data, ' ')) {
+				return_err CommonError.InvalidValue
+			}
+			total := checked(years * 12 + months)?
+			this.shift(negative ? checked(-total)? : total)?
+		}
+		if scan.i < data.len {
+			time = scan.duration(data, 23)?
+		}
+		if scan.i != data.len {
+			return_err CommonError.InvalidValue
+		}
+		delta := checked(days * day_ms + time)?
+		this.retain = false
+		this.ms = negative ? checked(this.ms - delta)? : checked(this.ms + delta)?
+	}
+
+	@no_heap
+	func adjust(text string) Result {
+		pending_days := this.overflow_days
+		this.overflow_days = 0
+		if subsecond(text) {
+			this.precise = true
+		} else if text.equal_fold_ascii("floor") {
+			this.retain = false
+			this.ms = checked(this.ms - pending_days * day_ms)?
+		} else if text.equal_fold_ascii("ceiling") {
+			this.retain = false
+		} else if text.prefix(9).equal_fold_ascii("start of ") {
+			unit := text.drop(9)
+			d := this.date()
+			if unit.equal_fold_ascii("year") {
+				d.month = 1
+				d.day = 1
+			} else if unit.equal_fold_ascii("month") {
+				d.day = 1
+			} else if !unit.equal_fold_ascii("day") {
+				return_err CommonError.InvalidValue
+			}
+			this.remember(Date{year: d.year, month: d.month, day: d.day})?
+			this.ms = normalized(this.fields)?
+		} else if text.prefix(8).equal_fold_ascii("weekday ") {
+			target := int64.parse(text.drop(8))?
+			if target < 0 || target > 6 {
+				return_err CommonError.InvalidValue
+			}
+			this.retain = false
+			current := int64(this.date().weekday())
+			days := checked(target - current + 7)? % 7
+			this.ms = checked(this.ms + days * day_ms)?
+		} else if (text.view().get(3) ?? 0) == ':' || (text.view().get(5) ?? 0) == '-' {
+			this.interval(text.view())?
+		} else if text.equal_fold_ascii("utc") || text.equal_fold_ascii("localtime") {
+			return_err CommonError.Unsupported
+		} else {
+			this.relative(text)?
+		}
+	}
+}

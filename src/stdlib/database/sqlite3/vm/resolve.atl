@@ -1,0 +1,144 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/resolve.c#L270-L475
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L39-L109
+
+from std.database.sqlite3.data.affinity import Affinity
+from std.database.sqlite3.data.cells import Cell, store
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.numbers import literal
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op, Node
+from std.database.sqlite3.value import Kind
+from std.database.sqlite3.vm.frame import Frame, Input, Operand
+from std.database.sqlite3.vm.routines import find as routine_of
+from std.database.sqlite3.vm.functions import valid_arity
+from std.encoding.hex import decode
+from std.errors import CommonError
+
+@private
+func constant(@borrow_mut frame Frame, tree Tree, index usize) Result<Cell> {
+	text := tree.text(index)
+	switch tree.source.at(index) {
+		case K.integer, K.real:
+			return literal(text)
+		case K.literal:
+			return frame.string_value(text)
+		case K.blob:
+			scoped data := decode(text)?
+			return store(frame.data, Kind.blob, data.view())
+		case K.null_kw:
+			return Cell{}
+		default:
+			return_err CommonError.InvalidArgument
+	}
+}
+
+@private @pure
+func column(tree Tree, node Node, layout Layout) Result<Operand> {
+	name := tree.text(node.token)
+	if index := layout.lookup(name, tree.text(node.left))? {
+		info := layout.columns.at(index)?
+		return Operand{source: Input.column, offset: index, property: info.property}
+	}
+	if node.left == 0 && tree.source.at(node.token) == K.word {
+		if name.equal_fold_ascii("true") || name.equal_fold_ascii("false") {
+			return Operand{source: Input.constant, value: Cell.boolean(name.equal_fold_ascii("true"))}
+		}
+	}
+	return_err CommonError.NotFound
+}
+
+@private
+func children(@borrow_mut frame Frame, tree Tree, first usize, layout Layout, depth usize) Result<usize> {
+	var count usize
+	index := first
+	for index != 0 {
+		resolve(frame, tree, index, layout, depth)?
+		count = checked(count + 1)?
+		index = tree.node(index).next
+	}
+	return count
+}
+
+@private
+func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth usize) Result {
+	if id == 0 || frame.get(id).source != Input.unset {
+		return
+	}
+	if depth >= 1000 {
+		return_err CommonError.CapacityExceeded
+	}
+	next := depth + 1
+	part := tree.node(id)
+	input := Operand{source: Input.expression}
+	switch part.op {
+		case Op.literal:
+			input.source = Input.constant
+			input.value = constant(frame, tree, part.token)?
+		case Op.bind:
+			if part.left == 0 {
+				return_err CommonError.InvalidArgument
+			}
+			input.source = Input.constant
+			input.value = frame.parameters.at(part.left - 1)?
+		case Op.column:
+			input = column(tree, part, layout)?
+		case Op.collate:
+			resolve(frame, tree, part.left, layout, next)?
+			input.property = frame.property(part.left)
+			input.property.collation = Collation.parse(tree.text(part.right))?
+			input.property.explicit = true
+		case Op.unary, Op.missing, Op.cast, Op.sorting, Op.projection:
+			resolve(frame, tree, part.left, layout, next)?
+			if part.op == Op.cast {
+				input.property = frame.property(part.left)
+				input.property.affinity = Affinity.of(tree.source.span(part.token, part.right))
+			} else if part.op == Op.unary && tree.source.at(part.token) == K.plus {
+				input.property = frame.property(part.left)
+				input.property.affinity = Affinity.none
+			} else if part.op == Op.sorting || part.op == Op.projection {
+				input.property = frame.property(part.left)
+			}
+		case Op.conditional:
+			resolve(frame, tree, part.left, layout, next)?
+			_ = children(frame, tree, part.right, layout, next)?
+			resolve(frame, tree, part.extra, layout, next)?
+		case Op.binary, Op.pattern, Op.branch, Op.between, Op.membership:
+			resolve(frame, tree, part.left, layout, next)?
+			resolve(frame, tree, part.right, layout, next)?
+			resolve(frame, tree, part.extra, layout, next)?
+		case Op.call:
+			input.routine = routine_of(tree.text(part.token))?
+			input.offset = children(frame, tree, part.left, layout, next)?
+			if !valid_arity(input.routine, input.offset) {
+				return_err CommonError.InvalidArgument
+			}
+			resolve(frame, tree, part.right, layout, next)?
+			_ = children(frame, tree, part.order, layout, next)?
+			if part.extra != 0 {
+				input.source = Input.window
+				frame.windows.append(id)?
+			} else if input.routine.window_only() {
+				return_err CommonError.InvalidArgument
+			} else if input.routine.aggregate(input.offset) {
+				input.source = Input.aggregate
+				frame.aggregates.append(id)?
+			} else if part.right != 0 || part.order != 0 {
+				return_err CommonError.InvalidArgument
+			}
+		case Op.tuple:
+			input.offset = children(frame, tree, part.left, layout, next)?
+		case Op.subquery, Op.exists:
+			input.source = Input.subquery
+		case Op.star:
+		default:
+			return_err CommonError.InvalidValue
+	}
+	frame.slots.set(id, input)?
+}
+
+func bind(@borrow_mut frame Frame, tree Tree, id usize, layout Layout) Result =>
+	resolve(frame, tree, id, layout, 0)
