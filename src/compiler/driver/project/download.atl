@@ -1,0 +1,170 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Lock per repository version and recheck after acquiring it, as in
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/go/internal/modfetch/fetch.go#L44-L117
+
+import std.os
+from compiler.driver.cache.digest import Key
+from compiler.driver.project.header import module_name, read_manifest
+from compiler.driver.repository.address import Repository, commit_id
+from compiler.driver.repository.git import checkout
+from compiler.driver.repository.workspace import cleanup
+from std.errors import CommonError
+from std.fs.file import File, OpenMode, LockMode
+from std.fs.path import Path
+from std.os.cache import cache_directory
+from std.time import Deadline, Duration, millisecond, minute, sleep
+
+@private
+func cache_root() Result<@owned Path, Error> {
+	configured := os.env("ATLMODCACHE")
+	if configured is Result.Err(CommonError.NotFound) {
+		configured.ignore_error()
+		scoped local := cache_directory()?
+		return checked(local / "Artoria" / "modules")?
+	}
+	scoped root := Path(configured?)
+	if !root.is_absolute() {
+		return_err Error.literal("ATLMODCACHE must be an absolute directory")
+	}
+	return root.absolute()?
+}
+
+@private
+func acquire(@borrow_mut lock File) Result {
+	deadline := Deadline.after(Duration{ns: 5 * minute})
+	delay := millisecond
+	for {
+		switch lock.lock(0, 1, LockMode.exclusive) {
+			case .Success:
+				return
+			case .Err(CommonError.Busy):
+				if deadline.expired() {
+					return_err CommonError.TimedOut
+				}
+				sleep(Duration{ns: delay})?
+				if delay < 128 * millisecond {
+					delay *= 2
+				}
+			case .Err(error):
+				return_err error
+		}
+	}
+}
+
+@private
+func lock_version(directory Path) Result<@owned File, Error> {
+	scoped guard := directory.add_suffix(".lock")?
+	pending lock := File.open(guard, OpenMode.create)?
+	acquire(lock).return_err("locking module download")
+	return lock
+}
+
+@private
+func cache_path(root Path, address, version string) Result<@owned Path> {
+	scoped key := Key.new()?
+	key.add(address)?
+	key.add(version)?
+	scoped digest := key.name()?
+	return root.join(digest)
+}
+
+// Mutable names refer to immutable snapshots. A later update can switch
+// the reference without changing the source underneath an active build.
+struct Snapshot {
+	@owned var manifest Path
+	@owned var commit string
+
+	func new(directory Path, version string) {
+		pending this.manifest = directory.join("atl.mod")?
+		pending this.commit = version.clone()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.manifest.destroy()
+		this.commit.destroy()
+	}
+}
+
+@private
+func publish(source, directory Path) Result<void, Error> {
+	if !(checked(directory / "atl.mod")?).is_file()? {
+		os.rename(string(source), string(directory)).return_err("publishing module to ATLMODCACHE")
+	}
+}
+
+@private
+func download(repo Repository, directory Path, refresh bool) Result<Snapshot, Error> {
+	root := directory.parent()
+	root.parent().make_dirs()?
+	created := os.mkdir_new(string(root))
+	if created is Result.Err(CommonError.AlreadyExists) {
+		created.ignore_error()
+	} else {
+		created?
+	}
+	scoped lock := lock_version(directory)?
+	if !refresh || repo.pinned() {
+		available := cached(repo, directory)
+		if !(available is Result.Err(CommonError.NotFound)) {
+			return available?
+		}
+		available.ignore_error()
+	}
+
+	scoped work := root.temporary_directory()?
+	defer cleanup(work)
+	scoped source := checked(work / "source")?
+	scoped version := checkout(repo, source)?
+	scoped contents := read_manifest(checked(source / "atl.mod")?)?
+	_ = module_name(contents)?
+	if repo.pinned() {
+		publish(source, directory)?
+		return Snapshot.new(directory, version)?
+	}
+	scoped immutable := cache_path(root, repo.address, version)?
+	scoped pin := lock_version(immutable)?
+	publish(source, immutable)?
+	directory.write_atomic(version)?
+	return Snapshot.new(immutable, version)?
+}
+
+@private
+func cached(repo Repository, directory Path) Result<Snapshot> {
+	if repo.pinned() {
+		if (checked(directory / "atl.mod")?).is_file()? {
+			return Snapshot.new(directory, repo.revision)
+		}
+	} else if directory.is_file()? {
+		scoped version := directory.read_text()?
+		if commit_id(version) {
+			scoped immutable := cache_path(directory.parent(), repo.address, version)?
+			if (checked(immutable / "atl.mod")?).is_file()? {
+				return Snapshot.new(immutable, version)
+			}
+		}
+	}
+	return_err CommonError.NotFound
+}
+
+// A hit never needs to find Git, access a credential helper or open a lock.
+func resolve_repository(repo Repository, refresh bool = false) Result<Snapshot, Error> {
+	scoped root := cache_root()?
+	scoped directory := cache_path(root, repo.address, repo.revision)?
+	if !refresh || repo.pinned() {
+		entry := cached(repo, directory)
+		if !(entry is Result.Err(CommonError.NotFound)) {
+			return entry?
+		}
+		entry.ignore_error()
+	}
+	status := download(repo, directory, refresh)
+	if status is Result.Err {
+		msg := f"downloading {repo.address}: {status.error}"
+		status.ignore_error()
+		return_err Error.box(msg?)?
+	}
+	return status?
+}

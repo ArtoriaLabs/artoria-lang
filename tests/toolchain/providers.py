@@ -36,6 +36,7 @@ def check_platform_imports(compiler, work):
     ):
         source.write_text(
             f"from {module} import wait\n"
+            "@no_heap\n"
             "func join_thread(handle uint64) {\n"
             "\tunsafe {\n"
             "\t\twait(handle)\n"
@@ -115,7 +116,7 @@ def verify(compiler, work):
     if not any("read_into from board.rom" in line for line in lines):
         raise AssertionError(f"unexpected file provider {lines}")
     lines = invoke([compiler, "check", "-D", "VIRTUAL_FILES", "-D", "WRITE", image], 1)
-    if lines is not None and not any("missing provider" in line and "std.platform.files.write_text" in line for line in lines):
+    if lines is not None and not any("missing provider" in line and "std.platform.files.write_bytes" in line for line in lines):
         raise AssertionError(f"unavailable file write did not identify its caller {lines}")
     print("Verified providers, lifecycle ordering and manual control")
 

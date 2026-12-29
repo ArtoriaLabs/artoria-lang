@@ -209,6 +209,56 @@ func enabled() int32 {
         raise AssertionError("Provider availability did not follow the selected implementation")
 
 
+def conditional_requirements(compiler, root):
+    app = root / "application"
+    local = root / "working copy"
+    bundled = root / "bundled"
+    cache = root / "module-selection"
+    binary = root / "selection.exe"
+    write(app / "atl.mod", """module application
+#if MODULE_EXISTS("../working copy")
+require "../working copy" as lib
+#else
+#if !MODULE_EXISTS(../bundled)
+require https://example.invalid/unused
+#else
+require ../bundled as lib
+#endif
+#endif
+""")
+    write(app / "main.atl", """from lib.api import score
+
+func main() {
+	println(score())
+}
+""")
+    write(bundled / "atl.mod", "module library\n")
+    write(bundled / "api.atl", "@pure\nfunc score() int32 => 31\n")
+    write(local / "api.atl", "@pure\nfunc score() int32 => 53\n")
+
+    def expect(score, hit=None):
+        build(compiler, app, cache, binary, hit=hit)
+        actual = run([binary], capture=True).stdout.strip()
+        if actual != str(score).encode():
+            raise AssertionError(f"Wrong dependency selected: expected {score}, got {actual!r}")
+
+    expect(31, hit=False)
+    expect(31, hit=True)
+    write(local / "atl.mod", "module library\n")
+    expect(53, hit=False)
+    expect(53, hit=True)
+    write(local / "atl.mod", "invalid manifest\n")
+    try:
+        build(compiler, app, cache, binary)
+    except AssertionError as error:
+        if "expected module NAME" not in str(error):
+            raise
+    else:
+        raise AssertionError("A malformed local checkout silently selected another dependency")
+    (local / "atl.mod").unlink()
+    expect(31)
+
+
 def module_visibility(compiler, root):
     app = root / "consumer"
     lib = root / "provider"
@@ -793,6 +843,7 @@ def verify(compiler, work):
             windows_replacement(compiler, root)
         erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
+        conditional_requirements(compiler, root)
         module_visibility(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
         pooled_literals(compiler, root)

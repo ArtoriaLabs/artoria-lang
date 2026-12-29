@@ -4,105 +4,12 @@
 from std.errors import CommonError
 from compiler.frontend.syntax.tree import diagnostic
 from compiler.frontend.syntax.literals import integer
-from compiler.frontend.syntax.directives import Symbols, Directives, valid_name, uncomment, word_end
+from compiler.frontend.syntax.directives import Symbols, Directives, valid_name, word_end
+from compiler.driver.project.header import content, module_name
+from compiler.driver.project.dependencies import Requirement
+import compiler.driver.project.conditions
+from std.text import StringBuilder
 from std.fs.path import Path
-
-// A requirement without an alias uses the dependency's declared name.
-// Reading its manifest never scans or compiles its source directory.
-struct Requirement {
-	@owned var alias, manifest string
-	@owned var path Path
-
-	func new(manifest_path Path, contents, import_name string) {
-		pending this.path = manifest_path.clone()?
-		pending this.manifest = contents.clone()?
-		pending this.alias = import_name.clone()?
-	}
-
-	static func read(root Path, directory, import_name, owner string) Result<Requirement, Error> {
-		scoped path := (checked(root / directory / "atl.mod")?).absolute()?
-		scoped data := read_manifest(path)?
-		declared := module_name(data)?
-		if import_name.len == 0 {
-			if declared == owner {
-				return_err Error.box(f"invalid or reserved module alias {declared}"?)?
-			}
-			return Requirement.new(path, data, declared)?
-		}
-		if import_name == owner || (import_name == "std" && declared != "std") {
-			return_err Error.box(f"invalid or reserved module alias {import_name}"?)?
-		}
-		return Requirement.new(path, data, import_name)?
-	}
-
-	@no_heap
-	func destroy() {
-		this.alias.destroy()
-		this.manifest.destroy()
-		this.path.destroy()
-	}
-}
-
-@private
-func read_manifest(path Path) Result<@owned string, Error> {
-	status := path.read_text()
-	if status is Result.Err {
-		message := f"reading {path}: {status.error}"
-		status.ignore_error()
-		return_err diagnostic(move(message))
-	}
-	return status?
-}
-
-@pure
-func module_name(source string) Result<@borrow(source) string, Error> {
-	var start usize
-	for i in 0..source.len + 1 {
-		if i != source.len && (source.view().get(i) ?? 0) != '\n' {
-			continue
-		}
-		line := uncomment(source.slice(start, i)?)?
-		if line.len != 0 {
-			split := word_end(line)
-			name := line.drop(split).trim_ascii()
-			if line.prefix(split) != "module" || !valid_name(name) {
-				return_err Error.literal("expected module NAME")
-			}
-			return name
-		}
-		start = i + 1
-	}
-	return_err Error.literal("missing module name")
-}
-
-@private
-func requirement(root Path, text, owner string) Result<Requirement, Error> {
-	var start usize
-	end := word_end(text)
-	if text.starts_with("\"") {
-		start = 1
-		close := text.drop(1).index_byte('"')
-		if close == null {
-			return_err Error.literal("missing closing quote on dependency path")
-		}
-		end = unchecked(close + 1)
-	}
-	directory := text.slice(start, end)?
-	if !(directory.starts_with("./") || directory.starts_with("../")) ||
-		directory.index_byte(':') != null || directory.index_byte('"') != null {
-		return_err Error.literal("expected a local directory starting with ./ or ../")
-	}
-	tail := text.drop(unchecked(end + start)).trim_ascii()
-	if tail.len == 0 {
-		return Requirement.read(root, directory, "", owner)
-	}
-	sep := word_end(tail)
-	alias := tail.drop(sep).trim_ascii()
-	if tail.prefix(sep) != "as" || !valid_name(alias) {
-		return_err Error.literal("expected require ../directory [as NAME]")
-	}
-	return Requirement.read(root, directory, alias, owner)
-}
 
 // The application can replace a service. A dependency can only
 // supply a default for declarations in its own namespace.
@@ -140,26 +47,29 @@ struct Module {
 	// checkout root. A binding of -1 selects the installed SDK.
 	var parent, binding int64
 	@owned var root Path
-	@owned var name, manifest string
+	@owned var name string
+	@private var selected StringBuilder
+	@private var boundary usize
 	var requires List<@owned Requirement>
 	var providers List<@owned Provider>
 	var manual bool
 	var image_base uint64?
 	var stack_size int64
 
-	func new(directory Path, source, module_name_text string) {
+	func new(directory Path, source, module_name_text string, root_limit usize) {
+		this.boundary = root_limit
 		pending this.root = directory.clone()?
-		pending this.manifest = source.clone()?
+		pending this.selected = StringBuilder.with_capacity(source.len)?
 		pending this.providers = List<@owned Provider>.new()?
 		pending this.requires = List<@owned Requirement>.new()?
 		pending this.name = module_name_text.clone()?
 	}
 
-	static func load(root_dir Path, source, fallback string, symbols Symbols) Result<Module, Error> {
+	static func load(root_dir Path, source, fallback string, symbols Symbols, root_limit usize = 0) Result<Module, Error> {
 		if fallback.len != 0 {
-			return Module.new(root_dir, source, fallback)?
+			return Module.new(root_dir, source, fallback, root_limit)?
 		}
-		pending loaded := Module.new(root_dir, source, module_name(source)?)?
+		pending loaded := Module.new(root_dir, source, module_name(source)?, root_limit)?
 		loaded.parse(source, symbols)?
 		return loaded
 	}
@@ -169,7 +79,7 @@ struct Module {
 		this.providers.destroy()
 		this.requires.destroy()
 		this.name.destroy()
-		this.manifest.destroy()
+		this.selected.destroy()
 		this.root.destroy()
 	}
 
@@ -185,7 +95,7 @@ struct Module {
 
 	@private
 	func require_module(body string) Result<void, Error> {
-		dep := requirement(this.root, body, this.name)?
+		dep := Requirement.parse(this.root, this.boundary, body, this.name)?
 		if this.dependency(dep.alias) >= 0 {
 			message := f"duplicate module alias {dep.alias}"
 			dep.destroy()
@@ -247,40 +157,56 @@ struct Module {
 				}
 				this.stack_size = int64.try_from(size)?
 			default:
-				return_err Error.literal("expected require ../directory [as NAME], provide, manual, image_base or stack_size")
+				return_err Error.literal("expected require PATH [as NAME], provide, manual, image_base or stack_size")
 		}
 	}
 
+	// Cache keys must describe the active directives. Two checkouts with
+	// identical atl.mod files can select different providers and imports.
+	@pure
+	func cache_inputs() @borrow(this) string => this.selected.text()
+
 	@private
 	func parse(source string, symbols Symbols) Result<void, Error> {
-		var start usize
-		var number int32 = 1
+		// A different ATLMODCACHE relocates debug source paths even if
+		// every dependency byte is identical.
+		if !symbols.release {
+			this.selected.append_text(string(this.root))?
+			this.selected.append_ascii(0)?
+		}
 		var directives Directives
 		var header bool
-		for i in 0..source.len + 1 {
-			if i != source.len && (source.view().get(i) ?? 0) != '\n' {
+		for index, raw_line in source.lines() {
+			line := content(raw_line)
+			if line.len == 0 {
 				continue
 			}
-			line := uncomment(source.slice(start, i)?)?
+			number := int32.try_from(checked(index + 1)?)?
 			if line.starts_with("#") {
-				stop := word_end(line)
-				name := line.drop(stop).trim_ascii()
-				directives.apply(line.prefix(stop), name, number, symbols.defined(name))?
-			} else if line.len != 0 && directives.disabled == 0 {
-				end := word_end(line)
-				if !header {
-					header = true
-				} else {
-					status := this.directive(line.prefix(end), line.drop(end).trim_ascii())
-					if status is Result.Err {
-						message := f"{this.root} (atl.mod line {number}): {status.error}"
-						status.ignore_error()
-						return_err diagnostic(move(message))
-					}
+				status := conditions.apply(directives, this.root, this.boundary, symbols, line, number)
+				if status is Result.Err {
+					message := f"{this.root} (atl.mod line {number}): {status.error}"
+					status.ignore_error()
+					return_err diagnostic(move(message))
 				}
+				continue
 			}
-			start = i + 1
-			unchecked(number++)
+			if directives.disabled != 0 {
+				continue
+			}
+			this.selected.append_text(line)?
+			this.selected.append_ascii('\n')?
+			if !header {
+				header = true
+				continue
+			}
+			end := word_end(line)
+			status := this.directive(line.prefix(end), line.drop(end).trim_ascii())
+			if status is Result.Err {
+				message := f"{this.root} (atl.mod line {number}): {status.error}"
+				status.ignore_error()
+				return_err diagnostic(move(message))
+			}
 		}
 		if directives.depth != 0 {
 			return_err Error.box(f"{this.root}: unclosed conditional in atl.mod"?)?
