@@ -1,0 +1,192 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Named option parsing and explicit end-of-options markers
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/flag/flag.go#L1096-L1165
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Lib/argparse.py#L2582-L2630
+
+import std.os.arguments
+from std.cli.values import Arguments, parse_bool
+from std.cli.words import split_words
+from std.collections.string_table import StringTable
+from std.errors import CommonError
+
+@private enum Kind: byte {
+	@default option
+	flag
+}
+
+@private struct Spec {
+	var kind Kind
+	var required, repeatable bool
+}
+
+@private struct State {
+	var next usize
+	var positional bool
+}
+
+@private @pure
+func label(c byte) bool => c.is_ascii_digit() || c.is_ascii_letter()
+
+struct Parser {
+	@private var specs StringTable<Spec>
+	@private var aliases usize[128]
+
+	@no_heap
+	func new() {
+		pending this.specs = StringTable<Spec>.new()?
+	}
+
+	@no_heap
+	func destroy() => this.specs.destroy()
+
+	@private
+	func register(name string, short byte, spec Spec) Result {
+		if name.len == 0 || name.starts_with("-") {
+			return_err CommonError.InvalidArgument
+		}
+		for c in name.view() {
+			if !label(c) && c != '-' && c != '_' && c != '.' {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		if short != 0 {
+			if !label(short) || short >= this.aliases.len {
+				return_err CommonError.InvalidArgument
+			}
+			if this.aliases[short] != 0 {
+				return_err CommonError.AlreadyExists
+			}
+		}
+		if this.specs.find(name)? != 0 {
+			return_err CommonError.AlreadyExists
+		}
+		key := this.specs.intern(name, spec)?
+		if short != 0 && short < this.aliases.len {
+			this.aliases[short] = key
+		}
+	}
+
+	func option(name string, short byte = 0, required bool = false, repeatable bool = false) Result =>
+		this.register(name, short, Spec{required: required, repeatable: repeatable})
+
+	func flag(name string, short byte = 0, repeatable bool = false) Result =>
+		this.register(name, short, Spec{kind: Kind.flag, repeatable: repeatable})
+
+	@private @readonly
+	func assign(@borrow_mut output Arguments, key usize, value string) Result<void, Error> {
+		name := this.specs.key(key)?
+		spec := this.specs.value(key)?
+		if spec.kind == Kind.flag {
+			switch parse_bool(value) {
+				case .Success(enabled):
+					return output.add(name, enabled ? "true" : "false", spec.repeatable)
+				case .Err:
+					return_err Error.box(f"expected a boolean for --{name}"?)?
+			}
+		}
+		return output.add(name, value, spec.repeatable)
+	}
+
+	@private @readonly
+	func long_option(@borrow_mut output Arguments, @borrow_mut state State, text string) Result<void, Error> {
+		pair := text.cut("=")
+		name := pair != null ? pair.before : text
+		key := this.specs.find(name)?
+		if key == 0 {
+			return_err Error.box(f"unknown option --{name}"?)?
+		}
+		if pair != null {
+			return this.assign(output, key, pair.after)
+		}
+		if (this.specs.value(key)?).kind == Kind.flag {
+			return this.assign(output, key, "true")
+		}
+		state.next = key
+	}
+
+	@private @readonly
+	func short_options(@borrow_mut output Arguments, @borrow_mut state State, text string) Result<void, Error> {
+		for i, c in text.view() {
+			key := this.aliases.get(c) ?? 0
+			if key == 0 {
+				return_err Error.box(f"unknown short option in -{text}"?)?
+			}
+			tail := text.drop(i + 1)
+			if value := tail.cut_prefix("=") {
+				return this.assign(output, key, value)
+			}
+			if (this.specs.value(key)?).kind == Kind.flag {
+				this.assign(output, key, "true")?
+			} else if tail.len > 0 {
+				return this.assign(output, key, tail)
+			} else {
+				state.next = key
+			}
+		}
+	}
+
+	@private @readonly
+	func consume(@borrow_mut output Arguments, @borrow_mut state State, word string) Result<void, Error> {
+		if state.next != 0 {
+			this.assign(output, state.next, word)?
+			state.next = 0
+		} else if state.positional || word == "-" {
+			output.add_positional(word)?
+		} else if word == "--" {
+			state.positional = true
+		} else if name := word.cut_prefix("--") {
+			this.long_option(output, state, name)?
+		} else if short := word.cut_prefix("-") {
+			this.short_options(output, state, short)?
+		} else {
+			output.add_positional(word)?
+		}
+	}
+
+	@private @readonly
+	func finish(output Arguments, state State) Result<void, Error> {
+		if state.next != 0 {
+			name := this.specs.key(state.next)?
+			return_err Error.box(f"missing value for --{name}"?)?
+		}
+		for i in 0..this.specs.len {
+			key := i + 1
+			if (this.specs.value(key)?).required {
+				name := this.specs.key(key)?
+				if !output.has(name)? {
+					return_err Error.box(f"missing required option --{name}"?)?
+				}
+			}
+		}
+	}
+
+	@readonly
+	func parse(words string[]) Result<@owned Arguments, Error> {
+		pending output := Arguments.new()?
+		var state State
+		for word in words {
+			this.consume(output, state, word)?
+		}
+		this.finish(output, state)?
+		return move(output)
+	}
+
+	@readonly
+	func parse_text(text string) Result<@owned Arguments, Error> {
+		scoped words := split_words(text)?
+		return this.parse(words.view())
+	}
+
+	@readonly
+	func process() Result<@owned Arguments, Error> {
+		pending output := Arguments.new()?
+		var state State
+		for i in int64(0)..int64(arguments.arg_count()) {
+			this.consume(output, state, arguments.arg(i)?)?
+		}
+		this.finish(output, state)?
+		return move(output)
+	}
+}

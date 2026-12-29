@@ -14,6 +14,21 @@ func load() Result<@owned string> {
 }
 ```
 
+For named arguments, use `Parser` from `std.cli`.
+
+```atl
+scoped parser := Parser.new()?
+parser.option("config", 'c', required: true)?
+parser.flag("verbose", 'v')?
+scoped args := parser.process()?
+path := args.require("config")?
+verbose := args.boolean("verbose")? ?? false
+```
+
+`parse(words)` accepts separated arguments. `parse_text(text)` splits
+quoted words without expansion. Use `repeatable: true` and
+`args.values(name)?` for repeated options. `--` ends option parsing.
+
 `read_into` appends to a reusable byte buffer and preserves its original
 length on failure. `list_files` and `list_dirs` return sorted, owned names.
 Modules under `std.os` implement OS calls, file layouts and text conversion.
