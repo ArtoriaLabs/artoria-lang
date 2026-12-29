@@ -6,7 +6,8 @@
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.compare import Collation
 from std.database.sqlite3.data.layout import Batch, Layout
-from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.table import Table
 from std.database.sqlite3.schema.index import IndexSpec, auto_name
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.tree import Flags
@@ -32,9 +33,9 @@ func describe(@borrow_mut frame Frame, @borrow_mut output Batch, name, origin st
 
 func indexes(@borrow_mut frame Frame, catalog Catalog, name string, @borrow_mut output Batch) Result {
 	if parent := catalog.lookup(name, K.table_kw)? {
-		for i in usize(0)..catalog.entries.len {
-			entry := catalog.entries[catalog.entries.len - 1 - i]
-			if entry.kind != K.index_kw || entry.plan == 0 || !(catalog.text(entry.table)?).equal_fold_ascii(name) {
+		siblings := catalog.related(name, K.index_kw, newest_first: true)
+		for entry := siblings.next()? {
+			if entry.plan == 0 {
 				continue
 			}
 			def := (catalog.definition(entry)?).statement.definition
@@ -52,42 +53,102 @@ func indexes(@borrow_mut frame Frame, catalog Catalog, name string, @borrow_mut 
 	}
 }
 
+// The primary index of a WITHOUT ROWID table has a logical name, but
+// shares its table's root page and has no index entry in sqlite_schema.
+@pure
+func auto_owner(name string) @borrow(name) string {
+	const prefix = "sqlite_autoindex_"
+	if !name.prefix(prefix.len).equal_fold_ascii(prefix) {
+		return ""
+	}
+	suffix := name.drop(prefix.len)
+	data := suffix.view()
+	i := data.len
+	for i > 0 && i <= data.len && data[i - 1].is_ascii_digit() {
+		i--
+	}
+	if i > 0 && i < data.len && data[i - 1] == '_' {
+		return suffix.prefix(i - 1)
+	}
+	return ""
+}
+
+@private
+func report(@borrow_mut frame Frame, catalog Catalog, parent, entry Entry, spec IndexSpec,
+		shape Table, layout Layout, extended bool, @borrow_mut output Batch) Result {
+	@borrow plan := catalog.definition(parent)?
+	for i, part in spec.parts {
+		if !extended && i >= spec.prefix {
+			break
+		}
+		key := spec.keys.at(i)?
+		var row Cell[6]
+		row[0] = Cell.integer(int64.try_from(i)?)
+		var inherited uint32
+		if part.expr != 0 {
+			row[1] = Cell.integer(-2)
+		} else if part.slot == shape.fields.len {
+			row[1] = Cell.integer(-1)
+		} else {
+			row[1] = Cell.integer(int64.try_from(part.slot)?)
+			row[2] = frame.string_value(layout.labels.at(part.slot)?)?
+			inherited = (shape.fields.at(part.slot)?).collation_token
+		}
+		if !extended {
+			output.append(row[..3])?
+			continue
+		}
+		row[3] = Cell.boolean(key.flags.has(Flags.descending))
+		if key.collation_token != 0 {
+			token := usize(key.collation_token)
+			if entry.kind == K.index_kw && entry.plan != 0 && i < spec.prefix {
+				row[4] = frame.string_value((catalog.definition(entry)?).name(token))?
+			} else {
+				row[4] = frame.string_value(plan.name(token))?
+			}
+		} else if inherited != 0 {
+			row[4] = frame.string_value(plan.name(usize(inherited)))?
+		} else {
+			row[4] = frame.string_value(collation(key.rule))?
+		}
+		row[5] = Cell.boolean(i < spec.prefix)
+		output.append(row)?
+	}
+}
+
 func info(@borrow_mut frame Frame, catalog Catalog, name string, extended bool, @borrow_mut output Batch) Result {
+	scoped layout := Layout.new()?
+	scoped spec := IndexSpec.new()?
 	if entry := catalog.lookup(name, K.index_kw)? {
 		owner := catalog.text(entry.table)?
 		parent := catalog.find(owner, K.table_kw)?
 		@borrow shape := catalog.shape(parent)?
-		scoped layout := Layout.new()?
 		shape.expose(catalog.definition(parent)?, owner, layout, "main")?
-		scoped spec := IndexSpec.new()?
 		scoped child := Frame.new()?
 		if entry.plan != 0 {
 			child.configure((catalog.definition(entry)?).tree, frame.context)?
 		}
 		spec.describe(child, catalog, entry, shape, layout)?
-		for i, part in spec.parts {
-			if !extended && i >= spec.prefix {
-				break
-			}
-			key := spec.keys.at(i)?
-			var row Cell[6]
-			row[0] = Cell.integer(int64.try_from(i)?)
-			if part.expr != 0 {
-				row[1] = Cell.integer(-2)
-			} else if part.slot == shape.fields.len {
-				row[1] = Cell.integer(-1)
-			} else {
-				row[1] = Cell.integer(int64.try_from(part.slot)?)
-				row[2] = frame.string_value(layout.labels.at(part.slot)?)?
-			}
-			if extended {
-				row[3] = Cell.boolean(key.flags.has(Flags.descending))
-				row[4] = frame.string_value(collation(key.rule))?
-				row[5] = Cell.boolean(i < spec.prefix)
-				output.append(row)?
-			} else {
-				output.append(row[..3])?
+		return report(frame, catalog, parent, entry, spec, shape, layout, extended, output)
+	}
+	alias := auto_owner(name)
+	owner := alias.len == 0 ? name : alias
+	if parent := catalog.lookup(owner, K.table_kw)? {
+		@borrow shape := catalog.shape(parent)?
+		if !shape.without_rowid {
+			return
+		}
+		if alias.len != 0 {
+			if slot := shape.primary {
+				key := shape.constraints.at(slot)?
+				scoped actual := auto_name(owner, key.sequence)?
+				if !actual.equal_fold_ascii(name) {
+					return
+				}
 			}
 		}
+		shape.expose(catalog.definition(parent)?, owner, layout, "main")?
+		spec.primary_storage(shape)?
+		report(frame, catalog, parent, parent, spec, shape, layout, extended, output)?
 	}
 }
