@@ -1,0 +1,172 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2987-L3273
+
+from std.database.sqlite3.btree.node import Node
+from std.database.sqlite3.btree.transfer import Transfer, Keys, Progress
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.mutation.target import Target
+from std.database.sqlite3.mutation.transfer.indexes import Indexes, Roots
+from std.database.sqlite3.mutation.transfer.tables import compatible
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.run import Reader
+from std.database.sqlite3.schema.catalog import Entry
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.schemas import Schemas
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Statement
+from std.database.sqlite3.syntax.tree import Tree, Op, Relation
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private @pure
+func source_table(tree Tree, statement Statement) Result<Relation?> {
+	if statement.query == 0 || statement.columns != 0 || statement.returning != 0 ||
+			statement.ctes != 0 || statement.upsert != 0 {
+		return null
+	}
+	query := tree.query(statement.query)?
+	if query.tables == 0 || query.filter != 0 || query.groups != 0 || query.having != 0 ||
+			query.limit != 0 || query.order != 0 || query.previous != 0 || query.distinct ||
+			query.with_clause != 0 || query.rows != 0 {
+		return null
+	}
+	item := tree.node(query.columns)
+	column := tree.node(item.left)
+	if item.next != 0 || column.op != Op.star || column.left != 0 {
+		return null
+	}
+	part := tree.relation(query.tables)?
+	if part.next != 0 || part.query != 0 || part.invoked || part.common != 0 || part.index_name != 0 {
+		return null
+	}
+	return part
+}
+
+@private @pure
+func conditional(target Target, policy K, indexed bool) Result<bool> {
+	if target.guards.len != 0 || (indexed && target.table.identity == null) {
+		return true
+	}
+	if policy == K.eof && target.table.identity != null {
+		if key := target.table.primary {
+			policy = (target.table.constraints.at(key)?).conflict
+		}
+	}
+	return policy != K.eof && policy != K.abort_kw && policy != K.rollback_kw
+}
+
+@private @pure
+func empty(pager Pager, root uint32) Result<bool> {
+	page := Node.open(pager.read(root)?, root, pager.layout)?
+	return page.kind.leaf() && page.count == 0
+}
+
+struct Exchange {
+	@private var slot usize
+	@private var table Roots
+	@private var indexes List<Roots>
+	@private var keys Keys
+
+	@private
+	func match(@borrow_mut frame Frame, db, origin Schemas, entry Entry, target Target) Result<bool> {
+		@borrow source := origin.catalog.shape(entry)?
+		@borrow src := origin.catalog.definition(entry)?
+		@borrow dst := db.catalog.definition(target.entry)?
+		scoped layout := Layout.new()?
+		name := origin.catalog.text(entry.name)?
+		source.expose(src, name, layout, origin.label)?
+		if !compatible(frame, src, dst, source, target, layout)? {
+			return false
+		}
+		this.table = Roots{source: entry.root, target: target.entry.root}
+		items := db.catalog.related(db.catalog.text(target.entry.name)?, K.index_kw)
+		scoped candidates := Indexes.new()?
+		for index := items.next()? {
+			if this.indexes.len == 0 {
+				candidates.collect(frame, origin.catalog, name, source, layout)?
+			}
+			if root := candidates.match(frame, origin.catalog, db.catalog, index, target.table, target.rows.layout)? {
+				if db.slot == origin.slot && root == index.root {
+					return_err CommonError.InvalidValue
+				}
+				this.indexes.append(Roots{source: root, target: index.root})?
+			} else {
+				return false
+			}
+		}
+		return true
+	}
+
+	func prepare(@borrow_mut frame Frame, reader Reader, tree Tree, statement Statement, target Target) Result<bool> {
+		if target.entry.kind != K.table_kw {
+			return false
+		}
+		relation := source_table(tree, statement)? ?? Relation{}
+		if relation.name == 0 {
+			return false
+		}
+		for trigger in target.triggers {
+			if trigger.event == K.insert_kw {
+				return false
+			}
+		}
+		name := tree.text(relation.name)
+		this.slot = reader.locate(tree.text(relation.schema), name)?
+		origin := reader.db.directory.at(this.slot)?
+		source := origin.catalog.lookup(name, K.table_kw)? ?? Entry{}
+		if source.root == 0 || (this.slot == reader.db.slot && source.root == target.entry.root) {
+			return false
+		}
+		if !this.match(frame, reader.db, origin, source, target)? {
+			return false
+		}
+		// A conditional fast path also needs a valid ordinary INSERT.
+		// Generated columns appear in SELECT * but are not writable.
+		if target.validation.generated.len != 0 && conditional(target, statement.mode, this.indexes.len != 0)? {
+			return false
+		}
+		if !target.table.without_rowid && target.table.identity == null && this.indexes.len == 0 {
+			this.keys = Keys.renumber
+		}
+		return true
+	}
+
+	@private @readonly
+	func external(@borrow_mut transfer Transfer, source Pager, @borrow_mut target Pager) Result<Progress> {
+		result := transfer.copy(source, this.table.source, target, this.table.target, this.keys)?
+		for index in this.indexes {
+			_ = transfer.copy(source, index.source, target, index.target)?
+		}
+		return result
+	}
+
+	// Ordered builders write a new tree. An existing table uses the
+	// ordinary insert path, including all row-level conflict policies.
+	@readonly
+	func run(@borrow_mut files Files) Result<Progress?> {
+		if !empty(files.active.pager, this.table.target)? {
+			return null
+		}
+		for index in this.indexes {
+			if !empty(files.active.pager, index.target)? {
+				return_err CommonError.InvalidValue
+			}
+		}
+		scoped transfer := Transfer.new()?
+		if files.active.slot == this.slot {
+			result := transfer.within(files.active.pager, this.table.source, this.table.target, this.keys)?
+			for index in this.indexes {
+				_ = transfer.within(files.active.pager, index.source, index.target)?
+			}
+			return result
+		}
+		for other in files.attached {
+			if other.slot == this.slot {
+				return this.external(transfer, other.pager, files.active.pager)?
+			}
+		}
+		return_err CommonError.NotFound
+	}
+}

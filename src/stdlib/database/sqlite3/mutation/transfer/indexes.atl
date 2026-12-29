@@ -1,0 +1,108 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2946-L2985
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L3187-L3205
+
+from std.collections.byte_table import ByteTable
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.schema.catalog import Catalog, Entry
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.vm.equivalent import Comparison, Resolution, Bindings
+from std.database.sqlite3.vm.frame import Frame
+from std.encoding.endian import append_le
+
+struct Roots {
+	var source, target uint32
+}
+
+@private
+struct Candidate {
+	var entry Entry
+	var spec IndexSpec
+	var frame Frame
+	var next usize
+
+	// Include the entire physical key, including the trailing row
+	// locator. Equal encodings still require expression comparison.
+	func describe(@borrow_mut parent Frame, catalog Catalog, index Entry, table Table,
+			layout Layout, @borrow_mut signature bytes) Result {
+		this.entry = index
+		this.spec.prepare(this.frame, parent, catalog, index, table, layout)?
+		signature.clear()
+		append_le(signature, this.spec.prefix)?
+		signature.append(this.spec.unique ? 1 : 0)?
+		signature.append(byte(this.spec.conflict))?
+		signature.append(this.spec.filter == 0 ? 0 : 1)?
+		for i, part in this.spec.parts {
+			key := this.spec.keys.at(i)?
+			signature.append(byte(key.rule))?
+			append_le(signature, uint16(key.flags))?
+			signature.append(part.expr == 0 ? 0 : 1)?
+			append_le(signature, part.slot)?
+		}
+	}
+
+	@pure
+	func equivalent(source, destination Catalog, other Candidate) Result<bool> {
+		if this.entry.plan == 0 || other.entry.plan == 0 {
+			// A constraint index cannot have expressions or a filter.
+			return true
+		}
+		bound := Bindings{left: this.frame, right: other.frame}
+		test := Comparison{
+			left: (source.definition(this.entry)?).tree, right: (destination.definition(other.entry)?).tree,
+			table: "", schema: "", resolution: Resolution.Slots(bound),
+		}
+		if !test.matches(this.spec.filter, other.spec.filter) {
+			return false
+		}
+		for i, part in this.spec.parts {
+			if part.expr != 0 && !test.matches(part.expr, (other.spec.parts.at(i)?).expr) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+// Bind each source index once, then group candidates by key layout.
+// Do not reparse every source definition for every destination index.
+struct Indexes {
+	@private var heads ByteTable<usize>
+	@private var candidates List<@owned Candidate>
+	@private var signature bytes
+
+	func collect(@borrow_mut frame Frame, catalog Catalog, name string, table Table, layout Layout) Result {
+		indexes := catalog.related(name, K.index_kw)
+		for entry := indexes.next()? {
+			pending candidate := Candidate.new()?
+			candidate.describe(frame, catalog, entry, table, layout, this.signature)?
+			id := this.heads.intern(this.signature, 0)?
+			candidate.next = this.heads.value(id)?
+			this.candidates.append(move(candidate))?
+			this.heads.set(id, this.candidates.len)?
+		}
+	}
+
+	func match(@borrow_mut frame Frame, source, destination Catalog, entry Entry, table Table,
+			layout Layout) Result<uint32?> {
+		scoped wanted := Candidate.new()?
+		wanted.describe(frame, destination, entry, table, layout, this.signature)?
+		id := this.heads.find(this.signature)?
+		if id == 0 {
+			return null
+		}
+		next := this.heads.value(id)?
+		for next != 0 {
+			@borrow candidate := this.candidates.at(next - 1)?
+			if candidate.equivalent(source, destination, wanted)? {
+				return candidate.entry.root
+			}
+			next = candidate.next
+		}
+		return null
+	}
+}

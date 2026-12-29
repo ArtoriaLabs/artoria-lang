@@ -14,6 +14,7 @@ from std.collections.bitset import BitSet
 from std.database.sqlite3.mutation.events import Event, matches, bind_event
 import std.database.sqlite3.mutation.triggers as programs
 from std.database.sqlite3.mutation.input import Insertion
+from std.database.sqlite3.mutation.transfer.plan import Exchange
 from std.database.sqlite3.mutation.update import Updates
 from std.database.sqlite3.mutation.selection import select_rows, index_deletes
 from std.database.sqlite3.mutation.target import Target, Probe, Collision
@@ -289,6 +290,7 @@ func store_input(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas
 		@borrow_mut input Insertion, @borrow_mut output Batch) Result<void, Failure> {
 	var old Cell[0]
 	var edits Assignment[0]
+	frame.mutation_started = true
 	input.fill_defaults(frame, db.catalog, target)?
 	change(stack, frame, db, files, target, plan, action, 0, old[..], input.row.view_mut(), edits[..], output)?
 }
@@ -320,6 +322,30 @@ func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	// SELECT can read the destination. Snapshot it before changing rows.
 	scoped inputs := Batch.new()?
 	if action.statement.query != 0 {
+		scoped transfer := Exchange.new()?
+		compatible := transfer.prepare(frame, select_query.Reader{files: files, db: db, home: stack.home},
+			plan.tree, action.statement, target)?
+		if compatible {
+			frame.mutation_started = true
+			if progress := transfer.run(files)? {
+				action.count = progress.count
+				if progress.count != 0 && !target.table.without_rowid {
+					frame.context.last_rowid = progress.last
+					if target.table.auto {
+						target.counter.observe(progress.last)
+					}
+				}
+				return
+			}
+			// A compatible table with existing rows still accepts the
+			// shorthand. Recompute generated values on the ordinary path.
+			if target.validation.generated.len != 0 {
+				input.slots.clear()
+				for i in usize(0)..target.table.fields.len {
+					input.slots.append(i)?
+				}
+			}
+		}
 		select_query.execute(frame, plan.tree, select_query.Reader{files: files, db: db, home: stack.home}, action.statement.query, inputs)?
 	} else {
 		inputs.count = 1
@@ -376,6 +402,7 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	if action.statement.selection.tables != 0 {
 		scoped updates := Updates.new()?
 		updates.prepare(frame, plan, action.statement, db, files, target)?
+		frame.mutation_started = true
 		scoped prior := List<Cell>.new()?
 		for i, index in updates.positions {
 			if !target.removed.at(index)? {
@@ -396,6 +423,7 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	}
 	scoped changes := List<Assignment>.new()?
 	assignments(frame, plan.tree, action.statement.assignments, target, target.rows.layout, changes)?
+	frame.mutation_started = true
 	if selected.len == 0 && children != frame.scopes.queries.len {
 		reader := select_query.Reader{files: files, db: db, home: stack.home}
 		@borrow var queries Queries = reader
@@ -633,6 +661,7 @@ func explain(@borrow_mut frame Frame, db Schemas, files Files, plan Plan) Result
 	label := qualifier(plan.tree, statement.relation)
 	reader := select_query.Reader{files: files, db: db}
 	scoped target := Target.new()?
+	target.tracking = files.policy.references.enabled
 	if entry := db.catalog.lookup(name, K.view_kw)? {
 		target.describe_view(frame, db, files, entry, label, Demand.description)?
 	} else {
@@ -652,7 +681,9 @@ func explain(@borrow_mut frame Frame, db Schemas, files Files, plan Plan) Result
 	scoped output := Batch.new()?
 	if statement.query != 0 {
 		reader.read_nested(frame, plan.tree, statement.query, 0, Demand.description, output)?
-		if output.layout.len() != operation.input.slots.len {
+		scoped transfer := Exchange.new()?
+		if output.layout.len() != operation.input.slots.len &&
+				!transfer.prepare(frame, reader, plan.tree, statement, target)? {
 			return_err CommonError.LengthMismatch
 		}
 	}

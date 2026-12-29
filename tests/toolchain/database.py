@@ -202,6 +202,42 @@ def indexed_edits(program: Path, path: Path, without_rowid: bool) -> None:
             assert actual.execute(query).fetchall() == expected.execute(query).fetchall()
 
 
+def bulk_transfer(program: Path, root: Path) -> None:
+    """Copy interior cells and overflow payloads across page sizes and within one pager."""
+    source = root / "original.db"
+    target = root / "copies.db"
+    secondary = "CREATE INDEX by_name ON {}(lower({}) DESC, length({})) WHERE {}%3=0"
+    folders = ("CREATE TABLE folders(name TEXT COLLATE NOCASE, revision INT, body BLOB, "
+               "PRIMARY KEY(name,revision DESC)) WITHOUT ROWID")
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("PRAGMA page_size=512")
+        db.execute("CREATE TABLE original(k INTEGER PRIMARY KEY,label TEXT,body BLOB,"
+                   "n INT AS (length(body)) STORED CHECK(n>=0))")
+        db.execute(secondary.format("original", "label", "body", "k"))
+        db.execute(folders)
+        db.executemany("INSERT INTO original VALUES(?,?,?)", [
+            (7 * i, f"備忘-{i % 40}", bytes([i % 256]) * (i * 67 % 6200)) for i in range(1, 901)
+        ])
+        db.execute("INSERT INTO folders SELECT label,k,body FROM original")
+        db.commit()
+    with closing(sqlite3.connect(target)) as db:
+        db.executescript("PRAGMA page_size=4096; PRAGMA auto_vacuum=FULL;")
+        for name in ("messages", "mirror"):
+            db.execute(f"CREATE TABLE {name}(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,data BLOB,"
+                       "size INT AS (length(data)) STORED CHECK(size>=0))")
+            db.execute(secondary.replace("by_name", "by_" + name).format(name, "title", "data", "id"))
+        db.execute(folders)
+    run([program, target, "copy", source])
+    with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(target)) as copy:
+        assert copy.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        expected = original.execute("SELECT * FROM original ORDER BY k").fetchall()
+        for name in ("messages", "mirror"):
+            assert copy.execute(f"SELECT * FROM {name} ORDER BY id").fetchall() == expected
+            assert copy.execute("SELECT seq FROM sqlite_sequence WHERE name=?", (name,)).fetchone() == (6300,)
+        ordered = "SELECT * FROM folders ORDER BY name, revision"
+        assert copy.execute(ordered).fetchall() == original.execute(ordered).fetchall()
+
+
 def json_exchange(program: Path, path: Path) -> None:
     """Read native JSONB in ATL and validate every edited tree in SQLite."""
     docs = [
@@ -351,6 +387,7 @@ def verify(compiler: Path, work: Path) -> None:
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
+        bulk_transfer(program, root)
         for journal in ("delete", "wal"):
             contention(program, root, journal, "wait_write")
             contention(program, root, journal, "wait_commit" if journal == "delete" else "wait_checkpoint")
