@@ -4,7 +4,11 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L337-L402
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/attach.c#L518-L568
 
+from std.collections.bitset import BitSet
 from std.database.sqlite3.session.schemas import Schemas, temporary_catalog
+from std.database.sqlite3.session.triggers import Trigger
+import std.database.sqlite3.session.triggers as programs
+from std.database.sqlite3.schema.catalog import Entry
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.pragma.run import argument
@@ -118,18 +122,106 @@ struct Readers {
 	func includes(number usize) bool => number < this.requested.len && this.requested[number]
 }
 
-@pure
-func readers(db Schemas, plan Plan, destination usize) Result<Readers> {
-	var set Readers
-	if destination != 0 {
-		set.add(destination)?
+// Only TEMP views and TEMP triggers can introduce new files behind a
+// statement's direct references. Follow reachable programs once, including
+// nested and recursive triggers, without evaluating predicates or rows.
+@private struct Pending {
+	var slot usize
+	var entry Entry
+}
+
+@private struct Dependencies {
+	var required Readers
+	var queue List<Pending>
+	var seen BitSet
+	var triggers List<Trigger>
+
+	@private
+	func enqueue(db Schemas, number usize, entry Entry) Result {
+		if this.seen.limit == 0 {
+			this.seen.resize(programs.limit(db.directory)?)?
+		}
+		ordinal := programs.program_id(db.directory.at(number)?, entry)?
+		if this.seen.insert(ordinal)? {
+			this.queue.append(Pending{slot: number, entry: entry})?
+		}
 	}
-	for source in plan.tree.tables {
-		if source.common == 0 && source.query == 0 && source.name != 0 {
-			if number := db.locate(plan.name(source.schema), plan.name(source.name))? {
-				set.add(number)?
+
+	func sources(db Schemas, plan Plan) Result {
+		for source in plan.tree.tables {
+			if source.common != 0 || source.query != 0 || source.name == 0 {
+				continue
+			}
+			name := plan.name(source.name)
+			if number := db.locate(plan.name(source.schema), name)? {
+				this.required.add(number)?
+				if number == 1 {
+					temp := db.directory.at(1)?
+					if entry := temp.catalog.lookup(name, K.view_kw)? {
+						this.enqueue(db, 1, entry)?
+					}
+				}
 			}
 		}
 	}
-	return set
+
+	func writes(db Schemas, number usize, name string, kind K, upsert bool) Result {
+		this.required.add(number)?
+		if !db.directory.temp {
+			return
+		}
+		programs.find(db.directory.at(number)?, name, this.triggers)?
+		for this.triggers.len != 0 {
+			trigger := this.triggers.pop()?
+			if trigger.event == kind || (trigger.event == K.update_kw && upsert) || trigger.event == K.delete_kw {
+				this.enqueue(db, trigger.slot, trigger.entry)?
+			}
+		}
+	}
+
+	func follow(db Schemas) Result {
+		for this.queue.len != 0 {
+			item := this.queue.pop()?
+			program := db.directory.at(item.slot)?
+			@borrow plan := program.catalog.definition(item.entry)?
+			if item.slot == 1 {
+				this.sources(db, plan)?
+			}
+			for action in plan.actions {
+				if action.relation.name == 0 {
+					continue
+				}
+				name := plan.name(action.relation.name)
+				number := item.slot
+				if number == 1 {
+					number = db.locate(plan.name(action.relation.schema), name)? ?? 1
+				}
+				this.writes(db, number, name, action.kind, action.upsert != 0)?
+			}
+		}
+	}
+}
+
+func readers(db Schemas, plan Plan, destination usize) Result<Readers> {
+	scoped deps := Dependencies.new()?
+	item := plan.statement
+	switch item.kind {
+		case K.insert_kw, K.update_kw, K.delete_kw:
+			deps.writes(db, destination, plan.table_name(), item.kind, item.upsert != 0)?
+		case K.pragma_kw:
+			if item.relation.schema == 0 && plan.table_name().equal_fold_ascii("table_list") {
+				for i in usize(0)..db.directory.extra.len {
+					deps.required.add(db.directory.number(i)?)?
+				}
+			}
+		default:
+	}
+	if destination != 0 {
+		deps.required.add(destination)?
+	}
+	if item.kind != K.create_kw || item.definition.kind == K.table_kw {
+		deps.sources(db, plan)?
+	}
+	deps.follow(db)?
+	return deps.required
 }
