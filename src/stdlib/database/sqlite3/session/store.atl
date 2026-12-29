@@ -1,6 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.database.sqlite3.disk.waiting import Wait
 from std.database.sqlite3.disk.wal.checkpoint import Checkpoint
 from std.database.sqlite3.pager.backing import Backing
 from std.database.sqlite3.pager.core import Pager
@@ -60,19 +61,37 @@ struct Store {
 		this.backing.reserve(exclusive)?
 	}
 
-	func acquire() Result {
+	// The token belongs to this connection. It advances when a cached
+	// image is replaced, including a page-size change on an empty file.
+	@private @no_heap
+	func invalidate() {
+		this.data_version = unchecked(this.data_version + 1)
+	}
+
+	func acquire(timeout_ms uint32 = 0) Result {
 		limit := this.pager.maximum
-		if this.backing.acquire(this.pager)? {
-			this.stale = true
-			this.pager.limit_pages(limit)
-			if this.opened {
-				// This is a connection-local change token. Only other
-				// connections advancing our snapshot invalidate it.
-				this.data_version = unchecked(this.data_version + 1)
+		wait := Wait{remaining: timeout_ms}
+		for {
+			switch this.backing.acquire(this.pager) {
+				case .Success(changed):
+					if changed {
+						this.stale = true
+						this.pager.limit_pages(limit)
+						if this.opened {
+							this.invalidate()
+						}
+					}
+					this.opened = true
+					this.accessed = true
+					return
+				case .Err(CommonError.Busy):
+					if !wait.pause()? {
+						return_err CommonError.Busy
+					}
+				case .Err(problem):
+					return_err problem
 			}
 		}
-		this.opened = true
-		this.accessed = true
 	}
 
 	func begin_statement() Result {
@@ -137,7 +156,7 @@ struct Store {
 		}
 	}
 
-	func finish(threshold uint32) Result {
+	func finish_reserved(threshold uint32) Result {
 		changed := this.writing()
 		if changed {
 			this.commit_pages()?
@@ -157,7 +176,7 @@ struct Store {
 	@private
 	func commit_pages() Result {
 		if !this.needs_compaction() {
-			return this.backing.commit(this.pager)
+			return this.backing.commit_reserved(this.pager)
 		}
 		// A busy disk can reject COMMIT. Keep the original transaction
 		// usable so the caller can retry or roll back to a savepoint.
@@ -166,7 +185,7 @@ struct Store {
 			this.pager.rollback(mark)?
 			return_err problem
 		}
-		if this.backing.commit(this.pager) is Result.Err(problem) {
+		if this.backing.commit_reserved(this.pager) is Result.Err(problem) {
 			this.pager.rollback(mark)?
 			return_err problem
 		}
@@ -183,7 +202,11 @@ struct Store {
 
 	func page_size(value string) Result {
 		active := this.transactions.active()
-		return this.options.page_size(this.pager, value, active)
+		previous := this.pager.header.page_size
+		this.options.page_size(this.pager, value, active)?
+		if previous != this.pager.header.page_size {
+			this.invalidate()
+		}
 	}
 
 	func replace(@borrow_mut fresh Pager) Result {

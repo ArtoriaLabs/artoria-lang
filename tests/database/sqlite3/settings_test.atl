@@ -1,0 +1,101 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/check.test#L329-L348
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/pager1.test#L1173-L1206
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/lock.test#L249-L280
+
+from std.database.sqlite3 import Database
+from std.errors import CommonError
+from std.fs.path import Path
+import std.os
+
+@private
+func scalar(@borrow_mut db Database, sql string) Result<int64> {
+	scoped rows := db.query(sql)?
+	return (rows.at(0)?).integer(0)
+}
+
+@test
+func connection_policy() Result {
+	scoped db := Database.memory()?
+	db.exec_script("CREATE TABLE sample(name TEXT CHECK(name LIKE 'A%')); INSERT INTO sample VALUES('alex')")?
+	db.execute("PRAGMA case_sensitive_like=ON")?
+	assert(scalar(db, "SELECT count(*) FROM sample WHERE name LIKE 'A%'")? == 0)?
+	scoped broken := db.query("PRAGMA integrity_check")?
+	assert((broken.at(0)?).text(0)? == "CHECK constraint failed in sample")?
+	db.exec_script("PRAGMA ignore_check_constraints=ON; INSERT INTO sample VALUES('casey')")?
+	scoped valid := db.query("PRAGMA integrity_check")?
+	assert((valid.at(0)?).text(0)? == "ok")?
+	db.exec_script("PRAGMA ignore_check_constraints=OFF; PRAGMA query_only=ON; BEGIN")?
+	db.execute("CREATE TABLE IF NOT EXISTS sample(x)")?
+	failed := db.execute("DELETE FROM sample")
+	denied := failed is Result.Err(CommonError.PermissionDenied)
+	failed.ignore_error()
+	assert(denied && db.in_transaction() && scalar(db, "SELECT count(*) FROM sample")? == 2)?
+	db.rollback()?
+	db.exec_script("PRAGMA query_only=OFF; DELETE FROM sample")?
+	assert(db.changes() == 2)?
+}
+
+@test
+func full_rolls_back_transaction() Result {
+	scoped db := Database.memory(512)?
+	db.execute("CREATE TABLE blocks(payload BLOB)")?
+	assert(scalar(db, "PRAGMA max_page_count=1")? == 2)?
+	db.exec_script("BEGIN; INSERT INTO blocks VALUES(x'12'); SAVEPOINT before_large")?
+	failed := db.execute("INSERT INTO blocks VALUES(zeroblob(4000))")
+	full := failed is Result.Err(CommonError.CapacityExceeded)
+	failed.ignore_error()
+	assert(full && !db.in_transaction())?
+	assert(scalar(db, "SELECT count(*) FROM blocks")? == 0)?
+	db.exec_script("PRAGMA max_page_count=16; INSERT INTO blocks VALUES(zeroblob(4000))")?
+	assert(scalar(db, "SELECT length(payload) FROM blocks")? == 4000)?
+	assert(scalar(db, "SELECT max_page_count FROM pragma_max_page_count")? == 16)?
+}
+
+@private
+func snapshots(wal bool) Result {
+	scoped path := Path(os.temp_file()?)
+	defer path.discard()
+	scoped writer := Database.open(path, timeout_ms: 35)?
+	writer.execute("CREATE TABLE t(n)")?
+	if wal {
+		writer.execute("PRAGMA journal_mode=WAL")?
+	}
+	scoped reader := Database.open(path)?
+	assert(scalar(writer, "PRAGMA busy_timeout")? == 35)?
+	assert(scalar(reader, "SELECT timeout FROM pragma_busy_timeout")? == 0)?
+	reader.execute("PRAGMA busy_timeout=15")?
+	mine := scalar(writer, "PRAGMA data_version")?
+	before := scalar(reader, "PRAGMA data_version")?
+	writer.execute("INSERT INTO t VALUES(1)")?
+	assert(scalar(writer, "PRAGMA data_version")? == mine)?
+	after := scalar(reader, "SELECT data_version FROM pragma_data_version")?
+	assert(after != before && scalar(reader, "PRAGMA data_version")? == after)?
+	reader.begin()?
+	assert(scalar(reader, "SELECT n FROM t")? == 1)?
+	writer.begin()?
+	writer.execute("UPDATE t SET n=2")?
+	if wal {
+		writer.commit()?
+	}
+	blocked := reader.execute("UPDATE t SET n=3")
+	busy := blocked is Result.Err(CommonError.Busy)
+	blocked.ignore_error()
+	assert(busy && reader.in_transaction())?
+	assert(scalar(reader, "SELECT n FROM t")? == 1)?
+	reader.rollback()?
+	if !wal {
+		writer.commit()?
+	}
+	assert(scalar(reader, "SELECT n FROM t")? == 2)?
+	reader.close()?
+	writer.close()?
+}
+
+@test
+func independent_connections() Result {
+	snapshots(false)?
+	snapshots(true)?
+}

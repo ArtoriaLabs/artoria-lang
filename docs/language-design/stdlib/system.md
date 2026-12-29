@@ -70,6 +70,17 @@ before retrying. `db.wal_checkpoint()?` reports how many log frames have
 been copied. Use `db.close()?` to report cleanup errors. Keep the log
 with its database until the last connection closes successfully.
 
+Lock contention returns `CommonError.Busy` immediately by default.
+Use `Database.open(path, timeout_ms: 1500)?` or `PRAGMA busy_timeout=1500`
+to wait on a connection. A pinned read snapshot cannot be replaced while
+upgrading it to a writer. On a busy explicit commit, the transaction
+stays open and you can retry the commit.
+
+`PRAGMA query_only=ON` blocks writes on that connection. Compare
+`PRAGMA data_version` values on the same connection to detect a refreshed
+snapshot. A write exceeding `PRAGMA max_page_count` rolls back the
+transaction and returns `CommonError.CapacityExceeded`.
+
 Enable `PRAGMA foreign_keys=ON` per connection before starting a transaction.
 A deferred constraint can make `commit` fail. Correct the rows and try again
 or roll back. Use `PRAGMA foreign_key_check` to inspect existing violations.

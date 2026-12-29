@@ -5,6 +5,7 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L2168-L2402
 
 from std.collections.bitset import BitSet
+from std.database.sqlite3.disk.waiting import Wait
 from std.database.sqlite3.disk.wal.index import (
 	Index, writer, checkpoint, first_reader, readers, mark, backfill, attempted, unused
 )
@@ -49,10 +50,23 @@ struct Progress {
 	var copied int64 = -1
 }
 
+// Only FULL, RESTART and TRUNCATE wait on writers and readers. A
+// competing checkpointer always wins immediately.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/wal.c#L2103-L2119
+@private
+func exclude(@borrow_mut index Index, offset, count int64, @borrow_mut wait Wait) Result<bool> {
+	for !index.try_lock(offset, count, LockMode.exclusive)? {
+		if !wait.pause()? {
+			return false
+		}
+	}
+	return true
+}
+
 // A mark belongs to an active reader only if its lock cannot be taken.
 // Retire unused slots as we go so future readers choose the latest mark.
 @private
-func safe_limit(@borrow_mut index Index, frames uint32) Result<uint32> {
+func safe_limit(@borrow_mut index Index, frames uint32, @borrow_mut wait Wait) Result<uint32> {
 	stop := frames
 	for slot in int64(1)..readers {
 		offset := mark(slot)?
@@ -60,7 +74,7 @@ func safe_limit(@borrow_mut index Index, frames uint32) Result<uint32> {
 		if position >= stop {
 			continue
 		}
-		if index.try_lock(first_reader + slot, 1, LockMode.exclusive)? {
+		if exclude(index, first_reader + slot, 1, wait)? {
 			index.store(offset, slot == 1 ? stop : unused)?
 			index.unlock(first_reader + slot, 1)?
 		} else {
@@ -116,9 +130,9 @@ func copy_pages(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Ind
 
 @private
 func copy(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
-	current Snapshot, before uint32) Result<uint32> {
-	stop := safe_limit(index, current.frames)?
-	if stop <= before || !index.try_lock(first_reader, 1, LockMode.exclusive)? {
+	current Snapshot, before uint32, @borrow_mut wait Wait) Result<uint32> {
+	stop := safe_limit(index, current.frames, wait)?
+	if stop <= before || !exclude(index, first_reader, 1, wait)? {
 		return before
 	}
 	if latest := index.header()? {
@@ -153,14 +167,14 @@ func reset_index(@borrow_mut index Index, current Snapshot) Result<Snapshot> {
 
 @private
 func perform(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
-	current Snapshot, mode Checkpoint, can_write bool) Result<Progress> {
+	current Snapshot, mode Checkpoint, can_write bool, @borrow_mut wait Wait) Result<Progress> {
 	before := index.load(backfill)?
 	if before > current.frames {
 		return_err CommonError.InvalidValue
 	}
 	done := before
 	if mode != Checkpoint.noop && before < current.frames {
-		done = copy(db, log, index, current, before)?
+		done = copy(db, log, index, current, before, wait)?
 	}
 	result := Progress{frames: int64(current.frames), copied: int64(done)}
 	if mode == Checkpoint.passive || mode == Checkpoint.noop {
@@ -171,7 +185,7 @@ func perform(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
 		return result
 	}
 	if mode == Checkpoint.restart || mode == Checkpoint.truncate {
-		if !index.try_lock(first_reader + 1, readers - 1, LockMode.exclusive)? {
+		if !exclude(index, first_reader + 1, readers - 1, wait)? {
 			result.busy = true
 			return result
 		}
@@ -190,15 +204,16 @@ func perform(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
 // On an I/O error the caller closes the side files and releases every
 // outstanding range lock. A busy reader is a normal partial result.
 func run(@borrow_mut db File, @borrow_mut log File, @borrow_mut index Index,
-	mode Checkpoint) Result<Progress> {
+	mode Checkpoint, timeout_ms uint32) Result<Progress> {
 	if !index.try_lock(checkpoint, 1, LockMode.exclusive)? {
 		return Progress{busy: true}
 	}
 	requested := mode != Checkpoint.passive && mode != Checkpoint.noop
-	locked := requested && index.try_lock(writer, 1, LockMode.exclusive)?
+	wait := Wait{remaining: requested ? timeout_ms : uint32(0)}
+	locked := requested && exclude(index, writer, 1, wait)?
 	result := Progress{busy: true}
 	if current := index.header()? {
-		result = perform(db, log, index, current, mode, locked)?
+		result = perform(db, log, index, current, mode, locked, wait)?
 	}
 	if locked {
 		index.unlock(writer, 1)?

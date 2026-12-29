@@ -276,6 +276,38 @@ func main() int32 => matches(b"\xff\x00a", "a\u00A2") ? 0 : 1
             raise AssertionError("A reused literal referred to another file's pool entry")
 
 
+def projected_constants(compiler, root):
+    app = root / "catalog"
+    out = root / "catalog.exe"
+    cache = root / "catalog-cache"
+    write(app / "atl.mod", "module catalog\nrequire ../stdlib\n")
+    write(app / "main.atl", """from catalog.data import names
+
+@pure
+func lookup(key string) Result<int32> {
+	if index := names.find(key)? {
+		return names.values().at(index)
+	}
+	return -1
+}
+
+@pure
+func main() int32 => switch lookup("last") {
+	.Success(value) => value,
+	.Err(_) => 1,
+}
+""")
+    # An unchanged caller can fold a view length when the optimizer
+    # splits the descriptor copy. Test growth, shrinkage and relocation.
+    for count in (7, 36, 12, 29):
+        entries = "".join(f'\t"item{i}": int32({i + 1}),\n' for i in range(count))
+        write(app / "data.atl", 'const names := {\n' + entries + '\t"last": int32(0),\n}\n')
+        actual = build(compiler, app, cache, out, "-O2", hit=False)
+        if actual != reference(compiler, app, root, ("-O2",)):
+            raise AssertionError(f"Stale constant after resizing a map to {count + 1} entries")
+        run([out])
+
+
 def sdk_methods(compiler, root):
     app = root / "words"
     cache = root / "method-cache"
@@ -327,6 +359,30 @@ func accept<T Readable>(@borrow value T) int32 => 0
             raise AssertionError("The cached contract lost its implicit method dependency")
 
     heap.write_bytes(allocation)
+    # Loading the cursor must leave the array re-export available. The
+    # second import reaches it after the cursor's imports were planned.
+    write(app / "late.atl", """import std.text.parts as parts
+
+type Items = parts.StringArray
+""")
+    for imports in (
+        "from std.text.parts import StringArray as Items",
+        "from words.late import Items",
+    ):
+        write(source, "from std.text.parts import Part\n" + imports + """
+
+@pure
+func length(@borrow items Items) usize => items.len
+
+@pure
+func count<T Part>(@borrow value T) usize => value.text().len
+
+@pure
+func main() int32 => int32.wrap(count("row"))
+""")
+        if build(compiler, app, cache, out, hit=False) != reference(compiler, app, root, ()):
+            raise AssertionError("A re-export used by a deferred method was lost")
+
     write(source, """func example() Result<int32> {
 	scoped copy := "abc".clone()?
 	return int32.wrap(copy.len)
@@ -740,6 +796,7 @@ def verify(compiler, work):
         module_visibility(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
         pooled_literals(compiler, root)
+        projected_constants(compiler, root)
         sdk_methods(compiler, root)
         sdk_receivers(compiler, root)
         sdk_alias(compiler, root)

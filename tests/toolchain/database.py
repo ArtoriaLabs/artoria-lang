@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -319,11 +321,39 @@ def attached_exchange(program: Path, root: Path) -> None:
             check(db, rows)
 
 
+def contention(program: Path, root: Path, journal: str, action: str) -> None:
+    path = root / f"{journal}-{action}.db"
+    ready = path.with_suffix(".ready")
+    with closing(sqlite3.connect(path, isolation_level=None)) as db, ThreadPoolExecutor(1) as pool:
+        db.execute("PRAGMA journal_mode=" + journal)
+        db.executescript("CREATE TABLE counter(n); INSERT INTO counter VALUES(1); BEGIN;")
+        if action == "wait_write":
+            db.execute("UPDATE counter SET n=10")
+        else:
+            assert db.execute("SELECT n FROM counter").fetchone() == (1,)
+        request = pool.submit(run, [program, path, action, ready], timeout=20)
+        while not ready.exists():
+            if request.done():
+                request.result()
+                raise AssertionError("Expected a conflicting lock")
+            time.sleep(0.01)
+        # Commit after the contender has started its blocking attempt.
+        time.sleep(0.06)
+        db.commit()
+        request.result()
+        expected = 11 if action == "wait_write" else 2
+        assert db.execute("SELECT n FROM counter").fetchall() == [(expected,)]
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+
 def verify(compiler: Path, work: Path) -> None:
     program = work / ("database.exe" if sys.platform == "win32" else "database")
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
+        for journal in ("delete", "wal"):
+            contention(program, root, journal, "wait_write")
+            contention(program, root, journal, "wait_commit" if journal == "delete" else "wait_checkpoint")
         with journal_directory(root) as shared:
             attached_exchange(program, shared)
         for journal in ("DELETE", "WAL"):

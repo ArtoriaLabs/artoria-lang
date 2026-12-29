@@ -8,6 +8,7 @@ from std.database.sqlite3.batch import CommandBatch
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.disk.database import Disk
+from std.database.sqlite3.disk.waiting import Wait
 import std.database.sqlite3.disk.export as snapshot
 from std.database.sqlite3.schema.vacuum import rebuild
 from std.database.sqlite3.vm.control import Halt, Failure
@@ -153,14 +154,17 @@ struct Database {
 	static func deserialize(input @owned bytes, read_only bool = false) Result<@owned Database> =>
 		Database.new(Pager.load(move(input))?, Backing.Memory, read_only)
 
-	static func open(path Path, mode OpenMode = OpenMode.create) Result<@owned Database> {
+	static func open(path Path, mode OpenMode = OpenMode.create, timeout_ms uint32 = 0) Result<@owned Database> {
 		read_only := mode == OpenMode.read_only
 		pending pages := Pager.memory()?
 		if path.len == 0 || string(path) == ":memory:" {
-			return Database.new(move(pages), Backing.Memory, read_only)
+			pending memory := Database.new(move(pages), Backing.Memory, read_only)?
+			memory.files.policy.busy_timeout = timeout_ms
+			return move(memory)
 		}
 		pending storage := Backing.File(Disk.new(path, mode)?)
 		pending db := Database.new(move(pages), move(storage), read_only)?
+		db.files.policy.busy_timeout = timeout_ms
 		db.acquire()?
 		db.files.active.unlock()?
 		return move(db)
@@ -233,9 +237,16 @@ struct Database {
 			if this.files.policy.query_only {
 				return_err CommonError.PermissionDenied
 			}
-			if this.reserve_all(mode == TransactionMode.exclusive) is Result.Err(problem) {
-				this.finish_statement()?
-				return_err problem
+			wait := Wait{remaining: this.files.policy.busy_timeout}
+			for {
+				if this.reserve_all(mode == TransactionMode.exclusive) is Result.Err(problem) {
+					this.finish_statement()?
+					if problem is CommonError.Busy && wait.pause()? {
+						continue
+					}
+					return_err problem
+				}
+				break
 			}
 		}
 		this.files.active.transactions.begin()?
@@ -261,7 +272,7 @@ struct Database {
 		if this.closed {
 			return_err CommonError.InvalidArgument
 		}
-		this.files.active.acquire()?
+		this.files.active.acquire(this.files.policy.busy_timeout)?
 		this.files.active.refresh(this.directory.at_mut(this.files.active.slot)?)?
 	}
 
@@ -277,32 +288,28 @@ struct Database {
 		this.files.refresh(this.directory)?
 		threshold := this.files.policy.auto_checkpoint
 		this.files.verify(this.directory)?
-		if this.files.attached.len == 0 {
-			this.files.active.finish(threshold)?
+		changes := commits.reserve(this.files)?
+		if changes > 1 {
+			if commits.publish(this.files, threshold) is Result.Err(problem) {
+				// A hard I/O failure may leave sealed journals. Release all
+				// handles so a fresh connection can run recovery under lock.
+				this.close().ignore_error()
+				return_err problem
+			}
 		} else {
-			changes := commits.reserve(this.files)?
-			if changes > 1 {
-				if commits.publish(this.files, threshold) is Result.Err(problem) {
-					// A hard I/O failure may leave sealed journals. Release all
-					// handles so a fresh connection can run recovery under lock.
-					this.close().ignore_error()
-					return_err problem
-				}
-			} else {
-				// Preserve all savepoints until the sole writer succeeds.
-				if changes == 1 && !this.files.active.writing() {
-					for @borrow_mut other in this.files.attached {
-						if other.writing() {
-							other.finish(threshold)?
-							break
-						}
-					}
-				}
-				this.files.active.finish(threshold)?
+			// Preserve all savepoints until the sole writer succeeds.
+			if changes == 1 && !this.files.active.writing() {
 				for @borrow_mut other in this.files.attached {
-					if other.transactions.active() || other.accessed {
-						other.finish(threshold)?
+					if other.writing() {
+						other.finish_reserved(threshold)?
+						break
 					}
+				}
+			}
+			this.files.active.finish_reserved(threshold)?
+			for @borrow_mut other in this.files.attached {
+				if other.transactions.active() || other.accessed {
+					other.finish_reserved(threshold)?
 				}
 			}
 		}
@@ -327,8 +334,9 @@ struct Database {
 	@private
 	func mark_all(name string) Result {
 		this.acquire()?
+		timeout := this.files.policy.busy_timeout
 		for @borrow_mut other in this.files.attached {
-			other.acquire()?
+			other.acquire(timeout)?
 		}
 		this.files.savepoint(name)?
 	}
@@ -386,9 +394,10 @@ struct Database {
 		this.files.refresh(this.directory)?
 		number := route.target(this.schemas()?, plan)?
 		reads := route.readers(this.schemas()?, plan, number)?
+		timeout := this.files.policy.busy_timeout
 		for @borrow_mut other in this.files.attached {
 			if reads.includes(other.slot) {
-				other.acquire()?
+				other.acquire(timeout)?
 				other.refresh(this.directory.at_mut(other.slot)?)?
 			}
 		}
@@ -432,7 +441,7 @@ struct Database {
 			return_err problem
 		}
 		this.files.active.unlock()?
-		return this.files.active.backing.checkpoint(mode)
+		return this.files.active.backing.checkpoint(mode, this.files.policy.busy_timeout)
 	}
 
 	@private
@@ -448,6 +457,11 @@ struct Database {
 				return
 			case Directive.wal_checkpoint:
 				return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
+			case Directive.busy_timeout:
+				if setting {
+					this.files.policy.busy_timeout = settings.nonnegative(value)
+				}
+				return pragma.single(result, "timeout", Cell.integer(int64(this.files.policy.busy_timeout)))
 			case Directive.wal_autocheckpoint:
 				if setting {
 					this.files.policy.auto_checkpoint = settings.nonnegative(value)
@@ -554,6 +568,40 @@ struct Database {
 		}
 	}
 
+	// Retry only before executing the statement. A pending writer can
+	// need our shared lock to commit. Drop a fresh snapshot before
+	// waiting and recheck the schema against its replacement. A read
+	// transaction already observed by the caller cannot be restarted.
+	// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/btree.c#L3583-L3598
+	@private
+	func begin_write(plan Plan) Result<bool> {
+		pinned := this.in_transaction() && this.files.active.accessed
+		wait := Wait{remaining: this.files.policy.busy_timeout}
+		for {
+			this.acquire()?
+			if plan.statement.definition.tolerate && change.redundant((this.schemas()?).catalog, plan)? {
+				return false
+			}
+			if this.files.policy.query_only {
+				return_err CommonError.PermissionDenied
+			}
+			switch this.files.active.begin_statement() {
+				case .Success:
+					return true
+				case .Err(CommonError.Busy):
+					if pinned {
+						return_err CommonError.Busy
+					}
+					this.files.active.unlock()?
+					if !wait.pause()? {
+						return_err CommonError.Busy
+					}
+				case .Err(problem):
+					return_err problem
+			}
+		}
+	}
+
 	@private
 	func dispatch(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		item := plan.statement
@@ -602,14 +650,9 @@ struct Database {
 				reader := select_query.Reader{files: this.files, db: db}
 				return select_query.execute(frame, plan.tree, reader, item.query, result)
 			default:
-				this.acquire()?
-				if item.definition.tolerate && change.redundant((this.schemas()?).catalog, plan)? {
+				if !this.begin_write(plan)? {
 					return
 				}
-				if this.files.policy.query_only {
-					return_err CommonError.PermissionDenied
-				}
-				this.files.active.begin_statement()?
 				frame.context.encoding = this.files.active.pager.header.encoding
 				if this.apply(plan, input, frame, result) is Result.Err(problem) {
 					// A CommandBatch is an atomic group even when a single
