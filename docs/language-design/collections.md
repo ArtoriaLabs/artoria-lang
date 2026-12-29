@@ -112,6 +112,9 @@ permute(prices.view_mut(), rows.view())?
 destination-to-source indices. `permute` checks length, bounds and
 uniqueness before moving any elements. For sorted inputs, `lower_bound`
 and `upper_bound` give the start and exclusive end of an equal range.
+`select_nth(data, i)` places the item of rank `i` in its sorted position
+in linear time. Prove `i < data.len` before calling. Either side may
+remain unordered. Use `select_nth_by` to supply the comparator.
 
 Use `_by` with a pure strict ordering on two borrowed elements for custom
 orders. For example, `sort_by(data, descending<int32>)`. Both built-in

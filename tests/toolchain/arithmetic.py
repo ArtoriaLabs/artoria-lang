@@ -12,6 +12,7 @@ import decimal
 import json
 import math
 import random
+import statistics
 import struct
 import sys
 from pathlib import Path
@@ -94,8 +95,30 @@ def decimal_rounding(rng):
                 for left, right in points:
                     fixed = left.quantize(unit)
                     multiple = (left / right).to_integral_value() * right
+                    text = left * right
                     yield [i, places, str(left), str(right), format(fixed.copy_abs() if not fixed else fixed, "f"),
-                           str(multiple), str((left * right).quantize(unit)), str((left / right).quantize(unit))]
+                           str(multiple), str(text.quantize(unit)), str((left / right).quantize(unit)),
+                           str(text), str(right.sqrt().quantize(unit)), str(right.ln().quantize(unit)),
+                           str((right / left.copy_abs()).ln().quantize(unit)) if left else None]
+
+
+def decimal_samples(rng):
+    # Adjacent coefficients, heavy cancellation and means close to each
+    # endpoint exercise precision that a rounded second moment would lose.
+    with decimal.localcontext() as context:
+        context.prec = 150
+        unit = decimal.Decimal("1e-18")
+        limit = 2**127 - 1
+        examples = [[0, 1], [-2, -1], [1, 3, 2], [limit, limit - 1], [-limit, -limit - 1],
+                    [limit, 0, -limit, 1], [-limit, -limit - 1, -limit + 1]]
+        examples.extend([rng.randrange(-10**30, 10**30) for _ in range(i)] for i in range(2, 48))
+        for sample in examples:
+            values = [v * unit for v in sample]
+            mean = statistics.mean(values)
+            sd = statistics.stdev(values)
+            z = (values[0] - mean) / sd
+            yield [list(map(str, values)), *(str(v.quantize(unit)) for v in
+                                            (mean, sd, z, statistics.median(values)))]
 
 
 def verify(compiler, work):
@@ -116,13 +139,13 @@ def verify(compiler, work):
     corpus = work / "arithmetic.json"
     cases = dict(products=products, windows=windows, angles=angles(rng),
                  boundaries=list(boundaries()), coefficients=list(coefficients(rng)),
-                 rounding=list(decimal_rounding(rng)))
+                 rounding=list(decimal_rounding(rng)), samples=list(decimal_samples(rng)))
     corpus.write_text(json.dumps(cases), encoding="ascii")
     program = work / ("arithmetic.exe" if sys.platform == "win32" else "arithmetic")
     for mode in ("-release", "-debug"):
         run([compiler, "build", mode, "-o", program, SOURCE])
         run([program, corpus], timeout=15)
-    print("Verified wide arithmetic, decimal and float conversions, angles and time rounding against Python")
+    print("Verified wide arithmetic, decimal statistics and float conversions, angles and time rounding against Python")
 
 
 if __name__ == "__main__":

@@ -128,7 +128,19 @@ Run `VACUUM` outside a transaction to add or remove pointer maps from an
 existing database. `VACUUM INTO ?` writes a compact snapshot to a new or
 empty file. In WAL mode the original keeps its page size.
 
-## Rolling statistics
+## Statistics
+
+`std.math.statistics.median` and `quantile` skip NaNs and leave the input
+unchanged. Use `sorted_quantile` on ascending, non-missing samples.
+
+For decimal columns, `std.math.statistics.decimal` provides `median`,
+`median_in_place` and `describe`. The latter returns mean, variance,
+deviation and z-score methods. The default sample divisor is `n - 1`.
+Use `ddof: 0` for a population. A constant sample has no z-score.
+`DecimalMoments.add` and `merge` accumulate exactly across batches.
+Results use half-even rounding by default.
+
+### Rolling statistics
 
 `std.math.statistics.rolling` provides `mean`, `sum`, `count`, `min`,
 `max`, `variance`, `stddev`, `median` and `quantile`. A trailing window

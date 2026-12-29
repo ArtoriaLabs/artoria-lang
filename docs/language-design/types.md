@@ -250,8 +250,14 @@ An unproven range is a compile error.
   `price.quantize(2, Rounding.half_even)?` rounds to cents.
   `price.round_to(step, Rounding.floor)?` rounds down to a multiple of a
   positive step such as 0.05. Pass a mode and `places` (−20 through 18) to
-  `try_div` or `try_mul` to round once. `price.to_fixed(2)?` keeps two
+  `try_div`, `try_mul`, `try_sqrt` or `try_ln` to round once.
+  `a.try_ln_ratio(b, mode)?` takes the natural log of a ratio of positive
+  amounts without rounding the division first. `price.to_fixed(2)?` keeps two
   fractional digits, using half-even by default.
+- `DecimalView.parse(text)?` borrows a finite decimal token. It preserves
+  every digit for display and numeric comparison, including exponents.
+  `view.to_decimal()?` requires an exact fit. Supply a rounding mode and
+  optional `places` when a conversion may discard digits.
 
 ```plaintext
 count := 10                 // int32
