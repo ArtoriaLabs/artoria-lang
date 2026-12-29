@@ -170,6 +170,9 @@ Distinct concrete types retain distinct identities.
   order, names and types, return type (including the error type), visibility,
   receiver mutability, ownership and borrow modes, lifetime dependencies and
   explicit effects such as `@pure` and `@no_heap`. No covariant returns.
+  Generic virtual and abstract methods also require equivalent bounds.
+  An override may rename method type parameters. A call chooses the type
+  arguments statically and the receiver implementation dynamically.
 - Virtual dispatch selects one implementation. Only an explicit
   `base.method(...)` calls the inherited implementation directly.
   Reject `@inline` on virtual methods and overrides. The optimizer can still
