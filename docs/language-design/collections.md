@@ -383,6 +383,13 @@ range of integer IDs. `Row` defaults to `usize`. A `uint8` row saves space
 and allows 255 live entries at any valid IDs. A new entry beyond that
 limit returns `Overflow` without changing the table.
 
+`StringTable<T>` and `ByteTable<T>` intern keys in insertion order.
+IDs start at one. `find` returns zero for an absent key. The default
+comparison is exact. Import `AsciiFold` from `std.collections.keys` for
+`StringTable<T, AsciiFold>` to match ASCII letters regardless of case
+and retain the first spelling. A custom `ByteKeys` policy must give
+equal keys the same hash.
+
 Use `GroupedMap` from `std.collections.maps.grouped` for grouped probing
 with dense iteration. `reserve(n)` budgets for `n` live rows including any
 deleted slots that cannot be reused. Cloning keys or values may still allocate.

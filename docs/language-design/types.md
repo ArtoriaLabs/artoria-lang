@@ -244,9 +244,14 @@ An unproven range is a compile error.
   integer range. NaN reports `CommonError.InvalidValue`, infinity or a value outside the
   destination reports `CommonError.Overflow`. The same rules apply to all integer widths.
 - Import `from std.math.decimal import Decimal` for exact base-10 quantities.
-  `Decimal.parse("0.1")?` stores a signed 128-bit integer scaled by 10¹⁸.
-  `try_add`, `try_sub`, `try_mul` and `try_div` report overflow or division by
-  zero. A result requiring rounding returns `CommonError.Inexact`.
+  `Decimal.parse("0.1")?` and `Decimal.parse("1e-1")?` store the same signed
+  128-bit coefficient scaled by 10¹⁸. Arithmetic is exact by default.
+  Import `Rounding` from the same module to round explicitly.
+  `price.quantize(2, Rounding.half_even)?` rounds to cents.
+  `price.round_to(step, Rounding.floor)?` rounds down to a multiple of a
+  positive step such as 0.05. Pass a mode and `places` (−20 through 18) to
+  `try_div` or `try_mul` to round once. `price.to_fixed(2)?` keeps two
+  fractional digits, using half-even by default.
 
 ```plaintext
 count := 10                 // int32

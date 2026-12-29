@@ -73,6 +73,31 @@ def coefficients(rng):
         yield f"{sign}{whole}.{fraction:018}".rstrip("0").rstrip(".")
 
 
+def decimal_rounding(rng):
+    modes = [decimal.ROUND_HALF_EVEN, decimal.ROUND_HALF_UP, decimal.ROUND_HALF_DOWN,
+             decimal.ROUND_FLOOR, decimal.ROUND_CEILING, decimal.ROUND_DOWN,
+             decimal.ROUND_UP, decimal.ROUND_05UP]
+    number = decimal.Decimal
+    with decimal.localcontext() as context:
+        context.prec = 128
+        for i, mode in enumerate(modes):
+            context.rounding = mode
+            for places in (0, 2, 9, 17, 18):
+                unit = number(1).scaleb(-places)
+                # Products just above and below a midpoint would lose the
+                # deciding digit if the engine rounded to 18 places first.
+                points = [(number(sign * 125).scaleb(-3), number(1) + number(tail).scaleb(-18))
+                          for sign in (-1, 1) for tail in (-1, 0, 1)]
+                for _ in range(8):
+                    points.append((number(rng.randrange(-10**26, 10**26)).scaleb(-18),
+                                   number(rng.randrange(10**15, 10**26)).scaleb(-18)))
+                for left, right in points:
+                    fixed = left.quantize(unit)
+                    multiple = (left / right).to_integral_value() * right
+                    yield [i, places, str(left), str(right), format(fixed.copy_abs() if not fixed else fixed, "f"),
+                           str(multiple), str((left * right).quantize(unit)), str((left / right).quantize(unit))]
+
+
 def verify(compiler, work):
     rng = random.Random(590)
     products = []
@@ -90,7 +115,8 @@ def verify(compiler, work):
 
     corpus = work / "arithmetic.json"
     cases = dict(products=products, windows=windows, angles=angles(rng),
-                 boundaries=list(boundaries()), coefficients=list(coefficients(rng)))
+                 boundaries=list(boundaries()), coefficients=list(coefficients(rng)),
+                 rounding=list(decimal_rounding(rng)))
     corpus.write_text(json.dumps(cases), encoding="ascii")
     program = work / ("arithmetic.exe" if sys.platform == "win32" else "arithmetic")
     for mode in ("-release", "-debug"):

@@ -1,6 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+// Accumulate ordinary inputs in one word before using the full width.
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Private.CoreLib/src/System/Number.Parsing.cs#L818-L884
+
+from std.contracts import requires
 from std.errors import CommonError
 from std.internal.numeric.wide import Wide
 from std.math.bits import mul_wide
@@ -9,8 +13,8 @@ const scale uint64 = 1000000000000000000
 
 // The negative endpoint has one more representable magnitude than
 // the positive one. Check that endpoint before applying the sign.
-@pure
-func signed_coefficient(n Wide, negative bool) Result<Wide> {
+@pure @inline
+func signed_coefficient(@borrow n Wide, negative bool) Result<Wide> {
 	if n.negative() && (!negative || n.hi != 0x8000000000000000 || n.lo != 0) {
 		return_err CommonError.Overflow
 	}
@@ -20,19 +24,22 @@ func signed_coefficient(n Wide, negative bool) Result<Wide> {
 	return n
 }
 
-@private @no_heap
-func push_digit(@borrow_mut n Wide, digit uint64) bool {
+@requires(digit <= 9)
+@no_heap
+func push_digit(@borrow_mut n Wide, digit uint64) Result<bool> {
+	if n.hi == 0 && n.lo <= 1844674407370955160 {
+		n.lo = n.lo * 10 + digit
+		return true
+	}
 	// A coefficient above floor(2^127 / 10) cannot grow another digit.
 	if n.hi > 0x0ccccccccccccccc || (n.hi == 0x0ccccccccccccccc && n.lo > 0xcccccccccccccccc) {
 		return false
 	}
 	p := mul_wide(n.lo, 10)
-	carry := p.high
+	// The carry goes into the high word of the same integer.
 	n.lo = unchecked(p.low + digit)
-	if n.lo < digit {
-		unchecked(carry++)
-	}
-	n.hi = unchecked(n.hi * 10 + carry)
+	carry := n.lo < digit ? uint64(1) : uint64(0)
+	n.hi = checked(n.hi * 10 + p.high + carry)?
 	return true
 }
 
@@ -62,7 +69,7 @@ func read_exponent(input byte[]) Result<int64> {
 	return negative ? checked(-value)? : value
 }
 
-@private @pure
+@pure
 func scale_up(n Wide, power int64) Result<Wide> {
 	if power < 0 {
 		return_err CommonError.Inexact
@@ -87,7 +94,7 @@ func scale_up(n Wide, power int64) Result<Wide> {
 func parse_coefficient(text string) Result<Wide> {
 	var n Wide
 	var negative, seen, point bool
-	var places, zeros, exponent int64
+	var places, zeros, exponent, discarded int64
 	data := text.view()
 	for i, c in data {
 		if i == 0 && (c == '-' || c == '+') {
@@ -118,14 +125,17 @@ func parse_coefficient(text string) Result<Wide> {
 			continue
 		}
 		digit := uint64(c - '0')
-		for zeros > 0 {
-			if !push_digit(n, 0) {
-				return_err CommonError.Overflow
+		for zeros > 0 && discarded == 0 {
+			if !push_digit(n, 0)? {
+				break
 			}
 			zeros--
 		}
-		if !push_digit(n, digit) {
-			return_err CommonError.Overflow
+		// Retain the prefix even when there are too many significant
+		// digits. A negative exponent can turn overflow into inexactness.
+		if zeros != 0 || discarded != 0 || !push_digit(n, digit)? {
+			discarded = checked(discarded + zeros + 1)?
+			zeros = 0
 		}
 	}
 	if !seen {
@@ -134,10 +144,20 @@ func parse_coefficient(text string) Result<Wide> {
 	if n.is_zero() {
 		return n
 	}
-	shift := checked(zeros - places)?
+	shift := checked(discarded + zeros - places)?
 	power := checked(shift + 18)?
 	if exponent < 0 && power < 0 {
 		return_err CommonError.Inexact
 	}
-	return signed_coefficient(scale_up(n, checked(power + exponent)?)?, negative)
+	padding := checked(power + exponent)?
+	if discarded != 0 {
+		if padding > 0 {
+			return_err CommonError.Overflow
+		}
+		if padding == 0 {
+			_ = signed_coefficient(n.add(Wide{lo: 1}), negative)?
+		}
+		return_err CommonError.Inexact
+	}
+	return signed_coefficient(scale_up(n, padding)?, negative)
 }
