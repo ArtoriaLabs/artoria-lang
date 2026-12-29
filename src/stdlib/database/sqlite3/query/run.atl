@@ -5,6 +5,7 @@
 // A nested statement has its own expression slots. It shares the byte
 // arena with its caller while it runs, so returned rows remain valid.
 from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.session.files import Files
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.session.schemas import Schemas, temporary_catalog
@@ -18,10 +19,11 @@ from std.database.sqlite3.query.recursive.traversal import Traversal
 from std.database.sqlite3.query.sources import read_common, qualifier, catalog_rows, name_result, rename_columns
 import std.database.sqlite3.query.join
 import std.database.sqlite3.query.virtual
-from std.database.sqlite3.json.table.columns import Mode as TableMode
+from std.database.sqlite3.pragma.directives import Directive
+import std.database.sqlite3.pragma.run as pragma
 import std.database.sqlite3.query.compound
 from std.database.sqlite3.schema.catalog import schema_table
-from std.database.sqlite3.schema.table import Table, type_name
+from std.database.sqlite3.schema.table import type_name
 from std.database.sqlite3.syntax.tree import Tree, Query, Relation, Join, Labels
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
@@ -50,6 +52,24 @@ struct Reader {
 			return number
 		}
 		return_err CommonError.NotFound
+	}
+
+	@readonly
+	func read_pragma(@borrow_mut frame Frame, kind Directive, arg, schema Cell, @borrow_mut output Batch) Result {
+		var number usize
+		named := !schema.is_null()
+		if named {
+			number = this.db.named(frame.text(schema)?)?
+		} else if !arg.is_null() {
+			number = pragma.schema_for(this.db, kind, frame.text(arg)?)?
+		}
+		db := this.db.directory.at(number)?
+		if arg.is_null() {
+			return pragma.inspect(kind, "", named, db, this, this.files, frame, output)
+		}
+		// The result can reallocate the same arena as the input.
+		scoped name := (frame.text(arg)?).clone()?
+		pragma.inspect(kind, name, named, db, this, this.files, frame, output)?
 	}
 
 	@readonly
@@ -106,7 +126,10 @@ func source(@borrow_mut frame Frame, tree Tree, reader Reader,
 		}
 		return read_common(frame, tree, relation, rows)
 	}
-	number := reader.locate(tree.text(relation.schema), tree.text(relation.name))?
+	number := reader.db.slot
+	if relation.schema != 0 || reader.files.attached.len != 0 {
+		number = reader.locate(tree.text(relation.schema), tree.text(relation.name))?
+	}
 	@borrow file := reader.files.get(number)?
 	if number == reader.db.slot {
 		return read_table(frame, tree, reader, file.pager, reader.db,
@@ -135,25 +158,25 @@ func read_table(@borrow_mut frame Frame, tree Tree, reader Reader, store Pager, 
 		child_demand := demand == Demand.description ? Demand.description : Demand.all
 		return view(frame, reader, db.slot, plan, label, depth, rows, child_demand)
 	}
-	scoped table := Table.new()?
+	@borrow table := db.catalog.shape(entry)?
 	if index := reuse {
 		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
-		swap_storage(table, saved.shape)
+		saved.direct = true
 		swap_storage(rows, saved.rows)
 	}
-	if table.fields.len == 0 {
-		table.describe_table(plan, label, rows.layout, db.label)?
+	if rows.layout.len() == 0 {
+		table.expose(plan, label, rows.layout, db.label)?
 		if frame.track_types {
 			first := plan.statement.definition.first
 			for i in usize(0)..table.fields.len {
 				column := plan.columns.at(checked(first + i)?)?
 				declared := type_name(plan, column)
 				@borrow_mut info := rows.layout.columns.at_mut(i)?
-				info.property.declaration = frame.declare(declared.len == 0 ? "BLOB" : declared)?
+				info.declaration = frame.declare(declared.len == 0 ? "BLOB" : declared)?
 			}
 			if !table.without_rowid {
 				@borrow_mut id := rows.layout.columns.at_mut(table.fields.len)?
-				id.property.declaration = frame.declare("INTEGER")?
+				id.declaration = frame.declare("INTEGER")?
 			}
 		}
 	}
@@ -173,10 +196,6 @@ func read_table(@borrow_mut frame Frame, tree Tree, reader Reader, store Pager, 
 		return describe(frame, db.catalog, label, rows.layout, entry.root, access.path, access.bounds, access.count != 0)
 	}
 	access.execute(frame, tree, store, entry, plan, table, query, queries, rows)?
-	if index := reuse {
-		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
-		swap_storage(table, saved.shape)
-	}
 }
 
 @private
@@ -202,7 +221,7 @@ func from_clause(@borrow_mut frame Frame, tree Tree, reader Reader,
 		next = part.next
 	}
 	first_mode := virtual.mode(tree, reader.db.catalog, first)?
-	if first_mode != TableMode.none {
+	if first_mode.active() {
 		if frame.trace.enabled() {
 			frame.trace.add(frame.data, Action.virtual_scan, f"SCAN {qualifier(tree, first)} VIRTUAL TABLE"?)?
 		}
@@ -216,7 +235,7 @@ func from_clause(@borrow_mut frame Frame, tree Tree, reader Reader,
 		scoped combined := Batch.new()?
 		residual := relation.next == 0 ? query.filter : usize(0)
 		kind := virtual.mode(tree, reader.db.catalog, relation)?
-		if kind != TableMode.none {
+		if kind.active() {
 			if frame.trace.enabled() {
 				frame.trace.add(frame.data, Action.virtual_scan, f"SCAN {qualifier(tree, relation)} VIRTUAL TABLE"?)?
 			}
@@ -397,7 +416,7 @@ func run(@borrow_mut frame Frame, tree Tree, reader Reader,
 	}
 	if index := reuse {
 		@borrow_mut saved := frame.scopes.queries.at_mut(index)?
-		if saved.shape.fields.len != 0 {
+		if saved.direct {
 			rows.clear_rows()
 			swap_storage(rows, saved.rows)
 		}

@@ -7,7 +7,11 @@
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.disk.wal.checkpoint import Progress
 from std.database.sqlite3.data.layout import Batch
-from std.database.sqlite3.format.header import Header, Encoding
+from std.database.sqlite3.format.header import Encoding, Journal
+from std.database.sqlite3.pragma.directives import Directive as D
+import std.database.sqlite3.pragma.builtins
+import std.database.sqlite3.pragma.integrity.run as integrity
+import std.database.sqlite3.pragma.foreign as foreign
 from std.database.sqlite3.pager.core import Pager
 import std.database.sqlite3.pragma.index
 import std.database.sqlite3.pragma.table
@@ -15,6 +19,7 @@ from std.database.sqlite3.pragma.vacuum import Mode
 from std.database.sqlite3.session.files import Files
 from std.database.sqlite3.session.schemas import Schemas
 from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.tree import Op
 from std.database.sqlite3.vm.frame import Frame
 from std.errors import CommonError
@@ -130,7 +135,6 @@ func database(@borrow_mut frame Frame, @borrow_mut output Batch, number usize, l
 }
 
 func databases(@borrow_mut frame Frame, db Schemas, files Files, @borrow_mut output Batch) Result {
-	output.columns("seq", "name", "file")?
 	database(frame, output, 0, "main", (files.get(0)?).backing.filename())?
 	for i, other in db.directory.extra {
 		number := db.directory.number(i)?
@@ -138,50 +142,93 @@ func databases(@borrow_mut frame Frame, db Schemas, files Files, @borrow_mut out
 	}
 }
 
-func read(plan Plan, db Schemas, views table.Views, header Header, files Files,
+@pure
+func schema_for(db Schemas, kind D, arg string) Result<usize> {
+	if kind == D.index_info || kind == D.index_xinfo {
+		if number := db.locate("", arg, K.index_kw)? {
+			return number
+		}
+	}
+	switch kind {
+		case D.table_info, D.table_xinfo, D.foreign_key_list, D.index_list, D.index_info, D.index_xinfo:
+			return db.locate("", arg)? ?? 0
+		default:
+			return 0
+	}
+}
+
+// The statement form and eponymous tables share one set of results.
+// A reader can inspect settings but cannot apply assignments.
+func inspect(kind D, arg string, named bool, db Schemas, views table.Views, files Files,
 		@borrow_mut frame Frame, @borrow_mut output Batch) Result {
-	scoped name := plan.table_name().lower_ascii()?
-	arg := argument(plan)
-	switch name {
-		case "table_info", "table_xinfo":
-			return table.info(frame, views, db.catalog, db.slot, arg, name == "table_xinfo", output)
-		case "table_list":
+	if kind == D.unknown {
+		return_err CommonError.Unsupported
+	}
+	if output.layout.len == 0 {
+		kind.describe(output.layout)?
+	}
+	@borrow file := files.get(db.slot)?
+	header := file.pager.header
+	switch kind {
+		case D.table_info, D.table_xinfo:
+			return table.info(frame, views, db.catalog, db.slot, arg, kind == D.table_xinfo, output)
+		case D.table_list:
 			table.tables(frame, views, db.catalog, db.slot, db.label, arg, output)?
-			if plan.statement.relation.schema == 0 {
+			if !named {
+				// table_list includes the logical TEMP schema without
+				// opening a database or changing database_list.
+				if !db.directory.temp {
+					table.schema_row(frame, 1, "temp", arg, output)?
+				}
 				for i, other in db.directory.extra {
 					table.tables(frame, views, other.catalog, db.directory.number(i)?, other.label, arg, output)?
 				}
 			}
 			return
-		case "database_list":
+		case D.database_list:
 			return databases(frame, db, files, output)
-		case "index_list":
+		case D.index_list:
 			return index.indexes(frame, db.catalog, arg, output)
-		case "index_info", "index_xinfo":
-			return index.info(frame, db.catalog, arg, name == "index_xinfo", output)
+		case D.index_info, D.index_xinfo:
+			return index.info(frame, db.catalog, arg, kind == D.index_xinfo, output)
+		case D.foreign_key_list:
+			return foreign.list(frame, db.catalog, arg, output)
+		case D.foreign_key_check:
+			return foreign.check(frame, db.catalog, file.pager, arg, output)
+		case D.integrity_check, D.quick_check:
+			return integrity.check(frame, db.catalog, file.pager, arg, kind == D.quick_check, output)
+		case D.function_list:
+			return builtins.functions(frame, output)
+		case D.pragma_list:
+			return builtins.pragmas(frame, output)
+		case D.collation_list:
+			return builtins.collations(frame, output)
+		case D.module_list:
+			return builtins.modules(frame, output)
 		default:
-			if plan.statement.argument != 0 {
-				return_err CommonError.Unsupported
-			}
 	}
-	switch name {
-		case "page_count":
-			return single(output, name, Cell.integer(int64(header.pages)))
-		case "page_size":
-			return single(output, name, Cell.integer(int64.try_from(header.page_size)?))
-		case "freelist_count":
-			return single(output, name, Cell.integer(int64(header.free_count)))
-		case "user_version":
-			return single(output, name, Cell.integer(int64(header.user_version)))
-		case "schema_version":
-			return single(output, name, Cell.integer(int64(int32.wrap(header.schema_cookie))))
-		case "application_id":
-			return single(output, name, Cell.integer(int64(header.application_id)))
-		case "encoding":
-			return single(output, name, frame.string_value(encoding_name(header.encoding))?)
-		case "auto_vacuum":
-			return single(output, name, Cell.integer(int64(Mode.current(header))))
-		default:
-			return_err CommonError.Unsupported
+
+	policy := files.policy
+	value := switch kind {
+		D.page_count => Cell.integer(header.schema_format == 0 && header.generation == 0 ? 0 : int64(header.pages)),
+		D.page_size => Cell.integer(int64.try_from(header.page_size)?),
+		D.freelist_count => Cell.integer(int64(header.free_count)),
+		D.user_version => Cell.integer(int64(header.user_version)),
+		D.schema_version => Cell.integer(int64(int32.wrap(header.schema_cookie))),
+		D.application_id => Cell.integer(int64(header.application_id)),
+		D.encoding => frame.string_value(encoding_name(header.encoding))?,
+		D.auto_vacuum => Cell.integer(int64(Mode.current(header))),
+		D.journal_mode => frame.string_value(file.backing.memory() ? "memory" : (header.journal == Journal.wal ? "wal" : "delete"))?,
+		D.foreign_keys => Cell.boolean(policy.references.enabled),
+		D.defer_foreign_keys => Cell.boolean(policy.references.defer_all),
+		D.analysis_limit => Cell.integer(int64.try_from(policy.analysis_limit)?),
+		D.legacy_alter_table => Cell.boolean(policy.legacy_alter_table),
+		D.recursive_triggers => Cell.boolean(policy.recursive_triggers),
+		_ => Cell{},
 	}
+	if value.is_null() {
+		return_err CommonError.Unsupported
+	}
+	output.values.append(value)?
+	output.count = 1
 }

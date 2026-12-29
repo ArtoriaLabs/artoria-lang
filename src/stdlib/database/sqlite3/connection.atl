@@ -18,12 +18,10 @@ from std.database.sqlite3.pager.backing import Backing
 from std.fs.path import Path
 from std.fs.options import OpenMode
 from std.database.sqlite3.pager.core import Pager
-from std.database.sqlite3.relations.enforce import Policy
 from std.database.sqlite3.rows import Rows
 import std.database.sqlite3.pragma.run as pragma
 import std.database.sqlite3.pragma.vacuum
-import std.database.sqlite3.pragma.foreign as foreign
-import std.database.sqlite3.pragma.integrity.run as integrity
+from std.database.sqlite3.pragma.directives import Directive
 from std.database.sqlite3.schema.catalog import Catalog
 import std.database.sqlite3.schema.change
 import std.database.sqlite3.schema.reindex
@@ -42,7 +40,7 @@ from std.database.sqlite3.vm.nested import Demand
 import std.database.sqlite3.query.run as select_query
 from std.errors import CommonError
 from std.time import Time
-from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.files import Files, Cleanup
 import std.database.sqlite3.session.attach
 import std.database.sqlite3.session.route
 import std.database.sqlite3.session.commit as commits
@@ -63,15 +61,10 @@ enum TransactionMode {
 	exclusive
 }
 
-@private struct Settings {
-	var references Policy
-	var recursive_triggers, legacy_alter_table bool
-	var analysis_limit usize
-}
-
 @private
-func write(@borrow_mut files Files, db Schemas, policy Settings,
+func write(@borrow_mut files Files, db Schemas,
 		plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	policy := files.policy
 	switch plan.statement.kind {
 		case K.pragma_kw:
 			name := plan.table_name()
@@ -128,16 +121,15 @@ func write(@borrow_mut files Files, db Schemas, policy Settings,
 }
 
 struct Database {
-	@private var policy Settings
 	@private var files Files
 	@private var directory Directory
 	@private var closed bool
 	@private var counters Context
-	@private var auto_checkpoint uint32 = 1000
 
 	@private
-	func new(source @owned Pager, storage @owned Backing) {
+	func new(source @owned Pager, storage @owned Backing, read_only bool = false) {
 		pending this.files = Files.new(move(source), move(storage))?
+		this.files.active.read_only = read_only
 		pending this.directory = Directory.new()?
 		this.directory.main.load(this.files.active.pager)?
 	}
@@ -145,15 +137,19 @@ struct Database {
 	static func memory(page_size usize = 4096, encoding Encoding = Encoding.utf8) Result<@owned Database> =>
 		Database.new(Pager.memory(page_size, encoding)?, Backing.Memory)
 
-	static func deserialize(input @owned bytes) Result<@owned Database> =>
-		Database.new(Pager.load(move(input))?, Backing.Memory)
+	static func deserialize(input @owned bytes, read_only bool = false) Result<@owned Database> =>
+		Database.new(Pager.load(move(input))?, Backing.Memory, read_only)
 
 	static func open(path Path, mode OpenMode = OpenMode.create) Result<@owned Database> {
+		read_only := mode == OpenMode.read_only
 		pending pages := Pager.memory()?
+		if path.len == 0 || string(path) == ":memory:" {
+			return Database.new(move(pages), Backing.Memory, read_only)
+		}
 		pending storage := Backing.File(Disk.new(path, mode)?)
-		pending db := Database.new(move(pages), move(storage))?
+		pending db := Database.new(move(pages), move(storage), read_only)?
 		db.acquire()?
-		db.files.active.backing.release()?
+		db.files.active.unlock()?
 		return move(db)
 	}
 
@@ -162,10 +158,7 @@ struct Database {
 	func close() Result {
 		if !this.closed {
 			this.closed = true
-			this.files.active.close()?
-			for @borrow_mut other in this.files.attached {
-				other.close()?
-			}
+			this.files.cleanup(Cleanup.close)?
 		}
 	}
 
@@ -231,9 +224,13 @@ struct Database {
 
 	@private
 	func reserve_all(exclusive bool) Result {
-		this.files.active.start_writer(exclusive)?
+		if !this.files.active.read_only {
+			this.files.active.start_writer(exclusive)?
+		}
 		for @borrow_mut other in this.files.attached {
-			other.start_writer(exclusive)?
+			if !other.read_only {
+				other.start_writer(exclusive)?
+			}
 		}
 	}
 
@@ -249,23 +246,21 @@ struct Database {
 	@private
 	func finish_statement() Result {
 		if !this.in_transaction() {
-			this.files.active.unlock()?
-			for @borrow_mut other in this.files.attached {
-				other.unlock()?
-			}
+			this.files.cleanup(Cleanup.unlock)?
 		}
 	}
 
 	@private
 	func publish() Result {
 		this.files.refresh(this.directory)?
+		threshold := this.files.policy.auto_checkpoint
 		this.files.verify(this.directory)?
 		if this.files.attached.len == 0 {
-			this.files.active.finish(this.auto_checkpoint)?
+			this.files.active.finish(threshold)?
 		} else {
 			changes := commits.reserve(this.files)?
 			if changes > 1 {
-				if commits.publish(this.files, this.auto_checkpoint) is Result.Err(problem) {
+				if commits.publish(this.files, threshold) is Result.Err(problem) {
 					// A hard I/O failure may leave sealed journals. Release all
 					// handles so a fresh connection can run recovery under lock.
 					this.close().ignore_error()
@@ -276,20 +271,20 @@ struct Database {
 				if changes == 1 && !this.files.active.writing() {
 					for @borrow_mut other in this.files.attached {
 						if other.writing() {
-							other.finish(this.auto_checkpoint)?
+							other.finish(threshold)?
 							break
 						}
 					}
 				}
-				this.files.active.finish(this.auto_checkpoint)?
+				this.files.active.finish(threshold)?
 				for @borrow_mut other in this.files.attached {
 					if other.transactions.active() || other.accessed {
-						other.finish(this.auto_checkpoint)?
+						other.finish(threshold)?
 					}
 				}
 			}
 		}
-		this.policy.references.defer_all = false
+		this.files.policy.references.defer_all = false
 	}
 
 	func commit() Result {
@@ -303,11 +298,8 @@ struct Database {
 		if !this.in_transaction() {
 			return_err CommonError.InvalidArgument
 		}
-		this.files.active.rollback()?
-		for @borrow_mut other in this.files.attached {
-			other.rollback()?
-		}
-		this.policy.references.defer_all = false
+		this.files.policy.references.defer_all = false
+		this.files.cleanup(Cleanup.rollback)?
 	}
 
 	@private
@@ -416,46 +408,32 @@ struct Database {
 	func setting(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		name := plan.table_name()
 		value := pragma.argument(plan)
-		if name.equal_fold_ascii("foreign_keys") {
-			if plan.statement.argument != 0 {
-				if !this.in_transaction() {
-					this.policy.references.enabled = pragma.enabled(value)
-				}
-				return
+		directive := Directive.named(name)?
+		setting := plan.statement.argument != 0
+		if setting {
+			switch directive {
+				case Directive.foreign_keys:
+					if !this.in_transaction() {
+						this.files.policy.references.enabled = pragma.enabled(value)
+					}
+					return
+				case Directive.defer_foreign_keys:
+					this.files.policy.references.defer_all = pragma.enabled(value)
+					return
+				case Directive.analysis_limit:
+					switch usize.parse(value) {
+						case .Success(cap):
+							this.files.policy.analysis_limit = cap & 0x7fffffff
+						case .Err(_):
+					}
+				case Directive.legacy_alter_table:
+					this.files.policy.legacy_alter_table = pragma.enabled(value)
+					return
+				case Directive.recursive_triggers:
+					this.files.policy.recursive_triggers = pragma.enabled(value)
+					return
+				default:
 			}
-			return pragma.single(result, "foreign_keys", Cell.boolean(this.policy.references.enabled))
-		}
-		if name.equal_fold_ascii("defer_foreign_keys") {
-			if plan.statement.argument != 0 {
-				this.policy.references.defer_all = pragma.enabled(value)
-				return
-			}
-			return pragma.single(result, "defer_foreign_keys", Cell.boolean(this.policy.references.defer_all))
-		}
-		if name.equal_fold_ascii("analysis_limit") {
-			if plan.statement.argument != 0 {
-				switch usize.parse(value) {
-					case .Success(cap):
-						this.policy.analysis_limit = cap & 0x7fffffff
-					case .Err(_):
-						// A negative or invalid argument leaves the limit unchanged.
-				}
-			}
-			return pragma.single(result, "analysis_limit", Cell.integer(int64.try_from(this.policy.analysis_limit)?))
-		}
-		if name.equal_fold_ascii("legacy_alter_table") {
-			if plan.statement.argument != 0 {
-				this.policy.legacy_alter_table = pragma.enabled(value)
-				return
-			}
-			return pragma.single(result, "legacy_alter_table", Cell.boolean(this.policy.legacy_alter_table))
-		}
-		if name.equal_fold_ascii("recursive_triggers") {
-			if plan.statement.argument != 0 {
-				this.policy.recursive_triggers = pragma.enabled(value)
-				return
-			}
-			return pragma.single(result, "recursive_triggers", Cell.boolean(this.policy.recursive_triggers))
 		}
 		if name.equal_fold_ascii("wal_checkpoint") {
 			return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
@@ -463,31 +441,25 @@ struct Database {
 		if name.equal_fold_ascii("wal_autocheckpoint") {
 			if plan.statement.argument != 0 {
 				count := int64.parse(value)?
-				this.auto_checkpoint = count <= 0 ? uint32(0) : uint32.try_from(count)?
+				this.files.policy.auto_checkpoint = count <= 0 ? uint32(0) : uint32.try_from(count)?
 			}
-			return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.auto_checkpoint)))
+			return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.files.policy.auto_checkpoint)))
 		}
 		this.acquire()?
 		frame.context.encoding = this.files.active.pager.header.encoding
 		if name.equal_fold_ascii("page_size") && plan.statement.argument != 0 {
 			return this.files.active.page_size(value)
 		}
-		if name.equal_fold_ascii("integrity_check") || name.equal_fold_ascii("quick_check") {
-			return integrity.check(frame, (this.schemas()?).catalog, this.files.active.pager, value, name.equal_fold_ascii("quick_check"), result)
-		}
-		if name.equal_fold_ascii("foreign_key_list") {
-			return foreign.list(frame, (this.schemas()?).catalog, value, result)
-		}
-		if name.equal_fold_ascii("foreign_key_check") {
-			return foreign.check(frame, (this.schemas()?).catalog, this.files.active.pager, value, result)
-		}
-		if name.equal_fold_ascii("journal_mode") {
+		if setting && directive == Directive.journal_mode {
 			label := this.files.active.journal_mode(value)?
 			return pragma.single(result, "journal_mode", frame.string_value(label)?)
 		}
+		if setting && !directive.argument() && directive != Directive.analysis_limit {
+			return_err CommonError.Unsupported
+		}
 		db := this.schemas()?
 		reader := select_query.Reader{files: this.files, db: db}
-		return pragma.read(plan, db, reader, this.files.active.pager.header, this.files, frame, result)
+		return pragma.inspect(directive, value, plan.statement.relation.schema != 0, db, reader, this.files, frame, result)
 	}
 
 	@private
@@ -548,11 +520,11 @@ struct Database {
 
 	@private
 	func apply(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
-		write(this.files, this.schemas()?, this.policy, plan, input, frame, result)?
+		write(this.files, this.schemas()?, plan, input, frame, result)?
 		item := plan.statement
 		if this.directory.temp && this.files.active.slot != 1 && item.kind == K.alter_kw &&
 				(item.mode == K.rename_kw || item.mode == K.drop_kw) &&
-				(!this.policy.legacy_alter_table || item.argument != 0) {
+				(!this.files.policy.legacy_alter_table || item.argument != 0) {
 			this.files.refresh(this.directory)?
 			validate_temporary(this.files, this.schemas()?, frame)?
 		}
@@ -613,7 +585,10 @@ struct Database {
 				this.files.end_statement(true)?
 				if !this.in_transaction() {
 					if this.publish() is Result.Err(problem) {
-						this.files.active.pager.discard()
+						this.files.policy.references.defer_all = false
+						if !this.closed {
+							this.files.cleanup(Cleanup.rollback)?
+						}
 						return_err problem
 					}
 				}

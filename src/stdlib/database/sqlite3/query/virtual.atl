@@ -6,7 +6,9 @@
 
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Layout, Batch
-from std.database.sqlite3.json.table.columns import Mode, Needed, describe
+from std.database.sqlite3.data.affinity import as_text
+from std.database.sqlite3.json.table.columns import Mode as Json, Needed, describe
+from std.database.sqlite3.pragma.directives import Directive
 from std.database.sqlite3.json.table.scan import Scan
 from std.database.sqlite3.query.join import JoinPlan, combine
 from std.database.sqlite3.query.sources import qualifier
@@ -19,18 +21,42 @@ from std.database.sqlite3.vm.nested import Demand, Queries
 from std.database.sqlite3.vm.resolve import bind
 from std.errors import CommonError
 
+struct Mode {
+	var json Json
+	var pragma Directive
+
+	@pure @inline
+	func active() bool => this.json != Json.none || this.pragma != Directive.unknown
+
+	@pure
+	func first_input() string {
+		if this.json != Json.none {
+			return "json"
+		}
+		return this.pragma.argument() ? "arg" : ""
+	}
+
+	@pure
+	func second_input() string {
+		if this.json != Json.none {
+			return "root"
+		}
+		return this.pragma.schema() ? "schema" : ""
+	}
+}
+
 @pure
 func mode(tree Tree, catalog Catalog, relation Relation) Result<Mode> {
 	if relation.query != 0 || relation.common != 0 ||
-		(relation.schema != 0 && !tree.text(relation.schema).equal_fold_ascii("main")) {
-		return Mode.none
+			(relation.schema != 0 && !tree.text(relation.schema).equal_fold_ascii("main")) {
+		return Mode{}
 	}
 	name := tree.text(relation.name)
-	kind := Mode.of(name)
-	if !relation.invoked && kind != Mode.none && catalog.lookup(name)? != null {
-		return Mode.none
+	kind := Mode{json: Json.of(name), pragma: Directive.relation(name)?}
+	if !relation.invoked && kind.active() && catalog.lookup(name)? != null {
+		return Mode{}
 	}
-	if kind == Mode.none && relation.invoked {
+	if !kind.active() && relation.invoked {
 		return_err CommonError.NotFound
 	}
 	return kind
@@ -67,44 +93,64 @@ func constraint(tree Tree, id usize, table, name string, depth usize = 0) usize 
 	return 0
 }
 
+// A positional table argument and an equality constraint on the
+// corresponding hidden column supply the same input to a scan.
+@private @pure
+func argument(tree Tree, table, name string, positional, filter, condition usize) usize {
+	if positional != 0 {
+		return positional
+	}
+	found := constraint(tree, filter, table, name)
+	return found == 0 ? constraint(tree, condition, table, name) : found
+}
+
 @private struct Table {
 	var scan Scan
 	var storage bytes
-	var document, root usize
+	var directive Directive
+	var results Batch
+	var first, second usize
 	var default_root Cell
 	var correlated bool
 
 	func prepare(@borrow_mut frame Frame, tree Tree, relation Relation, filter usize, kind Mode,
-		left Layout, @borrow_mut right Layout, demand Demand) Result {
+			left Layout, @borrow_mut right Layout, demand Demand) Result {
 		name := qualifier(tree, relation)
-		describe(right, name)?
-		this.scan.mode = kind
-		this.scan.needed = Needed.of(tree)
-		this.document = relation.arguments
-		if this.document == 0 {
-			this.document = constraint(tree, filter, name, "json")
+		if kind.json != Json.none {
+			describe(right, name)?
+			this.scan.mode = kind.json
+			this.scan.needed = Needed.of(tree)
 		} else {
-			this.root = tree.node(this.document).next
-			if tree.node(this.root).next != 0 {
-				return_err CommonError.InvalidArgument
-			}
+			this.directive = kind.pragma
+			this.directive.describe(right, name)?
 		}
-		if this.root == 0 {
-			this.root = constraint(tree, filter, name, "root")
-			if this.root == 0 && demand != Demand.description {
-				this.default_root = frame.string_value("$")?
-			}
+		cursor := relation.arguments
+		first_name := kind.first_input()
+		if first_name.len != 0 {
+			this.first = argument(tree, name, first_name, cursor, filter, relation.condition)
+			cursor = tree.node(cursor).next
+		}
+		second_name := kind.second_input()
+		if second_name.len != 0 {
+			this.second = argument(tree, name, second_name, cursor, filter, relation.condition)
+			cursor = tree.node(cursor).next
+		}
+		if cursor != 0 {
+			return_err CommonError.InvalidArgument
+		}
+		if kind.json != Json.none && this.second == 0 && demand != Demand.description {
+			this.default_root = frame.string_value("$")?
 		}
 		previous := frame.track_columns
 		mark := frame.references.len
 		aggregates := frame.aggregates.len
 		windows := frame.windows.len
 		frame.track_columns = true
-		bind(frame, tree, this.document, left)?
-		bind(frame, tree, this.root, left)?
+		bind(frame, tree, this.first, left)?
+		bind(frame, tree, this.second, left)?
 		frame.track_columns = previous
 		this.correlated = frame.references.len != mark ||
-			frame.get(this.document).source == Input.subquery || frame.get(this.root).source == Input.subquery
+			frame.get(this.first).source == Input.subquery || frame.get(this.second).source == Input.subquery
 		frame.references.truncate(mark)?
 		if aggregates != frame.aggregates.len || windows != frame.windows.len {
 			return_err CommonError.InvalidArgument
@@ -112,15 +158,39 @@ func constraint(tree Tree, id usize, table, name string, depth usize = 0) usize 
 	}
 
 	func fill(@borrow_mut frame Frame, tree Tree, row Cell[], @borrow_mut output Batch, queries Queries) Result {
-		if this.document == 0 {
+		var arg Cell
+		if this.first != 0 {
+			arg = evaluate(frame, tree, this.first, row, queries)?
+		}
+		option := this.default_root
+		if this.second != 0 {
+			option = evaluate(frame, tree, this.second, row, queries)?
+		}
+		if this.directive == Directive.unknown {
+			if this.first != 0 {
+				this.scan.read(frame.data, output, arg, option, this.storage)?
+			}
 			return
 		}
-		doc := evaluate(frame, tree, this.document, row, queries)?
-		selector := this.default_root
-		if this.root != 0 {
-			selector = evaluate(frame, tree, this.root, row, queries)?
+
+		// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L2959-L3057
+		arg = as_text(frame.data, arg)?
+		option = as_text(frame.data, option)?
+		this.results.clear_rows()
+		queries.read_pragma(frame, this.directive, arg, option, this.results)?
+		output.clear_rows()
+		output.values.reserve(checked(this.results.count * output.layout.len)?)?
+		for i in usize(0)..this.results.count {
+			output.values.extend(this.results.row(i)?)?
+			if this.directive.argument() {
+				output.values.append_reserved(arg)?
+			}
+			if this.directive.schema() {
+				output.values.append_reserved(option)?
+			}
+			output.values.append_reserved(Cell.integer(int64.try_from(i + 1)?))?
 		}
-		this.scan.read(frame.data, output, doc, selector, this.storage)?
+		output.count = this.results.count
 	}
 }
 

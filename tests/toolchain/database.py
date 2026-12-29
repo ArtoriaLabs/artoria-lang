@@ -4,12 +4,13 @@
 """Exchange SQLite files, writer locks and unfinished transactions."""
 
 import json
+import os
 import random
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from native import run
@@ -259,6 +260,22 @@ def vacuum_exchange(program: Path, path: Path, journal: str) -> None:
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
+@contextmanager
+def journal_directory(work: Path):
+    # A child journal stores the absolute super-journal path. Give Linux
+    # SQLite and the isolated Darwin process the same name for this folder.
+    if os.environ.get("ATL_DARLING") != "1":
+        yield work.resolve()
+        return
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="atl-journals-") as folder:
+        shared = Path(folder)
+        run(["/bin/ln", "-s", shared, folder])
+        try:
+            yield shared
+        finally:
+            run(["/bin/rm", folder])
+
+
 def attached_exchange(program: Path, root: Path) -> None:
     source = root / "source-á.db"
     destination = root / "移動.db"
@@ -286,11 +303,17 @@ def attached_exchange(program: Path, root: Path) -> None:
         with closing(sqlite3.connect(file)) as db:
             check(db, expected)
     for action, version in (("before", 9), ("after", 81)):
-        run([program, source, action, destination])
+        # Pass the shared spelling through native.run without path translation.
+        run([program, str(source), action, str(destination)])
+        trailer = source.with_name(source.name + "-journal").read_bytes()
+        width = int.from_bytes(trailer[-16:-12], "big")
+        coordinator = Path(trailer[-16 - width:-16].decode())
+        assert coordinator.is_file() == (action == "before"), (action, coordinator)
         result = run([program, destination, "version"], capture=True)
         assert int(result.stdout) == version
         with closing(sqlite3.connect(source)) as db:
-            assert db.execute("PRAGMA user_version").fetchone() == (version,)
+            recovered = db.execute("PRAGMA user_version").fetchone()
+            assert recovered == (version,), (action, recovered, version)
             check(db, [])
         with closing(sqlite3.connect(destination)) as db:
             check(db, rows)
@@ -301,7 +324,8 @@ def verify(compiler: Path, work: Path) -> None:
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
-        attached_exchange(program, root)
+        with journal_directory(root) as shared:
+            attached_exchange(program, shared)
         for journal in ("DELETE", "WAL"):
             vacuum_exchange(program, root / f"compact-{journal}.db", journal)
         if sqlite3.sqlite_version_info >= (3, 45, 0):

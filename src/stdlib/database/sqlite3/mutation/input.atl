@@ -11,7 +11,7 @@ from std.database.sqlite3.mutation.target import Target
 from std.database.sqlite3.schema.catalog import Catalog
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Statement
-from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.syntax.tree import Tree, Op
 from std.database.sqlite3.vm.nested import Queries
 from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.resolve import bind
@@ -33,12 +33,25 @@ func snapshot(statement Statement, target Target) bool {
 	return false
 }
 
-// Column destinations and the record buffer belong to the statement.
-// Rebinding VALUES changes the operands but never this mapping.
+// Each execution of a VALUES template copies parameters from that
+// invocation. Literals remain in the batch arena and are decoded once.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L1412-L1438
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L1570-L1588
+@private struct Transfer {
+	var destination, parameter usize
+	var literal Cell
+}
+
+// Rebinding VALUES changes the operands but never the column mapping.
 struct Insertion {
+	@private var transfers List<Transfer>
+
 	var row List<Cell>
 	var tuples usize
 	var slots, defaults List<usize>
+
+	@pure @inline
+	func direct() bool => this.transfers.len != 0
 
 	func prepare(tree Tree, statement Statement, catalog Catalog, target Target) Result {
 		scoped filled := List<bool>.new()?
@@ -76,6 +89,64 @@ struct Insertion {
 			}
 		}
 		this.row.resize(target.rows.layout.len())?
+	}
+
+	// Leave expression evaluation to the normal executor for statements
+	// with subqueries, computed inputs, or more than one VALUES row.
+	func prepare_transfers(@borrow_mut frame Frame, tree Tree) Result {
+		if this.tuples == 0 {
+			return
+		}
+		tuple := tree.node(this.tuples)
+		if tuple.next != 0 {
+			return
+		}
+		expr := tuple.left
+		for expr != 0 {
+			part := tree.node(expr)
+			if part.op != Op.bind && part.op != Op.literal && part.op != Op.boolean {
+				return
+			}
+			expr = part.next
+		}
+
+		scoped empty := Layout.new()?
+		this.transfers.reserve(this.slots.len)?
+		expr = tuple.left
+		for slot in this.slots {
+			if expr == 0 {
+				return_err CommonError.LengthMismatch
+			}
+			part := tree.node(expr)
+			step := Transfer{destination: slot}
+			if part.op == Op.bind {
+				if part.left == 0 || part.left > tree.parameters.count {
+					return_err CommonError.InvalidArgument
+				}
+				step.parameter = part.left
+			} else {
+				bind(frame, tree, expr, empty)?
+				step.literal = frame.get(expr).value
+			}
+			this.transfers.append_reserved(step)?
+			expr = part.next
+		}
+		if expr != 0 {
+			return_err CommonError.LengthMismatch
+		}
+	}
+
+	@no_heap
+	func transfer(values Cell[], index, width usize) Result {
+		first := checked(index * width)?
+		this.row.view_mut().fill(Cell{})
+		for step in this.transfers {
+			value := step.literal
+			if step.parameter != 0 {
+				value = values.at(checked(first + (step.parameter - 1))?)?
+			}
+			this.row.set(step.destination, value)?
+		}
 	}
 
 	// A VALUES tuple has no output column labels. Evaluate directly into

@@ -53,6 +53,10 @@ rows. Text and blob views borrow the rows. A prepared statement owns its
 bindings. Use `db.batch(sql)?`, `batch.append(...)` and `db.execute_many(batch)?`
 for an atomic group of changes with the same SQL.
 
+`Database.open(Path(":memory:"))?` also creates a private database.
+Use `Database.deserialize(image, read_only: true)?` for an immutable
+snapshot. Each connection has its own `temp` schema.
+
 Use `begin`, `commit` and `rollback` for explicit transactions. Close
 discards pending changes. With `PRAGMA journal_mode=WAL` readers retain
 their snapshot. A deferred writer that lost its snapshot must roll back
@@ -63,6 +67,18 @@ with its database until the last connection closes successfully.
 Enable `PRAGMA foreign_keys=ON` per connection before starting a transaction.
 A deferred constraint can make `commit` fail. Correct the rows and try again
 or roll back. Use `PRAGMA foreign_key_check` to inspect existing violations.
+
+`ATTACH DATABASE ? AS archive` makes `archive.table_name` available on
+that connection. Unqualified names search `temp`, `main`, then attached
+databases in attachment order. Transactions and savepoints cover all
+participating databases. Rollback journals coordinate disk commits with
+a super-journal. WAL provides crash atomicity per file only.
+
+Use `ALTER TABLE` to preserve dependent schema objects during renames.
+`CREATE TABLE copy AS SELECT ...` copies the results without constraints
+or indexes. Run `ANALYZE` after a large change in data distribution and
+`EXPLAIN QUERY PLAN SELECT ...` to inspect index choices. Use
+`PRAGMA integrity_check` to check pages, records and indexes.
 
 Queries support correlated subqueries and recursive `WITH`. Use `UNION` to
 visit each distinct row once. `UNION ALL` retains repeated paths. Within
