@@ -1,0 +1,148 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Rounding modes and tie rules
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Lib/_pydecimal.py#L1815-L1876
+// https://github.com/openjdk/jdk/blob/becba0eebd0fffbbc80c0cdd853e27622929cd8b/src/java.base/share/classes/java/math/BigDecimal.java#L4977-L5028
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Private.CoreLib/src/System/Decimal.DecCalc.cs#L2454-L2561
+
+from std.errors import CommonError
+from std.internal.numeric.decimal import signed_coefficient
+from std.internal.numeric.wide import Wide, Triple
+from std.internal.numeric.divide import Division, divide
+from std.math.bits import mul_wide
+
+enum Rounding {
+	exact
+	toward_zero
+	away_from_zero
+	floor
+	ceiling
+	half_up
+	half_down
+	half_even
+	zero_five_up
+}
+
+@private enum Fraction {
+	zero
+	below
+	midpoint
+	above
+}
+
+// Compare with the distance to the next multiple. Doubling the
+// remainder could otherwise need an extra word.
+@private @pure
+func fraction(remainder, unit Wide) Fraction {
+	if remainder.is_zero() {
+		return Fraction.zero
+	}
+	gap := unit.sub(remainder)
+	if remainder.below(gap) {
+		return Fraction.below
+	}
+	return gap.below(remainder) ? Fraction.above : Fraction.midpoint
+}
+
+@private @pure
+func increment(mode Rounding, negative bool, kept Wide, discarded Fraction) Result<bool> {
+	if discarded == Fraction.zero {
+		return false
+	}
+	switch mode {
+		case Rounding.exact:
+			return_err CommonError.Inexact
+		case Rounding.toward_zero:
+			return false
+		case Rounding.away_from_zero:
+			return true
+		case Rounding.floor:
+			return negative
+		case Rounding.ceiling:
+			return !negative
+		case Rounding.zero_five_up:
+			// The retained digit is 0 or 5 iff the magnitude is divisible
+			// by five. Both word positions have weight 1 modulo five.
+			return (kept.lo % 5 + kept.hi % 5) % 5 == 0
+		default:
+			if discarded != Fraction.midpoint {
+				return discarded == Fraction.above
+			}
+			return mode == Rounding.half_up || (mode == Rounding.half_even && (kept.lo & 1) != 0)
+	}
+}
+
+@private @pure
+func advance(value, distance Wide) Result<Wide> {
+	next := value.add(distance)
+	if next.below(value) {
+		return_err CommonError.Overflow
+	}
+	return next
+}
+
+// A nonzero tail below the last stored digit matters at an exact tie.
+// Only even units (positive powers of ten) can have a tail here.
+@private @pure
+func multiple(value, unit Wide, negative bool, mode Rounding, tail bool) Result<Wide> {
+	part := divide(Triple{lo: value.lo, mid: value.hi}, unit)?
+	distance := fraction(part.remainder, unit)
+	if tail {
+		if distance == Fraction.zero {
+			distance = Fraction.below
+		} else if distance == Fraction.midpoint {
+			distance = Fraction.above
+		}
+	}
+	if increment(mode, negative, part.quotient, distance)? {
+		return advance(value, unit.sub(part.remainder))
+	}
+	return value.sub(part.remainder)
+}
+
+@pure
+func round_multiple(value, step Wide, mode Rounding) Result<Wide> {
+	if step.is_zero() || step.negative() {
+		return_err CommonError.InvalidArgument
+	}
+	negative := value.negative()
+	result := multiple(value.magnitude(), step, negative, mode, false)?
+	return signed_coefficient(result, negative)
+}
+
+@private @pure
+func unit_for(places int32) Result<Wide> {
+	if places < -20 || places > 18 {
+		return_err CommonError.InvalidArgument
+	}
+	power := 18 - places
+	if power <= 19 {
+		return Wide{lo: checked(uint64(10) ** power)?}
+	}
+	pair := mul_wide(10000000000000000000, checked(uint64(10) ** (power - 19))?)
+	return Wide{lo: pair.low, hi: pair.high}
+}
+
+@pure
+func rounded(part Division, divisor Wide, negative bool, mode Rounding, places int32) Result<Wide> {
+	value := part.quotient
+	if mode == Rounding.exact {
+		// If the exact value lies beyond a signed endpoint, report
+		// overflow consistently even if the fractional tail is tiny.
+		if !part.exact() {
+			_ = signed_coefficient(advance(value, Wide{lo: 1})?, negative)?
+			return_err CommonError.Inexact
+		}
+		signed := signed_coefficient(value, negative)?
+		if places == 18 {
+			return signed
+		}
+	}
+	if places != 18 {
+		value = multiple(value, unit_for(places)?, negative, mode, !part.exact())?
+	} else if !part.exact() && increment(mode, negative, value, fraction(part.remainder, divisor))? {
+		value = advance(value, Wide{lo: 1})?
+	}
+	return signed_coefficient(value, negative)
+}
