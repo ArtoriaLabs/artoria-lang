@@ -209,6 +209,41 @@ func enabled() int32 {
         raise AssertionError("Provider availability did not follow the selected implementation")
 
 
+def add_requirements(compiler, root):
+    app = root / "client"
+    manifest = app / "src/atl.mod"
+    manifest.parent.mkdir(parents=True)
+    manifest.write_bytes(b"module client\r\n// dependencies\r\n")
+    write(root / "model library/atl.mod", "module models\n")
+    write(root / "model library/data.atl", "@pure\nfunc weight() int32 => 27\n")
+    write(app / "src/main.atl", """from product.data import weight
+
+func main() {
+	println(weight())
+}
+""")
+    run([compiler, "get", "-C", app, "../model library", "as", "product"], capture=True)
+    expected = manifest.read_bytes()
+    nested = app / "src/detail"
+    nested.mkdir()
+    run([compiler, "get", "-C", nested, "../../../model library"], capture=True)
+    if manifest.read_bytes() != expected or expected.count(b"\n") != expected.count(b"\r\n"):
+        raise AssertionError("atl get lost the alias, duplicated a dependency or changed line endings")
+    binary = root / "consumer.exe"
+    build(compiler, manifest.parent, root / "client-cache", binary)
+    if run([binary], capture=True).stdout.strip() != b"27":
+        raise AssertionError("Added dependency did not resolve from the application source")
+    write(root / "duplicate/atl.mod", "module product\n")
+    for invalid in ("../duplicate", "../missing"):
+        try:
+            run([compiler, "get", "-C", app, invalid], capture=True)
+        except subprocess.CalledProcessError:
+            if manifest.read_bytes() != expected:
+                raise AssertionError("A failed get changed the working manifest")
+        else:
+            raise AssertionError(f"Accepted invalid dependency {invalid}")
+
+
 def conditional_requirements(compiler, root):
     app = root / "application"
     local = root / "working copy"
@@ -843,6 +878,7 @@ def verify(compiler, work):
             windows_replacement(compiler, root)
         erased_payloads(compiler, root)
         syntax_inputs(compiler, root)
+        add_requirements(compiler, root)
         conditional_requirements(compiler, root)
         module_visibility(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")

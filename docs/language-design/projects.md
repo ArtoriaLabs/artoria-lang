@@ -51,8 +51,29 @@ require "./vendor/asset tools" as assets
 An omitted alias defaults to the dependency's declared module name. Aliases
 apply only inside the declaring module. The compiler uses `require ../stdlib`
 to build against the local `std` module. Other programs can use the bundled
-`std` by default. Remote fetching and
-version selection remain open.
+`std` by default.
+
+Run `atl get github.com/team/library@v1.2.0` to pin a Git commit in
+`atl.mod`. Omit the revision for the default branch. Run it again to update
+the pin. Local paths and aliases work too, as in
+`atl get -C src ../common as shared`. The command looks for the nearest
+manifest and recognizes an application's `src/atl.mod` from its root.
+
+```plaintext
+#if MODULE_EXISTS(../../library)
+require ../../library as shared
+#else
+require github.com/team/library@v1.2.0 as shared
+#endif
+```
+
+`MODULE_EXISTS` checks for a local `atl.mod` relative to the declaring
+manifest. An invalid local manifest is an error. Only active requirements
+are resolved. Git handles HTTPS credentials, SSH and URL rewrites. Keep
+credentials out of manifests. The per-user module cache (`ATLMODCACHE`
+overrides its location) works offline after the first download. A named
+branch or tag keeps its cached snapshot until refreshed with `atl get`.
+Use a full commit ID for reproducible deployments.
 
 ## Target services
 

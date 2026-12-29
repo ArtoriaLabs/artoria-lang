@@ -1,0 +1,179 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Search only the unread suffix, including across buffer compaction.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/bufio/bufio.go#L347-L424
+
+from std.contracts import always
+from std.errors import CommonError
+from std.io.streams import Reader
+from std.memory.layout import max_length
+
+@private
+enum Mode { @default raw_bytes, text_line }
+
+@private
+struct Span {
+	var length, consumed usize
+}
+
+@private
+const default_limit usize = 1048576
+
+// The source stays exclusively borrowed until destroy. Returned views
+// borrow the buffer, and a failed limit or UTF-8 check consumes no input.
+@no_copy @always(first <= end)
+struct BufferedReader {
+	@private @borrow_mut var input Reader
+	@private var storage bytes
+	@private var first, end usize
+	@private var eof bool
+
+	@depends(source)
+	func new(@borrow_mut source Reader, capacity usize = 32768) {
+		if capacity == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		this.input = source
+		pending this.storage = bytes.new(capacity)?
+		this.storage.resize(capacity)?
+	}
+
+	@no_heap
+	func destroy() => this.storage.destroy()
+
+	@pure
+	func buffered() usize => this.end - this.first
+
+	@private @pure
+	func unread() @borrow(this) byte[] => this.storage.view().prefix(this.end).drop(this.first)
+
+	@private
+	func make_room(maximum usize) Result {
+		size := this.storage.len
+		if this.end < size {
+			return
+		}
+		if this.first != 0 {
+			left := this.buffered()
+			this.storage.remove_range(0, this.first)?
+			this.storage.resize(size)?
+			this.first = 0
+			this.end = left
+			return
+		}
+		if size >= maximum {
+			return_err CommonError.CapacityExceeded
+		}
+		next := size > maximum / 2 ? maximum : checked(size * 2)?
+		this.storage.resize(next)?
+	}
+
+	@private
+	func receive(@borrow_mut target byte[]) Result<usize> {
+		n := this.input.read_into(target)?
+		if unlikely(n > target.len) {
+			return_err CommonError.IO
+		}
+		this.eof = n == 0
+		return n
+	}
+
+	@private
+	func refill(maximum usize) Result {
+		this.make_room(maximum)?
+		if this.end >= this.storage.len {
+			return_err CommonError.IO
+		}
+		@borrow_mut space := this.storage.view_mut()[this.end..]
+		n := this.input.read_into(space)?
+		if unlikely(n > space.len) {
+			return_err CommonError.IO
+		}
+		this.end = checked(this.end + n)?
+		this.eof = n == 0
+	}
+
+	func read_into(@borrow_mut target byte[]) Result<usize> {
+		if target.len == 0 {
+			return 0
+		}
+		if this.first == this.end {
+			if this.eof {
+				return 0
+			}
+			if target.len >= this.storage.len {
+				return this.receive(target)
+			}
+			this.refill(this.storage.len)?
+		}
+		n := this.buffered() < target.len ? this.buffered() : target.len
+		for (@borrow_mut slot), octet in zip_shortest(target, this.unread()) {
+			slot = octet
+		}
+		this.first = checked(this.first + n)?
+		return n
+	}
+
+	@private
+	func scan(marker byte, mode Mode, limit usize) Result<Span?> {
+		// At the exact limit, distinguish EOF from a delimiter or CRLF.
+		maximum := limit >= max_length - 2 ? max_length : limit + 2
+		var inspected usize
+		for {
+			data := this.unread()
+			if at := data.drop(inspected).index_byte(marker) {
+				index := checked(inspected + at)?
+				consumed := checked(index + 1)?
+				width := consumed
+				if mode == Mode.text_line {
+					width = index
+					if width > 0 && (data.get(width - 1) ?? 0) == '\r' {
+						width--
+					}
+				}
+				if width > limit {
+					return_err CommonError.CapacityExceeded
+				}
+				return Span{length: width, consumed: consumed}
+			}
+			if this.eof {
+				if data.len > limit {
+					return_err CommonError.CapacityExceeded
+				}
+				if data.len == 0 {
+					return null
+				}
+				return Span{length: data.len, consumed: data.len}
+			}
+			if data.len > limit && (mode != Mode.text_line || data.len - limit > 1 || !data.ends_with(b"\r")) {
+				return_err CommonError.CapacityExceeded
+			}
+			inspected = data.len
+			this.refill(maximum)?
+		}
+	}
+
+	// Include the delimiter when found. An unterminated final record is
+	// returned exactly once. Only a subsequent read returns null.
+	func read_until(marker byte, limit usize = default_limit) Result<@borrow(this) byte[]?> {
+		span := this.scan(marker, Mode.raw_bytes, limit)?
+		if span == null {
+			return null
+		}
+		start := this.first
+		this.first = checked(start + span.consumed)?
+		return this.storage.drop(start).prefix(span.length)
+	}
+
+	// Count the UTF-8 payload in bytes, excluding an LF or CRLF terminator.
+	func read_line(limit usize = default_limit) Result<@borrow(this) string?> {
+		span := this.scan('\n', Mode.text_line, limit)?
+		if span == null {
+			return null
+		}
+		text := string.from_utf8(this.unread().prefix(span.length))?
+		this.first = checked(this.first + span.consumed)?
+		return text
+	}
+}
