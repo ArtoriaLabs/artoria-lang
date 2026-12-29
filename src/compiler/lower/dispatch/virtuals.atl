@@ -1,0 +1,111 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Discover new receiver types and new generic calls independently.
+// One column per closed method signature, one row per implementation.
+// https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/coreclr/tools/Common/Compiler/DependencyAnalysis/GVMDependenciesNode.cs
+
+from compiler.frontend.analysis.edges import Dependency
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.dispatch.registry import Request
+from compiler.frontend.types.generics import Evidence, TypeArguments, instantiate
+from compiler.frontend.types.model import Model, Info, MethodSlot, ClassTable
+from compiler.frontend.types.virtuals import validate_override
+from compiler.ir.code import Code
+from compiler.lower.dispatch.registration import register, request
+
+// Rebind by position. The receiver can have its own generic arguments
+// and each override can choose different names for its method parameters.
+@private
+func specialize(@borrow_mut m Model, template, source, token int64) Result<int64, Error> {
+	if m.info(template).receiver == m.info(source).receiver {
+		return source
+	}
+	scoped args := TypeArguments.new()?
+	param := m.node(source).left
+	for m.tree.node(param).op == Op.type_param {
+		arg := m.param_info(source, param)
+		args.append(Evidence{
+			typ: arg.typ, immutable: arg.immutable, constant: arg.immediate, extent: arg.size,
+		})?
+		param = m.tree.node(param).next
+	}
+	outer := m.enter_scope(instance: source)
+	instance := instantiate(m, template, token, args.view())?
+	m.restore_context(outer)
+	return instance
+}
+
+// An ordinary class slot points to code. A generic slot points to a
+// table of code pointers indexed with a compile-time byte offset.
+func method_edge(@borrow_mut m Model, fn, primary, token int64) Result<int64, Error> {
+	slot := m.info(primary)
+	root := m.field(slot.receiver, m.tree.text(m.node(fn).token))
+	canonical := specialize(m, root, fn, token)?
+	edge := int64(m.info(canonical).slot)
+	if edge == primary {
+		use := Request{template: root, signature: canonical, token: token}
+		column := request(m.virtual_methods, primary, use)?
+		width := m.typ(m.index_type).size
+		position := isize.try_from(column)?
+		edge = m.details.allocate()?
+		m.details.set(edge, Info{
+			receiver: slot.receiver, dispatch_edge: true, slot: uint32.try_from(primary)?,
+			offset: checked(position * width)?,
+		})?
+		(m.details.at_mut(canonical)?).slot = uint32.try_from(edge)?
+	}
+	if fn != canonical {
+		validate_override(m, fn, canonical)?
+		(m.details.at_mut(fn)?).slot = uint32.try_from(edge)?
+	}
+	return edge
+}
+
+func register_method(@borrow_mut m Model, slot MethodSlot, typ int64) Result {
+	if m.info(slot.target).receiver == typ {
+		_ = register(m.virtual_methods, m.details, slot.edge, typ, m.node(slot.target).token)?
+	}
+}
+
+func check_class(@borrow_mut m Model, table ClassTable) Result {
+	for i in table.first..checked(table.first + table.count)? {
+		slot := m.slots.at(i)?
+		if slot.target != 0 && m.info(slot.target).method_template && m.node(slot.target).third != 0 {
+			register_method(m, slot, table.typ)?
+		}
+	}
+}
+
+@private
+func bind_family(@borrow_mut m Model, @borrow_mut c Code, index usize) Result<void, Error> {
+	work := (m.virtual_methods.families.at_mut(index)?).take_pending()
+	for column in work.first_column..work.columns {
+		use := (m.virtual_methods.families.at(index)?).requests.at(column)?
+		name := m.node(use.template).token
+		for row in work.first_row(column)..work.rows {
+			item := (m.virtual_methods.families.at(index)?).members.at(row)?
+			method := m.field(item.typ, m.tree.text(name))
+			fn := specialize(m, method, use.signature, use.token)?
+			if fn != use.signature {
+				validate_override(m, fn, use.signature)?
+				edge := m.info(use.signature).slot
+				(m.details.at_mut(fn)?).slot = edge
+			}
+			(m.virtual_methods.families.at_mut(index)?).bind(row, column, fn)?
+			if !c.checking && !m.info(fn).live {
+				c.calls.append(Dependency{target: fn})?
+			}
+		}
+	}
+}
+
+func bind_virtuals(@borrow_mut m Model, @borrow_mut c Code) Result<void, Error> {
+	var next usize
+	for next < m.virtual_methods.ready.len {
+		index := m.virtual_methods.ready[next]
+		next++
+		bind_family(m, c, index)?
+	}
+	m.virtual_methods.ready.clear()
+}
