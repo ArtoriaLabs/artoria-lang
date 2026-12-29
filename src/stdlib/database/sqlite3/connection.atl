@@ -10,6 +10,7 @@ from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.disk.database import Disk
 import std.database.sqlite3.disk.export as snapshot
 from std.database.sqlite3.schema.vacuum import rebuild
+from std.database.sqlite3.vm.control import Halt, Failure
 from std.database.sqlite3.vm.evaluate import evaluate
 from std.database.sqlite3.vm.resolve import bind
 from std.database.sqlite3.format.header import Encoding
@@ -20,6 +21,7 @@ from std.fs.options import OpenMode
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.rows import Rows
 import std.database.sqlite3.pragma.run as pragma
+import std.database.sqlite3.pragma.settings
 import std.database.sqlite3.pragma.vacuum
 from std.database.sqlite3.pragma.directives import Directive
 from std.database.sqlite3.schema.catalog import Catalog
@@ -39,6 +41,8 @@ from std.database.sqlite3.vm.trace import Action, Mode as TraceMode
 from std.database.sqlite3.vm.nested import Demand
 import std.database.sqlite3.query.run as select_query
 from std.errors import CommonError
+from std.text import StringBuilder
+from std.memory.ownership import swap_storage
 from std.time import Time
 from std.database.sqlite3.session.files import Files, Cleanup
 import std.database.sqlite3.session.attach
@@ -63,7 +67,7 @@ enum TransactionMode {
 
 @private
 func write(@borrow_mut files Files, db Schemas,
-		plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result<void, Failure> {
 	policy := files.policy
 	switch plan.statement.kind {
 		case K.pragma_kw:
@@ -71,12 +75,14 @@ func write(@borrow_mut files Files, db Schemas,
 			if name.equal_fold_ascii("auto_vacuum") {
 				mode := vacuum.Mode.parse(pragma.argument(plan))
 				files.active.options.mode = mode
-				return vacuum.configure(files.active.pager, mode)
+				vacuum.configure(files.active.pager, mode)?
+				return
 			}
 			if name.equal_fold_ascii("incremental_vacuum") {
-				return vacuum.reclaim(files.active.pager, pragma.argument(plan))
+				vacuum.reclaim(files.active.pager, pragma.argument(plan))?
+				return
 			}
-			return pragma.write(plan, files.active.pager)
+			pragma.write(plan, files.active.pager)?
 		case K.insert_kw, K.update_kw, K.delete_kw:
 			scoped triggers := mutation.Triggers.new()?
 			triggers.recursive = policy.recursive_triggers
@@ -84,7 +90,12 @@ func write(@borrow_mut files Files, db Schemas,
 			if input is Execution.Many(sets) {
 				mutation.repeat(triggers, frame, db, files, plan, sets.values, sets.count, result)?
 			} else {
-				mutation.execute(triggers, frame, db, files, plan, plan.statement, result)?
+				if mutation.execute(triggers, frame, db, files, plan, plan.statement, result) is Result.Err(problem) {
+					if problem.action == Halt.fail {
+						triggers.verify(files, db.directory)?
+					}
+					return_err problem
+				}
 			}
 			triggers.verify(files, db.directory)?
 		case K.reindex_kw:
@@ -116,7 +127,7 @@ func write(@borrow_mut files Files, db Schemas,
 				}
 			}
 		default:
-			return_err CommonError.Unsupported
+			return_err Failure.abort(CommonError.Unsupported)
 	}
 }
 
@@ -125,12 +136,14 @@ struct Database {
 	@private var directory Directory
 	@private var closed bool
 	@private var counters Context
+	@private var message StringBuilder
 
 	@private
 	func new(source @owned Pager, storage @owned Backing, read_only bool = false) {
 		pending this.files = Files.new(move(source), move(storage))?
 		this.files.active.read_only = read_only
 		pending this.directory = Directory.new()?
+		pending this.message = StringBuilder.new()?
 		this.directory.main.load(this.files.active.pager)?
 	}
 
@@ -164,6 +177,7 @@ struct Database {
 
 	@no_heap
 	func destroy() {
+		this.message.destroy()
 		this.directory.destroy()
 		this.files.destroy()
 	}
@@ -197,6 +211,11 @@ struct Database {
 	@pure @inline
 	func in_transaction() bool => this.files.active.transactions.active()
 
+	// The evaluated RAISE message belongs to the connection, so it
+	// remains readable after the trigger's statement frame is gone.
+	@pure @inline
+	func trigger_message() @borrow(this) string => this.message.text()
+
 	@pure @inline
 	func last_insert_rowid() int64 => this.counters.last_rowid
 
@@ -211,6 +230,9 @@ struct Database {
 			return_err CommonError.InvalidArgument
 		}
 		if mode != TransactionMode.deferred {
+			if this.files.policy.query_only {
+				return_err CommonError.PermissionDenied
+			}
 			if this.reserve_all(mode == TransactionMode.exclusive) is Result.Err(problem) {
 				this.finish_statement()?
 				return_err problem
@@ -394,6 +416,7 @@ struct Database {
 			this.directory.temp_open = true
 		}
 		if status is Result.Err(problem) {
+			swap_storage(this.message, frame.signal.message)
 			this.finish_statement()?
 			return_err problem
 		}
@@ -413,64 +436,54 @@ struct Database {
 	}
 
 	@private
-	func setting(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
-		name := plan.table_name()
+	func setting(plan Plan, directive Directive, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		value := pragma.argument(plan)
-		directive := Directive.named(name)?
 		setting := plan.statement.argument != 0
-		if setting {
-			switch directive {
-				case Directive.foreign_keys:
-					if !this.in_transaction() {
-						this.files.policy.references.enabled = pragma.enabled(value)
-					}
-					return
-				case Directive.defer_foreign_keys:
-					this.files.policy.references.defer_all = pragma.enabled(value)
-					return
-				case Directive.analysis_limit:
-					switch usize.parse(value) {
-						case .Success(cap):
-							this.files.policy.analysis_limit = cap & 0x7fffffff
-						case .Err(_):
-					}
-				case Directive.legacy_alter_table:
-					this.files.policy.legacy_alter_table = pragma.enabled(value)
-					return
-				case Directive.recursive_triggers:
-					this.files.policy.recursive_triggers = pragma.enabled(value)
-					return
-				default:
-			}
+		active := this.in_transaction()
+		if setting && settings.assign(this.files.policy, directive, value, active) {
+			return
 		}
-		if name.equal_fold_ascii("wal_checkpoint") {
-			return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
-		}
-		if name.equal_fold_ascii("wal_autocheckpoint") {
-			if plan.statement.argument != 0 {
-				count := int64.parse(value)?
-				this.files.policy.auto_checkpoint = count <= 0 ? uint32(0) : uint32.try_from(count)?
-			}
-			return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.files.policy.auto_checkpoint)))
+		switch directive {
+			case Directive.case_sensitive_like:
+				return
+			case Directive.wal_checkpoint:
+				return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
+			case Directive.wal_autocheckpoint:
+				if setting {
+					this.files.policy.auto_checkpoint = settings.nonnegative(value)
+				}
+				return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.files.policy.auto_checkpoint)))
+			default:
 		}
 		this.acquire()?
 		frame.context.encoding = this.files.active.pager.header.encoding
-		if name.equal_fold_ascii("page_size") && plan.statement.argument != 0 {
-			return this.files.active.page_size(value)
-		}
-		if setting && directive == Directive.journal_mode {
-			label := this.files.active.journal_mode(value)?
-			return pragma.single(result, "journal_mode", frame.string_value(label)?)
-		}
-		if setting && !directive.argument() && directive != Directive.analysis_limit {
-			return_err CommonError.Unsupported
+		if setting {
+			switch directive {
+				case Directive.page_size:
+					return this.files.active.page_size(value)
+				case Directive.max_page_count:
+					this.files.active.pager.limit_pages(settings.page_limit(value))
+				case Directive.analysis_limit:
+					if cap := pragma.integer(value) {
+						if cap >= 0 {
+							this.files.policy.analysis_limit = usize.try_from(cap & 0x7fffffff)?
+						}
+					}
+				case Directive.journal_mode:
+					label := this.files.active.journal_mode(value)?
+					return pragma.single(result, "journal_mode", frame.string_value(label)?)
+				case Directive.unknown:
+					return_err CommonError.Unsupported
+				default:
+			}
 		}
 		db := this.schemas()?
 		reader := select_query.Reader{files: this.files, db: db}
 		token := plan.tree.node(plan.statement.argument).token
 		kind := plan.tree.source.at(token)
 		quoted := kind == K.literal || kind == K.quoted
-		return pragma.inspect(directive, value, plan.statement.relation.schema != 0, db, reader, this.files, frame, result, quoted)
+		return pragma.inspect(directive, value, plan.statement.relation.schema != 0,
+			db, reader, this.files, frame, result, quoted)
 	}
 
 	@private
@@ -530,7 +543,7 @@ struct Database {
 	}
 
 	@private
-	func apply(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	func apply(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result<void, Failure> {
 		write(this.files, this.schemas()?, plan, input, frame, result)?
 		item := plan.statement
 		if this.directory.temp && this.files.active.slot != 1 && item.kind == K.alter_kw &&
@@ -552,11 +565,17 @@ struct Database {
 			frame.context.encoding = this.files.active.pager.header.encoding
 			return this.explain(plan, frame, result)
 		}
-		if item.kind == K.pragma_kw && !pragma.writes_header(plan) {
-			return this.setting(plan, frame, result)
+		if item.kind == K.pragma_kw {
+			directive := Directive.named(plan.table_name())?
+			if !directive.writes_pages(item.argument != 0) {
+				return this.setting(plan, directive, frame, result)
+			}
 		}
 		switch item.kind {
 			case K.vacuum_kw:
+				if this.files.policy.query_only {
+					return_err CommonError.PermissionDenied
+				}
 				return this.reorganize(plan, frame)
 			case K.begin_kw:
 				mode := switch item.mode {
@@ -584,32 +603,56 @@ struct Database {
 				return select_query.execute(frame, plan.tree, reader, item.query, result)
 			default:
 				this.acquire()?
+				if item.definition.tolerate && change.redundant((this.schemas()?).catalog, plan)? {
+					return
+				}
+				if this.files.policy.query_only {
+					return_err CommonError.PermissionDenied
+				}
 				this.files.active.begin_statement()?
 				frame.context.encoding = this.files.active.pager.header.encoding
 				if this.apply(plan, input, frame, result) is Result.Err(problem) {
-					this.files.end_statement(false)?
-					if item.kind == K.insert_kw || item.kind == K.update_kw || item.kind == K.delete_kw {
-						this.counters.changes = 0
-					}
-					return_err problem
-				}
-				this.files.end_statement(true)?
-				if !this.in_transaction() {
-					if this.publish() is Result.Err(problem) {
-						this.files.policy.references.defer_all = false
-						if !this.closed {
-							this.files.cleanup(Cleanup.rollback)?
+					// A CommandBatch is an atomic group even when a single
+					// execution of the same SQL would retain a prefix.
+					if problem.action == Halt.fail && input is Execution.Single {
+						this.accept(frame)?
+					} else {
+						full := this.files.full()
+						this.files.end_statement(false)?
+						if item.kind == K.insert_kw || item.kind == K.update_kw || item.kind == K.delete_kw {
+							this.counters.changes = 0
+							this.counters.last_rowid = frame.context.last_rowid
 						}
-						return_err problem
+						if (full || problem.action == Halt.rollback) && this.in_transaction() {
+							this.rollback()?
+						}
 					}
+					return_err problem.code
 				}
-				this.counters = frame.context
+				this.accept(frame)?
 		}
+	}
+
+	@private
+	func accept(frame Frame) Result {
+		this.files.end_statement(true)?
+		if !this.in_transaction() {
+			if this.publish() is Result.Err(problem) {
+				this.files.policy.references.defer_all = false
+				if !this.closed {
+					this.files.cleanup(Cleanup.rollback)?
+				}
+				return_err problem
+			}
+		}
+		this.counters = frame.context
 	}
 
 	@private @readonly @no_heap
 	func stats() Result<Context> {
 		state := this.counters
+		state.case_sensitive_like = this.files.policy.case_sensitive_like
+		state.ignore_check_constraints = this.files.policy.ignore_check_constraints
 		state.timestamp_ms = Time.now().unix_ms()?
 		return state
 	}
@@ -621,6 +664,7 @@ struct Database {
 	func batch(sql string) Result<@owned CommandBatch> => CommandBatch.new(sql)
 
 	func execute_many(commands CommandBatch) Result {
+		this.message.clear()
 		if this.closed {
 			return_err CommonError.InvalidArgument
 		}
@@ -635,6 +679,7 @@ struct Database {
 	}
 
 	func query_prepared(statement Statement) Result<@owned Rows> {
+		this.message.clear()
 		scoped frame := Frame.new()?
 		statement.load(frame, this.stats()?)?
 		scoped batch := Batch.new()?
@@ -645,6 +690,7 @@ struct Database {
 	}
 
 	func execute_prepared(statement Statement) Result {
+		this.message.clear()
 		scoped frame := Frame.new()?
 		statement.load(frame, this.stats()?)?
 		scoped result := Batch.new()?
@@ -652,6 +698,7 @@ struct Database {
 	}
 
 	func query(sql string, @vararg parameters Value[]) Result<@owned Rows> {
+		this.message.clear()
 		scoped plan := parser.prepare(sql, allow_empty: true)?
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
@@ -663,6 +710,7 @@ struct Database {
 	}
 
 	func execute(sql string, @vararg parameters Value[]) Result {
+		this.message.clear()
 		scoped plan := parser.prepare(sql, allow_empty: true)?
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
@@ -671,6 +719,7 @@ struct Database {
 	}
 
 	func exec_script(sql string) Result {
+		this.message.clear()
 		scoped plan := Plan.new()?
 		plan.tree.source.scan(sql)?
 		for parser.next(plan)? {

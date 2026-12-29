@@ -8,7 +8,7 @@
 
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch, Layout
-from std.database.sqlite3.mutation.assign import Assignment, assignments, assign, excluded_columns
+from std.database.sqlite3.mutation.assign import Assignment, assignments, assign, excluded_columns, reload_unassigned
 import std.database.sqlite3.mutation.conflict as conflicts
 from std.collections.bitset import BitSet
 from std.database.sqlite3.mutation.events import Event, matches, bind_event
@@ -24,10 +24,11 @@ from std.database.sqlite3.vm.nested import Demand
 from std.database.sqlite3.storage.description import describe
 from std.database.sqlite3.vm.trace import Action as Step
 from std.database.sqlite3.query.sources import qualifier
-from std.database.sqlite3.relations.enforce import Enforcement, Actions
+from std.database.sqlite3.relations.enforce import Actions
 from std.database.sqlite3.session.files import Files
-from std.database.sqlite3.session.schemas import Schemas, Directory
-from std.database.sqlite3.session.store import Store
+from std.database.sqlite3.session.triggers import Trigger
+from std.database.sqlite3.session.schemas import Schemas
+from std.database.sqlite3.mutation.stack export Triggers
 from std.database.sqlite3.schema.catalog import Entry
 from std.database.sqlite3.storage.history import History
 from std.database.sqlite3.storage.range import Terms
@@ -37,69 +38,11 @@ from std.database.sqlite3.syntax.tree import Query
 from std.database.sqlite3.vm.nested import Queries
 from std.database.sqlite3.vm.frame import Frame
 from std.database.sqlite3.vm.resolve import bind
+from std.database.sqlite3.vm.control import Halt, Failure
 from std.database.sqlite3.vm.evaluate import accepts
 from std.errors import CommonError
 from std.memory.ownership import swap_storage
 import std.database.sqlite3.query.run as select_query
-
-struct Triggers {
-	var active List<usize>
-	var linked BitSet
-	var recursive bool
-	var constraints Enforcement
-	@private var others List<@owned Enforcement>
-	var depth usize
-	var home usize?
-
-	func rules(number usize) Result<@borrow_mut(this) Enforcement> {
-		if number == 0 {
-			return this.constraints
-		}
-		for this.others.len < number {
-			pending state := Enforcement.new()?
-			state.policy = this.constraints.policy
-			this.others.append(move(state))?
-		}
-		return this.others.at_mut(number - 1)
-	}
-
-	@private
-	func validate(@borrow_mut file Store, schemas Directory) Result {
-		if file.slot > this.others.len {
-			return
-		}
-		db := schemas.at(file.slot)?
-		@borrow_mut state := this.rules(file.slot)?
-		state.immediate.verify(db.catalog, file.pager)?
-		if file.transactions.active() {
-			file.deferred.retain(state.deferred)?
-		} else {
-			state.deferred.verify(db.catalog, file.pager)?
-		}
-	}
-
-	func verify(@borrow_mut files Files, schemas Directory) Result {
-		if !this.constraints.policy.enabled {
-			return
-		}
-		this.validate(files.active, schemas)?
-		for @borrow_mut other in files.attached {
-			this.validate(other, schemas)?
-		}
-	}
-
-	@pure
-	func enabled(id usize) bool {
-		if !this.recursive {
-			for running in this.active {
-				if id == running {
-					return false
-				}
-			}
-		}
-		return true
-	}
-}
 
 @private
 func predicate(@borrow_mut frame Frame, plan Plan, id usize, row Cell[], db Schemas, files Files, home usize?) Result<bool> {
@@ -115,71 +58,89 @@ func predicate(@borrow_mut frame Frame, plan Plan, id usize, row Cell[], db Sche
 // parent's file on every exit so the outer statement can roll back all marks.
 @private
 func invoke(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-		@borrow_mut files Files, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+		@borrow_mut files Files, plan Plan, statement Statement, @borrow_mut output Batch) Result<void, Failure> {
 	files.active.begin_statement()?
 	execute(stack, frame, db, files, plan, statement, output)?
 }
 
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/trigger.c#L1114-L1179
+@private
+func program(@borrow_mut stack Triggers, @borrow_mut child Frame, db Schemas,
+		@borrow_mut files Files, @borrow_mut target Target, trigger Trigger, plan Plan, policy K) Result<void, Failure> {
+	def := plan.statement.definition
+	scoped empty := Layout.new()?
+	bind(child, plan.tree, def.when, empty)?
+	var row Cell[0]
+	if predicate(child, plan, def.when, row[..], db, files, stack.home)? {
+		for step in plan.actions.slice(def.body, def.body_end)? {
+			statement := step
+			if policy != K.eof {
+				statement.mode = policy
+			}
+			scoped output := Batch.new()?
+			if statement.kind == K.select_kw {
+				select_query.execute(child, plan.tree, select_query.Reader{files: files, db: db, home: stack.home}, statement.query, output)?
+				continue
+			}
+			slot := trigger.destination(db, plan, statement)?
+			if slot != db.slot {
+				destination := db.directory.at(slot)?
+				files.exchange(slot)?
+				if invoke(stack, child, destination, files, plan, statement, output) is Result.Err(problem) {
+					files.exchange(db.slot)?
+					return_err problem
+				}
+				files.exchange(db.slot)?
+			} else if plan.name(statement.relation.name).equal_fold_ascii(db.catalog.text(target.entry.name)?) {
+				apply(stack, child, db, files, target, plan, statement, output)?
+			} else {
+				execute(stack, child, db, files, plan, statement, output)?
+			}
+		}
+	}
+}
+
 @private
 func fire(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-	@borrow_mut files Files, @borrow_mut target Target, event Event) Result {
+	@borrow_mut files Files, @borrow_mut target Target, event Event) Result<bool, Failure> {
 	count := target.triggers.len
 	for i in usize(0)..count {
 		index := count - 1 - i
 		trigger := target.triggers.at(index)?
-		if !stack.enabled(trigger.ordinal) {
-			continue
-		}
 		@borrow plan := trigger.definition(db)?
 		def := plan.statement.definition
 		if !matches(def, plan.tree, target.rows.layout, event)? {
 			continue
 		}
-		if stack.active.len >= 128 {
-			return_err CommonError.CapacityExceeded
+		if !stack.enter(trigger.ordinal, db.directory)? {
+			continue
 		}
 		target.publish(frame, db.catalog, files.active.pager)?
-		stack.active.append(trigger.ordinal)?
 		scoped child := Frame.new()?
 		child.configure(plan.tree, frame.context)?
 		bind_event(child, plan.tree, target.rows.layout, event)?
 		swap_storage(child.data, frame.data)
-		scoped empty := Layout.new()?
-		bind(child, plan.tree, def.when, empty)?
-		var row Cell[0]
 		parent := stack.home
 		stack.home = null
 		if trigger.slot != 1 {
 			stack.home = trigger.slot
 		}
-		if predicate(child, plan, def.when, row[..], db, files, stack.home)? {
-			for statement in plan.actions.slice(def.body, def.body_end)? {
-				scoped output := Batch.new()?
-				if statement.kind == K.select_kw {
-					select_query.execute(child, plan.tree, select_query.Reader{files: files, db: db, home: stack.home}, statement.query, output)?
-					continue
-				}
-				slot := trigger.destination(db, plan, statement)?
-				if slot != db.slot {
-					destination := db.directory.at(slot)?
-					files.exchange(slot)?
-					if invoke(stack, child, destination, files, plan, statement, output) is Result.Err(problem) {
-						files.exchange(db.slot)?
-						return_err problem
-					}
-					files.exchange(db.slot)?
-				} else if plan.name(statement.relation.name).equal_fold_ascii(db.catalog.text(target.entry.name)?) {
-					apply(stack, child, db, files, target, plan, statement, output)?
-				} else {
-					execute(stack, child, db, files, plan, statement, output)?
-				}
-			}
-		}
+		status := program(stack, child, db, files, target, trigger, plan, event.policy)
 		stack.home = parent
 		frame.context.total_changes = child.context.total_changes
 		swap_storage(child.data, frame.data)
-		_ = stack.active.pop()?
+		if status is Result.Err(problem) {
+			failure := child.signal.take(problem)
+			if failure.action == Halt.ignore {
+				stack.leave(trigger.ordinal)?
+				return false
+			}
+			swap_storage(child.signal.message, frame.signal.message)
+			return_err failure
+		}
+		stack.leave(trigger.ordinal)?
 	}
+	return true
 }
 
 @private
@@ -189,7 +150,7 @@ struct Action {
 	var order List<Probe>
 	var count int64
 
-	func changed(@borrow_mut frame Frame, plan Plan, row Cell[], @borrow_mut output Batch, db Schemas, files Files, home usize?) Result {
+	func changed(@borrow_mut frame Frame, plan Plan, row Cell[], @borrow_mut output Batch, db Schemas, files Files, home usize?) Result<void, Failure> {
 		this.count = checked(this.count + 1)?
 		if this.statement.returning != 0 {
 			reader := select_query.Reader{files: files, db: db, home: home}
@@ -200,7 +161,7 @@ struct Action {
 
 	func upsert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		@borrow_mut files Files, @borrow_mut target Target, plan Plan, conflict Collision,
-		candidate Cell[], @borrow_mut output Batch) Result<bool> {
+		candidate Cell[], @borrow_mut output Batch) Result<bool, Failure> {
 		if conflict.clause == 0 {
 			return false
 		}
@@ -233,41 +194,81 @@ struct Action {
 @private
 func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action, index usize,
-	old Cell[], @borrow_mut row Cell[], edits Assignment[], @borrow_mut output Batch) Result {
+	old Cell[], @borrow_mut row Cell[], edits Assignment[], @borrow_mut output Batch) Result<void, Failure> {
 	inserting := old.len == 0
 	mode := inserting || action.statement.kind == K.update_kw ? action.statement.mode : K.abort_kw
 	kind := inserting ? K.insert_kw : K.update_kw
 	if target.entry.kind == K.view_kw {
-		fire(stack, frame, db, files, target, Event{
-			kind: kind, timing: K.instead_kw, before: old, after: row, assignments: edits,
-		})?
+		if !fire(stack, frame, db, files, target, Event{
+			kind: kind, policy: mode, timing: K.instead_kw, before: old, after: row, assignments: edits,
+		})? {
+			return
+		}
 		return action.changed(frame, plan, row, output, db, files, stack.home)
 	}
-	target.normalize_id(frame.data, row, inserting)?
 	@borrow schema := db.catalog.definition(target.entry)?
+	if unlikely(inserting ? target.before_insert : target.before_update) {
+		// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L1440-L1499
+		// BEFORE sees the converted input, including generated fields.
+		// Only allocate a real id after a trigger accepts this row.
+		identity := target.table.identity ?? target.table.fields.len
+		automatic := inserting && !target.table.without_rowid && (row.at(identity)?).is_null()
+		target.normalize_id(frame.data, row, inserting, preview: true)?
+		_ = target.validation.check(frame.data, schema, target.table, row, mode, preview: true)?
+		if !fire(stack, frame, db, files, target, Event{
+			kind: kind, policy: mode, timing: K.before_kw, before: old, after: row, assignments: edits,
+		})? {
+			return
+		}
+		if automatic {
+			row.set(identity, Cell{})?
+		} else if !inserting {
+			if target.removed.at(index)? {
+				return
+			}
+			reload_unassigned(stack.assigned, target, index, edits, row)?
+		}
+	}
+	target.normalize_id(frame.data, row, inserting)?
 	if !target.validation.check(frame.data, schema, target.table, row, mode)? {
 		return
 	}
-	if unlikely(target.triggers.len != 0) {
-		fire(stack, frame, db, files, target, Event{
-			kind: kind, timing: K.before_kw, before: old, after: row, assignments: edits,
-		})?
-	}
 	target.discover(frame, db.catalog, files.active.pager, row)?
-	destination := inserting ? target.rows.count : index
-	for conflict := target.collision(frame.data, db.catalog, row, destination, action.order.view())? {
-		if inserting && action.statement.upsert != 0 &&
-			action.upsert(stack, frame, db, files, target, plan, conflict, row, output)? {
-			return
-		}
-		policy := mode == K.eof ? conflict.policy : mode
-		switch policy {
-			case K.ignore_kw:
+	var recheck bool
+	for pos in usize(0)..action.order.len {
+		probe := action.order.at(pos)?
+		destination := inserting ? target.rows.count : index
+		if conflict := target.collision(frame.data, db.catalog, row, destination, probe)? {
+			if inserting && action.statement.upsert != 0 &&
+					action.upsert(stack, frame, db, files, target, plan, conflict, row, output)? {
 				return
-			case K.replace_kw:
-				target.remove(frame.data, db.catalog, conflict.row)?
-			default:
-				return_err CommonError.AlreadyExists
+			}
+			policy := mode == K.eof ? conflict.policy : mode
+			switch policy {
+				case K.ignore_kw:
+					return
+				case K.replace_kw:
+					if stack.recursive && target.on_delete {
+						scoped original := List<Cell>.copy_of(target.rows.row(conflict.row)?)?
+						erase(stack, frame, db, files, target, plan, action, conflict.row, original.view(), output, replacing: true)?
+						recheck = true
+					} else {
+						target.remove(frame.data, db.catalog, conflict.row)?
+					}
+				default:
+					return_err Failure.constraint(policy, CommonError.AlreadyExists)
+			}
+		}
+	}
+	// A DELETE trigger can restore a conflicting key. Check once more
+	// with ABORT semantics instead of deleting indefinitely.
+	// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2606-L2707
+	destination := inserting ? target.rows.count : index
+	if recheck {
+		for probe in action.order {
+			if target.collision(frame.data, db.catalog, row, destination, probe)? != null {
+				return_err Failure.abort(CommonError.AlreadyExists)
+			}
 		}
 	}
 	target.store(frame.data, db.catalog, row, destination)?
@@ -276,8 +277,8 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	}
 	action.changed(frame, plan, row, output, db, files, stack.home)?
 	if unlikely(target.triggers.len != 0) {
-		fire(stack, frame, db, files, target, Event{
-			kind: kind, timing: K.after_kw, before: old, after: row, assignments: edits,
+		_ = fire(stack, frame, db, files, target, Event{
+			kind: kind, policy: mode, timing: K.after_kw, before: old, after: row, assignments: edits,
 		})?
 	}
 }
@@ -285,7 +286,7 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 @private
 func store_input(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
-		@borrow_mut input Insertion, @borrow_mut output Batch) Result {
+		@borrow_mut input Insertion, @borrow_mut output Batch) Result<void, Failure> {
 	var old Cell[0]
 	var edits Assignment[0]
 	input.fill_defaults(frame, db.catalog, target)?
@@ -295,7 +296,7 @@ func store_input(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas
 @private
 func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
-		@borrow_mut input Insertion, @borrow_mut output Batch) Result {
+		@borrow_mut input Insertion, @borrow_mut output Batch) Result<void, Failure> {
 	if target.table.auto {
 		target.counter.start(frame, db.catalog, files.active.pager, target.entry)?
 	}
@@ -324,7 +325,7 @@ func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		inputs.count = 1
 	}
 	if input.slots.len != inputs.layout.len() {
-		return_err CommonError.LengthMismatch
+		return_err Failure.abort(CommonError.LengthMismatch)
 	}
 	for i in usize(0)..inputs.count {
 		input.populate(inputs.row(i)?)?
@@ -335,25 +336,35 @@ func insert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 @private
 func erase(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
-	index usize, original Cell[], @borrow_mut output Batch) Result {
+	index usize, original Cell[], @borrow_mut output Batch, replacing bool = false) Result<void, Failure> {
 	var empty Cell[0]
 	var changes Assignment[0]
+	mode := replacing ? K.replace_kw : action.statement.mode
 	if target.entry.kind == K.view_kw {
-		fire(stack, frame, db, files, target, Event{
-			kind: K.delete_kw, timing: K.instead_kw, before: original, after: empty[..], assignments: changes[..],
-		})?
+		if !fire(stack, frame, db, files, target, Event{
+			kind: K.delete_kw, policy: mode, timing: K.instead_kw, before: original, after: empty[..], assignments: changes[..],
+		})? {
+			return
+		}
 		return action.changed(frame, plan, original, output, db, files, stack.home)
 	}
 	if unlikely(target.triggers.len != 0) {
-		fire(stack, frame, db, files, target, Event{
-			kind: K.delete_kw, timing: K.before_kw, before: original, after: empty[..], assignments: changes[..],
-		})?
+		if !fire(stack, frame, db, files, target, Event{
+			kind: K.delete_kw, policy: mode, timing: K.before_kw, before: original, after: empty[..], assignments: changes[..],
+		})? {
+			return
+		}
+	}
+	if target.removed.at(index)? {
+		return
 	}
 	target.remove(frame.data, db.catalog, index)?
-	action.changed(frame, plan, original, output, db, files, stack.home)?
+	if !replacing {
+		action.changed(frame, plan, original, output, db, files, stack.home)?
+	}
 	if unlikely(target.triggers.len != 0) {
-		fire(stack, frame, db, files, target, Event{
-			kind: K.delete_kw, timing: K.after_kw, before: original, after: empty[..], assignments: changes[..],
+		_ = fire(stack, frame, db, files, target, Event{
+			kind: K.delete_kw, policy: mode, timing: K.after_kw, before: original, after: empty[..], assignments: changes[..],
 		})?
 	}
 }
@@ -361,7 +372,7 @@ func erase(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 @private
 func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action,
-	@borrow_mut output Batch) Result {
+	@borrow_mut output Batch) Result<void, Failure> {
 	if action.statement.selection.tables != 0 {
 		scoped updates := Updates.new()?
 		updates.prepare(frame, plan, action.statement, db, files, target)?
@@ -388,7 +399,8 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	if selected.len == 0 && children != frame.scopes.queries.len {
 		reader := select_query.Reader{files: files, db: db, home: stack.home}
 		@borrow var queries Queries = reader
-		return describe_nested(frame, plan.tree, queries, children)
+		describe_nested(frame, plan.tree, queries, children)?
+		return
 	}
 	scoped row := List<Cell>.new()?
 	scoped original := List<Cell>.new()?
@@ -430,7 +442,7 @@ struct Operation {
 	}
 
 	func run(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-			@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut output Batch) Result {
+			@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut output Batch) Result<void, Failure> {
 		statement := this.action.statement
 		this.action.count = 0
 		if target.triggers.len != 0 || target.entry.kind == K.view_kw {
@@ -445,16 +457,28 @@ struct Operation {
 			query := Query{columns: statement.returning}
 			this.action.returning.prepare(frame, plan.tree, query, target.rows.layout, output.layout)?
 		}
-		if statement.kind == K.insert_kw {
-			insert(stack, frame, db, files, target, plan, this.action, this.input, output)?
-		} else {
-			modify(stack, frame, db, files, target, plan, this.action, output)?
+		status := switch statement.kind {
+			K.insert_kw => insert(stack, frame, db, files, target, plan, this.action, this.input, output),
+			_ => modify(stack, frame, db, files, target, plan, this.action, output),
 		}
+		if status is Result.Err(problem) {
+			failure := frame.signal.take(problem)
+			if failure.action.retains_rows() {
+				this.record(frame, target)?
+			}
+			return_err failure
+		}
+		this.record(frame, target)?
+	}
+
+	@private @readonly @no_heap
+	func record(@borrow_mut frame Frame, target Target) Result {
 		// Changes made by this statement become visible to SQL only on
 		// completion. Any trigger substatements have already finished.
 		if target.entry.kind == K.view_kw {
 			// Only writes made by the trigger body contribute to the counters.
-			this.action.count = 0
+			frame.context.changes = 0
+			return
 		}
 		frame.context.total_changes = checked(frame.context.total_changes + this.action.count)?
 		frame.context.changes = this.action.count
@@ -463,7 +487,7 @@ struct Operation {
 
 @private
 func apply(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-		@borrow_mut files Files, @borrow_mut target Target, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+		@borrow_mut files Files, @borrow_mut target Target, plan Plan, statement Statement, @borrow_mut output Batch) Result<void, Failure> {
 	scoped work := Operation.new()?
 	work.prepare(plan, statement, db, target)?
 	work.run(stack, frame, db, files, target, plan, output)?
@@ -474,7 +498,7 @@ func apply(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 // Parent values are cell descriptors in the shared statement arena.
 @private
 func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-		@borrow_mut files Files, source Entry, index usize, changes History) Result {
+		@borrow_mut files Files, source Entry, index usize, changes History) Result<void, Failure> {
 	@borrow plan := db.catalog.definition(source)?
 	name := db.catalog.text(source.name)?
 	scoped child := Target.new()?
@@ -540,16 +564,16 @@ func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 
 @private
 func finish(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-		@borrow_mut files Files, @borrow_mut target Target, dropping bool = false) Result {
+		@borrow_mut files Files, @borrow_mut target Target, dropping bool = false, partial bool = false) Result<void, Failure> {
 	if target.entry.kind == K.view_kw {
 		return
 	}
-	target.flush(frame, db.catalog, files.active.pager)?
+	target.flush(frame, db.catalog, files.active.pager, partial)?
 	if !target.tracking {
 		return
 	}
 	if stack.depth >= 128 {
-		return_err CommonError.CapacityExceeded
+		return_err Failure.abort(CommonError.CapacityExceeded)
 	}
 	if !dropping {
 		(stack.rules(db.slot)?).children(db.catalog, target.entry, target.rows.layout, target.history, frame.data, files.active.pager)?
@@ -580,7 +604,7 @@ func finish(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 // DROP TABLE acts like a DELETE for incoming references. The table's
 // own SQL triggers do not run and its outgoing constraints disappear.
 func drop_rows(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-		@borrow_mut files Files, plan Plan) Result {
+		@borrow_mut files Files, plan Plan) Result<void, Failure> {
 	name := plan.table_name()
 	for source in db.catalog.entries {
 		if source.kind != K.table_kw || (db.catalog.text(source.name)?).equal_fold_ascii(name) {
@@ -652,12 +676,17 @@ func explain(@borrow_mut frame Frame, db Schemas, files Files, plan Plan) Result
 }
 
 func execute(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-	@borrow_mut files Files, plan Plan, statement Statement, @borrow_mut output Batch) Result {
+	@borrow_mut files Files, plan Plan, statement Statement, @borrow_mut output Batch) Result<void, Failure> {
 	scoped target := Target.new()?
 	target.tracking = stack.constraints.policy.enabled
 	name := plan.name(statement.relation.name)
 	target.load(frame, db, files, name, qualifier(plan.tree, statement.relation), plan.tree, statement)?
-	apply(stack, frame, db, files, target, plan, statement, output)?
+	if apply(stack, frame, db, files, target, plan, statement, output) is Result.Err(problem) {
+		if problem.action.retains_rows() {
+			finish(stack, frame, db, files, target, partial: true)?
+		}
+		return_err problem
+	}
 	finish(stack, frame, db, files, target)?
 }
 
@@ -680,7 +709,7 @@ func revisit(plan Plan, target Target) bool {
 }
 
 func repeat(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-	@borrow_mut files Files, plan Plan, values Cell[], count usize, @borrow_mut output Batch) Result {
+	@borrow_mut files Files, plan Plan, values Cell[], count usize, @borrow_mut output Batch) Result<void, Failure> {
 	item := plan.statement
 	if stack.constraints.policy.enabled {
 		for i in usize(0)..count {

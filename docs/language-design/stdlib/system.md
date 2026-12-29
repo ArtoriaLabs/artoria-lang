@@ -53,6 +53,12 @@ rows. Text and blob views borrow the rows. A prepared statement owns its
 bindings. Use `db.batch(sql)?`, `batch.append(...)` and `db.execute_many(batch)?`
 for an atomic group of changes with the same SQL.
 
+For a single statement, `OR FAIL` keeps earlier rows, `OR ABORT` undoes
+the statement and `OR ROLLBACK` cancels the transaction. If a trigger
+uses `RAISE(FAIL, message)`, `RAISE(ABORT, message)` or
+`RAISE(ROLLBACK, message)`, read `db.trigger_message()` before the next
+statement. `RAISE(IGNORE)` skips the row without reporting an error.
+
 `Database.open(Path(":memory:"))?` also creates a private database.
 Use `Database.deserialize(image, read_only: true)?` for an immutable
 snapshot. Each connection has its own `temp` schema.
@@ -73,6 +79,18 @@ that connection. Unqualified names search `temp`, `main`, then attached
 databases in attachment order. Transactions and savepoints cover all
 participating databases. Rollback journals coordinate disk commits with
 a super-journal. WAL provides crash atomicity per file only.
+
+Query schema information directly in SQL. For example, this lists
+columns of user tables across attached databases, including generated
+columns. Use `pragma_table_info` to omit hidden and generated columns.
+
+```sql
+SELECT t.schema, t.name, c.name, c.type
+FROM pragma_table_list AS t
+JOIN pragma_table_xinfo(t.name, t.schema) AS c
+WHERE t.type = 'table' AND t.name NOT GLOB 'sqlite_*'
+ORDER BY t.schema, t.name, c.cid
+```
 
 Use `ALTER TABLE` to preserve dependent schema objects during renames.
 `CREATE TABLE copy AS SELECT ...` copies the results without constraints

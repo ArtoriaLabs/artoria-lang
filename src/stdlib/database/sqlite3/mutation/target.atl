@@ -64,6 +64,7 @@ struct Target {
 	var dirty bool
 	@private var partial, upper_known bool
 	var tracking bool
+	@private_set var before_insert, before_update, on_delete bool
 	var history History
 	@private var known Map<int64, bool>
 
@@ -124,6 +125,14 @@ struct Target {
 		this.validation.setup(frame, plan, this.table, this.rows.layout)?
 		this.constraints(frame, db.catalog)?
 		find(db, name, this.triggers)?
+		for trigger in this.triggers {
+			@borrow source := trigger.definition(db)?
+			this.on_delete = this.on_delete || trigger.event == K.delete_kw
+			if source.statement.definition.timing != K.after_kw {
+				this.before_insert = this.before_insert || trigger.event == K.insert_kw
+				this.before_update = this.before_update || trigger.event == K.update_kw
+			}
+		}
 	}
 
 	func related(@borrow_mut frame Frame, catalog Catalog, pager Pager, terms Terms) Result {
@@ -268,7 +277,7 @@ struct Target {
 		return_err CommonError.CapacityExceeded
 	}
 
-	func normalize_id(@borrow_mut data bytes, @borrow_mut row Cell[], inserting bool) Result {
+	func normalize_id(@borrow_mut data bytes, @borrow_mut row Cell[], inserting bool, preview bool = false) Result {
 		if this.table.without_rowid {
 			return
 		}
@@ -278,13 +287,13 @@ struct Target {
 			value = row.at(alias)?
 		}
 		if inserting && value.is_null() {
-			value = Cell.integer(this.allocate_id()?)
+			value = Cell.integer(preview ? int64(-1) : this.allocate_id()?)
 		}
 		value = apply(data, value, Affinity.integer)?
 		if value.kind != Kind.integer {
 			return_err CommonError.InvalidValue
 		}
-		if inserting && this.table.auto {
+		if inserting && this.table.auto && !preview {
 			this.counter.observe(value.bits)
 		}
 		row.set(slot, value)?
@@ -305,24 +314,22 @@ struct Target {
 		return index
 	}
 
-	func collision(@borrow_mut data bytes, catalog Catalog, row Cell[], skip usize, order Probe[]) Result<Collision?> {
-		for item in order {
-			if item.guard == 0 {
-				key := (row.at(this.table.fields.len)?).bits
-				if slot := this.rowids.find(key)? {
-					index := this.rowids.values().at(slot)?
-					if index != skip {
-						return Collision{row: index, policy: item.policy, clause: item.clause}
-					}
+	func collision(@borrow_mut data bytes, catalog Catalog, row Cell[], skip usize, item Probe) Result<Collision?> {
+		if item.guard == 0 {
+			key := (row.at(this.table.fields.len)?).bits
+			if slot := this.rowids.find(key)? {
+				index := this.rowids.values().at(slot)?
+				if index != skip {
+					return Collision{row: index, policy: item.policy, clause: item.clause}
 				}
-			} else {
-				@borrow_mut guard := this.guards.at_mut(item.guard - 1)?
-				id := guard.key(data, catalog, row)?
-				if id != 0 {
-					position := guard.entries.value(id)?
-					if position != 0 && position - 1 != skip {
-						return Collision{row: position - 1, policy: item.policy, clause: item.clause}
-					}
+			}
+		} else {
+			@borrow_mut guard := this.guards.at_mut(item.guard - 1)?
+			id := guard.key(data, catalog, row)?
+			if id != 0 {
+				position := guard.entries.value(id)?
+				if position != 0 && position - 1 != skip {
+					return Collision{row: position - 1, policy: item.policy, clause: item.clause}
 				}
 			}
 		}
@@ -369,8 +376,12 @@ struct Target {
 		this.dirty = false
 	}
 
-	func flush(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager) Result {
-		this.counter.flush(frame, catalog, pager, this.entry)?
+	func flush(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager, interrupted bool) Result {
+		// sqlite_sequence is updated by the statement epilogue. A
+		// conflict with FAIL can preserve rows without reaching it.
+		if !interrupted {
+			this.counter.flush(frame, catalog, pager, this.entry)?
+		}
 		if !this.dirty {
 			return
 		}

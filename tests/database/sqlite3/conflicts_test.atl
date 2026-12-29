@@ -1,0 +1,101 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/conflict.test#L25-L114
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/trigger3.test#L25-L193
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/test/trigger1.test#L731-L753
+
+from std.database.sqlite3 import Database, Value
+from std.errors import CommonError
+
+@test
+func conflict_scopes() Result {
+	scoped db := Database.memory(512)?
+	db.execute("CREATE TABLE t(k INTEGER PRIMARY KEY, name TEXT UNIQUE ON CONFLICT FAIL)")?
+	db.exec_script("BEGIN; INSERT INTO t VALUES(1,'base'); SAVEPOINT nested")?
+	failed := db.execute("INSERT INTO t VALUES(2,'prefix'),(3,'base'),(4,'suffix')")
+	duplicate := failed is Result.Err(CommonError.AlreadyExists)
+	failed.ignore_error()
+	assert(duplicate && db.changes() == 1 && db.last_insert_rowid() == 2 && db.in_transaction())?
+	scoped retained := db.query("SELECT name FROM t ORDER BY k")?
+	assert(retained.len == 2 && (retained.at(1)?).text(0)? == "prefix")?
+	db.rollback_to("nested")?
+	aborted := db.execute("INSERT OR ABORT INTO t VALUES(2,'prefix'),(3,'base')")
+	rejected := aborted is Result.Err
+	aborted.ignore_error()
+	assert(rejected && db.in_transaction() && db.changes() == 0 && db.last_insert_rowid() == 2)?
+	scoped unchanged := db.query("SELECT k FROM t")?
+	assert(unchanged.len == 1)?
+	rolled := db.execute("INSERT OR ROLLBACK INTO t VALUES(2,'prefix'),(3,'base')")
+	discarded := rolled is Result.Err
+	rolled.ignore_error()
+	assert(discarded && !db.in_transaction())?
+	scoped empty := db.query("SELECT k FROM t")?
+	assert(empty.len == 0)?
+
+	scoped batch := db.batch("INSERT OR FAIL INTO t(name) VALUES(?)")?
+	batch.append(Value.Text("x"))?
+	batch.append(Value.Text("x"))?
+	attempt := db.execute_many(batch)
+	atomic := attempt is Result.Err
+	attempt.ignore_error()
+	scoped remaining := db.query("SELECT k FROM t")?
+	assert(atomic && remaining.len == 0)?
+}
+
+@test
+func nested_raise_and_diagnostic() Result {
+	scoped db := Database.memory(512)?
+	db.exec_script("ATTACH ':memory:' AS aux; CREATE TABLE queue(id INTEGER PRIMARY KEY); CREATE TABLE aux.events(id); CREATE TABLE log(id)")?
+	db.execute("CREATE TEMP TRIGGER deliver AFTER INSERT ON queue BEGIN INSERT INTO events VALUES(new.id); INSERT INTO log VALUES(new.id); END")?
+	db.execute("CREATE TEMP TRIGGER check_id BEFORE INSERT ON aux.events BEGIN SELECT CASE new.id WHEN 2 THEN RAISE(IGNORE) WHEN 4 THEN RAISE(FAIL,'rejected '||new.id) WHEN 5 THEN RAISE(ROLLBACK,'retry') END; END")?
+	db.begin()?
+	status := db.execute("INSERT INTO queue VALUES(1),(2),(3),(4),(5)")
+	failed := status is Result.Err
+	status.ignore_error()
+	assert(failed && db.trigger_message() == "rejected 4" && db.changes() == 4)?
+	scoped totals := db.query("SELECT (SELECT count(*) FROM queue), (SELECT sum(id) FROM events), (SELECT sum(id) FROM log)")?
+	row := totals.at(0)?
+	assert(row.integer(0)? == 4 && row.integer(1)? == 4 && row.integer(2)? == 6)?
+	assert(db.trigger_message() == "")?
+	cancel := db.execute("INSERT INTO queue VALUES(5)")
+	rollback := cancel is Result.Err
+	cancel.ignore_error()
+	assert(rollback && !db.in_transaction() && db.trigger_message() == "retry")?
+	scoped cleared := db.query("SELECT * FROM queue UNION ALL SELECT * FROM aux.events UNION ALL SELECT * FROM log")?
+	assert(cleared.len == 0)?
+}
+
+@test
+func before_trigger_values_and_replace() Result {
+	scoped db := Database.memory(512)?
+	db.exec_script("CREATE TABLE t(id INTEGER PRIMARY KEY, x INTEGER NOT NULL, y, z AS (x+1)); CREATE TABLE log(id,z)")?
+	db.execute("CREATE TRIGGER preview BEFORE INSERT ON t BEGIN INSERT INTO log VALUES(new.id,new.z); SELECT RAISE(IGNORE) WHERE new.x IS NULL; END")?
+	db.execute("INSERT INTO t(x,y) VALUES(NULL,1),('4',2)")?
+	scoped seen := db.query("SELECT id,z FROM log ORDER BY rowid")?
+	assert(seen.len == 2 && (seen.at(1)?).integer(0)? == -1 && (seen.at(1)?).integer(1)? == 5)?
+	db.execute("CREATE TRIGGER revise BEFORE UPDATE OF x ON t BEGIN UPDATE t SET y=9 WHERE id=old.id; END")?
+	db.execute("UPDATE t SET x=x+1")?
+	scoped revised := db.query("SELECT * FROM t")?
+	assert((revised.at(0)?).integer(2)? == 9 && (revised.at(0)?).integer(3)? == 6)?
+	db.execute("PRAGMA recursive_triggers=ON")?
+	db.execute("CREATE TRIGGER restore AFTER DELETE ON t BEGIN INSERT INTO t(id,x,y) VALUES(old.id,old.x,old.y); END")?
+	replaced := db.execute("REPLACE INTO t(id,x) VALUES(1,10)")
+	collision := replaced is Result.Err(CommonError.AlreadyExists)
+	replaced.ignore_error()
+	scoped final_rows := db.query("SELECT x FROM t")?
+	assert(collision && final_rows.len == 1 && (final_rows.at(0)?).integer(0)? == 5)?
+}
+
+@test
+func immediate_foreign_key_overrides_fail() Result {
+	scoped db := Database.memory()?
+	db.exec_script("PRAGMA foreign_keys=ON; CREATE TABLE parent(id INTEGER PRIMARY KEY); CREATE TABLE child(id INTEGER PRIMARY KEY, p REFERENCES parent(id))")?
+	db.begin()?
+	outcome := db.execute("INSERT OR FAIL INTO child VALUES(1,3),(1,4)")
+	rejected := outcome is Result.Err
+	outcome.ignore_error()
+	db.commit()?
+	scoped rows := db.query("SELECT * FROM child")?
+	assert(rejected && rows.len == 0)?
+}
