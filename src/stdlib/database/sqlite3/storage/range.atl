@@ -4,14 +4,15 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3161-L3478
 
 from std.collections.map import Map
-from std.database.sqlite3.data.affinity import apply
+from std.database.sqlite3.data.affinity import Affinity, apply
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.compare import Collation
-from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.data.layout import Layout, Property
 from std.database.sqlite3.schema.table import Table
 from std.database.sqlite3.storage.scan import Bounds
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.tree import Tree, Op, Flags
+from std.database.sqlite3.syntax.equivalent import Comparison
 from std.database.sqlite3.value import Kind
 from std.database.sqlite3.vm.compare import collation, conversion
 from std.database.sqlite3.vm.frame import Frame
@@ -107,11 +108,57 @@ func constant(tree Tree, id usize) bool {
 	return item.op == Op.bind || item.op == Op.literal
 }
 
+@private struct Clause {
+	var field, parameter usize
+	var op K
+	var reversed bool
+
+	@pure
+	func operation() K => this.reversed ? reverse(this.op) : this.op
+
+	// Match the comparison's actual affinity, including correlated columns.
+	// If SQL converts the indexed operand, its stored order cannot be used.
+	// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L382-L396
+	@readonly
+	func limit(@borrow_mut frame Frame, tree Tree, layout Layout, column Property) Result<Bound?> {
+		property := column
+		if tree.node(this.field).op == Op.collate {
+			property.collation = Collation.parse(tree.text(tree.node(this.field).right))?
+			property.explicit = true
+		}
+		var value Cell
+		if this.parameter != 0 {
+			bind(frame, tree, this.parameter, layout)?
+			if this.op == K.is_kw && !this.reversed && frame.truth_literal(tree, this.parameter) {
+				// IS TRUE and IS FALSE check truthiness, not integer equality.
+				return null
+			}
+			other := frame.property(this.parameter)
+			if conversion(property.affinity, other.affinity) != Affinity.none {
+				return null
+			}
+			var row Cell[0]
+			raw := evaluate(frame, tree, this.parameter, row[..])?
+			value = apply(frame.data, raw, conversion(other.affinity, property.affinity))?
+		}
+		other := frame.property(this.parameter)
+		rule := this.reversed ? collation(other, property) : collation(property, other)
+		return Bound{rule: rule, value: value}
+	}
+}
+
+@private struct Bound {
+	var rule Collation
+	var value Cell
+}
+
 // Record one interval per (column, collation) in one pass over the
 // conjunction. Every candidate still goes through the SQL predicate.
 // A comparison in another collation must not narrow this interval.
 struct Terms {
 	var rowids Bounds
+	var predicate usize
+	@private var expressions List<Clause>
 	@private var keys Map<usize, Interval>
 	var secondary bool
 	var qualified bool
@@ -125,13 +172,32 @@ struct Terms {
 	}
 
 	@pure
-	func empty() bool => this.keys.len == 0
+	func empty() bool => this.keys.len == 0 && this.expressions.len == 0
+
+	@readonly
+	func expression(@borrow_mut frame Frame, test Comparison, layout Layout, id usize,
+			property Property, rule Collation) Result<Interval?> {
+		var result Interval
+		for clause in this.expressions {
+			if test.matches(uncollated(test.left, clause.field), id) {
+				if item := clause.limit(frame, test.left, layout, property)? {
+					if item.rule == rule {
+						result.constrain(clause.operation(), item.value)
+					}
+				}
+			}
+		}
+		if result.first == null && result.last == null {
+			return null
+		}
+		return result
+	}
 
 	@private
 	func add(@borrow_mut frame Frame, tree Tree, layout Layout, table Table, op K, left, right usize) Result {
 		a := tree.node(uncollated(tree, left))
 		b := tree.node(uncollated(tree, right))
-		reversed := a.op != Op.column
+		reversed := constant(tree, left)
 		if a.op == Op.column && b.op == Op.column {
 			// Inside a correlated subquery an enclosing column is a
 			// constant for this invocation. Never bind a sibling in a join.
@@ -149,7 +215,14 @@ struct Terms {
 		col := reversed ? right : left
 		param := reversed ? left : right
 		part := reversed ? b : a
-		if part.op != Op.column || (this.qualified && part.left == 0) {
+		clause := Clause{field: col, parameter: param, op: op, reversed: reversed}
+		if part.op != Op.column {
+			if this.secondary && !constant(tree, col) {
+				this.expressions.append(clause)?
+			}
+			return
+		}
+		if this.qualified && part.left == 0 {
 			return
 		}
 		if slot := layout.lookup(tree.text(part.token), tree.text(part.left))? {
@@ -163,27 +236,15 @@ struct Terms {
 			// A join gives the column a different final offset. Never
 			// cache a table-local binding in the query's operand slots.
 			property := (layout.columns.at(slot)?).property
-			if tree.node(col).op == Op.collate {
-				property.collation = Collation.parse(tree.text(tree.node(col).right))?
-				property.explicit = true
-			}
-			var value Cell
-			if param != 0 {
-				bind(frame, tree, param, layout)?
-				var row Cell[0]
-				raw := evaluate(frame, tree, param, row[..])?
-				target := conversion(frame.property(param).affinity, property.affinity)
-				value = apply(frame.data, raw, target)?
-			}
-			kind := reversed ? reverse(op) : op
-			if primary && value.kind == Kind.integer {
-				narrow(this.rowids, kind, value.bits)
-			}
-			if this.secondary && !primary {
-				other := frame.property(param)
-				rule := reversed ? collation(other, property) : collation(property, other)
-				@borrow_mut entry := this.keys.entry(term_key(slot, rule)?, Interval{})?
-				entry.constrain(kind, value)
+			if item := clause.limit(frame, tree, layout, property)? {
+				kind := clause.operation()
+				if primary && item.value.kind == Kind.integer {
+					narrow(this.rowids, kind, item.value.bits)
+				}
+				if this.secondary && !primary {
+					@borrow_mut entry := this.keys.entry(term_key(slot, item.rule)?, Interval{})?
+					entry.constrain(kind, item.value)
+				}
 			}
 		}
 	}
@@ -198,6 +259,9 @@ struct Terms {
 	}
 
 	func collect(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, table Table, depth usize = 0) Result {
+		if depth == 0 {
+			this.predicate = id
+		}
 		if depth > 1000 {
 			return_err CommonError.CapacityExceeded
 		}
@@ -212,7 +276,7 @@ struct Terms {
 			case Op.missing:
 				this.add(frame, tree, layout, table, K.is_kw, part.left, 0)?
 			case Op.binary:
-				op := tree.source.at(part.token)
+				op := part.operation
 				switch op {
 					case K.and_kw:
 						this.collect(frame, tree, part.left, layout, table, depth + 1)?

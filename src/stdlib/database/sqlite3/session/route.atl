@@ -1,0 +1,135 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L337-L402
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/attach.c#L518-L568
+
+from std.database.sqlite3.session.schemas import Schemas, temporary_catalog
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.pragma.run import argument
+from std.errors import CommonError
+
+@pure
+func needs_temp(plan Plan) bool {
+	item := plan.statement
+	if item.definition.temporary || plan.name(item.definition.table_schema).equal_fold_ascii("temp") ||
+			plan.name(item.relation.schema).equal_fold_ascii("temp") {
+		return true
+	}
+	if item.kind == K.pragma_kw && item.relation.schema == 0 && plan.table_name().equal_fold_ascii("table_list") {
+		return true
+	}
+	for source in plan.tree.tables {
+		if plan.name(source.schema).equal_fold_ascii("temp") || temporary_catalog(plan.name(source.name)) {
+			return true
+		}
+	}
+	return false
+}
+
+@private @pure
+func pragma_schema(db Schemas, plan Plan) Result<usize> {
+	name := plan.table_name()
+	if name.equal_fold_ascii("index_info") || name.equal_fold_ascii("index_xinfo") {
+		if index := db.locate("", argument(plan), K.index_kw)? {
+			return index
+		}
+	}
+	if name.equal_fold_ascii("table_info") || name.equal_fold_ascii("table_xinfo") ||
+			name.equal_fold_ascii("foreign_key_list") || name.equal_fold_ascii("index_list") ||
+			name.equal_fold_ascii("index_info") || name.equal_fold_ascii("index_xinfo") {
+		return db.locate("", argument(plan))? ?? 0
+	}
+	return 0
+}
+
+// The destination of a write and the sources of its SELECT may belong to
+// different schemas. Unqualified CREATE TABLE never replaces a TEMP table.
+@pure
+func target(db Schemas, plan Plan) Result<usize> {
+	item := plan.statement
+	def := item.definition
+	if item.relation.schema != 0 {
+		number := db.named(plan.name(item.relation.schema))?
+		if item.kind == K.pragma_kw && plan.table_name().equal_fold_ascii("database_list") {
+			return 0
+		}
+		if def.temporary && number != 1 {
+			return_err CommonError.InvalidArgument
+		}
+		return number
+	}
+	switch item.kind {
+		case K.create_kw:
+			if def.temporary {
+				return 1
+			}
+			if def.kind == K.index_kw {
+				return db.locate("", plan.name(def.table))? ?? 0
+			}
+			if def.kind == K.trigger_kw {
+				owner := db.locate(plan.name(def.table_schema), plan.name(def.table))? ?? 0
+				if owner == 1 {
+					return 1
+				}
+			}
+		case K.pragma_kw:
+			return pragma_schema(db, plan)
+		case K.vacuum_kw:
+			if item.relation.name != 0 {
+				return db.named(plan.table_name())
+			}
+		case K.reindex_kw, K.analyze_kw:
+			if item.relation.name != 0 {
+				if item.kind == K.analyze_kw {
+					if number := db.find_schema(plan.table_name()) {
+						return number
+					}
+				}
+				if number := db.locate("", plan.table_name(), K.index_kw)? {
+					return number
+				}
+				return db.locate("", plan.table_name())? ?? 0
+			}
+		case K.drop_kw:
+			return db.locate("", plan.table_name(), def.kind)? ?? 0
+		case K.alter_kw, K.insert_kw, K.delete_kw, K.update_kw:
+			return db.locate("", plan.table_name())? ?? 0
+		default:
+	}
+	return 0
+}
+
+// SQLite limits attached databases to 125. Only participating images need
+// read transactions. The main database and temp occupy slots 0 and 1.
+struct Readers {
+	@private var requested bool[127]
+
+	@no_heap
+	func add(number usize) Result {
+		if number >= this.requested.len {
+			return_err CommonError.Bounds
+		}
+		this.requested[number] = true
+	}
+
+	@pure
+	func includes(number usize) bool => number < this.requested.len && this.requested[number]
+}
+
+@pure
+func readers(db Schemas, plan Plan, destination usize) Result<Readers> {
+	var set Readers
+	if destination != 0 {
+		set.add(destination)?
+	}
+	for source in plan.tree.tables {
+		if source.common == 0 && source.query == 0 && source.name != 0 {
+			if number := db.locate(plan.name(source.schema), plan.name(source.name))? {
+				set.add(number)?
+			}
+		}
+	}
+	return set
+}

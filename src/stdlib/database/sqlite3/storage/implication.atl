@@ -1,0 +1,117 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L6698-L6769
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L6847-L6870
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3700-L3729
+
+from std.database.sqlite3.syntax.equivalent import Comparison
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Tree, Op, Flags
+
+@private @pure
+func non_null(tree Tree, id usize) usize {
+	node := tree.node(id)
+	if !node.flags.has(Flags.negate) {
+		return 0
+	}
+	if node.op == Op.missing {
+		return node.left
+	}
+	if node.op == Op.binary && node.operation == K.is_kw {
+		right := tree.node(node.right)
+		if right.op == Op.literal && tree.source.at(right.token) == K.null_kw {
+			return node.left
+		}
+	}
+	return 0
+}
+
+// A true comparison is non-null in both operands. IS, IS NOT, arbitrary
+// functions, and logical expressions can return true with a NULL input.
+@private @pure
+func rejects_null(test Comparison, id, required, depth usize, truth bool) bool {
+	if depth >= 1000 || id == 0 {
+		return false
+	}
+	if test.matches(id, required) {
+		return true
+	}
+	part := test.left.node(id)
+	switch part.op {
+		case Op.unary, Op.cast, Op.collate:
+			return rejects_null(test, part.left, required, depth + 1, false)
+		case Op.between:
+			if !truth || part.flags.has(Flags.negate) {
+				return false
+			}
+			return rejects_null(test, part.left, required, depth + 1, false) ||
+				rejects_null(test, part.right, required, depth + 1, false) ||
+				rejects_null(test, part.extra, required, depth + 1, false)
+		case Op.membership:
+			return truth && !part.flags.has(Flags.negate) &&
+				rejects_null(test, part.left, required, depth + 1, false)
+		case Op.binary:
+			switch part.operation {
+				case K.equal, K.different, K.less, K.greater, K.less_equal, K.greater_equal,
+						K.plus, K.minus, K.multiply, K.divide, K.remainder, K.bit_and, K.bit_or,
+						K.shift_left, K.shift_right, K.concat:
+					return rejects_null(test, part.left, required, depth + 1, false) ||
+						rejects_null(test, part.right, required, depth + 1, false)
+				default:
+			}
+		default:
+	}
+	return false
+}
+
+@private @pure
+func commuted(test Comparison, first, second usize) bool {
+	a := test.left.node(first)
+	b := test.right.node(second)
+	if a.op != Op.binary || b.op != Op.binary || a.flags != b.flags ||
+			a.operation != K.equal || b.operation != K.equal {
+		return false
+	}
+	// Swapping two collated columns can change the comparison rule.
+	return (test.left.node(a.left).op == Op.literal || test.left.node(a.right).op == Op.literal) &&
+		test.matches(a.left, b.right) && test.matches(a.right, b.left)
+}
+
+// Every branch of the query must imply the partial-index predicate.
+// Match one conjunction at a time instead of expanding OR into products.
+@pure
+func implies(test Comparison, given, required usize, depth usize = 0) bool {
+	if required == 0 {
+		return true
+	}
+	if given == 0 || depth >= 1000 {
+		return false
+	}
+	if test.matches(given, required) {
+		return true
+	}
+	need := test.right.node(required)
+	if need.op == Op.binary && need.operation == K.and_kw {
+		return implies(test, given, need.left, depth + 1) && implies(test, given, need.right, depth + 1)
+	}
+	have := test.left.node(given)
+	if have.op == Op.binary {
+		switch have.operation {
+			case K.and_kw:
+				return implies(test, have.left, required, depth + 1) || implies(test, have.right, required, depth + 1)
+			case K.or_kw:
+				return implies(test, have.left, required, depth + 1) && implies(test, have.right, required, depth + 1)
+			default:
+		}
+	}
+	if need.op == Op.binary && need.operation == K.or_kw {
+		return implies(test, given, need.left, depth + 1) || implies(test, given, need.right, depth + 1)
+	}
+	field := non_null(test.right, required)
+	if field != 0 {
+		value := non_null(test.left, given)
+		return (value != 0 && test.matches(value, field)) || rejects_null(test, given, field, depth, true)
+	}
+	return commuted(test, given, required)
+}

@@ -1,0 +1,152 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// https://sqlite.org/atomiccommit.html#multi_file_commit
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbeaux.c#L2919-L3176
+
+import std.database.sqlite3.disk.journal
+import std.database.sqlite3.disk.super_journal
+from std.database.sqlite3.pager.backing import Backing
+from std.database.sqlite3.session.store import Store
+from std.database.sqlite3.session.files import Files
+from std.errors import CommonError
+from std.fs.path import Path
+
+// Do not change any pager or release any transaction until the last
+// participating file grants its lock. A busy COMMIT can then be retried.
+func reserve(@borrow_mut files Files) Result<usize> {
+	count := usize(0)
+	if files.active.writing() {
+		count = 1
+	}
+	for @borrow_mut other in files.attached {
+		if other.writing() {
+			count = checked(count + 1)?
+		}
+	}
+	if count > 1 {
+		if files.active.writing() {
+			files.active.backing.reserve(true)?
+		}
+		for @borrow_mut other in files.attached {
+			if other.writing() {
+				other.backing.reserve(true)?
+			}
+		}
+	}
+	return count
+}
+
+@private
+func append_name(@borrow_mut members bytes, file Store) Result {
+	if !file.member() {
+		return
+	}
+	if file.backing is Backing.File(disk) {
+		members.extend(disk.journal_name().view())?
+		members.append(0)?
+	}
+}
+
+@private
+func protect(@borrow_mut file Store, path Path) Result {
+	if file.member() {
+		switch @borrow_mut file.backing {
+			case .File(disk):
+				disk.stage(file.pager, string(path))?
+			case .Memory:
+				return_err CommonError.InvalidValue
+		}
+	}
+}
+
+@private
+func apply(@borrow_mut file Store, grouped bool) Result {
+	if !file.writing() {
+		return
+	}
+	member := grouped && file.member()
+	switch @borrow_mut file.backing {
+		case .File(disk):
+			if member {
+				disk.apply(file.pager)?
+			} else {
+				// Each WAL has its own commit frame, as in SQLite.
+				disk.publish(file.pager, file.pager)?
+			}
+		case .Memory:
+	}
+}
+
+@private
+func complete(@borrow_mut file Store, grouped bool, threshold uint32) Result {
+	changed := file.writing()
+	if grouped && file.member() {
+		switch @borrow_mut file.backing {
+			case .File(disk):
+				disk.complete(file.pager)?
+			case .Memory:
+				return_err CommonError.InvalidValue
+		}
+	}
+	if changed {
+		file.pager.publish()?
+	}
+	file.end_transaction(threshold, changed)?
+}
+
+@private
+func coordinator(root Store, peers Store[]) Result<@owned Path> {
+	scoped members := bytes.new()?
+	append_name(members, root)?
+	for other in peers {
+		append_name(members, other)?
+	}
+	if root.member() {
+		return super_journal.create(root.backing.filename(), members.view())
+	}
+	for other in peers {
+		if other.member() {
+			return super_journal.create(other.backing.filename(), members.view())
+		}
+	}
+	return_err CommonError.InvalidArgument
+}
+
+@private
+func commit_group(@borrow_mut root Store, @borrow_mut peers Store[]) Result {
+	scoped path := coordinator(root, peers)?
+	protect(root, path)?
+	for @borrow_mut other in peers {
+		protect(other, path)?
+	}
+	apply(root, true)?
+	for @borrow_mut other in peers {
+		apply(other, true)?
+	}
+	// Until this removal, recovery must replay every member journal.
+	journal.finish(path)?
+}
+
+func publish(@borrow_mut files Files, threshold uint32) Result {
+	files.active.prepare()?
+	members := files.active.member() ? usize(1) : usize(0)
+	for @borrow_mut other in files.attached {
+		other.prepare()?
+		if other.member() {
+			members = checked(members + 1)?
+		}
+	}
+	if members > 1 {
+		commit_group(files.active, files.attached.view_mut())?
+	} else {
+		apply(files.active, false)?
+		for @borrow_mut other in files.attached {
+			apply(other, false)?
+		}
+	}
+	complete(files.active, members > 1, threshold)?
+	for @borrow_mut other in files.attached {
+		complete(other, members > 1, threshold)?
+	}
+}

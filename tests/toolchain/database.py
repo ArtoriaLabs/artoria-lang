@@ -259,11 +259,49 @@ def vacuum_exchange(program: Path, path: Path, journal: str) -> None:
             assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
 
 
+def attached_exchange(program: Path, root: Path) -> None:
+    source = root / "source-á.db"
+    destination = root / "移動.db"
+    rows = [(n, f"record-{n}", bytes([n]) * (n * 51)) for n in range(1, 50)]
+    for file, width in ((source, 512), (destination, 4096)):
+        with closing(sqlite3.connect(file, isolation_level=None)) as db:
+            db.executescript(f"""
+                PRAGMA page_size={width};
+                PRAGMA user_version=9;
+                CREATE TABLE packets(id INTEGER PRIMARY KEY, label TEXT UNIQUE, payload BLOB);
+            """)
+            if file == source:
+                db.executemany("INSERT INTO packets VALUES(?,?,?)", rows)
+
+    with closing(sqlite3.connect(destination)) as reader:
+        reader.execute("BEGIN")
+        check(reader, [])
+        run([program, source, "blocked", destination])
+        with closing(sqlite3.connect(source)) as db:
+            check(db, rows)
+        check(reader, [])
+
+    run([program, source, "transfer", destination])
+    for file, expected in ((source, []), (destination, rows)):
+        with closing(sqlite3.connect(file)) as db:
+            check(db, expected)
+    for action, version in (("before", 9), ("after", 81)):
+        run([program, source, action, destination])
+        result = run([program, destination, "version"], capture=True)
+        assert int(result.stdout) == version
+        with closing(sqlite3.connect(source)) as db:
+            assert db.execute("PRAGMA user_version").fetchone() == (version,)
+            check(db, [])
+        with closing(sqlite3.connect(destination)) as db:
+            check(db, rows)
+
+
 def verify(compiler: Path, work: Path) -> None:
     program = work / ("database.exe" if sys.platform == "win32" else "database")
     run([compiler, "build", "-verify-ir", "-O2", "-o", program, FIXTURE])
     with tempfile.TemporaryDirectory(dir=work) as folder:
         root = Path(folder)
+        attached_exchange(program, root)
         for journal in ("DELETE", "WAL"):
             vacuum_exchange(program, root / f"compact-{journal}.db", journal)
         if sqlite3.sqlite_version_info >= (3, 45, 0):
@@ -278,7 +316,7 @@ def verify(compiler: Path, work: Path) -> None:
         for page_size, encoding in [(512, "UTF-8"), (4096, "UTF-16le"), (65536, "UTF-16be")]:
             exchange(program, root / f"ページ-{page_size}.db", page_size, encoding)
             wal_exchange(program, root / f"wal-{page_size}.db", page_size)
-    print(f"Verified file exchange, vacuum, integrity, WAL snapshots, locking and hot journals with SQLite {sqlite3.sqlite_version}")
+    print(f"Verified file exchange, attached commits, vacuum, integrity, WAL snapshots, locking and hot journals with SQLite {sqlite3.sqlite_version}")
 
 
 if __name__ == "__main__":

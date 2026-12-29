@@ -11,18 +11,107 @@ from std.database.sqlite3.data.compare import Collation
 from std.database.sqlite3.data.layout import Property
 from std.database.sqlite3.data.numbers import truth
 from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.shape import comparison
 from std.database.sqlite3.syntax.tree import Tree, Op, Node, Flags
 from std.database.sqlite3.vm.arithmetic import unary, arithmetic, negate, logical
 from std.database.sqlite3.vm.compare import test, concatenate
 from std.database.sqlite3.vm.frame import Frame, Operand, Input
+from std.database.sqlite3.vm.scope import Capture
 from std.database.sqlite3.vm.functions import invoke
-from std.database.sqlite3.vm.nested import Queries, scalar, contains
+from std.database.sqlite3.vm.nested import Queries, scalar, contains, restore
+import std.database.sqlite3.vm.tuple
 from std.database.sqlite3.vm.routines import Routine as R
 from std.errors import CommonError
 
 @private
+func component(@borrow_mut frame Frame, tree Tree, @borrow_mut cursor tuple.Cursor, index usize,
+		row Cell[], queries Queries?) Result<Capture> {
+	if cursor.source != null {
+		return cursor.stored(frame, index)
+	}
+	id := cursor.next
+	cursor.next = tree.node(id).next
+	value := evaluate(frame, tree, id, row, queries)?
+	return Capture{value: value, property: frame.property(id)}
+}
+
+@private
+func compare_record(@borrow_mut frame Frame, tree Tree, op K, lhs tuple.Cursor, cached Capture[],
+		target usize, row Cell[], queries Queries?) Result<Cell> {
+	left := lhs
+	right := tuple.open(frame, tree, target, row, queries)?
+	if left.width != right.width {
+		return_err CommonError.LengthMismatch
+	}
+	tester := tuple.Comparison{op: op}
+	for i in usize(0)..left.width {
+		a := i < cached.len ? cached[i] : component(frame, tree, left, i, row, queries)?
+		b := component(frame, tree, right, i, row, queries)?
+		if answer := tester.observe(frame, a, b)? {
+			return answer
+		}
+	}
+	return tester.finish()
+}
+
+@private
+func repeated_record(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], queries Queries?) Result<Cell> {
+	left := tuple.open(frame, tree, node.left, row, queries)?
+	scoped buffer := tuple.Buffer.new()?
+	@borrow_mut key := buffer.space(left.width)?
+	for i in usize(0)..left.width {
+		key.set(i, component(frame, tree, left, i, row, queries)?)?
+	}
+	if node.op == Op.between {
+		a := compare_record(frame, tree, K.greater_equal, left, key, node.right, row, queries)?
+		b := compare_record(frame, tree, K.less_equal, left, key, node.extra, row, queries)?
+		return logical(K.and_kw, a, b, frame.data.view())
+	}
+	if node.op == Op.conditional {
+		part := node.right
+		for part != 0 {
+			arm := tree.node(part)
+			equal := compare_record(frame, tree, K.equal, left, key, arm.left, row, queries)?
+			if equal.bits != 0 {
+				return evaluate(frame, tree, arm.right, row, queries)
+			}
+			part = arm.next
+		}
+		return evaluate(frame, tree, node.extra, row, queries)
+	}
+	list := tree.node(node.right)
+	if list.op == Op.subquery {
+		return contains(frame, tree, node.right, row, queries, key)
+	}
+	if list.op != Op.tuple {
+		return_err CommonError.InvalidArgument
+	}
+	var missing bool
+	part := list.left
+	for part != 0 {
+		equal := compare_record(frame, tree, K.equal, left, key, part, row, queries)?
+		if equal.bits != 0 {
+			return equal
+		}
+		missing = missing || equal.is_null()
+		part = tree.node(part).next
+	}
+	return missing ? Cell{} : Cell.boolean(false)
+}
+
+@private
 func binary(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], queries Queries? = null) Result<Cell> {
-	op := tree.source.at(node.token)
+	op := node.operation
+	first := tree.node(node.left).op
+	second := tree.node(node.right).op
+	if first == Op.tuple || second == Op.tuple ||
+			(first == Op.subquery && second == Op.subquery && comparison(op)) {
+		start := frame.data.len
+		left := tuple.open(frame, tree, node.left, row, queries)?
+		var empty Capture[0]
+		answer := compare_record(frame, tree, op, left, empty[..], node.right, row, queries)?
+		return restore(frame, start, answer)
+	}
 	a := evaluate(frame, tree, node.left, row, queries)?
 	b := evaluate(frame, tree, node.right, row, queries)?
 	switch op {
@@ -35,8 +124,7 @@ func binary(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], queries Q
 		case K.concat:
 			return concatenate(frame.data, a, b)
 		case K.equal, K.different, K.is_kw, K.greater, K.less, K.greater_equal, K.less_equal:
-			right := tree.node(node.right)
-			if op == K.is_kw && right.op == Op.column && frame.get(node.right).source == Input.constant {
+			if op == K.is_kw && frame.truth_literal(tree, node.right) {
 				return Cell.boolean(!a.is_null() && truth(a, frame.data.view())? == (b.bits != 0))
 			}
 			return test(frame.data, frame.context.encoding, op, a, b, frame.property(node.left), frame.property(node.right))
@@ -68,7 +156,8 @@ func membership(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], queri
 	value := evaluate(frame, tree, node.left, row, queries)?
 	list := tree.node(node.right)
 	if list.op == Op.subquery {
-		return contains(frame, tree, node.right, row, queries, value, frame.property(node.left))
+		key := Capture[1]{Capture{value: value, property: frame.property(node.left)}}
+		return contains(frame, tree, node.right, row, queries, key[..])
 	}
 	if list.op != Op.tuple {
 		return_err CommonError.Unsupported
@@ -128,7 +217,7 @@ func call(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], input Opera
 			values.set(i, evaluate(frame, tree, id, row, queries)?)?
 			id = tree.node(id).next
 		}
-		return invoke(frame, op, values.prefix(input.offset), rule)
+		return invoke(frame, op, values.prefix(input.offset), rule, input.stable_time)
 	}
 	scoped args := List<Cell>.new(input.offset)?
 	for id != 0 {
@@ -140,11 +229,22 @@ func call(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], input Opera
 		args.append_reserved(evaluate(frame, tree, id, row, queries)?)?
 		id = tree.node(id).next
 	}
-	return invoke(frame, op, args.view(), rule)
+	return invoke(frame, op, args.view(), rule, input.stable_time)
 }
 
 @private
 func expression(@borrow_mut frame Frame, tree Tree, node Node, row Cell[], input Operand, queries Queries? = null) Result<Cell> {
+	if node.op == Op.between || node.op == Op.membership || node.op == Op.conditional {
+		if node.op == Op.membership && tree.node(node.right).op == Op.tuple && tree.node(node.right).left == 0 {
+			return Cell.boolean(false)
+		}
+		first := tree.node(node.left)
+		if first.op == Op.tuple || first.op == Op.subquery {
+			start := frame.data.len
+			result := repeated_record(frame, tree, node, row, queries)?
+			return restore(frame, start, result)
+		}
+	}
 	switch node.op {
 		case Op.unary:
 			child := tree.node(node.left)

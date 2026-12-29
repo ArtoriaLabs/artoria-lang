@@ -6,69 +6,123 @@
 
 from std.database.sqlite3.data.layout import Layout
 from std.database.sqlite3.data.order import Key
-from std.database.sqlite3.data.cells import copy_cell
+from std.database.sqlite3.data.cells import Cell, copy_cell
 from std.database.sqlite3.schema.catalog import Entry, Catalog
 from std.database.sqlite3.schema.index import IndexSpec
 from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.schema.statistics.estimates import Statistics
 from std.database.sqlite3.storage.prefix import Component
 from std.database.sqlite3.storage.range import Terms, Interval
+from std.database.sqlite3.storage.implication import implies
+from std.database.sqlite3.syntax.equivalent import Comparison
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.tree import Flags, Relation, Tree
 from std.database.sqlite3.vm.frame import Frame
 from std.errors import CommonError
 from std.memory.ownership import swap_storage
 
-@private @pure
-func constraint(terms Terms, keys IndexSpec, position usize) Result<Interval?> {
-	part := keys.parts.at(position)?
-	if part.expr != 0 {
-		return null
+// A simple column is keyed by its slot in Terms. An expression's index
+// position is local to a candidate, so keep those bindings separate.
+@private struct Matches {
+	@required @readonly @borrow var terms Terms
+	@required @readonly @borrow var computed List<Interval?>
+
+	@pure
+	func constraint(keys IndexSpec, position usize) Result<Interval?> {
+		part := keys.parts.at(position)?
+		if part.expr != 0 {
+			if position < this.computed.len {
+				return this.computed.at(position)
+			}
+			return null
+		}
+		return this.terms.lookup(part.slot, (keys.keys.at(position)?).rule)
 	}
-	return terms.lookup(part.slot, (keys.keys.at(position)?).rule)
+}
+
+// Estimates from sqlite_stat1 are advisory. Selection of a plan
+// never bypasses the residual SQL predicate.
+@private struct Rank {
+	var priority usize
+	var visits usize?
+	var unordered bool
+
+	@pure
+	func better(other Rank) bool {
+		if this.priority == 0 || other.priority == 0 {
+			return this.priority > other.priority
+		}
+		if expected := this.visits {
+			if prior := other.visits {
+				if expected != prior {
+					return expected < prior
+				}
+			}
+		}
+		return this.priority > other.priority
+	}
 }
 
 // A run of equalities fixes successive dimensions. The first range
 // limits the scan. Later constraints are residual filters only.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L2050-L2255
 @private @pure
-func score(terms Terms, keys IndexSpec) Result<usize> {
-	var value usize
+func score(matches Matches, keys IndexSpec, stats Statistics, name string) Result<Rank> {
+	sample := stats.lookup(name)?
+	rank := Rank{unordered: sample.unordered}
+	var exact, ranges usize
 	for i in usize(0)..keys.prefix {
-		if span := constraint(terms, keys, i)? {
+		if span := matches.constraint(keys, i)? {
 			if span.exact {
-				value = checked(value + 4)?
+				exact = checked(exact + 1)?
 				continue
 			}
-			if span.first != null {
-				value = checked(value + 1)?
-			}
-			if span.last != null {
-				value = checked(value + 1)?
+			if !sample.unordered {
+				if span.first != null {
+					ranges = 1
+				}
+				if span.last != null {
+					ranges = checked(ranges + 1)?
+				}
 			}
 		}
-		return value
+		break
 	}
-	return keys.unique ? checked(value + 2)? : value
+	rank.priority = checked(exact * 4 + ranges)?
+	if exact == keys.prefix && keys.unique {
+		rank.priority = checked(rank.priority + 2)?
+		rank.visits = usize(1)
+	} else if estimate := stats.rows(sample, exact)? {
+		// The average population of an equality prefix is known.
+		// Each open-ended range is estimated to select one quarter.
+		expected := estimate
+		for i in usize(0)..ranges {
+			expected /= 4
+		}
+		rank.visits = expected == 0 ? usize(1) : expected
+	}
+	return rank
 }
 
 // A key is already ordered when every earlier dimension in the
 // index has an equality constraint. Opposite directions use the same
 // tree and swap the start and stop bounds.
 @private @pure
-func direction(terms Terms, keys IndexSpec, wanted Key) Result<bool?> {
+func direction(matches Matches, keys IndexSpec, wanted Key) Result<bool?> {
 	for i in usize(0)..keys.parts.len {
 		part := keys.parts[i]
 		key := keys.keys.at(i)?
 		if part.expr == 0 && part.slot == wanted.index && key.rule == wanted.rule {
 			// Every row in a fixed run compares equal. Preserve traversal
 			// order even when equal keys have different spellings.
-			if span := constraint(terms, keys, i)? {
+			if span := matches.constraint(keys, i)? {
 				if span.exact {
 					return false
 				}
 			}
 			return key.flags.has(Flags.descending) != wanted.flags.has(Flags.descending)
 		}
-		if span := constraint(terms, keys, i)? {
+		if span := matches.constraint(keys, i)? {
 			if span.exact {
 				continue
 			}
@@ -80,54 +134,69 @@ func direction(terms Terms, keys IndexSpec, wanted Key) Result<bool?> {
 
 struct Access {
 	var root uint32
+	var index_name Cell
 	var primary bool
 	var spec IndexSpec
 	var lower, upper List<Component>
+	var equality usize
 	var lower_open, upper_open bool
 	var ordered, reverse bool
 	var arena bytes
-	@private var priority usize
+	@private var rank Rank
+	@private var computed List<Interval?>
 
 	@private @no_heap
-	func consider(terms Terms, candidate @owned IndexSpec, id uint32, main, required bool,
-			wanted Key?) Result {
-		scoped keys := move(candidate)
-		if keys.filter != 0 {
-			// A partial index cannot supply rows outside its predicate.
-			if required {
-				return_err CommonError.InvalidArgument
-			}
-			return
-		}
-		value := score(terms, keys)?
+	func consider(terms Terms, @borrow_mut keys IndexSpec, id uint32, main, required bool,
+			wanted Key?, stats Statistics, name string, @borrow_mut bindings List<Interval?>) Result {
+		var value Rank
 		var backward bool?
-		if key := wanted {
-			backward = direction(terms, keys, key)?
-			if backward != null {
-				value = checked(value + 2)?
+		{
+			matches := Matches{terms: terms, computed: bindings}
+			value = score(matches, keys, stats, name)?
+			if keys.filter != 0 && value.priority == 0 {
+				value.priority = 1
+			}
+			if key := wanted {
+				if !value.unordered {
+					backward = direction(matches, keys, key)?
+				}
+				if backward != null {
+					value.priority = checked(value.priority + 2)?
+				}
 			}
 		}
-		if required || value > this.priority {
+		if required || value.better(this.rank) {
 			this.ordered = backward != null
 			this.reverse = backward ?? false
 			this.root = id
 			this.primary = main
-			this.priority = value
+			this.rank = value
 			swap_storage(this.spec, keys)
+			swap_storage(this.computed, bindings)
 		}
 	}
 
 	@private
 	func endpoints(terms Terms, data byte[]) Result {
+		matches := Matches{terms: terms, computed: this.computed}
 		for i in usize(0)..this.spec.prefix {
-			if span := constraint(terms, this.spec, i)? {
+			if span := matches.constraint(this.spec, i)? {
+				if this.rank.unordered && !span.exact {
+					break
+				}
 				key := this.spec.keys.at(i)?
 				desc := key.flags.has(Flags.descending)
 				left := desc ? span.last : span.first
 				right := desc ? span.first : span.last
 				if start := left {
 					item := copy_cell(this.arena, start.value, data)?
-					this.lower.append(Component{value: item, rule: key.rule, descending: desc})?
+					part := Component{value: item, rule: key.rule, descending: desc}
+					this.lower.append(part)?
+					if span.exact {
+						this.upper.append(part)?
+						this.equality = this.lower.len
+						continue
+					}
 					this.lower_open = start.open
 				}
 				if end := right {
@@ -135,33 +204,32 @@ struct Access {
 					this.upper.append(Component{value: item, rule: key.rule, descending: desc})?
 					this.upper_open = end.open
 				}
-				if span.exact {
-					continue
-				}
 			}
 			break
 		}
 	}
 
 	func choose(terms Terms, catalog Catalog, table Table, layout Layout, entry Entry,
-		tree Tree, relation Relation, frame Frame, wanted Key? = null) Result {
+		tree Tree, relation Relation, @borrow_mut frame Frame, wanted Key? = null) Result {
 		forced := relation.index_name != 0
 		if key := wanted {
 			if !table.without_rowid && (key.index == table.fields.len || (table.identity ?? table.fields.len) == key.index) {
 				this.ordered = true
 				this.reverse = key.flags.has(Flags.descending)
-				this.priority = 2
+				this.rank.priority = 2
 			}
 		}
-		if !forced && wanted == null && terms.empty() {
+		if !forced && wanted == null && terms.empty() && terms.predicate == 0 {
 			return
 		}
+		scoped bindings := List<Interval?>.new()?
 		if !forced {
 			if table.without_rowid {
 				if pos := table.primary {
-					pending keys := IndexSpec.new()?
+					scoped keys := IndexSpec.new()?
 					keys.constraint_key(table, table.constraints.at(pos)?)?
-					this.consider(terms, move(keys), entry.root, true, false, wanted)?
+					label := catalog.text(entry.name)?
+					this.consider(terms, keys, entry.root, true, false, wanted, catalog.statistics, label, bindings)?
 				}
 			} else if first := terms.rowids.first {
 				if last := terms.rowids.last {
@@ -169,9 +237,9 @@ struct Access {
 						return
 					}
 				}
-				this.priority = checked(this.priority + 1)?
+				this.rank.priority = checked(this.rank.priority + 1)?
 			} else if terms.rowids.last != null {
-				this.priority = checked(this.priority + 1)?
+				this.rank.priority = checked(this.rank.priority + 1)?
 			}
 		}
 		if !relation.no_index {
@@ -188,9 +256,34 @@ struct Access {
 					@borrow plan := catalog.definition(index)?
 					child.configure(plan.tree, frame.context)?
 				}
-				pending candidate := IndexSpec.new()?
+				scoped candidate := IndexSpec.new()?
 				candidate.describe(child, catalog, index, table, layout)?
-				this.consider(terms, move(candidate), index.root, false, forced, wanted)?
+				bindings.clear()
+				if index.plan != 0 {
+					@borrow definition := catalog.definition(index)?
+					owner := relation.alias == 0 ? name : tree.text(relation.alias)
+					test := Comparison{left: tree, right: definition.tree, table: owner, qualified: terms.qualified}
+					if !implies(test, terms.predicate, candidate.filter) {
+						if forced {
+							return_err CommonError.InvalidArgument
+						}
+						continue
+					}
+					for i in usize(0)..candidate.prefix {
+						part := candidate.parts.at(i)?
+						if part.expr != 0 {
+							key := candidate.keys.at(i)?
+							span := terms.expression(frame, test, layout, part.expr, child.property(part.expr), key.rule)?
+							bindings.resize(i)?
+							bindings.append(span)?
+						}
+					}
+				}
+				label := catalog.text(index.name)?
+				this.consider(terms, candidate, index.root, false, forced, wanted, catalog.statistics, label, bindings)?
+				if this.root == index.root {
+					this.index_name = index.name
+				}
 			}
 		}
 		if this.root != 0 {

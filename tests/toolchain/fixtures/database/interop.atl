@@ -3,6 +3,7 @@
 
 from std.database.sqlite3 import Database, Checkpoint, OpenMode, Value
 import std.database.sqlite3.disk.journal
+import std.database.sqlite3.disk.super_journal
 from std.database.sqlite3.pager.core import Pager, offset_of
 from std.fs.file import File
 from std.fs.path import Path
@@ -29,13 +30,69 @@ func interrupted(path Path) Result {
 	file.close()?
 }
 
+func stage_version(path, coordinator Path) Result {
+	scoped log := path.add_suffix("-journal")?
+	scoped store := Pager.load(path.read_bytes()?)?
+	store.header.user_version = 81
+	store.prepare()?
+	journal.stage(log, store, store.header.pages, false, string(coordinator))?
+	scoped file := File.open(path, OpenMode.read_write)?
+	journal.apply(file, store)?
+	file.close()?
+}
+
+// Emulate process exit on either side of the atomic commit point. Each
+// database is then recovered independently, one by SQLite and one by ATL.
+func interrupt_group(path, other Path, committed bool) Result {
+	scoped members := bytes.new()?
+	members.extend(string(path).view())?
+	members.extend(b"-journal\x00")?
+	members.extend(string(other).view())?
+	members.extend(b"-journal\x00")?
+	scoped coordinator := super_journal.create(string(path), members.view())?
+	stage_version(path, coordinator)?
+	stage_version(other, coordinator)?
+	if committed {
+		journal.finish(coordinator)?
+	}
+}
+
+func transfer(@borrow_mut db Database, destination Path, blocked bool) Result {
+	db.execute("ATTACH DATABASE ? AS ?", Value.Text(string(destination)), Value.Text("archive"))?
+	db.exec_script("BEGIN; INSERT INTO archive.packets SELECT * FROM main.packets; DELETE FROM main.packets")?
+	if blocked {
+		status := db.commit()
+		busy := status is Result.Err(CommonError.Busy)
+		status.ignore_error()
+		assert(busy && db.in_transaction())?
+		db.rollback()?
+	} else {
+		db.commit()?
+	}
+	db.execute("DETACH archive")?
+}
+
 func run() Result {
 	scoped path := Path.argument(0)?
 	action := os.arg(1)?
 	if action == "interrupt" {
 		return interrupted(path)
 	}
+	if action == "before" || action == "after" {
+		scoped other := Path.argument(2)?
+		return interrupt_group(path, other, action == "after")
+	}
 	scoped db := Database.open(path)?
+	if action == "version" {
+		scoped state := db.query("PRAGMA user_version")?
+		println((state.at(0)?).integer(0)?)
+		return db.close()
+	}
+	if action == "transfer" || action == "blocked" {
+		scoped destination := Path.argument(2)?
+		transfer(db, destination, action == "blocked")?
+		return db.close()
+	}
 	if action == "rebuild" {
 		scoped copy := Path.argument(2)?
 		scoped original := db.query("PRAGMA integrity_check")?

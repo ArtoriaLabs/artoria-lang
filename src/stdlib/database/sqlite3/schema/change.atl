@@ -4,36 +4,29 @@
 // https://sqlite.org/schematab.html
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L2118-L2314
 
-from std.database.sqlite3.btree.block import Block
-from std.database.sqlite3.btree.layout import Kind
 from std.collections.bitset import BitSet
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.schemas import Schemas
 from std.database.sqlite3.btree.walk import Walk
-from std.database.sqlite3.btree.vacuum.roots import create_root, move_root
+from std.database.sqlite3.btree.vacuum.roots import empty, move_root
 from std.database.sqlite3.btree.vacuum.pages import preceding
 from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.pager.freelist import free
 from std.database.sqlite3.schema.catalog import Catalog, Entry
+import std.database.sqlite3.schema.derived
+import std.database.sqlite3.schema.statistics.table as statistics
 from std.database.sqlite3.schema.index import auto_name
 from std.database.sqlite3.schema.table import Table
-from std.database.sqlite3.schema.generated import schedule
+from std.database.sqlite3.mutation.values import Validation
 from std.database.sqlite3.storage.scan import scan, Bounds
 from std.database.sqlite3.storage.write import rebuild
 import std.database.sqlite3.storage.sequence
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan, Statement
 from std.database.sqlite3.value import Value
-from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.frame import Frame, Context
 from std.errors import CommonError
-
-@private
-func empty(@borrow_mut pager Pager, index bool) Result<uint32> {
-	root := create_root(pager)?
-	scoped page := Block.new()?
-	page.reset(index ? Kind.index_leaf : Kind.table_leaf)
-	page.publish(pager, root, 0, 0, 0)?
-	return root
-}
 
 @private
 func canonical(plan Plan, statement Statement) Result<@owned string> {
@@ -55,10 +48,8 @@ func create_table(@borrow_mut pager Pager, @borrow_mut catalog Catalog, plan Pla
 	scoped layout := Layout.new()?
 	name := plan.table_name()
 	table.describe_table(plan, name, layout)?
-	scoped validation := Frame.new()?
-	validation.slots.resize(checked(plan.tree.nodes.len + 1)?)?
-	scoped order := List<usize>.new()?
-	schedule(validation, plan.tree, layout, table, order)?
+	scoped validation := Validation.new()?
+	validation.prepare(plan, table, layout, Context{encoding: pager.header.encoding})?
 	root := empty(pager, table.without_rowid)?
 	catalog.add(K.table_kw, name, name, root, Value.Text(sql))?
 	for key in table.constraints {
@@ -88,14 +79,28 @@ func create_index(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_
 	rebuild(frame, catalog, entry, table, rows, pager)?
 }
 
-func create(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut frame Frame, plan Plan) Result {
+func create(@borrow_mut files Files, db Schemas, @borrow_mut catalog Catalog, @borrow_mut frame Frame, plan Plan) Result {
 	name := plan.table_name()
 	statement := plan.statement
 	def := statement.definition
-	if name.prefix(7).equal_fold_ascii("sqlite_") || plan.tree.parameters.count != 0 {
+	if name.prefix(7).equal_fold_ascii("sqlite_") || (plan.tree.parameters.count != 0 &&
+			(def.kind != K.table_kw || statement.query == 0)) {
 		return_err CommonError.InvalidArgument
 	}
-	if def.temporary || def.virtual {
+	if db.slot != 1 && (def.kind == K.view_kw || def.kind == K.trigger_kw) {
+		for source in plan.tree.tables {
+			if source.schema != 0 && !plan.name(source.schema).equal_fold_ascii(db.label) {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		for action in plan.actions {
+			schema := action.relation.schema
+			if schema != 0 && !plan.name(schema).equal_fold_ascii(db.label) {
+				return_err CommonError.InvalidArgument
+			}
+		}
+	}
+	if def.virtual {
 		return_err CommonError.Unsupported
 	}
 	if existing := catalog.lookup(name, def.kind == K.trigger_kw ? K.trigger_kw : K.eof)? {
@@ -104,25 +109,37 @@ func create(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut fr
 		}
 		return_err CommonError.AlreadyExists
 	}
+	if def.kind == K.table_kw && statement.query != 0 {
+		derived.create(files, db, catalog, frame, plan)?
+		return catalog.save_to(files.active.pager)
+	}
 	scoped sql := canonical(plan, statement)?
 	switch def.kind {
 		case K.table_kw:
-			create_table(pager, catalog, plan, sql)?
+			create_table(files.active.pager, catalog, plan, sql)?
 		case K.index_kw:
-			create_index(pager, catalog, frame, name, plan.name(def.table), sql)?
+			create_index(files.active.pager, catalog, frame, name, plan.name(def.table), sql)?
 		case K.view_kw:
 			catalog.add(K.view_kw, name, name, 0, Value.Text(sql))?
 		case K.trigger_kw:
-			owner := catalog.find(plan.name(def.table))?
+			slot := db.trigger_table(plan)? ?? db.slot
+			if db.slot != 1 && db.slot != slot {
+				return_err CommonError.InvalidArgument
+			}
+			if def.table_schema != 0 && db.find_schema(plan.name(def.table_schema)) == null {
+				return_err CommonError.NotFound
+			}
+			origin := db.directory.at(slot)?
+			owner := origin.catalog.find(plan.name(def.table))?
 			if (owner.kind == K.view_kw) != (def.timing == K.instead_kw) {
 				return_err CommonError.InvalidArgument
 			}
-			scoped table_name := (catalog.text(owner.name)?).clone()?
+			scoped table_name := (origin.catalog.text(owner.name)?).clone()?
 			catalog.add(K.trigger_kw, name, table_name, 0, Value.Text(sql))?
 		default:
 			return_err CommonError.InvalidArgument
 	}
-	catalog.save_to(pager)?
+	catalog.save_to(files.active.pager)?
 }
 
 @private @pure
@@ -179,6 +196,10 @@ func drop(@borrow_mut pager Pager, @borrow_mut catalog Catalog, @borrow_mut fram
 	}
 	if target.plan == 0 || plan.table_name().prefix(7).equal_fold_ascii("sqlite_") {
 		return_err CommonError.InvalidArgument
+	}
+	if target.kind == K.table_kw || target.kind == K.index_kw {
+		var selection Entry? = target
+		statistics.remove(frame, catalog, pager, selection, include_counts: true)?
 	}
 	if target.kind == K.table_kw && catalog.lookup("sqlite_sequence", K.table_kw)? != null {
 		scoped table := Table.new()?

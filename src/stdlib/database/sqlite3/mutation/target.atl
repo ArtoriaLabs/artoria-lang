@@ -15,7 +15,11 @@ from std.database.sqlite3.mutation.values import Validation
 from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.schema.catalog import Catalog, Entry
 from std.database.sqlite3.schema.table import Field, Table
-from std.database.sqlite3.query.run import view
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.schemas import Schemas
+from std.database.sqlite3.session.triggers import Trigger, find
+from std.database.sqlite3.query.run import view, Reader
+from std.database.sqlite3.query.scan import Scan
 from std.database.sqlite3.vm.nested import Demand
 from std.database.sqlite3.schema.index import auto_name
 from std.database.sqlite3.storage.scan import scan, Bounds
@@ -27,7 +31,7 @@ import std.database.sqlite3.storage.seek
 from std.database.sqlite3.storage.sequence import Counter
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Statement
-from std.database.sqlite3.syntax.tree import Tree, Relation
+from std.database.sqlite3.syntax.tree import Tree, Query, Relation
 from std.database.sqlite3.value import Kind
 from std.database.sqlite3.vm.frame import Frame
 from std.crypto.random import fill
@@ -55,7 +59,7 @@ struct Target {
 	var guards List<@owned Guard>
 	var maximum int64
 	var counter Counter
-	var triggers List<Entry>
+	var triggers List<Trigger>
 	var probe IntegerIndex
 	var dirty bool
 	@private var partial, upper_known bool
@@ -84,9 +88,6 @@ struct Target {
 		}
 		name := catalog.text(this.entry.name)?
 		for item in catalog.entries {
-			if item.kind == K.trigger_kw && (catalog.text(item.table)?).equal_fold_ascii(name) {
-				this.triggers.append(item)?
-			}
 			if item.kind == K.index_kw && item.plan != 0 && (catalog.text(item.table)?).equal_fold_ascii(name) {
 				@borrow plan := catalog.definition(item)?
 				if plan.statement.definition.unique {
@@ -114,12 +115,13 @@ struct Target {
 		return true
 	}
 
-	func describe(@borrow_mut frame Frame, catalog Catalog, name, qualifier string) Result {
-		this.entry = catalog.find(name, K.table_kw)?
-		@borrow plan := catalog.definition(this.entry)?
+	func describe(@borrow_mut frame Frame, db Schemas, name, qualifier string) Result {
+		this.entry = db.catalog.find(name, K.table_kw)?
+		@borrow plan := db.catalog.definition(this.entry)?
 		this.table.describe_table(plan, qualifier, this.rows.layout)?
 		this.validation.setup(frame, plan, this.table, this.rows.layout)?
-		this.constraints(frame, catalog)?
+		this.constraints(frame, db.catalog)?
+		find(db, name, this.triggers)?
 	}
 
 	func related(@borrow_mut frame Frame, catalog Catalog, pager Pager, terms Terms) Result {
@@ -133,36 +135,51 @@ struct Target {
 		this.admit(frame.data, catalog)?
 	}
 
-	func load(@borrow_mut frame Frame, catalog Catalog, pager Pager, name, qualifier string,
-			tree Tree, statement Statement, batch bool = false) Result {
-		if entry := catalog.lookup(name, K.view_kw)? {
-			this.entry = entry
-			this.table.without_rowid = true
-			this.tracking = false
-			demand := statement.kind == K.insert_kw ? Demand.description : Demand.all
-			view(frame, pager, catalog, catalog.definition(entry)?, qualifier, 0, this.rows, demand)?
-			for col in this.rows.layout.columns {
-				this.table.fields.append(Field{property: col.property})?
-			}
-			this.removed.resize(this.rows.count)?
-			return this.constraints(frame, catalog)
+	@readonly
+	func plan_scan(@borrow_mut frame Frame, catalog Catalog, tree Tree, statement Statement,
+			@borrow_mut access Scan) Result {
+		if this.triggers.len == 0 {
+			access.prepare(frame, tree, catalog, statement.relation, statement.selection.filter,
+				statement.selection.tables != 0, this.entry, this.table, this.rows.layout, Query{}, Demand.all)?
 		}
-		this.describe(frame, catalog, name, qualifier)?
-		@borrow plan := catalog.definition(this.entry)?
+	}
+
+	func describe_view(@borrow_mut frame Frame, db Schemas, files Files, source Entry,
+			qualifier string, demand Demand) Result {
+		this.entry = source
+		this.table.without_rowid = true
+		this.tracking = false
+		view(frame, Reader{files: files, db: db}, db.slot, db.catalog.definition(source)?, qualifier, 0, this.rows, demand)?
+		for col in this.rows.layout.columns {
+			this.table.fields.append(Field{property: col.property})?
+		}
+		this.removed.resize(this.rows.count)?
+		find(db, db.catalog.text(source.name)?, this.triggers)?
+	}
+
+	func load(@borrow_mut frame Frame, db Schemas, files Files, name, qualifier string,
+			tree Tree, statement Statement, batch bool = false) Result {
+		if entry := db.catalog.lookup(name, K.view_kw)? {
+			demand := statement.kind == K.insert_kw ? Demand.description : Demand.all
+			return this.describe_view(frame, db, files, entry, qualifier, demand)
+		}
+		this.describe(frame, db, name, qualifier)?
+		@borrow plan := db.catalog.definition(this.entry)?
 		// Batches and triggers can revisit every previously modified row.
 		// Retain that set once. Other statements can use the SELECT planner.
-		if !batch && this.triggers.len == 0 && statement.kind != K.insert_kw {
-			this.partial = seek.read(frame, tree, pager, catalog, statement.relation,
-				statement.selection.filter, statement.selection.tables != 0, this.entry, plan, this.table, this.rows)?
-		} else if !batch && this.triggers.len == 0 && this.prepare_insert(pager)? {
+		if !batch && statement.kind != K.insert_kw {
+			scoped access := Scan.new()?
+			this.plan_scan(frame, db.catalog, tree, statement, access)?
+			this.partial = access.load(frame, files.active.pager, this.entry, plan, this.table, this.rows)?
+		} else if !batch && this.triggers.len == 0 && this.prepare_insert(files.active.pager)? {
 			this.partial = true
 		} else {
-			scan(frame, pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
+			scan(frame, files.active.pager, this.entry.root, plan, this.table, Bounds{}, this.rows)?
 		}
 		if !this.table.without_rowid {
 			this.rowids.reserve(this.rows.count)?
 		}
-		this.admit(frame.data, catalog)?
+		this.admit(frame.data, db.catalog)?
 	}
 
 	@private
@@ -311,7 +328,7 @@ struct Target {
 	}
 
 	func remove(@borrow_mut data bytes, catalog Catalog, index usize) Result {
-		if this.partial || this.tracking {
+		if this.partial || this.tracking || this.triggers.len != 0 {
 			var empty Cell[0]
 			this.history.record(this.rows.row(index)?, empty[..])?
 		}
@@ -321,7 +338,7 @@ struct Target {
 	}
 
 	func store(@borrow_mut data bytes, catalog Catalog, row Cell[], index usize) Result {
-		if this.partial || this.tracking {
+		if this.partial || this.tracking || this.triggers.len != 0 {
 			var empty Cell[0]
 			before := index == this.rows.count ? empty[..] : this.rows.row(index)?
 			this.history.record(before, row)?
@@ -338,13 +355,25 @@ struct Target {
 		this.dirty = true
 	}
 
+	// A trigger may read the table through a view or a nested SELECT.
+	// Make only pending row changes visible without committing or
+	// renumbering the in-memory rows of the outer statement.
+	func publish(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager) Result {
+		if !this.dirty {
+			return
+		}
+		update(frame, catalog, this.entry, this.table, this.rows.layout, this.history, pager)?
+		this.history.published(this.tracking)
+		this.dirty = false
+	}
+
 	func flush(@borrow_mut frame Frame, catalog Catalog, @borrow_mut pager Pager) Result {
 		this.counter.flush(frame, catalog, pager, this.entry)?
 		if !this.dirty {
 			return
 		}
-		if this.partial {
-			return update(frame, catalog, this.entry, this.table, this.rows.layout, this.history, pager)
+		if this.partial || this.triggers.len != 0 {
+			return this.publish(frame, catalog, pager)
 		}
 		var kept usize
 		width := this.rows.layout.len()

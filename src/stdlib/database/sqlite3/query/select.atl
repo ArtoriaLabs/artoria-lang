@@ -13,7 +13,8 @@ from std.database.sqlite3.query.window.run import Schedule
 from std.database.sqlite3.vm.evaluate import accepts
 from std.database.sqlite3.vm.nested import Queries, Demand
 from std.database.sqlite3.vm.frame import Frame
-from std.database.sqlite3.vm.resolve import bind_aliases
+from std.database.sqlite3.vm.trace import Action
+from std.database.sqlite3.vm.resolve import bind_aliases, bind_window
 from std.errors import CommonError
 
 // A schema lookup must resolve nested columns even when the query has
@@ -31,12 +32,41 @@ func describe_nested(@borrow_mut frame Frame, tree Tree, queries Queries?, first
 			frame.scopes.enter(i, query, empty[..], frame.aggregates.len, frame.windows.len)?
 			frame.scopes.captured.resize(checked(frame.scopes.captured.len + width)?)?
 			scoped shape := Batch.new()?
+			outer := frame.trace.enter(frame.data, Action.subquery, "SUBQUERY")?
 			reader.read_nested(frame, tree, query, frame.scopes.active.len, Demand.description, shape)?
+			frame.trace.parent = outer
 			frame.leave()?
+			expected := (frame.scopes.queries.at(i)?).expected
+			if expected != 0 && shape.layout.len() != expected {
+				return_err CommonError.LengthMismatch
+			}
 		}
 		return
 	}
 	return_err CommonError.InvalidArgument
+}
+
+@private
+func describe_projection(@borrow_mut frame Frame, query Query, aggregate, windowed bool) Result {
+	if query.filter != 0 {
+		frame.trace.add(frame.data, Action.filter, "")?
+	}
+	if query.groups != 0 || aggregate {
+		frame.trace.add(frame.data, Action.group, query.groups == 0 ? "" : "USE TEMP B-TREE FOR GROUP BY")?
+	}
+	if windowed {
+		frame.trace.add(frame.data, Action.window, "WINDOW")?
+	}
+	frame.trace.add(frame.data, Action.project, "")?
+	if query.distinct {
+		frame.trace.add(frame.data, Action.distinct, "USE TEMP B-TREE FOR DISTINCT")?
+	}
+	if query.order != 0 {
+		frame.trace.add(frame.data, Action.sort, "USE TEMP B-TREE FOR ORDER BY")?
+	}
+	if query.limit != 0 {
+		frame.trace.add(frame.data, Action.limit, "")?
+	}
 }
 
 func project(@borrow_mut frame Frame, tree Tree, query Query, source Batch, @borrow_mut output Batch,
@@ -64,7 +94,19 @@ func project(@borrow_mut frame Frame, tree Tree, query Query, source Batch, @bor
 		return_err CommonError.InvalidArgument
 	}
 	if demand == Demand.description {
+		named := query.windows
+		for named != 0 {
+			window := tree.node(named)
+			bind_window(frame, tree, window.left, source.layout)?
+			named = window.next
+		}
+		if frame.trace.enabled() {
+			describe_projection(frame, query, start != frame.aggregates.len, windows != window_end)?
+		}
 		return describe_nested(frame, tree, queries, children)
+	}
+	if source.count == 0 {
+		describe_nested(frame, tree, queries, children)?
 	}
 	limit := limits(frame, tree, query, queries)?
 	if demand != Demand.all {

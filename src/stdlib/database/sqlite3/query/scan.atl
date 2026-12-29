@@ -1,0 +1,107 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L8350-L8480
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/where.c#L3161-L3478
+
+from std.database.sqlite3.btree.cursor import row_count
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout, Batch
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.query.early import Goal, goal, prefix
+from std.database.sqlite3.schema.catalog import Entry, Catalog
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.access import Access
+from std.database.sqlite3.storage.range import Terms
+from std.database.sqlite3.storage.scan import Bounds, scan
+from std.database.sqlite3.storage.seek import fetch
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Tree, Query, Relation, Op, Flags
+from std.database.sqlite3.vm.frame import Frame, Input, Operand
+from std.database.sqlite3.vm.nested import Demand, Queries
+
+@private @pure
+func count_slot(tree Tree, query Query) usize {
+	if query.filter != 0 || query.having != 0 || query.groups != 0 || query.order != 0 {
+		return 0
+	}
+	term := tree.node(query.columns)
+	call := tree.node(term.left)
+	if term.next != 0 || call.op != Op.call || call.extra != 0 || call.order != 0 || call.right != 0 ||
+		call.flags.has(Flags.distinct) || !tree.text(call.token).equal_fold_ascii("count") {
+		return 0
+	}
+	arg := tree.node(call.left)
+	if call.left == 0 || (arg.op == Op.star && arg.left == 0 && arg.next == 0) {
+		return term.left
+	}
+	return 0
+}
+
+// Planning and execution share the very same index, bounds and stop
+// condition. A description can inspect a scan without opening a cursor.
+struct Scan {
+	var path Access
+	var bounds Bounds
+	var stop Goal?
+	var count usize
+
+	func prepare(@borrow_mut frame Frame, tree Tree, catalog Catalog, relation Relation, filter usize,
+			qualified bool, entry Entry, table Table, layout Layout, query Query, demand Demand) Result {
+		var wanted Key?
+		if !qualified {
+			if relation.index_name == 0 {
+				this.count = count_slot(tree, query)
+				if this.count != 0 {
+					return
+				}
+			}
+			this.stop = goal(tree, query, layout, demand)?
+			if candidate := this.stop {
+				wanted = candidate.key
+			}
+		}
+		scoped terms := Terms.new()?
+		terms.secondary = !relation.no_index || table.without_rowid
+		terms.qualified = qualified
+		if filter != 0 {
+			terms.collect(frame, tree, filter, layout, table)?
+		}
+		this.bounds = terms.rowids
+		this.path.choose(terms, catalog, table, layout, entry, tree, relation, frame, wanted)?
+		if wanted != null && !this.path.ordered {
+			this.stop = null
+		}
+	}
+
+	// A writer can rebuild an entire table only if the plan visited all rows.
+	@readonly
+	func load(@borrow_mut frame Frame, store Pager, entry Entry, plan Plan, table Table,
+			@borrow_mut rows Batch) Result<bool> {
+		if this.bounds.empty {
+			return true
+		}
+		if this.path.root != 0 {
+			fetch(frame, store, entry.root, plan, table, this.path, rows)?
+			return true
+		}
+		scan(frame, store, entry.root, plan, table, this.bounds, rows)?
+		return this.bounds.first != null || this.bounds.last != null
+	}
+
+	@readonly
+	func execute(@borrow_mut frame Frame, tree Tree, store Pager, entry Entry, plan Plan, table Table,
+			@borrow_mut query Query, queries Queries, @borrow_mut rows Batch) Result {
+		if this.count != 0 {
+			total := int64.try_from(row_count(store, entry.root)?)?
+			frame.slots.set(this.count, Operand{source: Input.constant, value: Cell.integer(total)})?
+			rows.values.resize(rows.layout.len())?
+			rows.count = 1
+		} else if target := this.stop {
+			prefix(frame, tree, store, entry, plan, table, query, queries, rows, target, this.path, this.bounds)?
+		} else {
+			_ = this.load(frame, store, entry, plan, table, rows)?
+		}
+	}
+}

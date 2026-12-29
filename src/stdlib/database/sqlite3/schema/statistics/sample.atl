@@ -1,0 +1,108 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://sqlite.org/lang_analyze.html
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/analyze.c#L700-L878
+
+from std.database.sqlite3.btree.cursor import Cursor, row_count
+from std.database.sqlite3.btree.records import read
+from std.database.sqlite3.data.cells import Cells
+from std.database.sqlite3.data.order import Key
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.storage.prefix import Component, Prefix
+from std.database.sqlite3.syntax.tree import Flags
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+from std.text import StringBuilder
+
+@private
+func advance(@borrow_mut cursor Cursor, store Pager, root uint32, row Cells, key Key) Result {
+	var boundary Component[1]
+	boundary[0] = Component{value: row.items.at(0)?, rule: key.rule, descending: key.flags.has(Flags.descending)}
+	prefix := Prefix{components: boundary[..], arena: row.data.view(), after_equal: true,
+		encoding: store.header.encoding}
+	cursor.seek_index(store, root, prefix)?
+}
+
+// Index order makes equal prefixes contiguous. Count the first differing
+// position once per adjacent pair, then prefix-sum the histogram. Key
+// positions in the record are physical, even for a WITHOUT ROWID table.
+@private @no_heap
+func compare(previous, current Cells, keys Key[], encoding Encoding, @borrow_mut changes usize[]) Result {
+	for i, key in keys {
+		a := previous.items.at(i)?
+		b := current.items.at(i)?
+		if key.compare_across(a, previous.data.view(), b, current.data.view(), encoding)? != 0 {
+			@borrow_mut value := changes.at_mut(i)?
+			value = checked(value + 1)?
+			break
+		}
+	}
+}
+
+@private @pure
+func average(rows, distinct usize) Result<usize> {
+	if distinct == 0 || distinct > rows {
+		return_err CommonError.InvalidValue
+	}
+	// SQLite treats almost-unique prefixes as one lookup per key.
+	if rows - distinct <= distinct / 10 {
+		return 1
+	}
+	return checked(1 + (rows - 1) / distinct)
+}
+
+func index(store Pager, root uint32, keys Key[], limit usize, @borrow_mut out StringBuilder, partial bool = false) Result<bool> {
+	if keys.len == 0 {
+		return_err CommonError.InvalidArgument
+	}
+	scoped changes := List<usize>.new()?
+	changes.resize(keys.len)?
+	scoped previous := Cells.new()?
+	scoped current := Cells.new()?
+	scoped overflow := bytes.new()?
+	var cursor Cursor
+	cursor.reset(store, root)?
+	var rows usize
+	var skipped bool
+	for cell := cursor.next(store)? {
+		read(store, cell, current, overflow)?
+		if current.items.len < keys.len {
+			return_err CommonError.InvalidValue
+		}
+		if rows > 0 {
+			compare(previous, current, keys, store.header.encoding, changes.view_mut())?
+		}
+		rows = checked(rows + 1)?
+		if limit != 0 && rows > limit && (!skipped || rows - limit > limit) {
+			if skipped || changes.at(0)? != 0 {
+				break
+			}
+			// A long run of the first value would bias a small sample.
+			// Jump beyond it and take a second bounded sample.
+			advance(cursor, store, root, current, keys[0])?
+			skipped = true
+		}
+		swap_storage(previous, current)
+	}
+	if rows == 0 {
+		// An empty partial index says nothing about the table cardinality.
+		// Preserve its own estimate even when all rows fail its predicate.
+		if partial {
+			out.append_text("0")?
+			for key in keys {
+				out.append_text(" 0")?
+			}
+		}
+		return partial
+	}
+	population := limit != 0 && rows > limit ? row_count(store, root)? : rows
+	out.write(population)?
+	var distinct usize = 1
+	for n in changes {
+		distinct = checked(distinct + n)?
+		out.write(" ", average(rows, distinct)?)?
+	}
+	return true
+}

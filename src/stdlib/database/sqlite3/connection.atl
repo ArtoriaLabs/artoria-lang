@@ -3,6 +3,7 @@
 //
 // https://sqlite.org/lang_transaction.html
 
+from std.database.sqlite3.session.schemas import Schemas, Directory
 from std.database.sqlite3.batch import CommandBatch
 from std.database.sqlite3.data.cells import Cell
 from std.database.sqlite3.data.layout import Batch, Layout
@@ -11,35 +12,40 @@ import std.database.sqlite3.disk.export as snapshot
 from std.database.sqlite3.schema.vacuum import rebuild
 from std.database.sqlite3.vm.evaluate import evaluate
 from std.database.sqlite3.vm.resolve import bind
-from std.database.sqlite3.format.header import Encoding, Journal
+from std.database.sqlite3.format.header import Encoding
 from std.database.sqlite3.disk.wal.checkpoint import Checkpoint, Progress
 from std.database.sqlite3.pager.backing import Backing
 from std.fs.path import Path
 from std.fs.options import OpenMode
 from std.database.sqlite3.pager.core import Pager
-from std.database.sqlite3.pager.transactions import Transactions
 from std.database.sqlite3.relations.enforce import Policy
-from std.database.sqlite3.relations.verify import Pending
 from std.database.sqlite3.rows import Rows
 import std.database.sqlite3.pragma.run as pragma
 import std.database.sqlite3.pragma.vacuum
-from std.database.sqlite3.btree.vacuum.pages import compact
 import std.database.sqlite3.pragma.foreign as foreign
 import std.database.sqlite3.pragma.integrity.run as integrity
 from std.database.sqlite3.schema.catalog import Catalog
 import std.database.sqlite3.schema.change
+import std.database.sqlite3.schema.reindex
 import std.database.sqlite3.mutation.run as mutation
 import std.database.sqlite3.schema.alter
+from std.database.sqlite3.schema.rewrite.apply import validate_temporary
+from std.database.sqlite3.schema.statistics.run import analyze
 from std.database.sqlite3.statement import Statement
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 import std.database.sqlite3.syntax.parse as parser
 from std.database.sqlite3.value import Value
 from std.database.sqlite3.vm.frame import Frame, Context
+from std.database.sqlite3.vm.trace import Action, Mode as TraceMode
+from std.database.sqlite3.vm.nested import Demand
 import std.database.sqlite3.query.run as select_query
 from std.errors import CommonError
-from std.memory.ownership import swap_storage
 from std.time import Time
+from std.database.sqlite3.session.files import Files
+import std.database.sqlite3.session.attach
+import std.database.sqlite3.session.route
+import std.database.sqlite3.session.commit as commits
 
 @private struct Parameters {
 	@required @readonly @borrow var values Cell[]
@@ -57,27 +63,83 @@ enum TransactionMode {
 	exclusive
 }
 
+@private struct Settings {
+	var references Policy
+	var recursive_triggers, legacy_alter_table bool
+	var analysis_limit usize
+}
+
+@private
+func write(@borrow_mut files Files, db Schemas, policy Settings,
+		plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+	switch plan.statement.kind {
+		case K.pragma_kw:
+			name := plan.table_name()
+			if name.equal_fold_ascii("auto_vacuum") {
+				mode := vacuum.Mode.parse(pragma.argument(plan))
+				files.active.options.mode = mode
+				return vacuum.configure(files.active.pager, mode)
+			}
+			if name.equal_fold_ascii("incremental_vacuum") {
+				return vacuum.reclaim(files.active.pager, pragma.argument(plan))
+			}
+			return pragma.write(plan, files.active.pager)
+		case K.insert_kw, K.update_kw, K.delete_kw:
+			scoped triggers := mutation.Triggers.new()?
+			triggers.recursive = policy.recursive_triggers
+			triggers.constraints.policy = policy.references
+			if input is Execution.Many(sets) {
+				mutation.repeat(triggers, frame, db, files, plan, sets.values, sets.count, result)?
+			} else {
+				mutation.execute(triggers, frame, db, files, plan, plan.statement, result)?
+			}
+			triggers.verify(files, db.directory)?
+		case K.reindex_kw:
+			reindex.execute(files.active.pager, db.catalog, plan, frame)?
+		case K.analyze_kw:
+			scoped updated := Catalog.new()?
+			updated.load(files.active.pager)?
+			analyze(frame, updated, files.active.pager, plan, policy.analysis_limit)?
+			files.active.stale = true
+		case K.create_kw, K.drop_kw, K.alter_kw:
+			scoped edited := Catalog.new()?
+			edited.load(files.active.pager)?
+			if plan.statement.kind == K.create_kw {
+				change.create(files, db, edited, frame, plan)?
+			} else if plan.statement.kind == K.alter_kw {
+				alter.execute(files, db, edited, frame, plan,
+					policy.legacy_alter_table, policy.references.enabled)?
+			} else {
+				if policy.references.enabled && plan.statement.definition.kind == K.table_kw &&
+						edited.lookup(plan.table_name(), K.table_kw)? != null {
+					scoped triggers := mutation.Triggers.new()?
+					triggers.recursive = policy.recursive_triggers
+					triggers.constraints.policy = policy.references
+					mutation.drop_rows(triggers, frame, db, files, plan)?
+					triggers.verify(files, db.directory)?
+					change.drop(files.active.pager, edited, frame, plan)?
+				} else {
+					change.drop(files.active.pager, edited, frame, plan)?
+				}
+			}
+		default:
+			return_err CommonError.Unsupported
+	}
+}
+
 struct Database {
-	@private var backing Backing
-	@private var closed, stale bool
-	@private var pager Pager
-	@private var catalog Catalog
-	@private var transactions Transactions
+	@private var policy Settings
+	@private var files Files
+	@private var directory Directory
+	@private var closed bool
 	@private var counters Context
-	@private var references Policy
-	@private var deferred Pending
-	@private var recursive_triggers, legacy_alter_table bool
-	@private var options vacuum.Options
 	@private var auto_checkpoint uint32 = 1000
 
 	@private
 	func new(source @owned Pager, storage @owned Backing) {
-		pending this.backing = move(storage)
-		pending this.pager = move(source)
-		pending this.catalog = Catalog.new()?
-		pending this.transactions = Transactions.new()?
-		pending this.deferred = Pending.new()?
-		this.catalog.load(this.pager)?
+		pending this.files = Files.new(move(source), move(storage))?
+		pending this.directory = Directory.new()?
+		this.directory.main.load(this.files.active.pager)?
 	}
 
 	static func memory(page_size usize = 4096, encoding Encoding = Encoding.utf8) Result<@owned Database> =>
@@ -91,7 +153,7 @@ struct Database {
 		pending storage := Backing.File(Disk.new(path, mode)?)
 		pending db := Database.new(move(pages), move(storage))?
 		db.acquire()?
-		db.backing.release()?
+		db.files.active.backing.release()?
 		return move(db)
 	}
 
@@ -100,19 +162,17 @@ struct Database {
 	func close() Result {
 		if !this.closed {
 			this.closed = true
-			this.transactions.clear()
-			this.pager.discard()
-			this.backing.close()?
+			this.files.active.close()?
+			for @borrow_mut other in this.files.attached {
+				other.close()?
+			}
 		}
 	}
 
 	@no_heap
 	func destroy() {
-		this.deferred.destroy()
-		this.transactions.destroy()
-		this.catalog.destroy()
-		this.pager.destroy()
-		this.backing.destroy()
+		this.directory.destroy()
+		this.files.destroy()
 	}
 
 	func serialize() Result<@owned bytes> {
@@ -134,15 +194,15 @@ struct Database {
 	@private @readonly
 	func image() Result<@owned bytes> {
 		pending output := bytes.new()?
-		for i in uint32(0)..this.pager.header.pages {
-			output.extend(this.pager.read(i + 1)?)?
+		for i in uint32(0)..this.files.active.pager.header.pages {
+			output.extend(this.files.active.pager.read(i + 1)?)?
 		}
-		this.pager.header.write(output.view_mut())?
+		this.files.active.pager.header.write(output.view_mut())?
 		return move(output)
 	}
 
 	@pure @inline
-	func in_transaction() bool => this.transactions.active()
+	func in_transaction() bool => this.files.active.transactions.active()
 
 	@pure @inline
 	func last_insert_rowid() int64 => this.counters.last_rowid
@@ -158,18 +218,23 @@ struct Database {
 			return_err CommonError.InvalidArgument
 		}
 		if mode != TransactionMode.deferred {
-			if this.start_writer(mode == TransactionMode.exclusive) is Result.Err(problem) {
-				this.backing.release()?
+			if this.reserve_all(mode == TransactionMode.exclusive) is Result.Err(problem) {
+				this.finish_statement()?
 				return_err problem
 			}
 		}
-		this.transactions.begin()?
+		this.files.active.transactions.begin()?
+		for @borrow_mut other in this.files.attached {
+			other.transactions.begin()?
+		}
 	}
 
 	@private
-	func start_writer(exclusive bool) Result {
-		this.acquire()?
-		this.backing.reserve(exclusive)?
+	func reserve_all(exclusive bool) Result {
+		this.files.active.start_writer(exclusive)?
+		for @borrow_mut other in this.files.attached {
+			other.start_writer(exclusive)?
+		}
 	}
 
 	@private
@@ -177,55 +242,54 @@ struct Database {
 		if this.closed {
 			return_err CommonError.InvalidArgument
 		}
-		if this.backing.acquire(this.pager)? {
-			this.stale = true
-		}
-		this.refresh()?
+		this.files.active.acquire()?
+		this.files.active.refresh(this.directory.at_mut(this.files.active.slot)?)?
 	}
 
 	@private
 	func finish_statement() Result {
 		if !this.in_transaction() {
-			this.backing.release()?
+			this.files.active.unlock()?
+			for @borrow_mut other in this.files.attached {
+				other.unlock()?
+			}
 		}
 	}
 
 	@private
 	func publish() Result {
-		if this.deferred.issues.len != 0 {
-			this.refresh()?
-			this.deferred.verify(this.catalog, this.pager)?
+		this.files.refresh(this.directory)?
+		this.files.verify(this.directory)?
+		if this.files.attached.len == 0 {
+			this.files.active.finish(this.auto_checkpoint)?
+		} else {
+			changes := commits.reserve(this.files)?
+			if changes > 1 {
+				if commits.publish(this.files, this.auto_checkpoint) is Result.Err(problem) {
+					// A hard I/O failure may leave sealed journals. Release all
+					// handles so a fresh connection can run recovery under lock.
+					this.close().ignore_error()
+					return_err problem
+				}
+			} else {
+				// Preserve all savepoints until the sole writer succeeds.
+				if changes == 1 && !this.files.active.writing() {
+					for @borrow_mut other in this.files.attached {
+						if other.writing() {
+							other.finish(this.auto_checkpoint)?
+							break
+						}
+					}
+				}
+				this.files.active.finish(this.auto_checkpoint)?
+				for @borrow_mut other in this.files.attached {
+					if other.transactions.active() || other.accessed {
+						other.finish(this.auto_checkpoint)?
+					}
+				}
+			}
 		}
-		writing := this.pager.dirty().len != 0
-		if writing {
-			this.commit_pages()?
-		}
-		this.transactions.clear()
-		this.deferred.issues.clear()
-		this.references.defer_all = false
-		this.backing.release()?
-		if writing && this.auto_checkpoint != 0 && this.backing.frames() >= this.auto_checkpoint {
-			_ = this.backing.checkpoint(Checkpoint.passive)?
-		}
-	}
-
-	@private
-	func commit_pages() Result {
-		header := this.pager.header
-		if header.largest_root == 0 || header.incremental || header.free_count == 0 {
-			return this.backing.commit(this.pager)
-		}
-		// A busy disk can reject COMMIT. Keep the original transaction
-		// usable so the caller can retry or roll back to a savepoint.
-		mark := this.pager.begin()?
-		if compact(this.pager) is Result.Err(problem) {
-			this.pager.rollback(mark)?
-			return_err problem
-		}
-		if this.backing.commit(this.pager) is Result.Err(problem) {
-			this.pager.rollback(mark)?
-			return_err problem
-		}
+		this.policy.references.defer_all = false
 	}
 
 	func commit() Result {
@@ -235,112 +299,93 @@ struct Database {
 		this.publish()?
 	}
 
-	@private
-	func refresh() Result {
-		if this.stale || this.catalog.cookie != this.pager.header.schema_cookie {
-			scoped updated := Catalog.new()?
-			updated.load(this.pager)?
-			swap_storage(this.catalog, updated)
-			this.stale = false
-		}
-	}
-
 	func rollback() Result {
 		if !this.in_transaction() {
 			return_err CommonError.InvalidArgument
 		}
-		this.pager.discard()
-		this.transactions.clear()
-		this.deferred.issues.clear()
-		this.references.defer_all = false
-		this.backing.release()?
-		this.refresh()?
-	}
-
-	func savepoint(name string) Result {
-		if this.acquire() is Result.Err(problem) {
-			this.finish_statement()?
-			return_err problem
+		this.files.active.rollback()?
+		for @borrow_mut other in this.files.attached {
+			other.rollback()?
 		}
-		if this.transactions.save(this.pager, name, this.deferred.issues.len) is Result.Err(problem) {
-			this.finish_statement()?
-			return_err problem
-		}
-	}
-
-	func rollback_to(name string) Result {
-		count := this.transactions.rollback_to(this.pager, name)?
-		this.deferred.issues.truncate(count)?
-		this.refresh()?
-	}
-
-	func release(name string) Result {
-		if this.transactions.release(this.pager, name)? {
-			this.publish()?
-		}
+		this.policy.references.defer_all = false
 	}
 
 	@private
-	func write(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
-		switch plan.statement.kind {
-			case K.pragma_kw:
-				name := plan.table_name()
-				if name.equal_fold_ascii("auto_vacuum") {
-					mode := vacuum.Mode.parse(pragma.argument(plan))
-					this.options.mode = mode
-					return vacuum.configure(this.pager, mode)
-				}
-				if name.equal_fold_ascii("incremental_vacuum") {
-					return vacuum.reclaim(this.pager, pragma.argument(plan))
-				}
-				return pragma.write(plan, this.pager)
-			case K.insert_kw, K.update_kw, K.delete_kw:
-				scoped triggers := mutation.Triggers.new()?
-				triggers.recursive = this.recursive_triggers
-				triggers.constraints.policy = this.references
-				if input is Execution.Many(sets) {
-					mutation.repeat(triggers, frame, this.catalog, this.pager, plan, sets.values, sets.count, result)?
-				} else {
-					mutation.execute(triggers, frame, this.catalog, this.pager, plan, plan.statement, result)?
-				}
-				if this.references.enabled {
-					triggers.constraints.immediate.verify(this.catalog, this.pager)?
-					if this.in_transaction() {
-						this.deferred.retain(triggers.constraints.deferred)?
-					} else {
-						triggers.constraints.deferred.verify(this.catalog, this.pager)?
-					}
-				}
-			case K.create_kw, K.drop_kw, K.alter_kw:
-				scoped edited := Catalog.new()?
-				edited.load(this.pager)?
-				if plan.statement.kind == K.create_kw {
-					change.create(this.pager, edited, frame, plan)?
-				} else if plan.statement.kind == K.alter_kw {
-					alter.execute(this.pager, this.catalog, edited, frame, plan,
-						this.legacy_alter_table, this.references.enabled)?
-				} else {
-					if this.references.enabled && plan.statement.definition.kind == K.table_kw &&
-							edited.lookup(plan.table_name(), K.table_kw)? != null {
-						scoped triggers := mutation.Triggers.new()?
-						triggers.recursive = this.recursive_triggers
-						triggers.constraints.policy = this.references
-						mutation.drop_rows(triggers, frame, edited, this.pager, plan)?
-						triggers.constraints.immediate.verify(edited, this.pager)?
-						if !this.in_transaction() {
-							triggers.constraints.deferred.verify(edited, this.pager)?
-						}
-						change.drop(this.pager, edited, frame, plan)?
-						if this.in_transaction() {
-							this.deferred.retain(triggers.constraints.deferred)?
-						}
-					} else {
-						change.drop(this.pager, edited, frame, plan)?
-					}
-				}
-			default:
-				return_err CommonError.Unsupported
+	func mark_all(name string) Result {
+		this.acquire()?
+		for @borrow_mut other in this.files.attached {
+			other.acquire()?
 		}
+		this.files.savepoint(name)?
+	}
+
+	func savepoint(name string) Result {
+		if this.mark_all(name) is Result.Err(problem) {
+			this.finish_statement()?
+			return_err problem
+		}
+	}
+
+	@no_heap
+	func rollback_to(name string) Result {
+		this.files.active.rollback_to(name)?
+		for @borrow_mut other in this.files.attached {
+			other.rollback_to(name)?
+		}
+	}
+
+	func release(name string) Result {
+		if this.files.active.release(name)? {
+			return this.publish()
+		}
+		for @borrow_mut other in this.files.attached {
+			_ = other.release(name)?
+		}
+	}
+
+	@private @pure
+	func schemas() Result<@borrow(this.directory) Schemas> => this.directory.at(this.files.active.slot)
+
+	@private
+	func routed(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		item := plan.statement
+		if item.kind == K.attach_kw || item.kind == K.detach_kw {
+			if item.explain {
+				return this.explain(plan, frame, result)
+			}
+			return attach.change(this.files, this.directory, plan, frame)
+		}
+		if !this.directory.temp && route.needs_temp(plan) {
+			attach.temporary(this.files, this.directory)?
+		}
+		if this.files.attached.len == 0 {
+			if item.relation.schema != 0 && !plan.name(item.relation.schema).equal_fold_ascii("main") {
+				return_err CommonError.NotFound
+			}
+			return this.dispatch(plan, input, frame, result)
+		}
+		// A just-completed DDL statement may have advanced any schema cookie.
+		this.files.refresh(this.directory)?
+		number := route.target(this.schemas()?, plan)?
+		reads := route.readers(this.schemas()?, plan, number)?
+		for @borrow_mut other in this.files.attached {
+			if reads.includes(other.slot) {
+				other.acquire()?
+				other.refresh(this.directory.at_mut(other.slot)?)?
+			}
+		}
+		if number == 0 {
+			return this.dispatch(plan, input, frame, result)
+		}
+		if reads.includes(0) {
+			this.acquire()?
+		}
+		this.files.exchange(number)?
+		if this.dispatch(plan, input, frame, result) is Result.Err(problem) {
+			this.files.exchange(0)?
+			return_err problem
+		}
+		this.files.exchange(0)?
 	}
 
 	@private
@@ -348,7 +393,7 @@ struct Database {
 		if this.closed {
 			return_err CommonError.InvalidArgument
 		}
-		if this.dispatch(plan, input, frame, result) is Result.Err(problem) {
+		if this.routed(plan, input, frame, result) is Result.Err(problem) {
 			this.finish_statement()?
 			return_err problem
 		}
@@ -360,37 +405,11 @@ struct Database {
 			return_err CommonError.InvalidArgument
 		}
 		if this.acquire() is Result.Err(problem) {
-			this.backing.release()?
+			this.files.active.unlock()?
 			return_err problem
 		}
-		this.backing.release()?
-		return this.backing.checkpoint(mode)
-	}
-
-	@private
-	func journal_mode(argument string) Result<string> {
-		if this.backing.memory() {
-			return "memory"
-		}
-		current := this.pager.header.journal
-		mode := current
-		if argument.equal_fold_ascii("wal") {
-			mode = Journal.wal
-		} else if argument.equal_fold_ascii("delete") {
-			mode = Journal.rollback
-		} else if argument.len != 0 {
-			return_err CommonError.Unsupported
-		}
-		if mode != current {
-			if this.in_transaction() {
-				return_err CommonError.InvalidArgument
-			}
-			if this.backing.change_mode(this.pager, mode) is Result.Err(problem) {
-				this.pager.discard()
-				return_err problem
-			}
-		}
-		return mode == Journal.wal ? "wal" : "delete"
+		this.files.active.unlock()?
+		return this.files.active.backing.checkpoint(mode)
 	}
 
 	@private
@@ -400,32 +419,43 @@ struct Database {
 		if name.equal_fold_ascii("foreign_keys") {
 			if plan.statement.argument != 0 {
 				if !this.in_transaction() {
-					this.references.enabled = pragma.enabled(value)
+					this.policy.references.enabled = pragma.enabled(value)
 				}
 				return
 			}
-			return pragma.single(result, "foreign_keys", Cell.boolean(this.references.enabled))
+			return pragma.single(result, "foreign_keys", Cell.boolean(this.policy.references.enabled))
 		}
 		if name.equal_fold_ascii("defer_foreign_keys") {
 			if plan.statement.argument != 0 {
-				this.references.defer_all = pragma.enabled(value)
+				this.policy.references.defer_all = pragma.enabled(value)
 				return
 			}
-			return pragma.single(result, "defer_foreign_keys", Cell.boolean(this.references.defer_all))
+			return pragma.single(result, "defer_foreign_keys", Cell.boolean(this.policy.references.defer_all))
+		}
+		if name.equal_fold_ascii("analysis_limit") {
+			if plan.statement.argument != 0 {
+				switch usize.parse(value) {
+					case .Success(cap):
+						this.policy.analysis_limit = cap & 0x7fffffff
+					case .Err(_):
+						// A negative or invalid argument leaves the limit unchanged.
+				}
+			}
+			return pragma.single(result, "analysis_limit", Cell.integer(int64.try_from(this.policy.analysis_limit)?))
 		}
 		if name.equal_fold_ascii("legacy_alter_table") {
 			if plan.statement.argument != 0 {
-				this.legacy_alter_table = pragma.enabled(value)
+				this.policy.legacy_alter_table = pragma.enabled(value)
 				return
 			}
-			return pragma.single(result, "legacy_alter_table", Cell.boolean(this.legacy_alter_table))
+			return pragma.single(result, "legacy_alter_table", Cell.boolean(this.policy.legacy_alter_table))
 		}
 		if name.equal_fold_ascii("recursive_triggers") {
 			if plan.statement.argument != 0 {
-				this.recursive_triggers = pragma.enabled(value)
+				this.policy.recursive_triggers = pragma.enabled(value)
 				return
 			}
-			return pragma.single(result, "recursive_triggers", Cell.boolean(this.recursive_triggers))
+			return pragma.single(result, "recursive_triggers", Cell.boolean(this.policy.recursive_triggers))
 		}
 		if name.equal_fold_ascii("wal_checkpoint") {
 			return pragma.progress(result, this.wal_checkpoint(Checkpoint.parse(value)?)?)
@@ -438,25 +468,26 @@ struct Database {
 			return pragma.single(result, "wal_autocheckpoint", Cell.integer(int64(this.auto_checkpoint)))
 		}
 		this.acquire()?
-		frame.context.encoding = this.pager.header.encoding
+		frame.context.encoding = this.files.active.pager.header.encoding
 		if name.equal_fold_ascii("page_size") && plan.statement.argument != 0 {
-			active := this.in_transaction()
-			return this.options.page_size(this.pager, value, active)
+			return this.files.active.page_size(value)
 		}
 		if name.equal_fold_ascii("integrity_check") || name.equal_fold_ascii("quick_check") {
-			return integrity.check(frame, this.catalog, this.pager, value, name.equal_fold_ascii("quick_check"), result)
+			return integrity.check(frame, (this.schemas()?).catalog, this.files.active.pager, value, name.equal_fold_ascii("quick_check"), result)
 		}
 		if name.equal_fold_ascii("foreign_key_list") {
-			return foreign.list(frame, this.catalog, value, result)
+			return foreign.list(frame, (this.schemas()?).catalog, value, result)
 		}
 		if name.equal_fold_ascii("foreign_key_check") {
-			return foreign.check(frame, this.catalog, this.pager, value, result)
+			return foreign.check(frame, (this.schemas()?).catalog, this.files.active.pager, value, result)
 		}
 		if name.equal_fold_ascii("journal_mode") {
-			label := this.journal_mode(value)?
+			label := this.files.active.journal_mode(value)?
 			return pragma.single(result, "journal_mode", frame.string_value(label)?)
 		}
-		return pragma.read(plan, this.catalog, this.pager.header, frame, result)
+		db := this.schemas()?
+		reader := select_query.Reader{files: this.files, db: db}
+		return pragma.read(plan, db, reader, this.files.active.pager.header, this.files, frame, result)
 	}
 
 	@private
@@ -464,16 +495,16 @@ struct Database {
 		if this.in_transaction() {
 			return_err CommonError.InvalidArgument
 		}
-		if plan.statement.relation.name != 0 && !plan.table_name().equal_fold_ascii("main") {
+		if plan.statement.relation.name != 0 && !plan.table_name().equal_fold_ascii((this.schemas()?).label) {
 			return_err CommonError.NotFound
 		}
 		into := plan.statement.argument != 0
 		if into {
 			this.acquire()?
 		} else {
-			this.start_writer(false)?
+			this.files.active.start_writer(false)?
 		}
-		initial := this.options.initial(this.pager.header, into)
+		initial := this.files.active.options.initial(this.files.active.pager.header, into)
 		if into {
 			var empty Cell[0]
 			frame.context.encoding = initial.encoding
@@ -485,24 +516,58 @@ struct Database {
 			if text.len == 0 || text.view().index_byte(0) != null {
 				return_err CommonError.InvalidArgument
 			}
-			scoped output := rebuild(this.pager, initial)?
+			scoped output := rebuild(this.files.active.pager, initial)?
 			output.commit()?
 			return snapshot.save(Path(text), output)
 		}
-		scoped fresh := rebuild(this.pager, initial)?
-		this.backing.replace(this.pager, fresh)?
-		swap_storage(this.pager, fresh)
-		this.stale = true
+		scoped fresh := rebuild(this.files.active.pager, initial)?
+		this.files.active.replace(fresh)?
+	}
+
+	// Inspect the resolved operators without starting a write transaction or
+	// evaluating the query. Even EXPLAIN VACUUM INTO must leave no file.
+	@private @readonly
+	func explain(plan Plan, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		item := plan.statement
+		db := this.schemas()?
+		frame.trace.mode = item.plan_only ? TraceMode.plan : TraceMode.operations
+		if item.kind == K.insert_kw || item.kind == K.update_kw || item.kind == K.delete_kw {
+			mutation.explain(frame, db, this.files, plan)?
+		} else {
+			if item.query != 0 {
+				scoped shape := Batch.new()?
+				reader := select_query.Reader{files: this.files, db: db}
+				reader.read_nested(frame, plan.tree, item.query, 0, Demand.description, shape)?
+			}
+			if item.kind != K.select_kw && !item.plan_only {
+				frame.trace.add(frame.data, Action.command, plan.name(item.first))?
+			}
+		}
+		frame.trace.report(frame.data, result)?
+	}
+
+	@private
+	func apply(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
+		write(this.files, this.schemas()?, this.policy, plan, input, frame, result)?
+		item := plan.statement
+		if this.directory.temp && this.files.active.slot != 1 && item.kind == K.alter_kw &&
+				(item.mode == K.rename_kw || item.mode == K.drop_kw) &&
+				(!this.policy.legacy_alter_table || item.argument != 0) {
+			this.files.refresh(this.directory)?
+			validate_temporary(this.files, this.schemas()?, frame)?
+		}
 	}
 
 	@private
 	func dispatch(plan Plan, input Execution, @borrow_mut frame Frame, @borrow_mut result Batch) Result {
 		item := plan.statement
-		if item.explain {
-			return_err CommonError.Unsupported
+		if item.kind == K.eof {
+			return
 		}
-		if item.relation.schema != 0 && !plan.name(item.relation.schema).equal_fold_ascii("main") {
-			return_err CommonError.NotFound
+		if item.explain {
+			this.acquire()?
+			frame.context.encoding = this.files.active.pager.header.encoding
+			return this.explain(plan, frame, result)
 		}
 		if item.kind == K.pragma_kw && !pragma.writes_header(plan) {
 			return this.setting(plan, frame, result)
@@ -530,23 +595,25 @@ struct Database {
 				return this.rollback()
 			case K.select_kw:
 				this.acquire()?
-				frame.context.encoding = this.pager.header.encoding
-				return select_query.execute(frame, plan.tree, this.pager, this.catalog, item.query, result)
+				frame.context.encoding = this.files.active.pager.header.encoding
+				db := this.schemas()?
+				reader := select_query.Reader{files: this.files, db: db}
+				return select_query.execute(frame, plan.tree, reader, item.query, result)
 			default:
-				this.start_writer(false)?
-				frame.context.encoding = this.pager.header.encoding
-				mark := this.pager.begin()?
-				if this.write(plan, input, frame, result) is Result.Err(problem) {
-					this.pager.rollback(mark)?
+				this.acquire()?
+				this.files.active.begin_statement()?
+				frame.context.encoding = this.files.active.pager.header.encoding
+				if this.apply(plan, input, frame, result) is Result.Err(problem) {
+					this.files.end_statement(false)?
 					if item.kind == K.insert_kw || item.kind == K.update_kw || item.kind == K.delete_kw {
 						this.counters.changes = 0
 					}
 					return_err problem
 				}
-				this.pager.release(mark)?
+				this.files.end_statement(true)?
 				if !this.in_transaction() {
 					if this.publish() is Result.Err(problem) {
-						this.pager.discard()
+						this.files.active.pager.discard()
 						return_err problem
 					}
 				}
@@ -599,7 +666,7 @@ struct Database {
 	}
 
 	func query(sql string, @vararg parameters Value[]) Result<@owned Rows> {
-		scoped plan := parser.prepare(sql)?
+		scoped plan := parser.prepare(sql, allow_empty: true)?
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
 		scoped batch := Batch.new()?
@@ -610,7 +677,7 @@ struct Database {
 	}
 
 	func execute(sql string, @vararg parameters Value[]) Result {
-		scoped plan := parser.prepare(sql)?
+		scoped plan := parser.prepare(sql, allow_empty: true)?
 		scoped frame := Frame.new()?
 		frame.init(plan.tree, parameters, this.stats()?)?
 		scoped result := Batch.new()?

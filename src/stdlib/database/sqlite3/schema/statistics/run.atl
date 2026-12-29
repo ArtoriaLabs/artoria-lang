@@ -1,0 +1,108 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/analyze.c#L977-L1372
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/analyze.c#L1392-L1498
+
+from std.database.sqlite3.btree.cursor import row_count
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.associations import Associations
+from std.database.sqlite3.schema.catalog import Catalog, Entry, schema_table
+from std.database.sqlite3.schema.index import IndexSpec
+import std.database.sqlite3.schema.statistics.sample
+import std.database.sqlite3.schema.statistics.table as stats
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+from std.text import StringBuilder
+
+@private
+func collect(@borrow_mut frame Frame, catalog Catalog, store Pager, entry Entry, indexes Associations,
+		only Entry?, limit usize, @borrow_mut samples stats.Samples) Result {
+	name := catalog.text(entry.name)?
+	if name.prefix(7).equal_fold_ascii("sqlite_") {
+		return
+	}
+	owner := frame.string_value(name)?
+	scoped layout := Layout.new()?
+	scoped table := Table.new()?
+	table.describe_table(catalog.definition(entry)?, name, layout)?
+	scoped out := StringBuilder.new()?
+	var covered bool
+	position := indexes.first(name)?
+	for position != 0 {
+		index := catalog.entries.at(position - 1)?
+		position = indexes.next(position)?
+		if requested := only {
+			if index.rowid != requested.rowid {
+				continue
+			}
+		}
+		scoped spec := IndexSpec.new()?
+		scoped evaluator := Frame.new()?
+		spec.prepare(evaluator, frame, catalog, index, table, layout)?
+		covered = covered || spec.filter == 0
+		out.clear()
+		if sample.index(store, index.root, spec.keys.prefix(spec.prefix), limit, out, partial: spec.filter != 0)? {
+			label := frame.string_value(catalog.text(index.name)?)?
+			samples.append(frame, owner, label, out.text())?
+		}
+	}
+	if only != null {
+		return
+	}
+	out.clear()
+	if table.without_rowid {
+		if sample.index(store, entry.root, table.primary_key()?, limit, out)? {
+			samples.append(frame, owner, owner, out.text())?
+		}
+	} else if !covered {
+		rows := row_count(store, entry.root)?
+		if rows != 0 {
+			out.write(rows)?
+			samples.append(frame, owner, Cell{}, out.text())?
+		}
+	}
+}
+
+func analyze(@borrow_mut frame Frame, @borrow_mut catalog Catalog, @borrow_mut store Pager,
+		plan Plan, limit usize) Result {
+	var selected Entry?
+	relation := plan.statement.relation
+	if relation.name != 0 && (relation.schema != 0 || !plan.table_name().equal_fold_ascii("main")) {
+		if schema_table(plan.table_name()) {
+			return stats.ensure(catalog, store)
+		}
+		selected = catalog.find(plan.table_name())?
+	}
+	stats.ensure(catalog, store)?
+	stats.remove(frame, catalog, store, selected, include_counts: false)?
+	scoped samples := stats.Samples.new()?
+	entry := catalog.find(stats.name, K.table_kw)?
+	samples.open(frame, catalog, store, entry, selected)?
+	if samples.table.fields.len != 3 {
+		return_err CommonError.InvalidValue
+	}
+	scoped indexes := Associations.new()?
+	indexes.build(catalog, newest_first: true)?
+	if target := selected {
+		if target.kind == K.index_kw {
+			parent := catalog.find(catalog.text(target.table)?, K.table_kw)?
+			collect(frame, catalog, store, parent, indexes, selected, limit, samples)?
+		} else if target.kind == K.table_kw {
+			collect(frame, catalog, store, target, indexes, null, limit, samples)?
+		}
+	} else {
+		for i in usize(0)..catalog.entries.len {
+			item := catalog.entries[catalog.entries.len - 1 - i]
+			if item.kind == K.table_kw {
+				collect(frame, catalog, store, item, indexes, null, limit, samples)?
+			}
+		}
+	}
+	samples.save(frame, catalog, store)?
+}

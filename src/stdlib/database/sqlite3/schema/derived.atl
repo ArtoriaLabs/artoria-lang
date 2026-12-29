@@ -1,0 +1,124 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L2060-L2180
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/select.c#L2227-L2320
+
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.schemas import Schemas
+from std.database.sqlite3.btree.layout import Kind
+from std.database.sqlite3.btree.ordered import Ordered
+from std.database.sqlite3.btree.vacuum.roots import create_root
+from std.database.sqlite3.data.affinity import Affinity
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.format.encode import Encoder
+from std.database.sqlite3.query.labels import disambiguate
+import std.database.sqlite3.query.run as select_query
+from std.database.sqlite3.schema.catalog import Catalog
+from std.database.sqlite3.schema.rewrite.source import quoted
+from std.database.sqlite3.syntax.keywords import Kind as K, keyword
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Labels
+from std.database.sqlite3.value import Value
+from std.database.sqlite3.vm.frame import Frame
+
+@private @pure
+func type_name_of(kind Affinity) string => switch kind {
+	Affinity.integer => " INT",
+	Affinity.text => " TEXT",
+	Affinity.numeric => " NUM",
+	Affinity.real => " REAL",
+	_ => "",
+}
+
+@private @pure
+func estimate(name string) Result<usize> {
+	width := checked(name.len + 2)?
+	for c in name.view() {
+		if c == '"' {
+			width = checked(width + 1)?
+		}
+	}
+	return width
+}
+
+@private @pure
+func needs_quotes(name string) Result<bool> {
+	data := name.view()
+	if data.len == 0 || data[0].is_ascii_digit() {
+		return true
+	}
+	for c in data {
+		if !c.is_ascii_letter() && !c.is_ascii_digit() && c != '_' {
+			return true
+		}
+	}
+	return keyword(data)? != K.word
+}
+
+@private
+func identifier(@borrow_mut out bytes, name string) Result {
+	if needs_quotes(name)? {
+		scoped escaped := quoted(name)?
+		return out.extend(escaped)
+	}
+	return out.extend(name)
+}
+
+@private
+func declaration(name string, layout Layout) Result<@owned string> {
+	size := estimate(name)?
+	for label in layout.labels {
+		width := estimate(label)?
+		size = checked(size + width + 5)?
+	}
+	multiline := size >= 50
+	pending sql := bytes.new(checked(size + 16)?)?
+	sql.extend("CREATE TABLE ")?
+	identifier(sql, name)?
+	sql.append('(')?
+	for i, field in layout.columns {
+		if i != 0 {
+			sql.append(',')?
+		}
+		if multiline {
+			sql.extend("\n  ")?
+		}
+		identifier(sql, layout.labels.at(i)?)?
+		sql.extend(type_name_of(field.property.affinity))?
+	}
+	if multiline {
+		sql.append(10)?
+	}
+	sql.append(')')?
+	return move(sql).take_string()
+}
+
+// CTAS stores the projected values directly. There are no inherited
+// constraints or indexes, and rowids follow the result order.
+func create(@borrow_mut files Files, db Schemas, @borrow_mut catalog Catalog, @borrow_mut frame Frame, plan Plan) Result {
+	scoped rows := Batch.new()?
+	select_query.execute(frame, plan.tree, select_query.Reader{files: files, db: db}, plan.statement.query, rows, Labels.schema)?
+	disambiguate(rows.layout)?
+	name := plan.table_name()
+	scoped sql := declaration(name, rows.layout)?
+	root := create_root(files.active.pager)?
+	scoped builder := Ordered.new()?
+	builder.start(Kind.table_leaf)
+	scoped encoder := Encoder.new()?
+	encoder.configure(files.active.pager.header)
+	scoped payload := bytes.new()?
+	var rowid int64
+	for index in usize(0)..rows.count {
+		encoder.clear()
+		for cell in rows.row(index)? {
+			encoder.append(cell.read(frame.data.view())?)?
+		}
+		payload.clear()
+		encoder.write(payload)?
+		rowid = checked(rowid + 1)?
+		builder.record(files.active.pager, rowid, payload.view())?
+	}
+	builder.finish(files.active.pager, root)?
+	catalog.add(K.table_kw, name, name, root, Value.Text(sql))?
+}

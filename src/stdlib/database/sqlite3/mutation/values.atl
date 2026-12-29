@@ -14,8 +14,8 @@ from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.value import Kind
 from std.database.sqlite3.vm.evaluate import evaluate
-from std.database.sqlite3.vm.resolve import bind
-from std.database.sqlite3.vm.frame import Frame, Context
+from std.database.sqlite3.vm.resolve import bind_schema
+from std.database.sqlite3.vm.frame import Frame, Usage, Context
 from std.memory.ownership import swap_storage
 from std.errors import CommonError
 
@@ -33,6 +33,31 @@ func compatible(value Cell, field Field) bool {
 	}
 }
 
+@private
+func store_value(@borrow_mut frame Frame, plan Plan, strict bool, field Field,
+		@borrow_mut row Cell[], index usize, source Cell, mode K) Result<bool> {
+	value := source
+	if field.required && value.is_null() {
+		policy := mode == K.eof ? field.conflict : mode
+		if policy == K.ignore_kw {
+			return false
+		}
+		if policy != K.replace_kw || field.initial == 0 {
+			return_err CommonError.InvalidValue
+		}
+		value = evaluate(frame, plan.tree, field.initial, row)?
+		if value.is_null() {
+			return_err CommonError.InvalidValue
+		}
+	}
+	value = apply(frame.data, value, field.property.affinity)?
+	if strict && !compatible(value, field) {
+		return_err CommonError.InvalidValue
+	}
+	row.set(index, value)?
+	return true
+}
+
 struct Validation {
 	var frame Frame
 	var generated, checks List<usize>
@@ -44,18 +69,17 @@ struct Validation {
 		return result
 	}
 
-	@private
 	func prepare(plan Plan, table Table, layout Layout, state Context) Result {
 		this.frame.configure(plan.tree, state)?
 		schedule(this.frame, plan.tree, layout, table, this.generated)?
 		for field in table.fields {
 			if field.initial != 0 {
-				bind(this.frame, plan.tree, field.initial, layout)?
+				bind_schema(this.frame, plan.tree, field.initial, layout, Usage.initial)?
 			}
 		}
 		for rule in plan.rules {
 			if rule.kind == K.check_kw {
-				bind(this.frame, plan.tree, rule.value, layout)?
+				bind_schema(this.frame, plan.tree, rule.value, layout, Usage.check)?
 				this.checks.append(rule.value)?
 			}
 		}
@@ -75,42 +99,24 @@ struct Validation {
 		return result
 	}
 
+	// Resolve NOT NULL ON CONFLICT REPLACE on the inputs first. Each
+	// generated column then sees the final values of its dependencies.
+	// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/insert.c#L2007-L2149
 	@private
-	func compute(plan Plan, table Table, @borrow_mut row Cell[]) Result {
+	func validate(plan Plan, table Table, @borrow_mut row Cell[], mode K) Result<bool> {
 		for i, info in table.fields {
 			if info.generated == 0 {
 				value := row.at(i)?
-				row.set(i, apply(this.frame.data, value, info.property.affinity)?)?
+				if !store_value(this.frame, plan, table.strict, info, row, i, value, mode)? {
+					return false
+				}
 			}
 		}
 		for i in this.generated {
 			info := table.fields.at(i)?
 			value := evaluate(this.frame, plan.tree, info.generated, row)?
-			row.set(i, apply(this.frame.data, value, info.property.affinity)?)?
-		}
-	}
-
-	@private
-	func validate(plan Plan, table Table, @borrow_mut row Cell[], mode K) Result<bool> {
-		for i, info in table.fields {
-			value := row.at(i)?
-			if info.required && value.is_null() {
-				policy := mode == K.eof ? info.conflict : mode
-				if policy == K.ignore_kw {
-					return false
-				}
-				if policy != K.replace_kw || info.initial == 0 {
-					return_err CommonError.InvalidValue
-				}
-				fallback := evaluate(this.frame, plan.tree, info.initial, row)?
-				value = apply(this.frame.data, fallback, info.property.affinity)?
-				if value.is_null() {
-					return_err CommonError.InvalidValue
-				}
-				row.set(i, value)?
-			}
-			if table.strict && !compatible(value, info) {
-				return_err CommonError.InvalidValue
+			if !store_value(this.frame, plan, table.strict, info, row, i, value, mode)? {
+				return false
 			}
 		}
 		for id in this.checks {
@@ -127,10 +133,6 @@ struct Validation {
 
 	func check(@borrow_mut data bytes, plan Plan, table Table, @borrow_mut row Cell[], mode K) Result<bool> {
 		swap_storage(this.frame.data, data)
-		if this.compute(plan, table, row) is Result.Err(reason) {
-			swap_storage(this.frame.data, data)
-			return_err reason
-		}
 		passed := this.validate(plan, table, row, mode)
 		swap_storage(this.frame.data, data)
 		return passed

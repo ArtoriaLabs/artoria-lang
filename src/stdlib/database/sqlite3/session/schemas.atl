@@ -1,0 +1,154 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// SQLite searches temp, then main, then attached schemas in attachment order.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L337-L402
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/attach.c#L49-L61
+
+from std.database.sqlite3.schema.catalog import Catalog, schema_table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.errors import CommonError
+
+@pure
+func temporary_catalog(name string) bool =>
+	name.equal_fold_ascii("sqlite_temp_schema") || name.equal_fold_ascii("sqlite_temp_master")
+
+@private @pure
+func matches(catalog Catalog, name string, kind K) Result<bool> {
+	if entry := catalog.lookup(name, kind)? {
+		return kind != K.eof || entry.kind != K.index_kw
+	}
+	return false
+}
+
+struct Named {
+	@owned var label string
+	var catalog Catalog
+
+	func new(alias string) {
+		pending this.label = alias.clone()?
+		pending this.catalog = Catalog.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.catalog.destroy()
+		this.label.destroy()
+	}
+}
+
+// Keep compiled schema programs independent from page changes. Trigger
+// bodies can then borrow any definition while writing to another image.
+struct Directory {
+	var main Catalog
+	var extra List<@owned Named>
+	var temp bool
+
+	@pure
+	func number(index usize) Result<usize> => checked(index + (this.temp ? usize(1) : usize(2)))
+
+	@pure
+	func position(slot usize) Result<usize> {
+		offset := this.temp ? usize(1) : usize(2)
+		if slot < offset || slot - offset >= this.extra.len {
+			return_err CommonError.NotFound
+		}
+		return slot - offset
+	}
+
+	@pure
+	func at(slot usize) Result<@borrow(this) Schemas> {
+		if slot == 0 {
+			return Schemas{catalog: this.main, label: "main", directory: this}
+		}
+		@borrow other := this.extra.at(this.position(slot)?)?
+		return Schemas{catalog: other.catalog, label: other.label, slot: slot, directory: this}
+	}
+
+	@no_heap
+	func at_mut(slot usize) Result<@borrow_mut(this) Catalog> {
+		if slot == 0 {
+			return this.main
+		}
+		index := this.position(slot)?
+		@borrow_mut other := this.extra.at_mut(index)?
+		return other.catalog
+	}
+
+	@pure
+	func find_schema(name string) usize? {
+		if name.equal_fold_ascii("main") {
+			return 0
+		}
+		for i, other in this.extra {
+			if other.label.equal_fold_ascii(name) {
+				return this.temp ? i + 1 : i + 2
+			}
+		}
+		return null
+	}
+}
+
+// Slot zero is main, slot one is temp. The remaining entries are in
+// attachment order. DETACH compacts those slots between statements.
+struct Schemas {
+	@required @readonly @borrow var catalog Catalog
+	@required @readonly @borrow var label string
+	@required @readonly @borrow var directory Directory
+	var slot usize
+
+	@pure
+	func trigger_table(plan Plan) Result<usize?> {
+		def := plan.statement.definition
+		if def.table_schema != 0 {
+			return this.find_schema(plan.name(def.table_schema))
+		}
+		if this.slot == 1 {
+			return this.locate("", plan.name(def.table))
+		}
+		return this.slot
+	}
+
+	@pure
+	func find_schema(name string) usize? => this.directory.find_schema(name)
+
+	@pure
+	func named(name string) Result<usize> {
+		if number := this.find_schema(name) {
+			return number
+		}
+		return_err CommonError.NotFound
+	}
+
+	@pure
+	func locate(schema, name string, kind K = K.eof) Result<usize?> {
+		if schema.len != 0 {
+			return this.named(schema)?
+		}
+		if this.directory.extra.len == 0 {
+			return 0
+		}
+		if schema_table(name) {
+			return 0
+		}
+		if temporary_catalog(name) {
+			return 1
+		}
+		if this.directory.temp && matches((this.directory.extra.at(0)?).catalog, name, kind)? {
+			return 1
+		}
+		if matches(this.directory.main, name, kind)? {
+			return 0
+		}
+		for i, other in this.directory.extra {
+			if (!this.directory.temp || i != 0) && matches(other.catalog, name, kind)? {
+				return this.directory.number(i)?
+			}
+		}
+		return null
+	}
+
+	@pure
+	func position(number usize) Result<usize> => this.directory.position(number)
+}

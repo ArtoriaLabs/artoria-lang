@@ -5,16 +5,13 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L3762-L3908
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/in-operator.md
 
-from std.collections.order import argsort_indices
-from std.database.sqlite3.data.affinity import apply
 from std.database.sqlite3.data.cells import Cell
-from std.database.sqlite3.data.compare import compare, Collation
 from std.database.sqlite3.data.layout import Batch, Property
-from std.database.sqlite3.format.header import Encoding
 from std.database.sqlite3.syntax.tree import Tree, Op
-from std.database.sqlite3.value import Kind
-from std.database.sqlite3.vm.compare import collation, conversion
 from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.scope import Capture
+import std.database.sqlite3.vm.membership
+from std.database.sqlite3.value import Kind
 from std.errors import CommonError
 from std.memory.ownership import swap_storage
 
@@ -30,23 +27,11 @@ interface Queries {
 		demand Demand, @borrow_mut output Batch) Result
 }
 
-@private
-struct Order {
-	@readonly @required @borrow var values Cell[]
-	@readonly @required @borrow var data byte[]
-	var encoding Encoding
-	var rule Collation
-
-	@pure
-	func before(left, right usize) Result<bool> =>
-		compare(this.values.at(left)?, this.data, this.values.at(right)?, this.data, this.rule, this.encoding)? < 0
-}
-
 // Re-enter only a SELECT whose binding actually depends on outer data.
 // Retain the calculated result in the parent statement's byte arena.
 @private
 func execute(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Queries?,
-		demand Demand, left Property) Result<usize> {
+		demand Demand, left Capture[]) Result<usize> {
 	slot := frame.get(id).offset
 	if (frame.scopes.queries.at(slot)?).ready {
 		return slot
@@ -64,27 +49,14 @@ func execute(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Q
 		depth := frame.scopes.active.len
 		reader.read_nested(frame, tree, statement, depth, demand, result)?
 		frame.leave()?
-		if demand != Demand.existence && demand != Demand.record {
+		if demand == Demand.first {
 			if result.layout.len() != 1 {
 				return_err CommonError.LengthMismatch
 			}
 			right := (result.layout.columns.at(0)?).property
-			@borrow_mut input := frame.slots.at_mut(id)?
-			// A scalar SELECT lends the affinity of its first result, but
-			// a comparison against an IN set uses the column collation too.
-			input.property = Property{affinity: right.affinity}
-			if demand == Demand.all {
-				input.property = right
-				affinity := conversion(right.affinity, left.affinity)
-				for @borrow_mut item in result.values {
-					item = apply(frame.data, item, affinity)?
-				}
-				order := Order{values: result.values.view(), data: frame.data.view(),
-					encoding: frame.context.encoding, rule: collation(left, right)}
-				scoped indices := argsort_indices(result.count, order)?
-				@borrow_mut part := frame.scopes.queries.at_mut(slot)?
-				swap_storage(part.ordering, indices)
-			}
+			(frame.slots.at_mut(id)?).property = Property{affinity: right.affinity}
+		} else if demand == Demand.all {
+			membership.prepare(frame.data, frame.context.encoding, frame.scopes.queries.at_mut(slot)?, result, left)?
 		}
 		@borrow_mut nested := frame.scopes.queries.at_mut(slot)?
 		swap_storage(nested.result, result)
@@ -100,7 +72,7 @@ func execute(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Q
 // Release transient table rows and comparison keys after each invocation.
 // A nested uncorrelated query may have retained data past our initial
 // mark. Preserve that prefix and the one scalar crossing this boundary.
-@private @no_heap
+@no_heap
 func restore(@borrow_mut frame Frame, start usize, result Cell) Result<Cell> {
 	keep := start > frame.scopes.retained ? start : frame.scopes.retained
 	if frame.data.len == keep {
@@ -123,14 +95,17 @@ func restore(@borrow_mut frame Frame, start usize, result Cell) Result<Cell> {
 
 // A row-valued subquery is run once for all of its columns. The
 // caller consumes the cells before evaluating the next expression.
-func first_row(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Queries?) Result<usize> =>
-	execute(frame, tree, id, row, queries, Demand.record, Property{})
+func first_row(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Queries?) Result<usize> {
+	var empty Capture[0]
+	return execute(frame, tree, id, row, queries, Demand.record, empty[..])?
+}
 
 func scalar(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Queries?) Result<Cell> {
 	start := frame.data.len
 	exists := tree.node(id).op == Op.exists
 	demand := exists ? Demand.existence : Demand.first
-	slot := execute(frame, tree, id, row, queries, demand, Property{})?
+	var empty Capture[0]
+	slot := execute(frame, tree, id, row, queries, demand, empty[..])?
 	value := (frame.scopes.queries.at(slot)?).result.values.get(0) ?? Cell{}
 	if exists {
 		value = Cell.boolean((frame.scopes.queries.at(slot)?).result.count != 0)
@@ -139,41 +114,9 @@ func scalar(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Qu
 }
 
 func contains(@borrow_mut frame Frame, tree Tree, id usize, row Cell[], queries Queries?,
-		value Cell, left Property) Result<Cell> {
+		@borrow_mut key Capture[]) Result<Cell> {
 	start := frame.data.len
-	slot := execute(frame, tree, id, row, queries, Demand.all, left)?
-	result := probe(frame, id, slot, value, left)?
+	slot := execute(frame, tree, id, row, queries, Demand.all, key)?
+	result := membership.probe(frame.data, frame.context.encoding, frame.scopes.queries.at(slot)?, key)?
 	return restore(frame, start, result)
-}
-
-@private
-func probe(@borrow_mut frame Frame, id, slot usize, value Cell, left Property) Result<Cell> {
-	@borrow nested := frame.scopes.queries.at(slot)?
-	if nested.result.count == 0 {
-		return Cell.boolean(false)
-	}
-	if value.is_null() {
-		return Cell{}
-	}
-	right := frame.property(id)
-	key := apply(frame.data, value, conversion(left.affinity, right.affinity))?
-	rule := collation(left, right)
-	var first usize
-	end := nested.ordering.len
-	for first < end {
-		mid := first + (end - first) / 2
-		candidate := nested.result.values.at(nested.ordering.at(mid)?)?
-		order := compare(key, frame.data.view(), candidate, frame.data.view(), rule, frame.context.encoding)?
-		if order == 0 {
-			return Cell.boolean(true)
-		}
-		if order < 0 {
-			end = mid
-		} else {
-			first = checked(mid + 1)?
-		}
-	}
-	// ASC places all NULLs first. A miss in a set containing one is unknown.
-	smallest := nested.result.values.at(nested.ordering.at(0)?)?
-	return smallest.is_null() ? Cell{} : Cell.boolean(false)
 }

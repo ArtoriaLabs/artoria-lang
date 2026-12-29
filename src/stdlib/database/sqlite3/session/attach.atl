@@ -1,0 +1,117 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/attach.c#L74-L362
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Layout
+from std.database.sqlite3.disk.database import Disk
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.pager.backing import Backing
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.session.store import Store
+from std.database.sqlite3.session.schemas import Directory, Named
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.syntax.tree import Op
+from std.database.sqlite3.vm.evaluate import evaluate
+from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.vm.resolve import bind
+from std.errors import CommonError
+from std.fs.options import OpenMode
+from std.fs.path import Path
+
+@private
+func argument(plan Plan, @borrow_mut frame Frame, id usize) Result<@owned string> {
+	node := plan.tree.node(id)
+	if node.op == Op.column && node.left == 0 {
+		return plan.name(node.token).clone()
+	}
+	var empty Cell[0]
+	scoped layout := Layout.new()?
+	bind(frame, plan.tree, id, layout)?
+	value := evaluate(frame, plan.tree, id, empty[..])?
+	data := value.read(frame.data.view())?
+	text := data.as_text()?
+	if text.view().index_byte(0) != null {
+		return_err CommonError.InvalidArgument
+	}
+	return text.clone()
+}
+
+@private
+func open_file(path string, slot usize, encoding Encoding) Result<@owned Store> {
+	pending pages := Pager.memory(encoding: encoding)?
+	if path.len == 0 || path == ":memory:" {
+		return Store.new(slot, move(pages), Backing.Memory)
+	}
+	pending storage := Backing.File(Disk.new(Path(path), OpenMode.create)?)
+	pending db := Store.new(slot, move(pages), move(storage))?
+	db.acquire()?
+	if db.pager.header.encoding != encoding {
+		return_err CommonError.InvalidValue
+	}
+	db.unlock()?
+	return move(db)
+}
+
+@private
+func add(@borrow_mut files Files, @borrow_mut schemas Directory, label, path string, slot usize) Result {
+	pending db := open_file(path, slot, files.active.pager.header.encoding)?
+	pending entry := Named.new(label)?
+	db.refresh(entry.catalog)?
+	db.inherit(files.active.transactions)?
+	width := checked(files.attached.len + 1)?
+	files.attached.ensure_capacity(width)?
+	schemas.extra.ensure_capacity(width)?
+	if slot == 1 {
+		files.attached.insert(0, move(db))?
+		schemas.extra.insert(0, move(entry))?
+		schemas.temp = true
+	} else {
+		files.attached.append_reserved(move(db))?
+		schemas.extra.append_reserved(move(entry))?
+	}
+}
+
+func temporary(@borrow_mut files Files, @borrow_mut schemas Directory) Result =>
+	add(files, schemas, "temp", "", 1)
+
+@private
+func detach(@borrow_mut files Files, @borrow_mut schemas Directory, slot usize) Result {
+	index := schemas.position(slot)?
+	if slot == 1 || (files.attached.at(index)?).accessed {
+		return_err CommonError.InvalidArgument
+	}
+	scoped removed := files.attached.remove(index)?
+	scoped entry := schemas.extra.remove(index)?
+	for i in index..files.attached.len {
+		@borrow_mut other := files.attached.at_mut(i)?
+		other.slot = schemas.number(i)?
+	}
+	removed.close()?
+}
+
+func change(@borrow_mut files Files, @borrow_mut schemas Directory, plan Plan, @borrow_mut frame Frame) Result {
+	item := plan.statement
+	scoped label := argument(plan, frame, item.destination)?
+	if label.equal_fold_ascii("main") || label.equal_fold_ascii("temp") {
+		return_err CommonError.InvalidArgument
+	}
+	if slot := schemas.find_schema(label) {
+		if item.kind == K.attach_kw {
+			return_err CommonError.AlreadyExists
+		}
+		return detach(files, schemas, slot)
+	}
+	if item.kind != K.attach_kw {
+		return_err CommonError.NotFound
+	}
+	number := schemas.number(schemas.extra.len)?
+	if number > 126 {
+		return_err CommonError.Bounds
+	}
+	scoped path := argument(plan, frame, item.argument)?
+	add(files, schemas, label, path, number)?
+}

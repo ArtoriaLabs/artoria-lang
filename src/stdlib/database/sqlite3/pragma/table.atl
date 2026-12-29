@@ -5,19 +5,21 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pragma.c#L1211-L1368
 
 from std.database.sqlite3.data.cells import Cell
-from std.database.sqlite3.data.layout import Batch, Column, Layout
+from std.database.sqlite3.data.layout import Batch, Layout
 from std.database.sqlite3.schema.catalog import Catalog, category, schema_table
 from std.database.sqlite3.schema.table import Table, rule_at, type_name
 from std.database.sqlite3.syntax.keywords import Kind as K
 from std.database.sqlite3.syntax.plans import Plan
 from std.database.sqlite3.vm.frame import Frame
+from std.database.sqlite3.session.schemas import temporary_catalog
+
 from std.database.sqlite3.syntax.parse import prepare
 
-func columns(@borrow_mut output Batch, @vararg names string[]) Result {
-	for name in names {
-		output.layout.add(name, Column{})?
-	}
+interface Views {
+	@readonly
+	func describe_columns(@borrow_mut frame Frame, number usize, plan Plan, @borrow_mut columns Batch) Result
 }
+
 
 @private
 func default_value(@borrow_mut frame Frame, plan Plan, first usize) Result<Cell> {
@@ -65,17 +67,49 @@ func describe(@borrow_mut frame Frame, plan Plan, extended bool, @borrow_mut out
 	}
 }
 
-func info(@borrow_mut frame Frame, catalog Catalog, name string, extended bool, @borrow_mut output Batch) Result {
-	columns(output, "cid", "name", "type", "notnull", "dflt_value", "pk")?
-	if extended {
-		columns(output, "hidden")?
+@private
+func view_info(@borrow_mut frame Frame, views Views, number usize, plan Plan, extended bool, @borrow_mut output Batch) Result {
+	scoped shape := Batch.new()?
+	scoped child := Frame.new()?
+	child.context = frame.context
+	child.track_types = true
+	views.describe_columns(child, number, plan, shape)?
+	for index, column in shape.layout.columns {
+		var row Cell[7]
+		row[0] = Cell.integer(int64.try_from(index)?)
+		row[1] = frame.string_value(shape.layout.labels.at(index)?)?
+		id := column.property.declaration
+		if id == 0 {
+			row[2] = frame.string_value("")?
+		} else {
+			row[2] = frame.string_value(child.declarations.at(usize(id) - 1)?)?
+		}
+		row[3] = Cell.integer(0)
+		row[5] = Cell.integer(0)
+		if extended {
+			row[6] = Cell.integer(0)
+			output.append(row)?
+		} else {
+			output.append(row[..6])?
+		}
 	}
-	if schema_table(name) {
+}
+
+func info(@borrow_mut frame Frame, views Views, catalog Catalog, number usize, name string, extended bool,
+		@borrow_mut output Batch) Result {
+	output.columns("cid", "name", "type", "notnull", "dflt_value", "pk")?
+	if extended {
+		output.columns("hidden")?
+	}
+	if schema_table(name) || (number == 1 && temporary_catalog(name)) {
 		scoped schema := prepare("CREATE TABLE sqlite_schema(type TEXT,name TEXT,tbl_name TEXT,rootpage INT,sql TEXT)")?
 		return describe(frame, schema, extended, output)
 	}
 	if table := catalog.lookup(name, K.table_kw)? {
 		return describe(frame, catalog.definition(table)?, extended, output)
+	}
+	if entry := catalog.lookup(name, K.view_kw)? {
+		return view_info(frame, views, number, catalog.definition(entry)?, extended, output)
 	}
 }
 
@@ -92,8 +126,11 @@ func entry_row(@borrow_mut frame Frame, @borrow_mut output Batch, schema, name, 
 	output.append(row)?
 }
 
-func tables(@borrow_mut frame Frame, catalog Catalog, filter string, include_temp bool, @borrow_mut output Batch) Result {
-	columns(output, "schema", "name", "type", "ncol", "wr", "strict")?
+func tables(@borrow_mut frame Frame, views Views, catalog Catalog, number usize, label, filter string,
+		@borrow_mut output Batch) Result {
+	if output.layout.len == 0 {
+		output.columns("schema", "name", "type", "ncol", "wr", "strict")?
+	}
 	for i in usize(0)..catalog.entries.len {
 		entry := catalog.entries[catalog.entries.len - 1 - i]
 		if entry.kind != K.table_kw && entry.kind != K.view_kw {
@@ -103,14 +140,28 @@ func tables(@borrow_mut frame Frame, catalog Catalog, filter string, include_tem
 		if filter.len != 0 && !filter.equal_fold_ascii(name) {
 			continue
 		}
-		def := (catalog.definition(entry)?).statement.definition
+		@borrow plan := catalog.definition(entry)?
+		def := plan.statement.definition
 		kind := def.virtual ? "virtual" : category(entry.kind)
-		entry_row(frame, output, "main", name, kind, def.count, def.without_rowid, def.strict)?
+		count := def.count
+		if entry.kind == K.view_kw {
+			scoped child := Frame.new()?
+			child.context = frame.context
+			scoped shape := Batch.new()?
+			// table_list also lists invalid views. SQLite reports zero
+			// columns when a referenced table is no longer available.
+			switch views.describe_columns(child, number, plan, shape) {
+				case .Success:
+					count = shape.layout.len
+				case .Err(_):
+					count = 0
+			}
+		}
+		entry_row(frame, output, label, name, kind, count, def.without_rowid, def.strict)?
 	}
-	if filter.len == 0 || schema_table(filter) {
-		entry_row(frame, output, "main", "sqlite_schema", "table", 5, false, false)?
-	}
-	if include_temp && (filter.len == 0 || filter.equal_fold_ascii("sqlite_temp_schema")) {
-		entry_row(frame, output, "temp", "sqlite_temp_schema", "table", 5, false, false)?
+	master := number == 1 ? "sqlite_temp_master" : "sqlite_master"
+	if filter.len == 0 || filter.equal_fold_ascii(master) {
+		name := number == 1 ? "sqlite_temp_schema" : "sqlite_schema"
+		entry_row(frame, output, label, name, "table", 5, false, false)?
 	}
 }

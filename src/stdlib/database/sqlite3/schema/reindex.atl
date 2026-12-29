@@ -1,0 +1,145 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L5564-L5644
+
+from std.database.sqlite3.data.compare import Collation
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.schema.associations import Associations
+from std.database.sqlite3.schema.catalog import Catalog, Entry, schema_table
+from std.database.sqlite3.schema.index import IndexSpec
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.storage.scan import Bounds, scan
+from std.database.sqlite3.storage.write import rebuild, write_rows
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan
+from std.database.sqlite3.vm.frame import Frame
+from std.errors import CommonError
+
+@private struct Selection {
+	var all, expressions bool
+	var rule Collation?
+	var target Entry?
+
+	@no_heap
+	func choose(catalog Catalog, plan Plan) Result {
+		input := plan.statement.relation
+		if input.name == 0 {
+			this.all = true
+			return
+		}
+		name := plan.table_name()
+		if input.schema == 0 {
+			switch Collation.parse(name) {
+				case .Success(collation):
+					this.rule = collation
+					return
+				case .Err(_):
+					this.expressions = name.equal_fold_ascii("expressions")
+			}
+		}
+		this.target = catalog.lookup(name)?
+		if this.target == null && !this.expressions && !schema_table(name) {
+			return_err CommonError.NotFound
+		}
+	}
+
+	@pure
+	func matches(entry Entry, index Entry) bool {
+		if selected := this.target {
+			return entry.rowid == selected.rowid || index.rowid == selected.rowid
+		}
+		return this.all
+	}
+
+	@pure
+	func uses(spec IndexSpec, table Table) Result<bool> {
+		if collation := this.rule {
+			for key in spec.keys {
+				if key.rule == collation {
+					return true
+				}
+			}
+		}
+		if this.expressions {
+			for part in spec.parts.prefix(spec.prefix) {
+				if part.expr != 0 || (table.fields.at(part.slot)?).generated != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+}
+
+@private
+func table_indexes(store Pager, catalog Catalog, entry Entry, indexes Associations, request Selection,
+		table Table, rows Batch, @borrow_mut selected List<Entry>) Result {
+	position := indexes.first(catalog.text(entry.name)?)?
+	for position != 0 {
+		index := catalog.entries.at(position - 1)?
+		position = indexes.next(position)?
+		if request.matches(entry, index) {
+			selected.append(index)?
+		} else if request.expressions || request.rule != null {
+			scoped evaluator := Frame.new()?
+			evaluator.context.encoding = store.header.encoding
+			if index.plan != 0 {
+				evaluator.configure((catalog.definition(index)?).tree, evaluator.context)?
+			}
+			scoped spec := IndexSpec.new()?
+			spec.describe(evaluator, catalog, index, table, rows.layout)?
+			if request.uses(spec, table)? {
+				selected.append(index)?
+			}
+		}
+	}
+}
+
+// Read a table at most once, even when several expression indexes or
+// collations need rebuilding. Discard its row arena before the next table.
+func execute(@borrow_mut store Pager, catalog Catalog, plan Plan, parent Frame) Result {
+	var request Selection
+	request.choose(catalog, plan)?
+	scoped indexes := Associations.new()?
+	indexes.build(catalog)?
+	scoped selected := List<Entry>.new()?
+	for entry in catalog.entries {
+		if entry.kind != K.table_kw {
+			continue
+		}
+		name := catalog.text(entry.name)?
+		if only := request.target {
+			if !request.expressions && !(catalog.text(only.table)?).equal_fold_ascii(name) {
+				continue
+			}
+		}
+		@borrow definition := catalog.definition(entry)?
+		scoped rows := Batch.new()?
+		scoped table := Table.new()?
+		table.describe_table(definition, name, rows.layout)?
+		selected.clear()
+		table_indexes(store, catalog, entry, indexes, request, table, rows, selected)?
+		primary := table.without_rowid && request.matches(entry, entry)
+		if table.without_rowid {
+			if rule := request.rule {
+				for key in table.primary_key()? {
+					primary = primary || key.rule == rule
+				}
+			}
+		}
+		if selected.len == 0 && !primary {
+			continue
+		}
+		scoped frame := Frame.new()?
+		frame.context = parent.context
+		scan(frame, store, entry.root, definition, table, Bounds{}, rows)?
+		if primary {
+			write_rows(store, entry.root, table, rows, frame.data.view())?
+		}
+		for index in selected {
+			rebuild(frame, catalog, index, table, rows, store)?
+		}
+	}
+}

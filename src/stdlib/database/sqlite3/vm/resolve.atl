@@ -10,10 +10,11 @@ from std.database.sqlite3.data.compare import Collation
 from std.database.sqlite3.data.layout import Layout
 from std.database.sqlite3.data.numbers import literal
 from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.shape import comparison, width
 from std.database.sqlite3.syntax.tree import Tree, Op, Node, Flags
 from std.database.sqlite3.value import Kind
-from std.database.sqlite3.vm.frame import Frame, Input, Operand
-from std.database.sqlite3.vm.routines import find as routine_of
+from std.database.sqlite3.vm.frame import Frame, Input, Operand, Usage
+from std.database.sqlite3.vm.routines import Routine, find as routine_of
 from std.database.sqlite3.vm.functions import valid_arity
 from std.encoding.hex import decode
 from std.errors import CommonError
@@ -32,6 +33,10 @@ func constant(@borrow_mut frame Frame, tree Tree, index usize) Result<Cell> {
 		case K.null_kw:
 			return Cell{}
 		default:
+			// A bare name after DEFAULT is a text literal.
+			if tree.source.at(index).name() {
+				return frame.string_value(text)
+			}
 			return_err CommonError.InvalidArgument
 	}
 }
@@ -39,8 +44,21 @@ func constant(@borrow_mut frame Frame, tree Tree, index usize) Result<Cell> {
 @private
 func column(@borrow_mut frame Frame, tree Tree, node Node, layout Layout, depth usize) Result<Operand> {
 	name := tree.text(node.token)
+	if frame.usage == Usage.initial {
+		if node.left == 0 && tree.source.at(node.token) == K.word &&
+				(name.equal_fold_ascii("true") || name.equal_fold_ascii("false")) {
+			return Operand{source: Input.constant, value: Cell.boolean(name.equal_fold_ascii("true"))}
+		}
+		return_err CommonError.InvalidArgument
+	}
+	if node.left != 0 && (frame.usage == Usage.generated || frame.usage == Usage.index) {
+		return_err CommonError.InvalidArgument
+	}
 	if index := layout.lookup(name, tree.text(node.left))? {
 		info := layout.columns.at(index)?
+		if info.rowid && (frame.usage == Usage.generated || frame.usage == Usage.index) {
+			return_err CommonError.InvalidArgument
+		}
 		return Operand{source: Input.column, offset: index, property: info.property}
 	}
 	if frame.aliases != 0 && node.left == 0 {
@@ -88,8 +106,21 @@ func children(@borrow_mut frame Frame, tree Tree, first usize, layout Layout, de
 	return count
 }
 
+// Bind names in a window declaration independently of evaluation. Named
+// windows are linked once at their definition, including unused ones.
+func bind_window(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth usize = 0) Result {
+	if id == 0 {
+		return_err CommonError.InvalidArgument
+	}
+	window := tree.windows.at(id - 1)?
+	_ = children(frame, tree, window.partition, layout, depth)?
+	_ = children(frame, tree, window.order, layout, depth)?
+	resolve(frame, tree, tree.node(window.first).left, layout, depth)?
+	resolve(frame, tree, tree.node(window.last).left, layout, depth)?
+}
+
 @private
-func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth usize) Result {
+func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth usize, expected usize = 1) Result {
 	if id == 0 || frame.get(id).source != Input.unset {
 		return
 	}
@@ -98,6 +129,12 @@ func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth 
 	}
 	next := depth + 1
 	part := tree.node(id)
+	if expected != 0 && (expected != 1 || part.op == Op.tuple || part.op == Op.subquery) {
+		actual := width(tree, id)?
+		if actual != 0 && expected != actual {
+			return_err CommonError.LengthMismatch
+		}
+	}
 	input := Operand{source: Input.expression}
 	switch part.op {
 		case Op.boolean:
@@ -107,7 +144,7 @@ func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth 
 			input.source = Input.constant
 			input.value = constant(frame, tree, part.token)?
 		case Op.bind:
-			if part.left == 0 {
+			if frame.usage != Usage.query || part.left == 0 {
 				return_err CommonError.InvalidArgument
 			}
 			input.source = Input.constant
@@ -127,38 +164,85 @@ func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth 
 			if part.op == Op.cast {
 				input.property = frame.property(part.left)
 				input.property.affinity = Affinity.of(tree.source.span(part.token, part.right))
+				if frame.track_types {
+					input.property.declaration = frame.declare(input.property.affinity.declaration())?
+				}
 			} else if part.op == Op.unary && tree.source.at(part.token) == K.plus {
 				input.property = frame.property(part.left)
 				input.property.affinity = Affinity.none
+				input.property.declaration = 0
 			} else if part.op == Op.sorting || part.op == Op.projection {
 				input.property = frame.property(part.left)
 			}
 		case Op.conditional:
-			resolve(frame, tree, part.left, layout, next)?
-			_ = children(frame, tree, part.right, layout, next)?
+			resolve(frame, tree, part.left, layout, next, 0)?
+			size := width(tree, part.left)?
+			branch := part.right
+			for branch != 0 {
+				arm := tree.node(branch)
+				resolve(frame, tree, arm.left, layout, next, size)?
+				resolve(frame, tree, arm.right, layout, next)?
+				branch = arm.next
+			}
 			resolve(frame, tree, part.extra, layout, next)?
-		case Op.binary, Op.pattern, Op.branch, Op.between, Op.membership:
-			resolve(frame, tree, part.left, layout, next)?
-			resolve(frame, tree, part.right, layout, next)?
-			resolve(frame, tree, part.extra, layout, next)?
+		case Op.membership:
+			resolve(frame, tree, part.left, layout, next, 0)?
+			size := width(tree, part.left)?
+			list := tree.node(part.right)
+			if list.op == Op.tuple {
+				item := list.left
+				for item != 0 {
+					resolve(frame, tree, item, layout, next, size)?
+					item = tree.node(item).next
+				}
+			} else {
+				resolve(frame, tree, part.right, layout, next, size)?
+			}
+		case Op.binary, Op.pattern, Op.branch, Op.between:
+			multiple := part.op == Op.between || (part.op == Op.binary && comparison(part.operation))
+			size := multiple ? width(tree, part.left)? : usize(1)
+			if size == 0 {
+				size = width(tree, part.right)?
+			}
+			resolve(frame, tree, part.left, layout, next, size)?
+			resolve(frame, tree, part.right, layout, next, size)?
+			resolve(frame, tree, part.extra, layout, next, size)?
 		case Op.call:
 			switch routine_of(tree.text(part.token)) {
 				case .Success(op):
+					if frame.usage.persistent() && op.volatile() {
+						return_err CommonError.InvalidArgument
+					}
 					input.routine = op
+					input.stable_time = frame.usage != Usage.query && frame.usage != Usage.initial
 				case .Err(reason):
-					if !frame.context.describe_schema {
+					if !frame.context.describe_schema && frame.usage != Usage.initial {
 						return_err reason
 					}
 			}
 			windows := frame.windows.len
 			aggregates := frame.aggregates.len
 			input.offset = children(frame, tree, part.left, layout, next)?
-			if !frame.context.describe_schema && !valid_arity(input.routine, input.offset) {
+			if !frame.context.describe_schema && input.routine != Routine.unknown && !valid_arity(input.routine, input.offset) {
 				return_err CommonError.InvalidArgument
+			}
+			if input.routine == Routine.likelihood && !frame.context.describe_schema {
+				second := tree.node(tree.node(part.left).next)
+				if second.op != Op.literal || tree.source.at(second.token) != K.real {
+					return_err CommonError.InvalidArgument
+				}
+				probability := float64.parse(tree.text(second.token))?
+				if !(probability >= 0.0 && probability <= 1.0) {
+					return_err CommonError.InvalidArgument
+				}
 			}
 			resolve(frame, tree, part.right, layout, next)?
 			_ = children(frame, tree, part.order, layout, next)?
-			if part.extra != 0 {
+			if frame.context.describe_schema {
+				if part.extra != 0 {
+					bind_window(frame, tree, part.extra, layout, next)?
+				}
+			} else if part.extra != 0 {
 				if frame.windows.len != windows || part.flags.has(Flags.distinct) || part.order != 0 ||
 						(!input.routine.aggregate(input.offset) && (!input.routine.window_only() || part.right != 0)) {
 					return_err CommonError.InvalidArgument
@@ -179,8 +263,11 @@ func resolve(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, depth 
 		case Op.tuple:
 			input.offset = children(frame, tree, part.left, layout, next)?
 		case Op.subquery, Op.exists:
+			if frame.usage != Usage.query {
+				return_err CommonError.InvalidArgument
+			}
 			input.source = Input.subquery
-			input.offset = frame.scopes.register(layout, part.left)?
+			input.offset = frame.scopes.register(layout, part.left, part.op == Op.exists ? usize(0) : expected)?
 		case Op.star:
 		default:
 			return_err CommonError.InvalidValue
@@ -201,5 +288,13 @@ func bind_aliases(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, p
 	return status
 }
 
-func bind(@borrow_mut frame Frame, tree Tree, id usize, layout Layout) Result =>
-	resolve(frame, tree, id, layout, 0)
+func bind(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, expected usize = 1) Result =>
+	resolve(frame, tree, id, layout, 0, expected)
+
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/resolve.c#L2303-L2362
+func bind_schema(@borrow_mut frame Frame, tree Tree, id usize, layout Layout, purpose Usage) Result {
+	frame.usage = purpose
+	status := bind(frame, tree, id, layout)
+	frame.usage = Usage.query
+	return status
+}

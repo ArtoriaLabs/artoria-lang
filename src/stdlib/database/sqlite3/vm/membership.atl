@@ -1,0 +1,105 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/in-operator.md
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L3762-L3908
+
+from std.database.sqlite3.data.affinity import apply
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch
+from std.database.sqlite3.data.order import Key, ordering
+from std.database.sqlite3.format.header import Encoding
+from std.database.sqlite3.vm.compare import collation, conversion
+from std.database.sqlite3.vm.scope import Capture, Subquery
+from std.errors import CommonError
+from std.memory.ownership import swap_storage
+
+// Convert each right-hand value once, according to its column pair.
+// Complete probes are logarithmic in a non-null result. When a miss
+// might be unknown, only rows with a missing component need revisiting.
+func prepare(@borrow_mut data bytes, encoding Encoding, @borrow_mut nested Subquery,
+		@borrow_mut result Batch, left Capture[]) Result {
+	if left.len != result.layout.len() {
+		return_err CommonError.LengthMismatch
+	}
+	nested.keys.clear()
+	nested.incomplete.clear()
+	for i, part in left {
+		right := (result.layout.columns.at(i)?).property
+		nested.keys.append(Key{index: i, rule: collation(part.property, right)})?
+	}
+	var position usize
+	for i in usize(0)..result.count {
+		var missing bool
+		for j, part in left {
+			right := (result.layout.columns.at(j)?).property
+			value := apply(data, result.values.at(position)?, conversion(right.affinity, part.property.affinity))?
+			result.values.set(position, value)?
+			position = checked(position + 1)?
+			missing = missing || value.is_null()
+		}
+		if missing {
+			nested.incomplete.append(i)?
+		}
+	}
+	scoped indices := ordering(result, data.view(), nested.keys.view(), encoding).sort(result.count)?
+	swap_storage(nested.ordering, indices)
+}
+
+@private @pure
+func difference(key Capture[], row Cell[], rules Key[], data byte[], encoding Encoding,
+		allow_null bool) Result<int32> {
+	for i, field in key {
+		item := row.at(i)?
+		if allow_null && (field.value.is_null() || item.is_null()) {
+			continue
+		}
+		order := (rules.at(i)?).compare_cells(field.value, item, data, encoding)?
+		if order != 0 {
+			return order
+		}
+	}
+	return 0
+}
+
+func probe(@borrow_mut data bytes, encoding Encoding, nested Subquery, @borrow_mut key Capture[]) Result<Cell> {
+	if nested.result.count == 0 {
+		return Cell.boolean(false)
+	}
+	var missing bool
+	for i in usize(0)..key.len {
+		@borrow_mut field := key[i]
+		right := (nested.result.layout.columns.at(i)?).property
+		field.value = apply(data, field.value, conversion(field.property.affinity, right.affinity))?
+		missing = missing || field.value.is_null()
+	}
+	if !missing {
+		var first usize
+		end := nested.ordering.len
+		for first < end {
+			mid := first + (end - first) / 2
+			row := nested.result.row(nested.ordering.at(mid)?)?
+			order := difference(key, row, nested.keys.view(), data.view(), encoding, false)?
+			if order == 0 {
+				return Cell.boolean(true)
+			}
+			if order < 0 {
+				end = mid
+			} else {
+				first = checked(mid + 1)?
+			}
+		}
+	}
+	if key.len == 1 {
+		return missing || nested.incomplete.len != 0 ? Cell{} : Cell.boolean(false)
+	}
+	count := missing ? nested.result.count : nested.incomplete.len
+	for i in usize(0)..count {
+		index := missing ? i : nested.incomplete.at(i)?
+		row := nested.result.row(index)?
+		if difference(key, row, nested.keys.view(), data.view(), encoding, true)? == 0 {
+			return Cell{}
+		}
+	}
+	return Cell.boolean(false)
+}

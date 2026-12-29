@@ -1,0 +1,99 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/expr.c#L490-L556
+
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.tree import Op, Tree, Flags, Node
+from std.errors import CommonError
+
+@pure
+func comparison(kind K) bool => switch kind {
+	(K.equal, K.different, K.is_kw, K.greater, K.less, K.greater_equal, K.less_equal) => true,
+	_ => false,
+}
+
+// Zero is reserved for a wildcard whose arity depends on name resolution.
+@pure
+func width(tree Tree, id usize) Result<usize> {
+	node := tree.node(id)
+	first := node.left
+	var projection bool
+	if node.op == Op.subquery {
+		query := tree.query(node.left)?
+		projection = query.rows == 0
+		first = projection ? query.columns : tree.node(query.rows).left
+	} else if node.op != Op.tuple {
+		return 1
+	}
+	var count usize
+	for first != 0 {
+		item := tree.node(first)
+		if projection && tree.node(item.left).op == Op.star {
+			return 0
+		}
+		count = checked(count + 1)?
+		first = item.next
+	}
+	return count
+}
+
+// A row equality at the top of a filter is a conjunction. Splitting it
+// exposes every key to the normal join and index planners. Each input
+// expression keeps one owner and one evaluation. Balance the conjunction
+// so a wide row adds logarithmic depth.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/whereexpr.c#L1457-L1490
+@private struct Pairs {
+	var left, right usize
+
+	func build(@borrow_mut tree Tree, comparison_node Node, count, depth usize) Result<usize> {
+		if count > 1 {
+			half := count / 2
+			a := this.build(tree, comparison_node, half, depth)?
+			b := this.build(tree, comparison_node, count - half, depth)?
+			return tree.add(Node{op: Op.binary, operation: K.and_kw, left: a, right: b})
+		}
+		item := comparison_node
+		item.left = this.left
+		item.right = this.right
+		this.left = tree.node(item.left).next
+		this.right = tree.node(item.right).next
+		(tree.nodes.at_mut(checked(item.left - 1)?)?).next = 0
+		(tree.nodes.at_mut(checked(item.right - 1)?)?).next = 0
+		id := tree.add(item)?
+		return predicate(tree, id, depth)
+	}
+}
+
+func predicate(@borrow_mut tree Tree, id usize, depth usize = 0) Result<usize> {
+	if depth >= 1000 {
+		return_err CommonError.CapacityExceeded
+	}
+	part := tree.node(id)
+	if part.op != Op.binary || part.flags.has(Flags.negate) {
+		return id
+	}
+	if part.operation == K.and_kw {
+		part.left = predicate(tree, part.left, depth + 1)?
+		part.right = predicate(tree, part.right, depth + 1)?
+		tree.nodes.set(checked(id - 1)?, part)?
+	} else if part.operation == K.equal || part.operation == K.is_kw {
+		a := tree.node(part.left)
+		b := tree.node(part.right)
+		if a.op == Op.tuple && b.op == Op.tuple {
+			count := width(tree, part.left)?
+			if count == 0 || count != width(tree, part.right)? {
+				return_err CommonError.LengthMismatch
+			}
+			pairs := Pairs{left: a.left, right: b.left}
+			return pairs.build(tree, part, count, depth + 1)
+		}
+		// A comparison against a SELECT still runs the SELECT once.
+		// Each field is exposed as a scalar subquery to the filter.
+		if (a.op == Op.tuple && b.op == Op.subquery) || (b.op == Op.tuple && a.op == Op.subquery) {
+			source := a.op == Op.subquery ? part.left : part.right
+			(tree.nodes.at_mut(checked(source - 1)?)?).flags |= Flags.scalar_fields
+		}
+	}
+	return id
+}

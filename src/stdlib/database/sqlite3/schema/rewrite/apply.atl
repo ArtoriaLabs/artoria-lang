@@ -5,8 +5,9 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L2176-L2316
 
 from std.collections.bitset import BitSet
+from std.database.sqlite3.session.files import Files
+from std.database.sqlite3.session.schemas import Schemas
 from std.database.sqlite3.data.layout import Batch
-from std.database.sqlite3.pager.core import Pager
 from std.database.sqlite3.query.run import Reader
 from std.database.sqlite3.schema.catalog import Catalog, Entry
 from std.database.sqlite3.schema.rewrite.bindings import collect
@@ -46,8 +47,13 @@ func removable(table Table, slot usize) Result {
 // Link the rewritten definitions before touching any table cells. A view
 // can become ambiguous even if none of its own tokens needed replacing.
 @private
-func validate(store Pager, catalog Catalog, frame Frame, legacy bool) Result {
-	reader := Reader{store: store, catalog: catalog}
+func validate(files Files, db Schemas, catalog Catalog, frame Frame, legacy bool) Result {
+	current := Schemas{catalog: catalog, directory: db.directory, label: db.label, slot: db.slot}
+	var home usize?
+	if db.slot != 1 {
+		home = db.slot
+	}
+	reader := Reader{files: files, db: current, home: home}
 	scoped unused := BitSet.new()?
 	for entry in catalog.entries {
 		if entry.plan != 0 && (!legacy || entry.kind == K.table_kw || entry.kind == K.index_kw) {
@@ -99,34 +105,67 @@ func rewrite(reader Reader, @borrow_mut edited Catalog, frame Frame, change Chan
 		replacement string, quote bool) Result {
 	scoped edits := BitSet.new()?
 	scoped strings := BitSet.new()?
-	for position, entry in reader.catalog.entries {
-		if change.table_name && (reader.catalog.text(entry.table)?).equal_fold_ascii(change.table) {
+	for position, entry in reader.db.catalog.entries {
+		if change.external && entry.kind != K.trigger_kw && entry.kind != K.view_kw {
+			continue
+		}
+		attached := !change.external
+		if change.external && entry.kind == K.trigger_kw {
+			def := (reader.db.catalog.definition(entry)?).statement.definition
+			attached = change.applies(reader.db.catalog.definition(entry)?, def.table_schema)
+		}
+		if attached && change.table_name && (reader.db.catalog.text(entry.table)?).equal_fold_ascii(change.table) {
 			edited.retarget(position, replacement)?
 		}
 		if entry.plan == 0 {
 			continue
 		}
-		@borrow plan := reader.catalog.definition(entry)?
+		@borrow plan := reader.db.catalog.definition(entry)?
 		if !change.legacy {
 			resolve(reader, entry, plan, frame.context, strings, capture: !change.table_name)?
 		}
 		if strings.is_empty() {
-			revise(reader.catalog, edited, position, entry, plan, change, slot, replacement, quote, false, edits)?
+			revise(reader.db.catalog, edited, position, entry, plan, change, slot, replacement, quote, false, edits)?
 		} else {
 			scoped fixed := quote_literals(plan, strings)?
 			scoped parsed := prepare(fixed)?
-			revise(reader.catalog, edited, position, entry, parsed, change, slot, replacement, quote, true, edits)?
+			revise(reader.db.catalog, edited, position, entry, parsed, change, slot, replacement, quote, true, edits)?
 		}
 	}
 }
 
-func migrate(@borrow_mut store Pager, original Catalog, @borrow_mut edited Catalog, @borrow_mut frame Frame,
+func validate_temporary(files Files, db Schemas, frame Frame) Result {
+	if db.slot != 1 && db.directory.temp {
+		temp := db.directory.at(1)?
+		validate(files, temp, temp.catalog, frame, false)?
+	}
+}
+
+@private
+func temporary(@borrow_mut files Files, db Schemas, frame Frame, change Change, slot usize,
+		replacement string, quote bool) Result {
+	temp := db.directory.at(1)?
+	if temp.catalog.entries.len == 0 {
+		return
+	}
+	scoped edited := Catalog.new()?
+	edited.load((files.get(1)?).pager)?
+	remote := change
+	remote.external = true
+	remote.qualified_only = (db.locate("", change.table)? ?? db.slot) != db.slot
+	rewrite(Reader{files: files, db: temp}, edited, frame, remote, slot, replacement, quote)?
+	@borrow_mut other := files.get_mut(1)?
+	other.begin_statement()?
+	edited.save_to(other.pager)?
+}
+
+func migrate(@borrow_mut files Files, db Schemas, @borrow_mut edited Catalog, @borrow_mut frame Frame,
 		command Plan, entry Entry, legacy, foreign_keys bool) Result {
-	@borrow plan := original.definition(entry)?
-	name := original.text(entry.name)?
+	@borrow plan := db.catalog.definition(entry)?
+	name := db.catalog.text(entry.name)?
 	arg := command.statement.argument
 	drop := command.statement.mode == K.drop_kw
-	change := Change{table: name, column: command.name(arg), table_name: arg == 0,
+	change := Change{table: name, schema: db.label, column: command.name(arg), table_name: arg == 0,
 		dropping: drop, legacy: legacy && arg == 0, foreign_keys: foreign_keys}
 	dest := command.statement.destination
 	replacement := command.name(dest)
@@ -137,7 +176,7 @@ func migrate(@borrow_mut store Pager, original Catalog, @borrow_mut edited Catal
 	table.describe_table(plan, name, rows.layout)?
 	var slot usize
 	if change.table_name {
-		if replacement.prefix(7).equal_fold_ascii("sqlite_") || original.lookup(replacement)? != null {
+		if replacement.prefix(7).equal_fold_ascii("sqlite_") || db.catalog.lookup(replacement)? != null {
 			return_err CommonError.InvalidArgument
 		}
 	} else {
@@ -146,11 +185,18 @@ func migrate(@borrow_mut store Pager, original Catalog, @borrow_mut edited Catal
 			removable(table, slot)?
 		}
 	}
-	rewrite(Reader{store: store, catalog: original}, edited, frame, change, slot, replacement, quote)?
-	validate(store, edited, frame, change.legacy)?
+	var home usize?
+	if db.slot != 1 {
+		home = db.slot
+	}
+	rewrite(Reader{files: files, db: db, home: home}, edited, frame, change, slot, replacement, quote)?
+	validate(files, db, edited, frame, change.legacy)?
+	if db.slot != 1 && db.directory.temp {
+		temporary(files, db, frame, change, slot, replacement, quote)?
+	}
 	if drop {
-		records.omit(store, entry.root, table, slot)?
+		records.omit(files.active.pager, entry.root, table, slot)?
 	} else if change.table_name && table.auto {
-		sequence.rename(frame, original, store, name, replacement)?
+		sequence.rename(frame, db.catalog, files.active.pager, name, replacement)?
 	}
 }

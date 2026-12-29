@@ -1,0 +1,222 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.database.sqlite3.disk.wal.checkpoint import Checkpoint
+from std.database.sqlite3.pager.backing import Backing
+from std.database.sqlite3.pager.core import Pager
+from std.database.sqlite3.pager.versions import Savepoint
+from std.database.sqlite3.format.header import Journal
+from std.errors import CommonError
+from std.database.sqlite3.pager.transactions import Transactions
+from std.database.sqlite3.relations.verify import Pending
+import std.database.sqlite3.pragma.vacuum
+from std.database.sqlite3.btree.vacuum.pages import compact
+from std.database.sqlite3.schema.catalog import Catalog
+from std.memory.ownership import swap_storage
+
+// One database image and its private transaction state. A connection shares
+// counters and policies across images, but never page numbers or schema cookies.
+struct Store {
+	var slot usize
+	@private var statement Savepoint?
+	@private var pending_count usize
+	var stale, accessed bool
+	var backing Backing
+	var pager Pager
+	var transactions Transactions
+	var deferred Pending
+	var options vacuum.Options
+
+	@no_heap
+	func new(number usize, source @owned Pager, storage @owned Backing) {
+		this.slot = number
+		pending this.backing = move(storage)
+		pending this.pager = move(source)
+		pending this.transactions = Transactions.new()?
+		pending this.deferred = Pending.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.deferred.destroy()
+		this.transactions.destroy()
+		this.pager.destroy()
+		this.backing.destroy()
+	}
+
+	func close() Result {
+		this.transactions.clear()
+		this.pager.discard()
+		this.backing.close()?
+	}
+
+	func start_writer(exclusive bool) Result {
+		this.acquire()?
+		this.backing.reserve(exclusive)?
+	}
+
+	func acquire() Result {
+		if this.backing.acquire(this.pager)? {
+			this.stale = true
+		}
+		this.accessed = true
+	}
+
+	func begin_statement() Result {
+		if this.statement == null {
+			this.start_writer(false)?
+			this.statement = this.pager.begin()?
+			this.pending_count = this.deferred.issues.len
+		}
+	}
+
+	@no_heap
+	func end_statement(success bool) Result {
+		if mark := this.statement {
+			if success {
+				this.pager.release(mark)?
+			} else {
+				this.pager.rollback(mark)?
+				this.deferred.issues.truncate(this.pending_count)?
+			}
+			this.statement = null
+		}
+	}
+
+	func unlock() Result {
+		this.backing.release()?
+		this.accessed = false
+	}
+
+	func refresh(@borrow_mut catalog Catalog) Result {
+		if this.stale || catalog.cookie != this.pager.header.schema_cookie {
+			scoped updated := Catalog.new()?
+			updated.load(this.pager)?
+			swap_storage(catalog, updated)
+			this.stale = false
+		}
+	}
+
+	func verify(catalog Catalog) Result {
+		if this.deferred.issues.len != 0 {
+			this.deferred.verify(catalog, this.pager)?
+		}
+	}
+
+	@pure
+	func writing() bool => this.pager.dirty().len != 0
+
+	@pure
+	func member() bool => this.writing() && !this.backing.memory() && this.pager.header.journal == Journal.rollback
+
+	@pure
+	func needs_compaction() bool {
+		header := this.pager.header
+		return header.largest_root != 0 && !header.incremental && header.free_count != 0
+	}
+
+	func prepare() Result {
+		if this.writing() {
+			if this.needs_compaction() {
+				compact(this.pager)?
+			}
+			this.pager.prepare()?
+		}
+	}
+
+	func finish(threshold uint32) Result {
+		changed := this.writing()
+		if changed {
+			this.commit_pages()?
+		}
+		this.end_transaction(threshold, changed)?
+	}
+
+	func end_transaction(threshold uint32, changed bool) Result {
+		this.transactions.clear()
+		this.deferred.issues.clear()
+		this.unlock()?
+		if changed && threshold != 0 && this.backing.frames() >= threshold {
+			_ = this.backing.checkpoint(Checkpoint.passive)?
+		}
+	}
+
+	@private
+	func commit_pages() Result {
+		if !this.needs_compaction() {
+			return this.backing.commit(this.pager)
+		}
+		// A busy disk can reject COMMIT. Keep the original transaction
+		// usable so the caller can retry or roll back to a savepoint.
+		mark := this.pager.begin()?
+		if compact(this.pager) is Result.Err(problem) {
+			this.pager.rollback(mark)?
+			return_err problem
+		}
+		if this.backing.commit(this.pager) is Result.Err(problem) {
+			this.pager.rollback(mark)?
+			return_err problem
+		}
+	}
+
+
+	func rollback() Result {
+		this.pager.discard()
+		this.transactions.clear()
+		this.deferred.issues.clear()
+		this.unlock()?
+	}
+
+	func page_size(value string) Result {
+		active := this.transactions.active()
+		return this.options.page_size(this.pager, value, active)
+	}
+
+	func replace(@borrow_mut fresh Pager) Result {
+		this.backing.replace(this.pager, fresh)?
+		swap_storage(this.pager, fresh)
+		this.stale = true
+	}
+
+	func journal_mode(argument string) Result<string> {
+		if this.backing.memory() {
+			return "memory"
+		}
+		current := this.pager.header.journal
+		mode := current
+		if argument.equal_fold_ascii("wal") {
+			mode = Journal.wal
+		} else if argument.equal_fold_ascii("delete") {
+			mode = Journal.rollback
+		} else if argument.len != 0 {
+			return_err CommonError.Unsupported
+		}
+		if mode != current {
+			if this.transactions.active() {
+				return_err CommonError.InvalidArgument
+			}
+			if this.backing.change_mode(this.pager, mode) is Result.Err(problem) {
+				this.pager.discard()
+				return_err problem
+			}
+		}
+		return mode == Journal.wal ? "wal" : "delete"
+	}
+
+	func inherit(parent Transactions) Result => this.transactions.inherit(this.pager, parent)
+
+	@no_heap
+	func cancel_save() Result => this.transactions.cancel_save(this.pager)
+
+	func savepoint(name string) Result =>
+		this.transactions.save(this.pager, name, this.deferred.issues.len)
+
+	@no_heap
+	func release(name string) Result<bool> => this.transactions.release(this.pager, name)
+
+	@no_heap
+	func rollback_to(name string) Result {
+		count := this.transactions.rollback_to(this.pager, name)?
+		this.deferred.issues.truncate(count)?
+	}
+}

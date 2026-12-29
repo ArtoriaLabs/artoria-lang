@@ -1,0 +1,74 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// https://sqlite.org/atomiccommit.html#multi_file_commit
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbeaux.c#L3034-L3168
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/pager.c#L1715-L1778
+
+from std.crypto.random import fill
+from std.database.sqlite3.disk.locks import pending_byte
+from std.database.sqlite3.format.journal import magic
+from std.errors import CommonError
+from std.fs.file import File, OpenMode, sync_directory
+from std.fs.path import Path
+
+// Preserve SQLite's -mjXXXXXX9XX suffix while creating the file exclusively.
+@private
+func unique_name(filename string) Result<@owned Path> {
+	const digits = b"0123456789ABCDEF"
+	var random byte[4]
+	fill(random[..])?
+	var suffix byte[12] = b"-mj000000900"
+	for i, value in random {
+		start := i == 3 ? usize(10) : checked(3 + 2 * i)?
+		suffix.set(start, digits[value >> 4])?
+		suffix.set(checked(start + 1)?, digits[value & 15])?
+	}
+	return Path(filename).add_suffix(string.from_utf8(suffix)?)
+}
+
+@private
+func write(@borrow_mut file File, path Path, members byte[]) Result {
+	file.write_at(0, members)?
+	file.sync()?
+	file.close()?
+	sync_directory(path.parent())?
+}
+
+func create(filename string, members byte[]) Result<@owned Path> {
+	pending path := unique_name(filename)?
+	if path.len > 32768 {
+		return_err CommonError.InvalidArgument
+	}
+	scoped file := File.open(path, OpenMode.create_new)?
+	if write(file, path, members) is Result.Err(problem) {
+		file.close().ignore_error()
+		path.remove().ignore_error()
+		return_err problem
+	}
+	return move(path)
+}
+
+// SQLite's checksum deliberately adds *signed* bytes. Padding keeps a torn
+// trailer write off the sector containing the last complete page record.
+func link(@borrow_mut file File, page_size, sector_size usize, path string) Result {
+	width := int64.try_from(sector_size)?
+	end := file.size()?
+	remainder := checked(end % width)?
+	position := remainder == 0 ? end : checked(end + width - remainder)?
+	var sum int32
+	for unit in path.view() {
+		sum = checked(sum + int32(int8.wrap(unit)))?
+	}
+	var marker byte[4]
+	var footer byte[16]
+	page := checked(1 + pending_byte / int64(page_size))?
+	marker.write_be(0, uint32.try_from(page)?)?
+	footer.write_be(0, uint32.try_from(path.len)?)?
+	footer.write_be(4, uint32.wrap(sum))?
+	footer[..].copy_at(8, magic)?
+	file.write_at(position, marker)?
+	position = checked(position + 4)?
+	file.write_at(position, path.view())?
+	file.write_at(checked(position + int64(path.len))?, footer)?
+}

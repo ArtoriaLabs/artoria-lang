@@ -1,0 +1,177 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/alter.c#L1340-L1530
+
+from std.database.sqlite3.data.cells import Cell
+from std.database.sqlite3.data.layout import Batch, Layout
+from std.database.sqlite3.mutation.assign import Assignment, excluded_columns
+from std.collections.bitset import BitSet
+from std.database.sqlite3.mutation.events import Event, bind_event, matches
+from std.database.sqlite3.mutation.target import Target
+from std.errors import CommonError
+from std.database.sqlite3.query.run import Reader, sources, view
+import std.database.sqlite3.session.triggers as definitions
+from std.database.sqlite3.query.select import describe_nested
+from std.database.sqlite3.schema.table import Table
+from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.plans import Plan, Statement
+from std.database.sqlite3.syntax.tree import Tree
+from std.database.sqlite3.vm.frame import Frame, Context
+from std.database.sqlite3.vm.nested import Demand, Queries
+from std.database.sqlite3.vm.resolve import bind
+
+@private
+func describe_target(reader Reader, @borrow_mut frame Frame, name, label string, @borrow_mut rows Batch) Result {
+	entry := reader.db.catalog.find(name)?
+	@borrow plan := reader.db.catalog.definition(entry)?
+	if entry.kind == K.view_kw {
+		return view(frame, reader, reader.db.slot, plan, label, 1, rows, Demand.description)
+	}
+	scoped table := Table.new()?
+	return table.describe_table(plan, label, rows.layout)
+}
+
+@private
+func expressions(@borrow_mut frame Frame, tree Tree, first usize, source Layout, assignment bool) Result {
+	id := first
+	for id != 0 {
+		item := tree.node(id)
+		bind(frame, tree, assignment ? item.right : id, source, assignment && item.token == 0 ? usize(0) : usize(1))?
+		id = item.next
+	}
+}
+
+@private
+func mutation(reader Reader, @borrow_mut frame Frame, plan Plan, action Statement) Result {
+	scoped rows := Batch.new()?
+	relation := action.relation
+	label := relation.alias != 0 ? relation.alias : relation.name
+	slot := reader.locate(plan.name(relation.schema), plan.name(relation.name))?
+	if slot == reader.db.slot {
+		describe_target(reader, frame, plan.name(relation.name), plan.name(label), rows)?
+	} else {
+		db := reader.db.directory.at(slot)?
+		destination := Reader{files: reader.files, db: db, home: reader.home}
+		describe_target(destination, frame, plan.name(relation.name), plan.name(label), rows)?
+	}
+	bind_mutation(reader, frame, plan, action, rows.layout)?
+}
+
+func bind_mutation(reader Reader, @borrow_mut frame Frame, plan Plan, action Statement,
+		@borrow_mut layout Layout) Result {
+	if action.selection.tables != 0 {
+		scoped joined := Batch.new()?
+		sources(frame, plan.tree, reader, action.selection.tables, joined, Demand.description)?
+		layout.extend(joined.layout)?
+	}
+
+	first := frame.scopes.queries.len
+	bind(frame, plan.tree, action.selection.filter, layout)?
+	expressions(frame, plan.tree, action.assignments, layout, true)?
+	id := action.upsert
+	for id != 0 {
+		upsert := plan.conflicts.at(id - 1)?
+		expressions(frame, plan.tree, upsert.keys, layout, false)?
+		bind(frame, plan.tree, upsert.predicate, layout)?
+		if upsert.assignments != 0 {
+			scoped combined := Layout.new()?
+			excluded_columns(layout, combined)?
+			expressions(frame, plan.tree, upsert.assignments, combined, true)?
+			bind(frame, plan.tree, upsert.filter, combined)?
+		}
+		id = upsert.next
+	}
+	@borrow var queries Queries = reader
+	return describe_nested(frame, plan.tree, queries, first)
+}
+
+// Resolve both branches of a trigger against table descriptions. No
+// predicate is evaluated and the statements never run during a migration.
+func link(reader Reader, @borrow_mut frame Frame, plan Plan) Result {
+	def := plan.statement.definition
+	name := plan.name(def.table)
+	scoped rows := Batch.new()?
+	slot := reader.locate(plan.name(def.table_schema), name)?
+	if slot == reader.db.slot {
+		describe_target(reader, frame, name, name, rows)?
+	} else {
+		db := reader.db.directory.at(slot)?
+		owner := Reader{files: reader.files, db: db, home: reader.home}
+		describe_target(owner, frame, name, name, rows)?
+	}
+	rows.values.resize(rows.layout.len())?
+	var empty Assignment[0]
+	event := Event{kind: def.event, before: rows.values.view(), after: rows.values.view(), assignments: empty[..]}
+	bind_event(frame, plan.tree, rows.layout, event)?
+	scoped source := Layout.new()?
+	bind(frame, plan.tree, def.when, source)?
+	@borrow var queries Queries = reader
+	describe_nested(frame, plan.tree, queries, 0)?
+	for action in plan.actions {
+		if action.relation.name != 0 {
+			mutation(reader, frame, plan, action)?
+		}
+		if action.query != 0 {
+			scoped output := Batch.new()?
+			reader.read_nested(frame, plan.tree, action.query, 1, Demand.description, output)?
+		}
+	}
+}
+
+// SQLite resolves a trigger program before testing WHEN, even if the
+// statement ultimately changes no rows. Share the result across a batch.
+func prepare(reader Reader, context Context, plan Plan, statement Statement, target Target,
+		@borrow_mut linked BitSet) Result {
+	is_view := target.entry.kind == K.view_kw
+	if is_view && (statement.upsert != 0 || target.triggers.len == 0) {
+		return_err CommonError.PermissionDenied
+	}
+	if target.triggers.len == 0 {
+		return
+	}
+	if linked.limit == 0 {
+		linked.resize(definitions.limit(reader.db.directory)?)?
+	}
+	scoped edits := List<Assignment>.new()?
+	id := statement.assignments
+	for id != 0 {
+		part := plan.tree.node(id)
+		if part.token != 0 {
+			edits.append(Assignment{slot: target.slot(plan.name(part.token))?})?
+		}
+		column := part.left
+		for column != 0 {
+			item := plan.tree.node(column)
+			edits.append(Assignment{slot: target.slot(plan.name(item.token))?})?
+			column = item.next
+		}
+		id = part.next
+	}
+	var empty Cell[0]
+	// A view with RETURNING also has an implicit result action.
+	writable := !is_view || statement.returning != 0
+	for trigger in target.triggers {
+		@borrow owner := trigger.definition(reader.db)?
+		def := owner.statement.definition
+		event := Event{kind: statement.kind, timing: def.timing, before: empty[..],
+			after: empty[..], assignments: edits.view()}
+		if !matches(def, owner.tree, target.rows.layout, event)? {
+			continue
+		}
+		writable = true
+		if linked.insert(trigger.ordinal)? {
+			scoped child := Frame.new()?
+			child.configure(owner.tree, context)?
+			var home usize?
+			if trigger.slot != 1 {
+				home = trigger.slot
+			}
+			scoped_reader := Reader{files: reader.files, db: reader.db, home: home}
+			link(scoped_reader, child, owner)?
+		}
+	}
+	if !writable {
+		return_err CommonError.PermissionDenied
+	}
+}

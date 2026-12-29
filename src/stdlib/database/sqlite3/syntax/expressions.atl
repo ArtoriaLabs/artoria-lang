@@ -7,6 +7,7 @@
 
 from std.database.sqlite3.syntax.tree import Tree, Chain, Node, Op, Flags, Relation, Query
 from std.database.sqlite3.syntax.keywords import Kind as K
+from std.database.sqlite3.syntax.shape import predicate
 from std.database.sqlite3.syntax.precedence import precedence, comparison, prefix, negation, negatable, query_start
 from std.database.sqlite3.syntax.query import select_query, read_window
 from std.errors import CommonError
@@ -33,10 +34,29 @@ func expressions(@borrow_mut tree Tree) Result<usize> {
 	}
 }
 
-func sorting(@borrow_mut tree Tree) Result<usize> {
+// SQLite accepts a standalone single-quoted name as an index column,
+// including a COLLATE suffix. Literals inside a larger expression retain
+// their normal meaning.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/build.c#L4335-L4411
+@private @no_heap
+func index_column(@borrow_mut tree Tree, key usize) Result {
+	id := key
+	for tree.node(id).op == Op.collate {
+		id = tree.node(id).left
+	}
+	node := tree.node(id)
+	if node.op == Op.literal && tree.source.at(node.token) == K.literal {
+		(tree.nodes.at_mut(checked(id - 1)?)?).op = Op.column
+	}
+}
+
+func sorting(@borrow_mut tree Tree, indexed bool = false) Result<usize> {
 	var chain Chain
 	for {
 		key := expression(tree)?
+		if indexed {
+			index_column(tree, key)?
+		}
 		var flags Flags
 		if tree.source.consume(K.desc_kw) {
 			flags |= Flags.descending
@@ -44,6 +64,9 @@ func sorting(@borrow_mut tree Tree) Result<usize> {
 			_ = tree.source.consume(K.asc_kw)
 		}
 		if tree.source.consume(K.nulls_kw) {
+			if indexed {
+				return_err CommonError.InvalidValue
+			}
 			if tree.source.consume(K.first_kw) {
 				flags |= Flags.nulls_first
 			} else {
@@ -90,7 +113,8 @@ func call(@borrow_mut tree Tree, name usize) Result<usize> {
 		invoke.right = expression(tree)?
 		tree.source.require(K.close)?
 	}
-	if tree.source.consume(K.over_kw) {
+	if tree.kind() == K.over_kw && (tree.source.ahead() == K.open || tree.source.ahead().name()) {
+		_ = tree.source.take()
 		invoke.extra = read_window(tree)?
 	}
 	return tree.add(invoke)
@@ -236,6 +260,9 @@ func membership(@borrow_mut tree Tree) Result<usize> {
 	if !tree.source.consume(K.close) {
 		values = expressions(tree)?
 		tree.source.require(K.close)?
+		if tree.node(values).op == Op.subquery && tree.node(values).next == 0 {
+			return values
+		}
 	}
 	return tree.add(Node{op: Op.tuple, left: values})
 }
@@ -247,7 +274,7 @@ func operator_tail(@borrow_mut tree Tree, left usize, strength byte, negative bo
 	}
 	kind := tree.kind()
 	op := tree.source.take()
-	value := Node{op: Op.binary, token: op, left: left}
+	value := Node{op: Op.binary, operation: kind, token: op, left: left}
 	if negative {
 		value.flags |= Flags.negate
 	}
@@ -292,8 +319,9 @@ func operator_tail(@borrow_mut tree Tree, left usize, strength byte, negative bo
 
 func expression(@borrow_mut tree Tree, minimum byte = 1) Result<usize> {
 	tree.source.enter()?
-	// SQLite discards the entire left operand of IN () before name
-	// resolution. Preserve parameter numbering even for discarded inputs.
+	// Empty IN folds away before name resolution unless an aggregate
+	// might affect the number of result rows. Preserve parameter slots.
+	// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/parse.y#L1491-L1525
 	nodes := tree.nodes.len
 	queries := tree.queries.len
 	tables := tree.tables.len
@@ -312,6 +340,16 @@ func expression(@borrow_mut tree Tree, minimum byte = 1) Result<usize> {
 			value := tree.node(left)
 			items := tree.node(value.right)
 			if items.op == Op.tuple && items.left == 0 {
+				var calls bool
+				for item in tree.nodes.drop(nodes) {
+					if item.op == Op.call {
+						calls = true
+						break
+					}
+				}
+				if calls {
+					continue
+				}
 				tree.nodes.truncate(nodes)?
 				tree.queries.truncate(queries)?
 				tree.tables.truncate(tables)?
@@ -323,4 +361,9 @@ func expression(@borrow_mut tree Tree, minimum byte = 1) Result<usize> {
 	}
 	tree.source.leave()
 	return left
+}
+
+func filter_condition(@borrow_mut tree Tree) Result<usize> {
+	id := expression(tree)?
+	return predicate(tree, id)
 }
