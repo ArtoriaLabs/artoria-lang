@@ -1,0 +1,165 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.analysis.bindings import Value, shape, Trend
+from compiler.frontend.analysis.ranges import range_of
+from compiler.frontend.analysis.relations import Relations
+from compiler.frontend.analysis.relations.facts import place
+from compiler.frontend.types.model import Form, Model
+from compiler.ir.code import Code
+from compiler.lower.call.contracts import original
+from compiler.stack.frames import Argument, FieldInput, Projection, LoopField
+
+@private @pure
+func project(m Model, @borrow owner Value, member int64) Value {
+	info := m.info(member)
+	field := shape(m, owner.part(info.offset, 0), info.typ)
+	field.order_field = member
+	field.derive_field(owner, member)
+	return field
+}
+
+// The layout already indexes the fields participating in a type's
+// contracts. A record with many unrelated fields needs no extra scans.
+@private
+func remember(m Model, @borrow_mut relations Relations, @borrow_mut fields List<FieldInput>,
+		@borrow owner Value, position usize) Result {
+	if owner.form != Form.record || owner.slot == 0 {
+		return
+	}
+	id := m.typ(owner.typ).invariants
+	if id <= 0 {
+		return
+	}
+	@borrow head := m.invariants.at(id - 1)?
+	for @borrow domain in m.field_ranges.slice(head.fields_start, head.fields_end)? {
+		member := domain.field
+		field := project(m, owner, member)
+		relations.save(field, original(m, field))?
+		fields.append(FieldInput{member: member, position: position})?
+	}
+}
+
+func snapshot_fields(m Model, @borrow_mut relations Relations, @borrow value, saved Value) Result {
+	id := m.typ(value.typ).invariants
+	if id <= 0 {
+		return
+	}
+	@borrow head := m.invariants.at(id - 1)?
+	for @borrow domain in m.field_ranges.slice(head.fields_start, head.fields_end)? {
+		relations.save(project(m, value, domain.field), project(m, saved, domain.field))?
+	}
+}
+
+func remember_fields(m Model, @borrow_mut c Code) Result {
+	c.unit.stack.fields.clear()
+	c.unit.stack.loop_fields.clear()
+	remember(m, c.flow.relations, c.unit.stack.fields, c.receiver, 1)?
+	for index in usize(0)..c.flow.locals.len {
+		owner := c.flow.locals[index].value
+		if !owner.receiver {
+			remember(m, c.flow.relations, c.unit.stack.fields, owner, checked(index + 2)?)?
+		}
+	}
+}
+
+@private
+func relation(m Model, c Code, input FieldInput, @borrow value Value) Result<Argument?> {
+	owner := c.receiver
+	if input.position >= 2 {
+		@borrow local := c.flow.locals.at(input.position - 2)?
+		if !local.parameter || local.dead {
+			return null
+		}
+		owner = local.value
+	}
+	old_value := original(m, project(m, owner, input.member))
+	@borrow relations := c.flow.relations
+	change := relations.change(m, place(old_value), place(value), value.typ)
+	if change.trend == Trend.unknown {
+		if relations.distance(m, old_value, value, 1)? {
+			change.trend = Trend.at_least
+			change.distance = 1
+		} else if relations.distance(m, value, old_value, 1)? {
+			change.trend = Trend.at_most
+			change.distance = 1
+		} else {
+			return null
+		}
+	}
+	t := m.typ(value.typ)
+	mask := t.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
+	prior := range_of(relations.refined(m, old_value), t)
+	bounds := range_of(relations.refined(m, value), t)
+	return Argument{
+		typ: value.typ, signed: mask != 0, parameter: input.position,
+		input_low: prior.lo ^ mask, input_high: prior.hi ^ mask,
+		low: bounds.lo ^ mask, high: bounds.hi ^ mask,
+		nondecreasing: change.trend.has(Trend.at_least),
+		nonincreasing: change.trend.has(Trend.at_most), stride: change.distance,
+	}
+}
+
+@private
+func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
+	if owner.form != Form.record || owner.slot == 0 || owner.origin().field < 0 {
+		return
+	}
+	for i in usize(0)..c.unit.stack.fields.len {
+		input := c.unit.stack.fields.at(i)?
+		if m.info(input.member).receiver != owner.typ {
+			continue
+		}
+		value := project(m, owner, input.member)
+		field := FieldInput{member: input.member, position: position}
+		projection := Projection{target: field, previous: c.unit.stack.prepared_fields}
+		if fact := relation(m, c, input, value)? {
+			projection.fact = fact
+		} else if c.flow.induction.active.serial != 0 {
+			location := owner.by_value ? c.flow.relations.source_of(value)? : place(value)
+			c.unit.stack.loop_fields.append(LoopField{
+				input: input, projection: c.unit.stack.projections.len,
+				slot: location.slot, offset: location.offset, indirect: location.indirect,
+			})?
+		} else {
+			continue
+		}
+		c.unit.stack.projections.append(projection)?
+		c.unit.stack.prepared_fields = uint32.try_from(c.unit.stack.projections.len)?
+	}
+}
+
+// Read every projection at the same instant. Earlier arguments have
+// been evaluated and all exclusive reborrows are still in force.
+func capture_fields(m Model, @borrow_mut c Code, @borrow receiver Value, first usize) Result {
+	c.unit.stack.prepared_fields = 0
+	capture(m, c, receiver, 1)?
+	for i in first..c.args.len {
+		value := c.args.at(i)?
+		capture(m, c, value, checked((i - first) + 2)?)?
+	}
+}
+
+// All possible writes, including writes after a recursive call or on
+// a continue path, have now pruned the incoming chain. Consult only
+// surviving facts. An exit-only postcondition cannot justify a call.
+func confirm_fields(m Model, @borrow_mut c Code, path, first usize) Result {
+	current := c.flow.relations.head
+	incoming := c.flow.relations.incoming(path)
+	if incoming > 0 {
+		c.flow.relations.restore(incoming)?
+		for i in first..c.unit.stack.loop_fields.len {
+			pending_field := c.unit.stack.loop_fields.at(i)?
+			member := pending_field.input.member
+			value := shape(m, Value{
+				slot: pending_field.slot, offset: pending_field.offset,
+				indirect: pending_field.indirect, order_field: member,
+			}, m.info(member).typ)
+			if fact := relation(m, c, pending_field.input, value)? {
+				(c.unit.stack.projections.at_mut(pending_field.projection)?).fact = fact
+			}
+		}
+		c.flow.relations.restore(current)?
+	}
+	c.unit.stack.loop_fields.truncate(first)?
+}

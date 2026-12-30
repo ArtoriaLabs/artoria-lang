@@ -5,7 +5,8 @@
 // arbitrarily deep components without consuming the compiler's own stack.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/link/internal/ld/stackcheck.go#L239-L279
 
-from compiler.stack.graph import Graph, Component, Issue
+from compiler.stack.graph import Graph, Issue
+from compiler.stack.components import Search
 from compiler.stack.frames import Layout
 from compiler.stack.ranking import choose, advance
 
@@ -15,37 +16,6 @@ struct Segment {
 	var exit_cost, increment int64
 	var failure usize
 	var queue List<usize>
-
-	func prepare(@borrow_mut g Graph, group usize, component Component) Result {
-		this.queue.clear()
-		this.increment = 0
-		this.exit_cost = 0
-		this.failure = 0
-		this.issue = Issue.none
-		for pos in component.first..component.limit {
-			@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
-			node.pending_edges = 0
-			node.prefix = 0
-		}
-		for pos in component.first..component.limit {
-			node := g.nodes.at(g.members.at(pos)?)?
-			for i in node.first..node.limit {
-				edge := g.edges.at(i)?
-				if !edge.progress {
-					@borrow_mut child := g.nodes.at_mut(edge.target)?
-					if child.component == group {
-						child.pending_edges = checked(child.pending_edges + 1)?
-					}
-				}
-			}
-		}
-		for pos in component.first..component.limit {
-			id := g.members.at(pos)?
-			if (g.nodes.at(id)?).pending_edges == 0 {
-				this.queue.append(id)?
-			}
-		}
-	}
 
 	@no_heap
 	func total(first, second int64) int64 {
@@ -58,41 +28,85 @@ struct Segment {
 		}
 	}
 
-	func visit(@borrow_mut g Graph, id usize) Result {
-		node := g.nodes.at(id)?
-		if node.issue != Issue.none {
-			this.issue = node.issue
+	// A strict edge can occur at most transitions times at this level.
+	// Between two such edges each child component can be visited at
+	// most once. Its own recurrence has already been included in the
+	// prefix at each exit. Incoming costs combine by maximum.
+	@no_heap
+	func reduce(@borrow_mut g Graph, group usize) Result {
+		component := g.components.at(group)?
+		next := component.end
+		this.increment = 0
+		for next > component.children {
+			next--
+			child := g.components.at(next)?
+			if child.dimensions >= component.dimensions {
+				component.dimensions = checked(child.dimensions + 1)?
+			}
+			for pos in child.first..child.limit {
+				id := g.members.at(pos)?
+				node := g.nodes.at(id)?
+				node.prefix = this.total(child.prefix, node.prefix)
+				(g.nodes.at_mut(id)?).prefix = node.prefix
+				for i in node.first..node.limit {
+					edge := g.edges.at(i)?
+					amount := edge.tail ? node.prefix : this.total(node.prefix, node.retained)
+					if edge.cut != 0 {
+						if edge.cut - 1 == group && amount > this.increment {
+							this.increment = amount
+						}
+						continue
+					}
+					to := (g.nodes.at(edge.target)?).component
+					if to >= component.children && to < next {
+						@borrow_mut target := g.components.at_mut(to)?
+						if amount > target.prefix {
+							target.prefix = amount
+						}
+					}
+				}
+			}
 		}
-		peak := this.total(node.prefix, node.local)
-		for i in node.first..node.limit {
-			edge := g.edges.at(i)?
-			@borrow_mut child := g.nodes.at_mut(edge.target)?
-			prefix := edge.tail ? node.prefix : this.total(node.prefix, node.retained)
-			if child.component != node.component {
+		// The last, possibly partial segment can start at any node.
+		// A tail-only cycle retains zero bytes even for a huge bound.
+		component.increment = this.increment
+		extra := this.repeated(component.transitions)
+		for pos in component.first..component.limit {
+			@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
+			node.prefix = this.total(node.prefix, extra)
+			node.component = group
+		}
+		g.components.set(group, component)?
+	}
+
+	@no_heap
+	func exits(@borrow g Graph, group usize) Result {
+		component := g.components.at(group)?
+		for pos in component.first..component.limit {
+			node := g.nodes.at(g.members.at(pos)?)?
+			if node.issue != Issue.none {
+				this.issue = node.issue
+			}
+			peak := this.total(node.prefix, node.local)
+			for i in node.first..node.limit {
+				edge := g.edges.at(i)?
+				child := g.nodes.at(edge.target)?
+				if child.component == group {
+					continue
+				}
 				if child.issue != Issue.none {
 					this.issue = child.issue
 					this.failure = i + 1
 				}
+				prefix := edge.tail ? node.prefix : this.total(node.prefix, node.retained)
 				total := this.total(prefix, child.peak)
 				if total > peak {
 					peak = total
 				}
-			} else if edge.progress {
-				if prefix > this.increment {
-					this.increment = prefix
-				}
-			} else {
-				if prefix > child.prefix {
-					child.prefix = prefix
-				}
-				child.pending_edges = checked(child.pending_edges - 1)?
-				if child.pending_edges == 0 {
-					this.queue.append(edge.target)?
-				}
 			}
-		}
-		if peak > this.exit_cost {
-			this.exit_cost = peak
+			if peak > this.exit_cost {
+				this.exit_cost = peak
+			}
 		}
 	}
 
@@ -121,13 +135,13 @@ struct Segment {
 	}
 
 	@no_heap
-	func cost(transitions uint64) Result<int64> {
+	func repeated(transitions uint64) int64 {
 		if this.increment == 0 {
-			return this.exit_cost
+			return 0
 		}
 		if transitions <= 0x7fffffffffffffff {
 			steps := int64(transitions)
-			switch checked(this.exit_cost + this.increment * steps) {
+			switch checked(this.increment * steps) {
 				case .Success(amount):
 					return amount
 				case .Err:
@@ -140,38 +154,52 @@ struct Segment {
 	}
 }
 
-func recursive(@borrow_mut g Graph, group usize, layout Layout) Result {
+// Split only groups still containing a cycle. At a given depth the
+// member ranges are disjoint. Both traversals use the component array
+// as a worklist, so the compiler's own stack is independent of depth.
+func recursive(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut search Search) Result {
 	scoped segment := Segment.new()?
 	component := g.components.at(group)?
-	var peak int64
+	first := g.components.len
+	cursor := group
 	for {
-		segment.prepare(g, group, component)?
-		var cursor usize
-		for cursor < segment.queue.len {
-			id := segment.queue[cursor]
-			cursor++
-			segment.visit(g, id)?
-		}
-		if checked(component.first + cursor)? == component.limit {
-			@borrow_mut proved := g.components.at_mut(group)?
-			proved.proved = true
-			proved.increment = segment.increment
-			peak = segment.cost(proved.transitions)?
-			if segment.failure != 0 && segment.issue != Issue.overflow {
-				segment.explain(g, group)?
+		if (g.components.at(cursor)?).recursive {
+			if rank := choose(g, cursor, layout, segment.queue)? {
+				advance(g, cursor, layout, rank)?
+				search.split(g, cursor)?
+			} else {
+				segment.issue = Issue.recursive
+				failed := g.components.at(cursor)?
+				for pos in failed.first..failed.limit {
+					(g.nodes.at_mut(g.members.at(pos)?)?).failed_cycle = true
+				}
+				break
 			}
+		}
+		cursor = cursor == group ? first : checked(cursor + 1)?
+		if cursor >= g.components.len {
 			break
 		}
-		if rank := choose(g, group, layout, segment.queue)? {
-			advance(g, group, layout, rank)?
-		} else {
-			segment.issue = Issue.recursive
-			break
+	}
+	if segment.issue == Issue.none {
+		for cursor > first {
+			cursor--
+			if (g.components.at(cursor)?).recursive {
+				segment.reduce(g, cursor)?
+			}
+		}
+		segment.reduce(g, group)?
+		(g.components.at_mut(group)?).proved = true
+		segment.exits(g, group)?
+		if segment.failure != 0 && segment.issue != Issue.overflow {
+			segment.explain(g, group)?
 		}
 	}
 	for pos in component.first..component.limit {
 		@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
+		node.component = group
 		node.issue = segment.issue
-		node.peak = peak
+		node.peak = segment.exit_cost
 	}
+	g.components.truncate(first)?
 }

@@ -6,7 +6,7 @@
 // The unsigned range and no-wrap conditions mirror induction variable
 // reasoning in https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L11522-L11573
 
-from compiler.stack.axes import argument, entry_value, interval, unchanged
+from compiler.stack.axes import argument, entry_value, projected, interval, unchanged
 from compiler.stack.graph import Axis, Component, Graph
 from compiler.stack.frames import Argument, Layout
 from compiler.stack.inputs import guarded_step
@@ -180,12 +180,15 @@ func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
 		for entry != 0 {
 			edge := g.edges.at(entry - 1)?
 			entry = edge.reverse
-			if edge.progress || (g.nodes.at(edge.caller)?).component != node.component {
+			if edge.cut != 0 || (g.nodes.at(edge.caller)?).component != node.component {
 				continue
 			}
 			var source Axis
 			var fact Argument
-			if node.measure.last == 0 {
+			if node.measure.member != 0 {
+				fact = projected(layout, edge, node.measure)?
+				source = Axis{first: fact.parameter, member: node.measure.member}
+			} else if node.measure.last == 0 {
 				fact = argument(layout, edge, node.measure.first)?
 				if fact.needs_guard {
 					fact = guarded_step(g, edge, fact)?
@@ -205,7 +208,8 @@ func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
 			if caller.measure.first == 0 {
 				caller.measure = source
 				work.append(edge.caller)?
-			} else if caller.measure.first != source.first || caller.measure.last != source.last {
+			} else if caller.measure.first != source.first || caller.measure.last != source.last ||
+					caller.measure.member != source.member {
 				return false
 			}
 		}
@@ -223,13 +227,6 @@ func candidate(@borrow_mut g Graph, component Component, layout Layout, @borrow_
 	if !propagate(g, layout, work, measure, start, axis)? {
 		return null
 	}
-	// A previous dimension may already have cut this component into parts.
-	for pos in component.first..component.limit {
-		id := g.members.at(pos)?
-		if (g.nodes.at(id)?).measure.first == 0 && !propagate(g, layout, work, measure, id, axis)? {
-			return null
-		}
-	}
 	if measure.stride == 0 {
 		return null
 	}
@@ -245,11 +242,12 @@ func choose(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work Li
 	component := g.components.at(group)?
 	count := ~usize(0)
 	var start usize
+	var projections uint32
 	for pos in component.first..component.limit {
 		node := g.nodes.at(g.members.at(pos)?)?
 		for i in node.first..node.limit {
 			edge := g.edges.at(i)?
-			if edge.progress || (g.nodes.at(edge.target)?).component != group {
+			if edge.cut != 0 || (g.nodes.at(edge.target)?).component != group {
 				continue
 			}
 			if edge.transfer <= 0 {
@@ -260,6 +258,7 @@ func choose(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work Li
 			if size < count {
 				count = size
 				start = edge.target
+				projections = proof.projections
 			}
 		}
 	}
@@ -270,6 +269,12 @@ func choose(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work Li
 	for i in usize(0)..count {
 		axis := Axis{first: i + 1}
 		best = consider(g, component, layout, work, start, axis, best)?
+	}
+	for projections != 0 {
+		@borrow candidate_field := layout.projections.at(projections - 1)?
+		axis := Axis{first: candidate_field.target.position, member: candidate_field.target.member}
+		best = consider(g, component, layout, work, start, axis, best)?
+		projections = candidate_field.previous
 	}
 	if layout.partitions.len != 0 {
 		best = intervals(g, group, layout, work, best)?
@@ -302,7 +307,7 @@ func intervals(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work
 		node := g.nodes.at(g.members.at(pos)?)?
 		for i in node.first..node.limit {
 			edge := g.edges.at(i)?
-			if edge.progress || edge.transfer <= 0 || (g.nodes.at(edge.target)?).component != group {
+			if edge.cut != 0 || edge.transfer <= 0 || (g.nodes.at(edge.target)?).component != group {
 				continue
 			}
 			proof := layout.transfers.at(edge.transfer - 1)?
@@ -338,30 +343,24 @@ func advance(@borrow_mut g Graph, group usize, layout Layout, rank Rank) Result 
 		for i in node.first..node.limit {
 			edge := g.edges.at(i)?
 			target := g.nodes.at(edge.target)?
-			if edge.progress || target.component != group {
+			if edge.cut != 0 || target.component != group {
 				continue
 			}
 			var origin Axis
-			step := target.selected.last == 0 ? argument(layout, edge, target.selected.first)? :
-				interval(layout, edge, target.selected, origin)?
+			var step Argument
+			if target.selected.member != 0 {
+				step = projected(layout, edge, target.selected)?
+			} else if target.selected.last == 0 {
+				step = argument(layout, edge, target.selected.first)?
+			} else {
+				step = interval(layout, edge, target.selected, origin)?
+			}
 			if step.stride != 0 {
-				@borrow_mut strict := g.edges.at_mut(i)?
-				strict.progress = true
-				strict.previous = component.incoming
-				component.incoming = checked(i + 1)?
+				(g.edges.at_mut(i)?).cut = checked(group + 1)?
 			}
 		}
 	}
 	@borrow_mut selected := g.components.at_mut(group)?
-	selected.incoming = component.incoming
-	selected.dimensions = checked(selected.dimensions + 1)?
-	// (old + 1) * (steps + 1) - 1. A saturated number of transitions
-	// can still cost zero additional bytes when every cycle is a tail loop.
-	a := selected.transitions
-	b := rank.transitions
-	if a == ~uint64(0) || b > (~uint64(0) - a) / (a + 1) {
-		selected.transitions = ~uint64(0)
-	} else {
-		selected.transitions = checked(a + (a + 1) * b)?
-	}
+	selected.dimensions = 1
+	selected.transitions = rank.transitions
 }
