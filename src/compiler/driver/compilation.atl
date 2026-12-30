@@ -1,0 +1,125 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Settings
+from compiler.ir.policy import Level
+from compiler.target.optimization import costs
+from compiler.driver.profile import configure, check_writer
+from compiler.frontend.types.declare import prepare
+from compiler.frontend.syntax.directives import Profiling, Symbols, Suite
+from compiler.frontend.types.model import Model
+from compiler.frontend.syntax.tree import Op
+from compiler.driver.options import Action
+from compiler.driver.project.modules import Project
+from compiler.timing import Timer
+from compiler.ir.code import Code
+from compiler.lower.program import generate
+from compiler.backend.program import verify_program
+from compiler.backend.output import encode
+from compiler.stack.collect import collect
+from compiler.stack.solve import solve
+from compiler.stack.verify import verify
+from compiler.stack.graph import Graph
+
+func resolve(@borrow_mut model Model, symbols Symbols, project Project, inspect_module bool) Result<void, Error> {
+	model.library = symbols.library || inspect_module
+	if !model.tree.check_all && project.sdk > 0 {
+		model.sdk_owner = project.sdk
+	}
+	model.tracing = model.tree.tracing(symbols)
+	model.heap_stats = symbols.heap_stats
+	if symbols.profiling != Profiling.off {
+		configure(model.feedback, model.tree, symbols, project.profile_unit)?
+	}
+	prepare(model)?
+	if model.feedback.writer != 0 {
+		check_writer(model)?
+	}
+}
+
+func configure_code(@borrow_mut code Code, symbols Symbols, inspect_module, timed bool) Result {
+	code.unit.settings = Settings{
+		target: symbols.target, level: symbols.level, debug: !symbols.release,
+		library: symbols.library || inspect_module, verify_ir: symbols.verify_ir,
+	}
+	code.unit.stack.inspect_module = inspect_module
+	code.level = symbols.level
+	code.pipeline.plan.report = symbols.opt_report
+	code.pipeline.plan.configure(symbols.level, costs(symbols.target), symbols.snapshot, symbols.verify_ir, timed)?
+	code.optimizing = symbols.level != Level.off
+}
+
+@private
+enum Scope: byte {
+	@default none, limits, program, module
+}
+
+@private @pure
+func active_scope(m Model, symbols Symbols) Scope {
+	if symbols.whole_module {
+		return Scope.module
+	}
+	if symbols.library || symbols.suite != Suite.program ||
+			m.tree.find(m.tree.node(m.tree.unit(m.tree.driver).root).left, "main") != 0 {
+		return Scope.program
+	}
+	return Scope.module
+}
+
+@private @pure
+func pending_scope(m Model, symbols Symbols, action Action) Result<Scope> {
+	if action == Action.check && symbols.verify_stack {
+		return active_scope(m, symbols)
+	}
+	native := action.links_program() || action == Action.obj || action == Action.stack_report
+	var scope Scope
+	for id in m.stack_limits.keys() {
+		info := m.info(id)
+		if info.foreign || info.unavailable || info.compile_time || info.proof || info.provided {
+			continue
+		}
+		fn := m.node(id)
+		if fn.op != Op.function || fn.third == 0 {
+			if !native {
+				return Scope.module
+			}
+			continue
+		}
+		if !native || !info.live {
+			if m.original(id) != id {
+				return action == Action.check ? Scope.module : active_scope(m, symbols)
+			}
+			scope = Scope.limits
+		}
+	}
+	return scope
+}
+
+// Unreachable declarations and fully inlined bodies have no physical
+// frame in the output. Lower those promises separately, so enforcing
+// them never retains a symbol, provider or startup hook in the program.
+// Reuse the parsed syntax. Semantic state and output symbols are local.
+func audit(m Model, symbols Symbols, action Action, project Project) Result<void, Error> {
+	scope := pending_scope(m, symbols, action)?
+	if scope == Scope.none {
+		return
+	}
+	inspect := scope != Scope.program
+	scoped model := Model.new(m.tree, symbols.target)?
+	resolve(model, symbols, project, inspect)?
+	scoped code := Code.new()?
+	configure_code(code, symbols, inspect, false)?
+	code.unit.stack.track = true
+	code.unit.stack.audit = true
+	code.unit.stack.limits_only = scope == Scope.limits
+	scoped watch := Timer.new()?
+	generate(model, code, watch, symbols.suite == Suite.test && !inspect, false, symbols.release, false, "")?
+	if symbols.verify_ir {
+		verify_program(code.unit)?
+	}
+	scoped graph := Graph.new()?
+	collect(graph, model, code, (project.modules.at(0)?).stack_size)?
+	encode(code.unit, watch)?
+	solve(graph, code.unit.stack)?
+	_ = verify(model, code.unit, graph, action == Action.check && symbols.verify_stack)?
+}

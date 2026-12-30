@@ -294,6 +294,47 @@ func main() {
     expect(31)
 
 
+def import_paths(compiler, root):
+    app = root / "paths"
+    cache = root / "path-cache"
+    out = root / "paths.exe"
+    write(app / "atl.mod", "module paths\n")
+    code = "@pure\nfunc answer() int32 => 42\n"
+    write(app / "ui.atl", code)
+    write(app / "main.atl", "from paths.ui import answer\n@pure\nfunc main() int32 => answer()\n")
+    # An unreferenced collision must not cause a whole-tree search.
+    write(app / "unused.atl", code)
+    write(app / "unused/other.atl", code)
+
+    def collision():
+        for directory in (cache, root / "cold-paths"):
+            try:
+                build(compiler, app, directory, out)
+            except AssertionError as error:
+                if "ambiguous import path" not in str(error) or "ui.atl" not in str(error):
+                    raise
+            else:
+                raise AssertionError("A file and directory claimed the same import path")
+
+    expected = build(compiler, app, cache, out, hit=False)
+    build(compiler, app, cache, out, hit=True)
+    folder = app / "ui"
+    folder.mkdir()
+    collision()
+    (app / "ui.atl").rename(folder / "export.atl")
+    if build(compiler, app, cache, out, hit=False) != expected:
+        raise AssertionError("Moving a module entry changed the program")
+    build(compiler, app, cache, out, hit=True)
+    write(app / "ui.atl", code)
+    collision()
+    (app / "ui.atl").unlink()
+    write(folder / "child.atl", code)
+    write(app / "main.atl", "from paths.ui.child import answer\n@pure\nfunc main() int32 => answer()\n")
+    build(compiler, app, cache, out, hit=False)
+    write(app / "ui.atl", code)
+    collision()
+
+
 def module_visibility(compiler, root):
     app = root / "consumer"
     lib = root / "provider"
@@ -880,6 +921,7 @@ def verify(compiler, work):
         syntax_inputs(compiler, root)
         add_requirements(compiler, root)
         conditional_requirements(compiler, root)
+        import_paths(compiler, root)
         module_visibility(compiler, root)
         shutil.copytree(Path(__file__).resolve().parents[2] / "src/stdlib", root / "stdlib")
         pooled_literals(compiler, root)
