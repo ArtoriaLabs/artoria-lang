@@ -2,18 +2,23 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.analysis.bindings import Value, shape, Trend
-from compiler.frontend.analysis.ranges import range_of
+from compiler.frontend.analysis.projections import Tracked, original
+from compiler.frontend.analysis.ranges import limits, range_of
+from compiler.frontend.syntax.tree import Op
 from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.relations.facts import place
 from compiler.frontend.types.model import Form, Model
 from compiler.ir.code import Code
-from compiler.lower.call.contracts import original
 from compiler.stack.frames import Argument, FieldInput, Projection, LoopField
 
 @private @pure
 func project(m Model, @borrow owner Value, member int64) Value {
 	info := m.info(member)
 	field := shape(m, owner.part(info.offset, 0), info.typ)
+	if owner.form == Form.object {
+		field.indirect = true
+		field.private_slot = true
+	}
 	field.order_field = member
 	field.derive_field(owner, member)
 	return field
@@ -22,9 +27,8 @@ func project(m Model, @borrow owner Value, member int64) Value {
 // The layout already indexes the fields participating in a type's
 // contracts. A record with many unrelated fields needs no extra scans.
 @private
-func remember(m Model, @borrow_mut relations Relations, @borrow_mut fields List<FieldInput>,
-		@borrow owner Value, position usize) Result {
-	if owner.form != Form.record || owner.slot == 0 {
+func remember(m Model, @borrow_mut c Code, @borrow owner Value, position usize) Result {
+	if !owner.form.record_like() || owner.slot == 0 {
 		return
 	}
 	id := m.typ(owner.typ).invariants
@@ -35,8 +39,10 @@ func remember(m Model, @borrow_mut relations Relations, @borrow_mut fields List<
 	for @borrow domain in m.field_ranges.slice(head.fields_start, head.fields_end)? {
 		member := domain.field
 		field := project(m, owner, member)
-		relations.save(field, original(m, field))?
-		fields.append(FieldInput{member: member, position: position})?
+		entry := original(m, field)
+		c.flow.relations.save(field, entry)?
+		effect := c.unit.stack.preservation.index(c.body_id, position, member)?
+		c.flow.tracked.append(Tracked{location: place(field), initial: place(entry), position: position, effect: effect})?
 	}
 }
 
@@ -52,13 +58,18 @@ func snapshot_fields(m Model, @borrow_mut relations Relations, @borrow value, sa
 }
 
 func remember_fields(m Model, @borrow_mut c Code) Result {
-	c.unit.stack.fields.clear()
 	c.unit.stack.loop_fields.clear()
-	remember(m, c.flow.relations, c.unit.stack.fields, c.receiver, 1)?
-	for index in usize(0)..c.flow.locals.len {
+	if !c.flow.constructor {
+		receiver := c.receiver
+		remember(m, c, receiver, 1)?
+	}
+	var index usize
+	for index < c.flow.locals.len {
 		owner := c.flow.locals[index].value
-		if !owner.receiver {
-			remember(m, c.flow.relations, c.unit.stack.fields, owner, checked(index + 2)?)?
+		parameter := c.flow.locals[index].parameter
+		index++
+		if parameter && !owner.receiver {
+			remember(m, c, owner, checked(index + 1)?)?
 		}
 	}
 }
@@ -100,13 +111,54 @@ func relation(m Model, c Code, input FieldInput, @borrow value Value) Result<Arg
 	}
 }
 
+@private @pure
+func full_domain(m Model, @borrow value Value, position usize) Argument {
+	t := m.typ(value.typ)
+	mask := t.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
+	bounds := limits(t)
+	return Argument{
+		typ: value.typ, signed: mask != 0, parameter: position,
+		input_low: bounds.lo ^ mask, input_high: bounds.hi ^ mask,
+		low: bounds.lo ^ mask, high: bounds.hi ^ mask,
+	}
+}
+
+func relay(m Model, @borrow_mut c Code, fn int64, position usize, @borrow owner Value) Result {
+	for i in usize(0)..c.flow.tracked.len {
+		watch := c.flow.tracked[i]
+		if watch.directions == Trend.unknown || !c.flow.overlaps(m, watch.location.root, owner.origin()) {
+			continue
+		}
+		member := watch.location.field
+		if watch.owns(owner) && m.info(member).receiver == owner.typ && m.node(fn).op == Op.function &&
+				m.info(fn).slot == 0 && !m.info(fn).foreign {
+			c.unit.stack.preservation.relay(watch.effect, fn, position, member)?
+		} else {
+			c.flow.tracked[i].directions = Trend.unknown
+		}
+	}
+}
+
+@no_heap
+func finish_effects(@borrow_mut c Code) Result {
+	for @borrow watch in c.flow.tracked {
+		directions := watch.directions
+		if watch.location.shared && c.flow.shared_writes != 0 {
+			directions = Trend.unknown
+		}
+		c.unit.stack.preservation.define(watch.effect, directions)?
+	}
+}
+
 @private
 func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
-	if owner.form != Form.record || owner.slot == 0 || owner.origin().field < 0 {
+	if !owner.form.record_like() || owner.slot == 0 || owner.origin().field < 0 ||
+			(owner.form == Form.object && (owner.indirect || owner.offset != 0)) {
 		return
 	}
-	for i in usize(0)..c.unit.stack.fields.len {
-		input := c.unit.stack.fields.at(i)?
+	for i in usize(0)..c.flow.tracked.len {
+		watch := c.flow.tracked[i]
+		input := FieldInput{member: watch.location.field, position: watch.position}
 		if m.info(input.member).receiver != owner.typ {
 			continue
 		}
@@ -115,14 +167,22 @@ func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
 		projection := Projection{target: field, previous: c.unit.stack.prepared_fields}
 		if fact := relation(m, c, input, value)? {
 			projection.fact = fact
-		} else if c.flow.induction.active.serial != 0 {
-			location := owner.by_value ? c.flow.relations.source_of(value)? : place(value)
-			c.unit.stack.loop_fields.append(LoopField{
-				input: input, projection: c.unit.stack.projections.len,
-				slot: location.slot, offset: location.offset, indirect: location.indirect,
-			})?
 		} else {
-			continue
+			if watch.owns(owner) {
+				// No hypothesis enters the regular range proofs. Resolve
+				// this weak order only after validating every helper.
+				projection.obligation = watch.effect
+				projection.fact = full_domain(m, value, input.position)
+			}
+			if c.flow.induction.active.serial != 0 {
+				location := owner.by_value ? c.flow.relations.source_of(value)? : place(value)
+				c.unit.stack.loop_fields.append(LoopField{
+					input: input, projection: c.unit.stack.projections.len,
+					slot: location.slot, offset: location.offset, indirect: location.indirect,
+				})?
+			} else if projection.obligation == 0 {
+				continue
+			}
 		}
 		c.unit.stack.projections.append(projection)?
 		c.unit.stack.prepared_fields = uint32.try_from(c.unit.stack.projections.len)?
@@ -156,7 +216,9 @@ func confirm_fields(m Model, @borrow_mut c Code, path, first usize) Result {
 				indirect: pending_field.indirect, order_field: member,
 			}, m.info(member).typ)
 			if fact := relation(m, c, pending_field.input, value)? {
-				(c.unit.stack.projections.at_mut(pending_field.projection)?).fact = fact
+				@borrow_mut item := c.unit.stack.projections.at_mut(pending_field.projection)?
+				item.obligation = 0
+				item.fact = fact
 			}
 		}
 		c.flow.relations.restore(current)?
