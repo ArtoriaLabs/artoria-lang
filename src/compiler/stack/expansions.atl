@@ -1,0 +1,162 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.lanes import call_origin, with_origin, callback_call
+from compiler.stack.frames import Argument, Expansion, Layout, Partition, Projection, Transfer
+from compiler.stack.axes import unchanged
+from std.memory.ownership import swap_storage
+
+// Templates share proof IDs just as they share instruction IDs. Local
+// state (the active loop, frame slots and argument snapshots) stays with
+// the body that owns it.
+@no_heap
+func exchange_proofs(@borrow_mut outer, inner Layout) {
+	swap_storage(outer.arguments, inner.arguments)
+	swap_storage(outer.transfers, inner.transfers)
+	swap_storage(outer.projections, inner.projections)
+	swap_storage(outer.partitions, inner.partitions)
+	swap_storage(outer.expansions, inner.expansions)
+}
+
+func relocate(@borrow_mut layout Layout, word, parent int64) Result<int64> {
+	call := call_origin(word)
+	if call <= 0 {
+		return word
+	}
+	inner := layout.transfers.at(call - 1)?
+	if parent <= 0 {
+		if (word & callback_call) != 0 {
+			return with_origin(word & ~callback_call, inner.callee)
+		}
+		return with_origin(word, 0)
+	}
+	outer := layout.transfers.at(parent - 1)?
+	target := Transfer{caller: outer.caller, callee: inner.callee, token: inner.token}
+	if outer.callee != inner.caller {
+		if (word & callback_call) != 0 {
+			return with_origin(word & ~callback_call, inner.callee)
+		}
+		return with_origin(word, 0)
+	}
+	layout.expansions.append(Expansion{
+		outer: usize(parent - 1), inner: usize(call - 1), result: layout.transfers.len,
+	})?
+	layout.transfers.append(target)?
+	return with_origin(word, int64.try_from(layout.transfers.len)?)
+}
+
+@private @pure
+func input(layout Layout, outer Transfer, position usize) Result<Argument> {
+	if position != 0 {
+		slot := checked(outer.first + (position - 1))?
+		if slot < outer.limit {
+			return layout.arguments.at(slot)
+		}
+	}
+	return Argument{}
+}
+
+// Compose two order relations in the same numeric domain. Do not carry
+// a conditional wrapping step across a second transformation. Its guard
+// describes that precise input and that precise result.
+@private @pure
+func through(first, second Argument) Argument {
+	if second.typ == 0 {
+		if second.callback != 0 {
+			return second
+		}
+		return Argument{callback: first.callback, parameter: first.parameter}
+	}
+	out := Argument{typ: second.typ, low: second.low, high: second.high, signed: second.signed}
+	if first.typ != second.typ {
+		return out
+	}
+	if unchanged(second) {
+		out = first
+		if second.low > out.low {
+			out.low = second.low
+		}
+		if second.high < out.high {
+			out.high = second.high
+		}
+		if out.low > out.high {
+			return first
+		}
+		return out
+	}
+	if unchanged(first) {
+		second.parameter = first.parameter
+		return second
+	}
+	if first.parameter == 0 || first.conditional || second.conditional {
+		return out
+	}
+	out.parameter = first.parameter
+	out.input_low = first.input_low
+	out.input_high = first.input_high
+	out.nonincreasing = first.nonincreasing && second.nonincreasing
+	out.nondecreasing = first.nondecreasing && second.nondecreasing
+	if out.nonincreasing || out.nondecreasing {
+		out.stride = first.stride > second.stride ? first.stride : second.stride
+	}
+	return out
+}
+
+@private
+func scalar(@borrow_mut layout Layout, outer Transfer, inner Argument) Result<Argument> {
+	result := through(input(layout, outer, inner.parameter)?, inner)
+	if inner.partition != 0 {
+		part := layout.partitions.at(inner.partition - 1)?
+		left := input(layout, outer, part.first)?
+		right := input(layout, outer, part.last)?
+		result.partition = 0
+		if unchanged(left) && unchanged(right) {
+			layout.partitions.append(Partition{first: left.parameter, last: right.parameter, divisor: part.divisor})?
+			result.partition = uint32.try_from(layout.partitions.len)?
+		}
+	}
+	return result
+}
+
+@private @pure
+func field(layout Layout, outer Transfer, inner Projection) Result<Argument> {
+	id := outer.projections
+	for id != 0 {
+		@borrow prior := layout.projections.at(id - 1)?
+		if prior.target.position == inner.fact.parameter && prior.target.member == inner.target.member {
+			return through(prior.fact, inner.fact)
+		}
+		id = prior.previous
+	}
+	return Argument{}
+}
+
+// A template is captured before it can be expanded. Thus every input
+// precedes its users, even when several wrappers disappear in one call.
+func compose(@borrow_mut layout Layout) Result {
+	for i in usize(0)..layout.expansions.len {
+		entry := layout.expansions.at(i)?
+		outer := layout.transfers.at(entry.outer)?
+		inner := layout.transfers.at(entry.inner)?
+		target := layout.transfers.at(entry.result)?
+		target.first = layout.arguments.len
+		for pos in inner.first..inner.limit {
+			arg := layout.arguments.at(pos)?
+			mapped := scalar(layout, outer, arg)?
+			layout.arguments.append(mapped)?
+		}
+		target.limit = layout.arguments.len
+		id := inner.projections
+		for id != 0 {
+			projection := layout.projections.at(id - 1)?
+			id = projection.previous
+			projection.fact = field(layout, outer, projection)?
+			if projection.fact.parameter != 0 {
+				projection.previous = target.projections
+				layout.projections.append(projection)?
+				target.projections = uint32.try_from(layout.projections.len)?
+			}
+		}
+		layout.transfers.set(entry.result, target)?
+	}
+}
