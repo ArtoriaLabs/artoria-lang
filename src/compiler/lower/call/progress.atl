@@ -6,7 +6,7 @@
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L11522-L11573
 
 from compiler.frontend.analysis.bindings import Value, Trend
-from compiler.frontend.analysis.ranges import limits, range_of
+from compiler.frontend.analysis.ranges import Interval, limits, range_of, singleton
 from compiler.frontend.analysis.relations.facts import place, Place
 from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.types.model import Form, Mode, Model
@@ -14,10 +14,15 @@ from compiler.ir.code import Code
 from compiler.ir.frame import Action
 from compiler.ir.values.collections import descriptor_length
 from compiler.lower.call.contracts import original
-from compiler.stack.frames import Argument, Partition, Transfer
+from compiler.stack.frames import Argument, LoopStep, Partition, Transfer
 
 @private @pure
 func measure(m Model, @borrow v Value) Result<Value> {
+	if v.form == Form.boolean && v.mode == Mode.plain {
+		value := v
+		value.bounds = v.immediate ? singleton(uint64.wrap(v.bits)) : Interval{known: true, hi: 1}
+		return value
+	}
 	if v.form.numeric() && v.mode == Mode.plain {
 		return v
 	}
@@ -49,7 +54,7 @@ func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argumen
 	bounds := range_of(c.flow.relations.refined(m, value), t)
 	fact := Argument{typ: value.typ, signed: mask != 0, low: bounds.lo ^ mask, high: bounds.hi ^ mask}
 	after := place(value)
-	source := c.flow.relations.predecessor(m, c.flow.locals, after, value.typ)
+	source := c.flow.relations.predecessor(m, c.flow.locals, after, value.typ, index)
 	if source > 0 && source <= c.flow.locals.len && c.flow.locals[source - 1].parameter {
 		index = usize(source - 1)
 	}
@@ -68,7 +73,7 @@ func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argumen
 	entry := place(original(m, input))
 	before := place(input)
 	if relations.change(m, entry, before, input.typ).trend != (Trend.at_most | Trend.at_least) {
-		if input.indirect || !local.value.form.numeric() || input.slot <= 0 {
+		if input.indirect || (!local.value.form.numeric() && input.form != Form.boolean) || input.slot <= 0 {
 			return fact
 		}
 		fact.pending_slot = input.slot
@@ -151,6 +156,65 @@ func partition_id(m Model, @borrow_mut c Code, @borrow actual Value) Result<uint
 	return 0
 }
 
+@private
+func record_step(@borrow_mut c Code, @borrow fact Argument) Result {
+	@borrow local := c.flow.locals.at(checked(fact.parameter - 1)?)?
+	progress := local.progress
+	if progress.loop != c.flow.induction.active.serial || !local.value.form.numeric() {
+		return
+	}
+	rising := fact.nondecreasing && progress.trend.has(Trend.at_least)
+	falling := fact.nonincreasing && progress.trend.has(Trend.at_most)
+	if !rising && !falling {
+		return
+	}
+	c.unit.stack.steps.append(LoopStep{
+		argument: c.unit.stack.arguments.len,
+		stride: fact.stride > progress.distance ? fact.stride : progress.distance,
+		rising: rising, falling: falling,
+	})?
+}
+
+// Compose entry -> loop header -> current argument. A single path to
+// the next iteration that can undo the order invalidates that direction.
+// Restore the incoming relation index once for all calls in this loop.
+func confirm_steps(m Model, @borrow_mut c Code, entry, first usize) Result {
+	active := c.flow.induction.active
+	head := c.flow.relations.head
+	c.flow.relations.restore(active.initial)?
+	for i in first..c.unit.stack.steps.len {
+		step := c.unit.stack.steps.at(i)?
+		@borrow_mut fact := c.unit.stack.arguments.at_mut(step.argument)?
+		@borrow local := c.flow.paths.at(checked(entry + (fact.parameter - 1))?)?
+		if local.value.slot != fact.pending_slot || local.progress.loop != active.serial {
+			continue
+		}
+		input := local.value
+		origin := place(original(m, input))
+		change := c.flow.relations.change(m, origin, place(input), input.typ)
+		if change.trend != (Trend.at_least | Trend.at_most) {
+			continue
+		}
+		trend := local.progress.trend
+		rising := step.rising && (!active.repeated || trend.has(Trend.at_least))
+		falling := step.falling && (!active.repeated || trend.has(Trend.at_most))
+		if !rising && !falling {
+			continue
+		}
+		fact.nondecreasing = rising
+		fact.nonincreasing = falling
+		fact.stride = step.stride
+		fact.pending_slot = 0
+		// The guard inside the loop bounds the argument, not its entry value.
+		domain := limits(m.typ(input.typ))
+		mask := fact.signed ? uint64(1) << 63 : uint64(0)
+		fact.input_low = domain.lo ^ mask
+		fact.input_high = domain.hi ^ mask
+	}
+	c.flow.relations.restore(head)?
+	c.unit.stack.steps.truncate(first)?
+}
+
 func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int64> {
 	if c.checking || c.collecting {
 		return 0
@@ -173,6 +237,9 @@ func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int
 		}
 		if fact.pending_slot != 0 {
 			c.unit.stack.pending_slots = true
+			if c.flow.induction.active.serial != 0 && !fact.conditional && fact.divisor == 0 {
+				record_step(c, fact)?
+			}
 		}
 		c.unit.stack.arguments.append(fact)?
 	}
