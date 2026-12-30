@@ -6,9 +6,10 @@
 // The unsigned range and no-wrap conditions mirror induction variable
 // reasoning in https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L11522-L11573
 
-from compiler.stack.graph import Component, Edge, Graph
+from compiler.stack.axes import argument, entry_value, interval, unchanged
+from compiler.stack.graph import Axis, Component, Graph
 from compiler.stack.frames import Argument, Layout
-from compiler.stack.inputs import guarded_step, through_caller
+from compiler.stack.inputs import guarded_step
 
 struct Rank {
 	var transitions uint64
@@ -94,7 +95,7 @@ struct Measure {
 		var high uint64
 		for entry != 0 {
 			edge := g.edges.at(entry - 1)?
-			fact := through_caller(g, edge, argument(layout, edge, (g.nodes.at(edge.target)?).measure)?)?
+			fact := entry_value(g, layout, edge, (g.nodes.at(edge.target)?).measure)?
 			if fact.typ != this.typ {
 				return !this.guarded
 			}
@@ -160,28 +161,15 @@ struct Measure {
 	}
 }
 
-@private @pure
-func argument(layout Layout, edge Edge, ordinal usize) Result<Argument> {
-	if edge.transfer > 0 && ordinal != 0 {
-		index := ordinal - 1
-		proof := layout.transfers.at(edge.transfer - 1)?
-		at := checked(proof.first + index)?
-		if at < proof.limit {
-			return layout.arguments.at(at)
-		}
-	}
-	return Argument{}
-}
-
 // The selected position in a callee determines the source position in
 // each caller. Propagate backwards instead of enumerating the Cartesian
 // product of all possible argument positions in a mutual recursion group.
 // https://github.com/leanprover/lean4/blob/eb6da6ecf8b718bb28d488c7c641ddd3c64bec8c/src/Lean/Elab/PreDefinition/WF/GuessLex.lean#L581-L662
 @private
 func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
-		@borrow_mut measure Measure, start, ordinal usize) Result<bool> {
+		@borrow_mut measure Measure, start usize, axis Axis) Result<bool> {
 	work.clear()
-	(g.nodes.at_mut(start)?).measure = ordinal
+	(g.nodes.at_mut(start)?).measure = axis
 	work.append(start)?
 	var cursor usize
 	for cursor < work.len {
@@ -195,11 +183,18 @@ func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
 			if edge.progress || (g.nodes.at(edge.caller)?).component != node.component {
 				continue
 			}
-			fact := argument(layout, edge, node.measure)?
-			if fact.needs_guard {
-				fact = guarded_step(g, edge, fact)?
+			var source Axis
+			var fact Argument
+			if node.measure.last == 0 {
+				fact = argument(layout, edge, node.measure.first)?
+				if fact.needs_guard {
+					fact = guarded_step(g, edge, fact)?
+				}
+				source.first = fact.parameter
+			} else {
+				fact = interval(layout, edge, node.measure, source)?
 			}
-			if fact.parameter == 0 {
+			if source.first == 0 {
 				return false
 			}
 			measure.include(fact)
@@ -207,10 +202,10 @@ func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
 				return false
 			}
 			@borrow_mut caller := g.nodes.at_mut(edge.caller)?
-			if caller.measure == 0 {
-				caller.measure = fact.parameter
+			if caller.measure.first == 0 {
+				caller.measure = source
 				work.append(edge.caller)?
-			} else if caller.measure != fact.parameter {
+			} else if caller.measure.first != source.first || caller.measure.last != source.last {
 				return false
 			}
 		}
@@ -220,18 +215,18 @@ func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
 
 @private
 func candidate(@borrow_mut g Graph, component Component, layout Layout, @borrow_mut work List<usize>,
-		start, ordinal usize) Result<Rank?> {
+		start usize, axis Axis) Result<Rank?> {
 	var measure Measure
 	for pos in component.first..component.limit {
-		(g.nodes.at_mut(g.members.at(pos)?)?).measure = 0
+		(g.nodes.at_mut(g.members.at(pos)?)?).measure = Axis{}
 	}
-	if !propagate(g, layout, work, measure, start, ordinal)? {
+	if !propagate(g, layout, work, measure, start, axis)? {
 		return null
 	}
 	// A previous dimension may already have cut this component into parts.
 	for pos in component.first..component.limit {
 		id := g.members.at(pos)?
-		if (g.nodes.at(id)?).measure == 0 && !propagate(g, layout, work, measure, id, ordinal)? {
+		if (g.nodes.at(id)?).measure.first == 0 && !propagate(g, layout, work, measure, id, axis)? {
 			return null
 		}
 	}
@@ -273,13 +268,62 @@ func choose(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work Li
 	}
 	var best Rank?
 	for i in usize(0)..count {
-		if rank := candidate(g, component, layout, work, start, i + 1)? {
-			if best == null || rank.transitions < best.transitions {
-				best = rank
-				for pos in component.first..component.limit {
-					@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
-					node.selected = node.measure
+		axis := Axis{first: i + 1}
+		best = consider(g, component, layout, work, start, axis, best)?
+	}
+	if layout.partitions.len != 0 {
+		best = intervals(g, group, layout, work, best)?
+	}
+	return best
+}
+
+@private
+func consider(@borrow_mut g Graph, component Component, layout Layout, @borrow_mut work List<usize>,
+		start usize, axis Axis, best Rank?) Result<Rank?> {
+	if rank := candidate(g, component, layout, work, start, axis)? {
+		if best == null || rank.transitions < best.transitions {
+			for pos in component.first..component.limit {
+				@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
+				node.selected = node.measure
+			}
+			return rank
+		}
+	}
+	return best
+}
+
+// Seed only intervals for which an actual split survives. One such
+// call supplies the endpoint positions. Propagation checks all others.
+@private
+func intervals(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work List<usize>,
+		best Rank?) Result<Rank?> {
+	component := g.components.at(group)?
+	for pos in component.first..component.limit {
+		node := g.nodes.at(g.members.at(pos)?)?
+		for i in node.first..node.limit {
+			edge := g.edges.at(i)?
+			if edge.progress || edge.transfer <= 0 || (g.nodes.at(edge.target)?).component != group {
+				continue
+			}
+			proof := layout.transfers.at(edge.transfer - 1)?
+			@borrow args := layout.arguments.slice(proof.first, proof.limit)?
+			for j, part in args {
+				pivot := part.partition
+				if pivot == 0 {
+					continue
 				}
+				split := layout.partitions.at(int64(pivot) - 1)?
+				for k, item in args {
+					if !unchanged(item) || (item.parameter != split.first && item.parameter != split.last) {
+						continue
+					}
+					fixed := k + 1
+					middle := j + 1
+					axis := item.parameter == split.first ? Axis{first: fixed, last: middle} :
+						Axis{first: middle, last: fixed}
+					best = consider(g, component, layout, work, edge.target, axis, best)?
+				}
+				return best
 			}
 		}
 	}
@@ -293,8 +337,14 @@ func advance(@borrow_mut g Graph, group usize, layout Layout, rank Rank) Result 
 		node := g.nodes.at(g.members.at(pos)?)?
 		for i in node.first..node.limit {
 			edge := g.edges.at(i)?
-			if !edge.progress && (g.nodes.at(edge.target)?).component == group &&
-					(argument(layout, edge, (g.nodes.at(edge.target)?).selected)?).stride != 0 {
+			target := g.nodes.at(edge.target)?
+			if edge.progress || target.component != group {
+				continue
+			}
+			var origin Axis
+			step := target.selected.last == 0 ? argument(layout, edge, target.selected.first)? :
+				interval(layout, edge, target.selected, origin)?
+			if step.stride != 0 {
 				@borrow_mut strict := g.edges.at_mut(i)?
 				strict.progress = true
 				strict.previous = component.incoming
