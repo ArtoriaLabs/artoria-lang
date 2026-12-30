@@ -1,0 +1,127 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Readiness and accepting a connection are separate operations. Another
+// worker can consume the pending connection between them.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/internal/poll/fd_unix.go#L593-L635
+
+from std.errors import CommonError
+from std.memory.ownership import transferable
+from std.net.ip import Ip
+from std.net.transport.abi import Peer, blocked, retry
+from std.net.transport.address import address_of, endpoint
+from std.net.transport.channel import Channel
+from std.net.transport.platform import (
+	accept_peer, close_socket, finish, listen_peer, open_socket, shutdown_write, start,
+)
+from std.time import Deadline
+
+// Bind a numeric address explicitly. Port zero chooses an available port.
+// The native handle stays nonblocking, including when several workers accept.
+@transferable @thread_safe @no_copy
+struct Listener {
+	@private var channel Channel
+	@private_set var address Ip
+	@private_set var port uint16
+
+	func new(ip Ip, local_port uint16, backlog int32 = 128) {
+		if backlog <= 0 {
+			return_err CommonError.InvalidArgument
+		}
+		if !start() {
+			return_err CommonError.IO
+		}
+		@on_error defer finish()
+		local := endpoint(ip, local_port)
+		handle := open_socket(local.family, false)
+		if handle < 0 {
+			return_err CommonError.IO
+		}
+		@on_error defer close_socket(handle)
+		if !listen_peer(handle, local, backlog) {
+			return_err CommonError.IO
+		}
+		this.channel = Channel{handle: handle}
+		this.address = address_of(local)
+		this.port = local.port_number()
+	}
+
+	@no_heap
+	func destroy() {
+		close_socket(this.channel.handle)
+		finish()
+	}
+
+	@readonly @thread_safe
+	func wait_readable(deadline Deadline) Result<bool> =>
+		this.channel.wait_readable(deadline.remaining().ns)
+
+	@readonly @thread_safe
+	func accept(deadline Deadline) Result<@owned Connection> => Connection.new(this, deadline)
+
+	@internal @readonly @thread_safe
+	func next(@borrow_mut peer Peer, deadline Deadline) Result<int64> {
+		for !deadline.expired() {
+			handle := accept_peer(this.channel.handle, peer)
+			if likely(handle >= 0) {
+				return handle
+			}
+			if handle == blocked {
+				if !this.wait_readable(deadline)? {
+					break
+				}
+			} else if handle != retry {
+				return_err CommonError.IO
+			}
+		}
+		return_err CommonError.TimedOut
+	}
+}
+
+// The connection may outlive its listener and can move to another worker.
+@transferable
+struct Connection {
+	@private var channel Channel
+	@private_set var remote Ip
+	@private_set var port uint16
+
+	func new(listener Listener, deadline Deadline) {
+		peer := endpoint(listener.address, 0)
+		handle := listener.next(peer, deadline)?
+		@on_error defer close_socket(handle)
+		if !start() {
+			return_err CommonError.IO
+		}
+		this.channel = Channel{handle: handle}
+		this.remote = address_of(peer)
+		this.port = peer.port_number()
+	}
+
+	@no_heap
+	func destroy() {
+		close_socket(this.channel.handle)
+		finish()
+	}
+
+	@readonly
+	func wait_readable(deadline Deadline) Result<bool> =>
+		this.channel.wait_readable(deadline.remaining().ns)
+
+	func read(@borrow_mut out bytes, limit usize, deadline Deadline) Result<usize> =>
+		this.channel.receive_into(out, limit, (deadline.budget()?).ns)
+
+	func write(data byte[], deadline Deadline) Result =>
+		this.channel.send_all(data, (deadline.budget()?).ns)
+
+#ifdef KERNEL_LINUX
+	@no_heap
+#endif
+	func shutdown(deadline Deadline) Result {
+		if deadline.expired() {
+			return_err CommonError.TimedOut
+		}
+		if !shutdown_write(this.channel.handle) {
+			return_err CommonError.IO
+		}
+	}
+}

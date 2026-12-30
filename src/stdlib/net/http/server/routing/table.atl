@@ -1,0 +1,258 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Literal, single-segment and final catch-all branches, tried in that
+// order. Search uses an explicit work stack instead of native recursion.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/routing_tree.go#L129-L197
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/pattern.go#L84-L181
+
+from std.collections.byte_table import ByteTable
+from std.collections.map import Map
+from std.errors import CommonError
+from std.net.http.headers import token
+from std.net.http.server.context import Context
+from std.net.http.server.target import Span, Target
+from std.net.http.server.routing.search import Branch, Search
+from std.text import StringBuilder
+
+@private
+struct Node {
+	var single, tail, rule usize
+}
+
+@private
+struct Rule {
+	var verb, pattern Span
+	var parent, previous usize
+	var captures bool
+}
+
+@private @pure
+func valid_name(name string) bool {
+	for i, c in name.view() {
+		if c != '_' && !c.is_ascii_letter() && (i == 0 || !c.is_ascii_digit()) {
+			return false
+		}
+	}
+	return name.len != 0
+}
+
+@private @pure
+func key(parent, label usize) Result<uint64> =>
+	(uint64(uint32.try_from(parent)?) << 32) | uint32.try_from(label)?
+
+// Segment IDs are shared by all parents. A single sparse index stores
+// the literal transitions, with no hash table or allocation per node.
+struct Table {
+	@private var labels ByteTable<byte>
+	@private var edges Map<uint64, usize>
+	@private var nodes List<Node>
+	@private var rules List<Rule>
+	@private var storage StringBuilder
+
+	@private
+	func literal(parent usize, value string) Result<usize> {
+		code := key(parent, this.labels.intern(value.view(), 0)?)?
+		if id := this.edges.find(code)? {
+			return this.edges.values().at(id)
+		}
+		next := this.nodes.len
+		this.nodes.append(Node{})?
+		this.edges.set(code, next)?
+		return next
+	}
+
+	@private
+	func wildcard(parent usize, rest bool) Result<usize> {
+		node := this.nodes.at(parent)?
+		child := rest ? node.tail : node.single
+		if child != 0 {
+			return child
+		}
+		next := this.nodes.len
+		this.nodes.append(Node{})?
+		if rest {
+			(this.nodes.at_mut(parent)?).tail = next
+		} else {
+			(this.nodes.at_mut(parent)?).single = next
+		}
+		return next
+	}
+
+	func insert(verb, pattern string) Result {
+		if verb.len == 0 || !pattern.starts_with("/") {
+			return_err CommonError.InvalidArgument
+		}
+		for c in verb.view() {
+			if !token(c) {
+				return_err CommonError.InvalidArgument
+			}
+		}
+		if this.nodes.len == 0 {
+			this.nodes.append(Node{})?
+		}
+		scoped names := ByteTable<byte>.new()?
+		var parent usize
+		var rest bool
+		for part in pattern.drop(1).split("/") {
+			if rest {
+				return_err CommonError.InvalidArgument
+			}
+			if part.len >= 2 && part.starts_with("{") && part.ends_with("}") {
+				inner := part.prefix(part.len - 1).drop(1)
+				rest = inner.ends_with("...")
+				name := inner.cut_suffix("...") ?? inner
+				if !valid_name(name) || names.find(name.view())? != 0 {
+					return_err CommonError.InvalidArgument
+				}
+				_ = names.intern(name.view(), 0)?
+				parent = this.wildcard(parent, rest)?
+			} else {
+				for c in part.view() {
+					if c == '{' || c == '}' || c <= 32 || c == 127 || c == '?' || c == '#' {
+						return_err CommonError.InvalidArgument
+					}
+				}
+				parent = this.literal(parent, part)?
+			}
+		}
+
+		previous := (this.nodes.at(parent)?).rule
+		id := previous
+		for id != 0 {
+			existing := this.rules.at(id - 1)?
+			if existing.verb.of(this.storage.text()) == verb {
+				return_err CommonError.AlreadyExists
+			}
+			id = existing.previous
+		}
+		start := this.storage.len
+		this.storage.ensure_capacity(checked(start + verb.len + pattern.len)?)?
+		this.rules.reserve(this.rules.len + 1)?
+		this.storage.append_text(verb)?
+		middle := this.storage.len
+		this.storage.append_text(pattern)?
+		this.rules.push(Rule{
+			verb: Span{start: start, end: middle}, pattern: Span{start: middle, end: this.storage.len},
+			parent: parent, previous: previous, captures: names.len != 0,
+		})
+		(this.nodes.at_mut(parent)?).rule = this.rules.len
+	}
+
+	// A module registration is one operation. On failure, remove the
+	// published leaves. Empty prefixes remain reusable, with no handlers.
+	@no_heap
+	func rollback(keep usize) Result {
+		for this.rules.len > keep {
+			last := this.rules.pop()?
+			(this.nodes.at_mut(last.parent)?).rule = last.previous
+			this.storage.truncate(last.verb.start)?
+		}
+	}
+
+	@private @readonly
+	func find(target Target, verb string, @borrow_mut state Search) Result<usize> {
+		state.clear()
+		var head usize
+		if this.nodes.len == 0 {
+			return 0
+		}
+		var current Branch
+		count := target.segments.len
+		for {
+			node := this.nodes.at(current.node)?
+			pos := current.position
+			if pos == count {
+				id := node.rule
+				for id != 0 {
+					rule := this.rules.at(id - 1)?
+					method := rule.verb.of(this.storage.text())
+					if method == verb {
+						return id
+					}
+					if head == 0 && verb == "HEAD" && method == "GET" {
+						head = id
+					}
+					state.candidates.append(id)?
+					id = rule.previous
+				}
+			} else if pos < count {
+				part := target.segment(target.segments.at(pos)?)
+				label := this.labels.find(part.view())?
+				var child usize
+				if label != 0 {
+					if index := this.edges.find(key(current.node, label)?)? {
+						child = this.edges.values().at(index)?
+					}
+				}
+				single := part.len == 0 ? usize(0) : node.single
+				if node.tail != 0 {
+					if child == 0 && single == 0 {
+						current = Branch{node: node.tail, position: count}
+						continue
+					}
+					state.alternatives.append(Branch{node: node.tail, position: count})?
+				}
+				if single != 0 {
+					if child == 0 {
+						child = single
+					} else {
+						state.alternatives.append(Branch{node: single, position: pos + 1})?
+					}
+				}
+				if child != 0 {
+					current = Branch{node: child, position: pos + 1}
+					continue
+				}
+			}
+			if state.alternatives.len == 0 {
+				return head
+			}
+			current = state.alternatives.pop()?
+		}
+	}
+
+	@private @readonly
+	func options(@borrow_mut state Search, all bool) Result {
+		n := all ? this.rules.len : state.candidates.len
+		for i in usize(0)..n {
+			index := i
+			if !all {
+				item := state.candidates.at(i)?
+				index = checked(item - 1)?
+			}
+			rule := this.rules.at(index)?
+			method := rule.verb.of(this.storage.text())
+			state.include(method)?
+			if method == "GET" {
+				state.include("HEAD")?
+			}
+		}
+		state.include("OPTIONS")?
+	}
+
+	@readonly
+	func resolve(@borrow_mut ctx Context) Result<usize?> {
+		id := this.find(ctx.request.target, ctx.request.verb(), ctx.search)?
+		if id != 0 {
+			rule := this.rules.at(id - 1)?
+			if rule.captures {
+				ctx.request.capture(rule.pattern.of(this.storage.text()))?
+			}
+			return id - 1
+		}
+		all := ctx.request.path() == "*"
+		if ctx.search.candidates.len == 0 && !all {
+			ctx.response.text("Not Found", 404)?
+			return null
+		}
+		this.options(ctx.search, all)?
+		ctx.response.headers.add("Allow", ctx.search.allow.text())?
+		if ctx.request.verb() == "OPTIONS" {
+			ctx.response.status = 204
+		} else {
+			ctx.response.text("Method Not Allowed", 405)?
+		}
+		return null
+	}
+}
