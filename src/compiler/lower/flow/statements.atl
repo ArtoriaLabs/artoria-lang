@@ -1,6 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.lower.context import Lowering
 from compiler.ir.code import Code
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.ir.values.branches import Branch, plan
@@ -32,13 +33,13 @@ from compiler.lower.value.expressions import eval
 from compiler.lower.value.optional import guard_value
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.predeclared import Modifier
-from compiler.frontend.syntax.tree import Hint, Node, Op, Syntax
+from compiler.frontend.syntax.tree import Hint, Node, Op, Syntax, syntax_nesting
 from compiler.frontend.types.capabilities import Domain, Ability
 from compiler.frontend.types.requirements.environment import Refinement
-from compiler.frontend.types.model import Model, Form
+from compiler.frontend.types.model import Form
 
 @private
-func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) Result<bool, Error> {
+func selected_branch(@borrow_mut m Lowering, @borrow_mut c Code, n Node, yes bool) Result<bool, Error> {
 	if yes {
 		return sequence(m, c, m.tree.node(n.right).left)
 	}
@@ -48,7 +49,16 @@ func selected_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, yes bool) 
 	return true
 }
 
-func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error> {
+func branch(@borrow_mut m Lowering, @borrow_mut c Code, n Node) Result<bool, Error> {
+	@readonly parent_depth := m.analysis_depth
+	m.descend()?
+	result := select_branch(m, c, n)
+	m.analysis_depth = parent_depth
+	return result
+}
+
+@private
+func select_branch(@borrow_mut m Lowering, @borrow_mut c Code, n Node) Result<bool, Error> {
 	test := m.tree.node(n.left)
 	if test.op == Op.binary && m.tree.token(test.token).operator == Operator.type_test {
 		result := classify(m, c.flow, test)?
@@ -78,7 +88,7 @@ func branch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error>
 }
 
 @private
-func type_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, bound, target int64) Result<bool, Error> {
+func type_branch(@borrow_mut m Lowering, @borrow_mut c Code, n Node, bound, target int64) Result<bool, Error> {
 	if m.proving && m.typ(bound).parameter && (target == m.text || target == m.boolean) {
 		// An abstract type is distinct from every concrete type.
 		// The fallback branch excludes the matched representation.
@@ -97,7 +107,7 @@ func type_branch(@borrow_mut m Model, @borrow_mut c Code, n Node, bound, target 
 // For a type whose representation is still open, both arms must check.
 // Extra guarantees belong only to the matching arm.
 @private
-func fork(@borrow_mut m Model, @borrow_mut c Code, n Node, parameter int64, extra Ability, matching bool = false) Result<bool, Error> {
+func fork(@borrow_mut m Lowering, @borrow_mut c Code, n Node, parameter int64, extra Ability, matching bool = false) Result<bool, Error> {
 	test := m.tree.node(n.left)
 	binding := test.op == Op.variable
 	var slot int64
@@ -183,7 +193,7 @@ func fork(@borrow_mut m Model, @borrow_mut c Code, n Node, parameter int64, extr
 	return yes || no
 }
 
-func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Error> {
+func dispatch(@borrow_mut m Lowering, @borrow_mut c Code, n Node) Result<bool, Error> {
 	input := subject_value(m, c, n)?
 	// A block may leave by any statement. Its branches must start
 	// without pending temporaries from the subject expression.
@@ -298,7 +308,7 @@ func dispatch(@borrow_mut m Model, @borrow_mut c Code, n Node) Result<bool, Erro
 	return open || fallback
 }
 
-func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool, Error> {
+func statement(@borrow_mut m Lowering, @borrow_mut c Code, id int64) Result<bool, Error> {
 	n := m.tree.node(id)
 	c.flow.step = n.token
 	location(m, c, n.token)
@@ -370,14 +380,17 @@ func statement(@borrow_mut m Model, @borrow_mut c Code, id int64) Result<bool, E
 // belongs to the other instantiations. Consult the syntax only when an
 // unreachable-code diagnostic would otherwise be issued.
 @private @pure
-func always_exits(s Syntax, n Node) bool {
+func always_exits(s Syntax, n Node, @readonly depth uint16 = 0) bool {
+	if unlikely(depth >= syntax_nesting) {
+		return false
+	}
 	switch n.op {
 		case .returned, .failed, .jump:
 			return true
 		case .conditional:
-			return n.third != 0 && always_exits(s, s.node(n.right)) && always_exits(s, s.node(n.third))
+			return n.third != 0 && always_exits(s, s.node(n.right), depth + 1) && always_exits(s, s.node(n.third), depth + 1)
 		case .block:
-			return exits_in_body(s, n.left)
+			return always_exits(s, last_statement(s, n.left), depth + 1)
 		case .loop:
 			if n.left != 0 {
 				return false
@@ -394,7 +407,7 @@ func always_exits(s Syntax, n Node) bool {
 			arm := n.right
 			for arm != 0 {
 				item := s.node(arm)
-				if !exits_in_body(s, item.right) {
+				if !always_exits(s, last_statement(s, item.right), depth + 1) {
 					return false
 				}
 				arm = item.next
@@ -405,15 +418,24 @@ func always_exits(s Syntax, n Node) bool {
 }
 
 @private @pure
-func exits_in_body(s Syntax, id int64) bool {
+func last_statement(s Syntax, id int64) Node {
 	stmt := s.node(id)
 	for stmt.next != 0 {
 		stmt = s.node(stmt.next)
 	}
-	return always_exits(s, stmt)
+	return stmt
 }
 
-func sequence(@borrow_mut m Model, @borrow_mut c Code, first int64) Result<bool, Error> {
+func sequence(@borrow_mut m Lowering, @borrow_mut c Code, first int64) Result<bool, Error> {
+	@readonly parent_depth := m.analysis_depth
+	m.descend()?
+	result := lower_block(m, c, first)
+	m.analysis_depth = parent_depth
+	return result
+}
+
+@private
+func lower_block(@borrow_mut m Lowering, @borrow_mut c Code, first int64) Result<bool, Error> {
 	@readonly mark := c.flow.locals.len
 	@readonly cleanup := c.cleanup.active.len
 	@readonly scope := c.flow.relations.expression(c.next_slot)

@@ -4,6 +4,8 @@
 // Cache pairs of requirements as in GCC's constraint subsumption.
 // https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/cp/logic.cc#L754-L817
 
+from std.collections.lists.small import SmallList
+from compiler.frontend.types.requirements.postorder import Postorder
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.model import BoundKind, Model
 from std.collections.map import Map
@@ -40,45 +42,76 @@ func atomic(m Model, given, needed int64) bool {
 	return template != 0 && template == m.typ(y.typ).associated_template
 }
 
-// Every source alternative must establish the whole target. Only after
-// splitting those alternatives can each choose a different target branch.
+// A suspended comparison has at most one other child. Evaluate it only
+// when the first answer does not already determine the result.
+@private
+struct Choice {
+	var key uint64
+	var other_source, other_target int64
+	var either bool
+}
+
 @private
 func prove(m Model, given, needed int64, @borrow_mut proofs Proofs) Result<bool> {
-	given = unalias(m, given)
-	needed = unalias(m, needed)
-	if given == needed {
-		return true
+	scoped pending_goals := SmallList<Choice, 8>.new()?
+	for {
+		given = unalias(m, given)
+		needed = unalias(m, needed)
+		source := m.node(given).op
+		target := m.node(needed).op
+		var answer bool
+		if given == needed {
+			answer = true
+		} else if source != Op.require_all && source != Op.require_one &&
+			target != Op.require_all && target != Op.require_one &&
+			(source != Op.nullable_type || target != Op.nullable_type) {
+			answer = atomic(m, given, needed)
+		} else {
+			key := pair(given, needed)?
+			if index := proofs.find(key)? {
+				answer = proofs.values().at(index)?
+			} else if source == Op.require_all && target == Op.require_one {
+				// Several source conjuncts can jointly establish an alternative.
+				answer = distributed(m, given, needed)?
+				proofs.set(key, answer)?
+			} else {
+				// Split source alternatives first. Each alternative can
+				// satisfy a different branch of the same target.
+				choice := Choice{key: key}
+				if source == Op.nullable_type && target == Op.nullable_type {
+					given = int64(m.info(given).payload_bound)
+					needed = int64(m.info(needed).payload_bound)
+				} else if source == Op.require_one || (source == Op.require_all && target != Op.require_all) {
+					x := m.info(given)
+					choice.other_source = x.offset
+					choice.other_target = needed
+					choice.either = source == Op.require_all
+					given = x.dependency
+				} else {
+					y := m.info(needed)
+					choice.other_source = given
+					choice.other_target = y.offset
+					choice.either = target == Op.require_one
+					needed = y.dependency
+				}
+				pending_goals.append(choice)?
+				continue
+			}
+		}
+		for {
+			if pending_goals.len == 0 {
+				return answer
+			}
+			parent := pending_goals.pop()?
+			if parent.other_source != 0 && answer != parent.either {
+				given = parent.other_source
+				needed = parent.other_target
+				pending_goals.append(Choice{key: parent.key})?
+				break
+			}
+			proofs.set(parent.key, answer)?
+		}
 	}
-	a := m.node(given).op
-	b := m.node(needed).op
-	if a != Op.require_all && a != Op.require_one && b != Op.require_all && b != Op.require_one &&
-		(a != Op.nullable_type || b != Op.nullable_type) {
-		return atomic(m, given, needed)
-	}
-	key := pair(given, needed)?
-	if index := proofs.find(key)? {
-		return proofs.values().at(index)
-	}
-	x := m.info(given)
-	y := m.info(needed)
-	var ok bool
-	if a == Op.nullable_type && b == Op.nullable_type {
-		ok = prove(m, int64(x.payload_bound), int64(y.payload_bound), proofs)?
-	} else if a == Op.require_one {
-		ok = prove(m, x.dependency, needed, proofs)? && prove(m, x.offset, needed, proofs)?
-	} else if b == Op.require_all {
-		ok = prove(m, given, y.dependency, proofs)? && prove(m, given, y.offset, proofs)?
-	} else if a == Op.require_all && b == Op.require_one {
-		// Neither source conjunct nor target alternative has to suffice
-		// on its own. Carry what remains to prove across source conjuncts.
-		ok = distributed(m, given, needed)?
-	} else if a == Op.require_all {
-		ok = prove(m, x.dependency, needed, proofs)? || prove(m, x.offset, needed, proofs)?
-	} else {
-		ok = prove(m, given, y.dependency, proofs)? || prove(m, given, y.offset, proofs)?
-	}
-	proofs.set(key, ok)?
-	return ok
 }
 
 func entails(m Model, given, needed int64) Result<bool> {
@@ -110,39 +143,50 @@ func excluding(@borrow_mut m Model, given, tested int64, concrete bool = false) 
 @private
 func exclude(@borrow_mut m Model, id, tested int64, concrete bool, @borrow_mut proofs Proofs,
 			@borrow_mut known Alternatives) Result<int64, Error> {
-	root := unalias(m, id)
-	bound := m.info(root)
-	if bound.shared_bound {
-		if index := known.find(root)? {
-			return known.values().at(index)?
-		}
-	}
-	residual := root
-	if m.node(root).op != Op.require_one {
-		// Equality with a concrete type removes only that exact identity.
-		// An interface may still admit other implementations.
-		if concrete ? (bound.bound_kind == BoundKind.exact && bound.typ == tested) : prove(m, root, tested, proofs)? {
+	scoped walk := Postorder.new(id)?
+	for {
+		root := unalias(m, walk.current)
+		bound := m.info(root)
+		residual := root
+		if walk.combining {
+			residual = remainder(m, root, walk.left, walk.right)?
+		} else if index := bound.shared_bound ? known.find(root)? : null {
+			residual = known.values().at(index)?
+		} else if m.node(root).op == Op.require_one {
+			walk.descend(bound.dependency, bound.offset)?
+			continue
+		} else if concrete ? (bound.bound_kind == BoundKind.exact && bound.typ == tested) : prove(m, root, tested, proofs)? {
+			// Equality with a concrete type removes only that exact identity.
 			residual = 0
 		}
-	} else {
-		left := exclude(m, bound.dependency, tested, concrete, proofs, known)?
-		right := exclude(m, bound.offset, tested, concrete, proofs, known)?
-		if left == 0 || left == right {
-			residual = right
-		} else if right == 0 {
-			residual = left
-		} else if left != unalias(m, bound.dependency) || right != unalias(m, bound.offset) {
-			bound.dependency = left
-			bound.offset = right
-			bound.promises = m.info(left).promises & m.info(right).promises
-			bound.choices = m.info(left).choices | m.info(right).choices
-			residual = m.details.allocate()?
-			m.details.set(residual, bound)?
+		if bound.shared_bound {
+			known.set(root, residual)?
+		}
+		if walk.complete(residual)? {
+			return residual
 		}
 	}
-	if bound.shared_bound {
-		known.set(root, residual)?
+}
+
+@private
+func remainder(@borrow_mut m Model, root, left, right int64) Result<int64, Error> {
+	if left == 0 || left == right {
+		return right
 	}
+	if right == 0 {
+		return left
+	}
+	bound := m.info(root)
+	if left == unalias(m, bound.dependency) && right == unalias(m, bound.offset) {
+		return root
+	}
+	bound.dependency = left
+	bound.offset = right
+	bound.member_index = 0
+	bound.promises = m.info(left).promises & m.info(right).promises
+	bound.choices = m.info(left).choices | m.info(right).choices
+	residual := m.details.allocate()?
+	m.details.set(residual, bound)?
 	return residual
 }
 
@@ -220,57 +264,122 @@ struct Obligations {
 	}
 }
 
-// Remove every obligation established by the source. For X & Y, first
-// assume X, then apply Y to what remains. For X | Y, the remaining facts
-// must suffice on both paths. This avoids enumerating products of unions.
+@private
+enum Reduce: byte {
+	@default payload, apply_next, common, target_all, target_any
+}
+
+@private
+struct Reduction {
+	var key uint64
+	var rule Reduce
+	var source, target, sibling, first, left int64
+	var second bool
+
+	@pure
+	func needs_second(rest int64) bool => switch this.rule {
+		.payload => false,
+		.common => rest != this.target,
+		.target_all => true,
+		(.target_any, .apply_next) => rest != 0,
+	}
+
+	func finish(@borrow_mut work Obligations, rest int64) Result<int64> {
+		switch this.rule {
+			case .payload:
+				// A proof of part of the payload cannot be lifted to its wrapper.
+				return rest == 0 ? int64(0) : this.target
+			case .apply_next:
+				return rest
+			case .common:
+				if rest == this.target {
+					return this.target
+				}
+				return work.combine(Op.require_all, this.left, rest)
+			case .target_any, .target_all:
+				if !this.second {
+					return 0
+				}
+				if this.left == this.first && rest == this.sibling {
+					return this.target
+				}
+				op := this.rule == Reduce.target_any ? Op.require_one : Op.require_all
+				return work.combine(op, this.left, rest)
+		}
+	}
+}
+
+// Remove established obligations. For X & Y, first assume X, then
+// apply Y to what remains. For X | Y, require the facts missing on
+// either path. No products of alternatives are enumerated.
 @private
 func remaining(m Model, given, needed int64, @borrow_mut work Obligations) Result<int64> {
-	given = unalias(m, given)
-	if needed < work.base_id {
-		needed = unalias(m, needed)
-	}
-	if given == needed || needed == 0 {
-		return 0
-	}
-	key := pair(given, needed)?
-	if index := work.results.find(key)? {
-		return work.results.values().at(index)
-	}
-	source := m.node(given).op
-	x := m.info(given)
-	var rest int64
-	if source == Op.require_all {
-		left := remaining(m, x.dependency, needed, work)?
-		rest = remaining(m, x.offset, left, work)?
-	} else if source == Op.require_one {
-		left := remaining(m, x.dependency, needed, work)?
-		rest = needed
-		if left != needed {
-			right := remaining(m, x.offset, needed, work)?
-			if right != needed {
-				rest = work.combine(Op.require_all, left, right)?
+	scoped parents := SmallList<Reduction, 8>.new()?
+	for {
+		given = unalias(m, given)
+		if needed < work.base_id {
+			needed = unalias(m, needed)
+		}
+		var rest int64
+		if given != needed && needed != 0 {
+			key := pair(given, needed)?
+			if index := work.results.find(key)? {
+				rest = work.results.values().at(index)?
+			} else {
+				source := m.node(given).op
+				step := Reduction{key: key, source: given, target: needed}
+				if source == Op.require_all || source == Op.require_one {
+					x := m.info(given)
+					step.rule = source == Op.require_all ? Reduce.apply_next : Reduce.common
+					step.sibling = x.offset
+					parents.append(step)?
+					given = x.dependency
+					continue
+				}
+				goal := work.goal(m, needed)?
+				if goal.op == Op.require_all || goal.op == Op.require_one {
+					step.rule = goal.op == Op.require_all ? Reduce.target_all : Reduce.target_any
+					step.first = goal.left
+					step.sibling = goal.right
+					parents.append(step)?
+					needed = goal.left
+					continue
+				}
+				if source == Op.nullable_type && goal.op == Op.nullable_type {
+					step.rule = Reduce.payload
+					parents.append(step)?
+					given = int64(m.info(given).payload_bound)
+					needed = int64(m.info(needed).payload_bound)
+					continue
+				}
+				if !atomic(m, given, needed) {
+					rest = needed
+				}
+				work.results.set(key, rest)?
 			}
 		}
-	} else {
-		goal := work.goal(m, needed)?
-		if goal.op == Op.require_all || goal.op == Op.require_one {
-			left := remaining(m, given, goal.left, work)?
-			if left != 0 || goal.op == Op.require_all {
-				right := remaining(m, given, goal.right, work)?
-				rest = left == goal.left && right == goal.right ? needed : work.combine(goal.op, left, right)?
+		for {
+			if parents.len == 0 {
+				return rest
 			}
-		} else if source == Op.nullable_type && goal.op == Op.nullable_type {
-			// The obligation is on the entire payload. A partial proof
-			// cannot be reused as a requirement on the outer value.
-			if remaining(m, int64(x.payload_bound), int64(m.info(needed).payload_bound), work)? != 0 {
-				rest = needed
+			parent := parents.pop()?
+			if !parent.second && parent.needs_second(rest) {
+				parent.second = true
+				parent.left = rest
+				parents.append(parent)?
+				if parent.rule == Reduce.apply_next || parent.rule == Reduce.common {
+					given = parent.sibling
+					needed = parent.rule == Reduce.common ? parent.target : rest
+				} else {
+					given = parent.source
+					needed = parent.sibling
+				}
+				break
 			}
-		} else if !atomic(m, given, needed) {
-			rest = needed
+			rest = parent.finish(work, rest)?
+			work.results.set(parent.key, rest)?
 		}
 	}
-	work.results.set(key, rest)?
-	return rest
 }
 
 @private
