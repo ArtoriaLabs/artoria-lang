@@ -11,7 +11,7 @@ from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.syntax.statements import block, expression_body
 from compiler.frontend.syntax.scope import bind_parsed
 from compiler.frontend.syntax.features import Feature, MemberSpan, MethodUse, numeric_family
-from compiler.frontend.syntax.tree import Syntax, Node, Chain, Op, NodeFlags, Nested, ReceiverContract
+from compiler.frontend.syntax.tree import Syntax, Node, Chain, Op, NodeFlags, Nested, ReceiverContract, Infix
 
 func attributes(@borrow_mut s Syntax) Result<int64, Error> => extra_attributes(s, 0)
 
@@ -175,7 +175,15 @@ func close_types(@borrow_mut s Syntax) Result<void, Error> {
 }
 
 func parse_type(@borrow_mut s Syntax) Result<int64, Error> {
+	@readonly parent_depth := s.depth
 	s.enter()?
+	result := type_body(s)
+	s.depth = parent_depth
+	return result
+}
+
+@private
+func type_body(@borrow_mut s Syntax) Result<int64, Error> {
 	attrs := attributes(s)?
 	if s.at("[") {
 		return_err s.error("array dimensions follow the element type, use T[] or T[N]")
@@ -184,9 +192,7 @@ func parse_type(@borrow_mut s Syntax) Result<int64, Error> {
 	if s.at("(") {
 		return_err s.error_at(primary.token, "a computed type needs a named alias, use type Name = smallest_typeof(CAP)")
 	}
-	id := complete_type(s, primary, attrs)?
-	s.leave()?
-	return id
+	return complete_type(s, primary, attrs)
 }
 
 @private
@@ -305,54 +311,72 @@ func fields(@borrow_mut s Syntax, @borrow_mut items Chain, attrs int64, site Sit
 // Intersection binds more tightly than union. Parentheses always begin
 // a fresh group. A single constraint needs no temporary storage.
 func constraint_expression(@borrow_mut s Syntax) Result<int64, Error> {
+	@readonly mark := s.terms.len
 	left := conjunction(s)?
-	if s.at("|") {
-		return chain(s, left, Op.require_one, s.tokens.len)
+	var count usize
+	for s.at("|") {
+		checked(count++)?
+		queue_term(s, Op.require_one, left, count)?
+		left = conjunction(s)?
 	}
-	return left
+	return count == 0 ? left : reduce_terms(s, Op.require_one, left, mark)?
 }
 
 @private
 func conjunction(@borrow_mut s Syntax) Result<int64, Error> {
+	@readonly mark := s.terms.len
 	left := constraint_atom(s)?
-	if s.at("&") {
-		return chain(s, left, Op.require_all, s.tokens.len)
+	var count usize
+	for s.at("&") {
+		checked(count++)?
+		queue_term(s, Op.require_all, left, count)?
+		left = constraint_atom(s)?
 	}
-	return left
+	return count == 0 ? left : reduce_terms(s, Op.require_all, left, mark)?
 }
 
 @private
 func constraint_atom(@borrow_mut s Syntax) Result<int64, Error> {
-	if !s.accept("(") {
+	if !s.at("(") {
 		return parse_type(s)
 	}
+	@readonly parent_depth := s.depth
 	s.enter()?
+	result := constraint_group(s)
+	s.depth = parent_depth
+	return result
+}
+
+@private
+func constraint_group(@borrow_mut s Syntax) Result<int64, Error> {
+	_ = s.take()
 	s.lines()
 	group := constraint_expression(s)?
 	s.lines()
 	s.expect(")")?
-	s.leave()?
 	return group
 }
 
-// Grow the right-hand groups in powers of two, preserving source order
-// and postorder node IDs. Each operator creates one node. An unparenthesized
-// chain has logarithmic depth without a second scan or an operand array.
+// Every carry combines adjacent complete subtrees of the same size.
+// Reducing the remaining terms from right to left keeps source order
+// and postorder node IDs. O(n) time, O(log n) pending terms per group.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp#L26826-L26854
 @private
-func chain(@borrow_mut s Syntax, left int64, op Op, limit usize) Result<int64, Error> {
-	var level usize
-	for level < limit && s.at(op == Op.require_all ? "&" : "|") {
-		token := s.take()
-		s.lines()
-		right := op == Op.require_all ? constraint_atom(s)? : conjunction(s)?
-		if level != 0 {
-			right = chain(s, right, op, level)?
-		}
-		left = s.add(Node{op: op, token: token, left: left, right: right})?
-		level++
+func queue_term(@borrow_mut s Syntax, op Op, left int64, count usize) Result<void, Error> {
+	pairs := count.trailing_zeros()
+	left = reduce_terms(s, op, left, checked(s.terms.len - pairs)?)?
+	token := s.take()
+	s.terms.append(Infix{left: left, token: token})?
+	s.lines()
+}
+
+@private
+func reduce_terms(@borrow_mut s Syntax, op Op, right int64, mark usize) Result<int64, Error> {
+	for s.terms.len > mark {
+		term := s.terms.pop()?
+		right = s.add(Node{op: op, token: term.token, left: term.left, right: right})?
 	}
-	return left
+	return right
 }
 
 func type_params(@borrow_mut s Syntax, record bool) Result<int64, Error> {
@@ -410,6 +434,15 @@ func type_params(@borrow_mut s Syntax, record bool) Result<int64, Error> {
 // contextual type never overwrite the function's signature or return type.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/syntax/parser.go#L1050-L1079
 func function_literal(@borrow_mut s Syntax) Result<int64, Error> {
+	@readonly parent_depth := s.depth
+	s.enter()?
+	result := literal_body(s)
+	s.depth = parent_depth
+	return result
+}
+
+@private
+func literal_body(@borrow_mut s Syntax) Result<int64, Error> {
 	attrs := attributes(s)?
 	token := s.cursor
 	s.expect("func")?
@@ -569,6 +602,16 @@ func member_type(@borrow_mut s Syntax, record Node, attrs int64) Result<int64, E
 	return s.add(Node{op: Op.alias, token: name, attrs: attrs, left: param, right: callee})
 }
 
+@private
+func nested_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int64) Result<int64, Error> {
+	@readonly parent_depth := s.depth
+	s.enter()?
+	child := s.at("enum") ? enum_decl(s, attrs) : record_decl(s, declarations, attrs)
+	s.depth = parent_depth
+	return child
+}
+
+@private
 func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int64) Result<int64, Error> {
 	first := isize(s.nodes.len)
 	keyword := s.take()
@@ -668,9 +711,7 @@ func record_decl(@borrow_mut s Syntax, @borrow_mut declarations Chain, attrs int
 			s.link(items, id)?
 		} else if (s.at("struct") || s.at("class")) && (s.text(keyword) == "class" || s.text(keyword) == "struct") ||
 			(s.at("enum") && s.text(keyword) == "class") {
-			s.enter()?
-			child := s.at("enum") ? enum_decl(s, a)? : record_decl(s, declarations, a)?
-			s.leave()?
+			child := nested_decl(s, declarations, a)?
 			s.link(declarations, child)?
 			s.nested.append(Nested{decl: child, previous: nested})?
 			nested = s.nested.len
