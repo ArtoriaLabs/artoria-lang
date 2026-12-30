@@ -1,0 +1,202 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Demand the endpoints used to enter recursive components. For a preserved
+// lower bound y >= max(x, k), the weakest path to y is a minimum over all
+// calls. The extension is monotone and never decreases a key, so settle
+// each input once, even across cycles. Complementing both values gives
+// the same algorithm for upper bounds.
+// https://github.com/igraph/igraph/blob/4936580c091b47ec4d6c5c91c1d6d212b709fe66/src/paths/dijkstra.c#L206-L280
+
+from compiler.stack.frames import Argument, Layout
+from compiler.stack.graph import Edge, Graph
+from std.collections.priority import MinQueue
+
+@private
+struct Request {
+	var id, position, index usize
+}
+
+@private
+struct Link {
+	var next, target, fact usize
+}
+
+@private
+struct Label {
+	var head usize
+	var cost uint64
+	var known, seen bool
+}
+
+@private
+struct Analysis {
+	var labels List<Label>
+	var links List<Link>
+	var work List<Request>
+	var queue MinQueue<usize, uint64>
+	var upper bool
+
+	func offer(index usize, cost uint64) Result {
+		@borrow_mut label := this.labels.at_mut(index)?
+		if !label.known || cost < label.cost {
+			label.known = true
+			label.cost = cost
+			this.queue.set(index, cost)?
+		}
+	}
+
+	func request(@borrow_mut g Graph, id, position usize, typ int64) Result<usize?> {
+		node := g.nodes.at(id)?
+		if index := g.input(node, position) {
+			@borrow_mut domain := g.domains.at_mut(index)?
+			if domain.typ == 0 {
+				domain.typ = typ
+			}
+			if domain.typ == typ && !(this.labels.at(index)?).seen {
+				(this.labels.at_mut(index)?).seen = true
+				this.work.append(Request{id: id, position: position, index: index})?
+			}
+			if domain.typ == typ {
+				return index
+			}
+		}
+		return null
+	}
+
+	@pure
+	func follows(@borrow fact Argument) bool =>
+		fact.parameter != 0 && !fact.conditional && (this.upper ? fact.nonincreasing : fact.nondecreasing)
+
+	@pure
+	func floor(@borrow fact Argument) uint64 => this.upper ? ~fact.high : fact.low
+
+	func trace(@borrow_mut g Graph, layout Layout, item Request) Result {
+		node := g.nodes.at(item.id)?
+		typ := (g.domains.at(item.index)?).typ
+		entry := node.predecessors
+		for entry > 0 {
+			edge := g.edges.at(entry - 1)?
+			entry = edge.reverse
+			if edge.transfer <= 0 {
+				return this.offer(item.index, 0)
+			}
+			proof := layout.transfers.at(edge.transfer - 1)?
+			slot := checked(proof.first + item.position - 1)?
+			if slot >= proof.limit {
+				return this.offer(item.index, 0)
+			}
+			@borrow fact := layout.arguments.at(slot)?
+			if fact.typ != typ {
+				return this.offer(item.index, 0)
+			}
+			if this.follows(fact) {
+				if parent := this.request(g, edge.caller, fact.parameter, typ)? {
+					head := (this.labels.at(parent)?).head
+					this.links.append(Link{next: head, target: item.index, fact: slot})?
+					(this.labels.at_mut(parent)?).head = this.links.len
+					continue
+				}
+			}
+			this.offer(item.index, this.floor(fact))?
+		}
+	}
+
+	func propagate(@borrow_mut g Graph, layout Layout, upper_bound bool) Result {
+		this.upper = upper_bound
+		this.labels.clear()
+		this.labels.resize(g.domains.len)?
+		this.links.clear()
+		this.work.clear()
+		for position in usize(0)..g.components.len {
+			group := g.components.at(position)?
+			if !group.recursive || group.unrestricted {
+				continue
+			}
+			entry := group.incoming
+			for entry > 0 {
+				edge := g.edges.at(entry - 1)?
+				entry = edge.previous
+				if edge.transfer <= 0 {
+					continue
+				}
+				proof := layout.transfers.at(edge.transfer - 1)?
+				for i in proof.first..proof.limit {
+					@borrow fact := layout.arguments.at(i)?
+					if this.follows(fact) {
+						_ = this.request(g, edge.caller, fact.parameter, fact.typ)?
+					}
+				}
+			}
+		}
+		var cursor usize
+		for cursor < this.work.len {
+			item := this.work[cursor]
+			cursor++
+			this.trace(g, layout, item)?
+		}
+		for this.queue.len != 0 {
+			best := this.queue.pop()?
+			next := (this.labels.at(best.key)?).head
+			for next > 0 {
+				link := this.links.at(next - 1)?
+				limit := this.floor(layout.arguments.at(link.fact)?)
+				this.offer(link.target, best.priority > limit ? best.priority : limit)?
+				next = link.next
+			}
+		}
+		for item in this.work {
+			label := this.labels.at(item.index)?
+			if label.known {
+				@borrow_mut domain := g.domains.at_mut(item.index)?
+				if this.upper {
+					domain.inverse_upper = label.cost
+				} else {
+					domain.lower = label.cost
+				}
+			}
+		}
+	}
+}
+
+func infer_inputs(@borrow_mut g Graph, layout Layout) Result {
+	var count usize
+	for @borrow_mut node in g.nodes {
+		if node.open_inputs || node.predecessors == 0 {
+			continue
+		}
+		edge := g.edges.at(node.predecessors - 1)?
+		if edge.transfer > 0 {
+			proof := layout.transfers.at(edge.transfer - 1)?
+			node.first_input = count
+			node.inputs = checked(proof.limit - proof.first)?
+			count = checked(count + node.inputs)?
+		}
+	}
+	if count > 0 {
+		g.domains.resize(count)?
+		scoped analysis := Analysis.new()?
+		analysis.propagate(g, layout, false)?
+		analysis.propagate(g, layout, true)?
+	}
+}
+
+@pure
+func through_caller(g Graph, edge Edge, fact Argument) Result<Argument> {
+	if fact.parameter == 0 || fact.conditional {
+		return fact
+	}
+	if index := g.input(g.nodes.at(edge.caller)?, fact.parameter) {
+		domain := g.domains.at(index)?
+		if domain.typ != fact.typ {
+			return fact
+		}
+		if fact.nondecreasing && fact.low < domain.lower {
+			fact.low = domain.lower
+		}
+		if fact.nonincreasing && fact.high > ~domain.inverse_upper {
+			fact.high = ~domain.inverse_upper
+		}
+	}
+	return fact
+}

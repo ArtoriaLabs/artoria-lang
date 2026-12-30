@@ -1,0 +1,111 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Re-enter after the argument prologue. The assignments are parallel even
+// when an argument is a parameter that another assignment overwrites.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/TailRecursionElimination.cpp#L147-L302
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-tailcall.cc
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.edges import Dependency
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.arguments import Arguments
+from compiler.frontend.types.model import Model, Form, Mode
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Step
+from compiler.ir.values.blocks import copy
+from compiler.ir.values.values import snapshot
+from compiler.lower.call.progress import transfer_id
+
+// Address-bearing values require an escape proof. Restrict the parallel
+// move to values without storage identity, and never cross a cleanup.
+@private @pure
+func eligible(m Model, c Code, start int64, @borrow inputs Arguments, @borrow receiver Value) Result<bool> {
+	if c.checking || c.collecting || c.flow.returning == 0 || !inputs.forward ||
+			c.cleanup.active.len != 0 || c.temps.len != 0 || c.hidden.size != 0 ||
+			c.ret.mode != Mode.plain || !(c.ret.form.scalar_receiver() || c.ret.typ == 0 || c.ret.form == Form.unit) {
+		return false
+	}
+	expr := m.tree.node(c.flow.returning)
+	if expr.op != Op.call || expr.left != inputs.callee || expr.right != inputs.arg {
+		return false
+	}
+	info := m.info(c.flow.fn)
+	if !info.pure || info.slot != 0 || info.locked || info.requires_unsafe ||
+			info.consuming || info.repetition != 0 || m.feedback.count != 0 {
+		return false
+	}
+	if receiver.typ != 0 && (!receiver.receiver || receiver.slot != c.receiver.slot ||
+			receiver.offset != c.receiver.offset || receiver.typ != c.receiver.typ) {
+		return false
+	}
+	first := usize.try_from(start)?
+	count := usize.try_from(c.frame.inputs)?
+	if checked(first + count)? != c.args.len {
+		return false
+	}
+	if receiver.typ != 0 {
+		first = checked(first + 1)?
+	}
+	for i in first..c.args.len {
+		@borrow arg := c.args[i]
+		@borrow param := c.flow.locals.at(i - first)?
+		if !param.parameter || param.value.indirect || param.value.mode != Mode.plain ||
+				!param.value.form.scalar_receiver() || arg.typ != param.value.typ || arg.reference {
+			return false
+		}
+	}
+	return true
+}
+
+func recur(m Model, @borrow_mut c Code, start int64, @borrow inputs Arguments, @borrow receiver Value) Result<bool> {
+	if !eligible(m, c, start, inputs, receiver)? {
+		return false
+	}
+	fn := c.flow.fn
+	if c.unit.stack.track {
+		id := transfer_id(m, c, fn, start, inputs.site)?
+		@borrow_mut head := c.unit.stack.tails.entry(c.body_id, 0)?
+		previous := head
+		head = id
+		(c.unit.stack.transfers.at_mut(checked(id - 1)?)?).previous_tail = previous
+	}
+	c.calls.append(Dependency{target: fn})?
+	first := usize.try_from(start)?
+	if receiver.typ != 0 {
+		first = checked(first + 1)?
+	}
+	for i in first..c.args.len {
+		actual := c.args.at(i)?
+		if !actual.immediate {
+			saved := snapshot(m, c, actual)
+			c.args.set(i, saved)?
+		}
+	}
+	for i in first..c.args.len {
+		actual := c.args.at(i)?
+		param := (c.flow.locals.at(i - first)?).value
+		copy(c, param, actual)
+	}
+	c.args.truncate(usize.try_from(start)?)?
+	if c.tail_loop == 0 {
+		c.tail_loop = c.label()
+	}
+	c.jump(c.tail_loop)
+	c.tail_exit = c.flow.returning
+	return true
+}
+
+// Add one header only to a function that actually recurs. Moves at the
+// same instruction position can be on either side of this boundary.
+func loop_header(@borrow_mut c Code) Result {
+	c.frame.body.insert(usize.try_from(c.header)?, Step{op: Operation.label, value: c.tail_loop})?
+	for i in c.header_moves..c.frame.moves.len {
+		@borrow_mut item := c.frame.moves[i]
+		item.at = checked(item.at + 1)?
+	}
+	for @borrow_mut block in c.frame.cold {
+		block.first = checked(block.first + 1)?
+		block.limit = checked(block.limit + 1)?
+	}
+}

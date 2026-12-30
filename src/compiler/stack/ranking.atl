@@ -1,0 +1,283 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// A lexicographic rank is a sequence of monotone arguments. A strict step
+// may reset all later arguments. No concrete invocations are enumerated.
+// The unsigned range and no-wrap conditions mirror induction variable
+// reasoning in https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L11522-L11573
+
+from compiler.stack.graph import Component, Edge, Graph
+from compiler.stack.frames import Argument, Layout
+from compiler.stack.inputs import through_caller
+
+struct Rank {
+	var transitions uint64
+}
+
+@private
+struct Measure {
+	var typ int64
+	var rising, falling, geometric, signed, guarded bool
+	var stop, first, last uint64
+	var lower, upper uint64
+	var stride uint32
+
+	@no_heap
+	func include(fact Argument) {
+		if this.typ == 0 {
+			this.typ = fact.typ
+			this.rising = true
+			this.falling = true
+			this.geometric = true
+			this.signed = fact.signed
+			this.lower = ~uint64(0)
+			this.first = ~uint64(0)
+		}
+		if fact.typ != this.typ {
+			this.rising = false
+			this.falling = false
+			return
+		}
+		this.rising = this.rising && fact.nondecreasing
+		this.falling = this.falling && fact.nonincreasing
+		if fact.conditional {
+			if this.guarded && this.stop != fact.stop {
+				this.rising = false
+				this.falling = false
+				return
+			}
+			this.guarded = true
+			this.stop = fact.stop
+		} else if !fact.nondecreasing || !fact.nonincreasing {
+			if fact.low < this.first {
+				this.first = fact.low
+			}
+			if fact.high > this.last {
+				this.last = fact.high
+			}
+		}
+		if fact.stride == 0 {
+			return
+		}
+		this.geometric = this.geometric && fact.halves
+		if this.stride == 0 || fact.stride < this.stride {
+			this.stride = fact.stride
+		}
+		lo := fact.nondecreasing ? fact.input_low : (fact.conditional ? fact.stop : fact.low)
+		hi := fact.nondecreasing ? (fact.conditional ? fact.stop : fact.high) : fact.input_high
+		if lo < this.lower {
+			this.lower = lo
+		}
+		if hi > this.upper {
+			this.upper = hi
+		}
+	}
+
+	// Each segment starts either at a call from outside the component or
+	// at the destination of a strict step on an earlier dimension.
+	@no_heap
+	func restrict(g Graph, component Component, layout Layout) Result<bool> {
+		if component.unrestricted || component.incoming == 0 {
+			return !this.guarded
+		}
+		entry := component.incoming
+		low := ~uint64(0)
+		var high uint64
+		for entry != 0 {
+			edge := g.edges.at(entry - 1)?
+			fact := through_caller(g, edge, argument(layout, edge, (g.nodes.at(edge.target)?).measure)?)?
+			if fact.typ != this.typ {
+				return !this.guarded
+			}
+			if fact.low < low {
+				low = fact.low
+			}
+			if fact.high > high {
+				high = fact.high
+			}
+			entry = edge.previous
+		}
+		if this.guarded && ((this.rising && (high > this.stop || this.last > this.stop)) ||
+				(this.falling && (low < this.stop || this.first < this.stop))) {
+			return false
+		}
+		if this.rising && this.lower < low {
+			this.lower = low
+		}
+		if this.falling && this.upper > high {
+			this.upper = high
+		}
+		return true
+	}
+
+	@pure
+	func count() uint64 {
+		if this.upper <= this.lower || this.stride == 0 {
+			return 0
+		}
+		linear := (this.upper - this.lower) / uint64(this.stride)
+		if !this.geometric {
+			return linear
+		}
+		value := this.signed ? this.upper ^ (uint64(1) << 63) : this.upper
+		var bits uint64
+		for value != 0 && bits < 64 {
+			value = value >> 1
+			bits++
+		}
+		return bits < linear ? bits : linear
+	}
+}
+
+@private @pure
+func argument(layout Layout, edge Edge, ordinal usize) Result<Argument> {
+	if edge.transfer > 0 && ordinal != 0 {
+		index := ordinal - 1
+		proof := layout.transfers.at(edge.transfer - 1)?
+		at := checked(proof.first + index)?
+		if at < proof.limit {
+			return layout.arguments.at(at)
+		}
+	}
+	return Argument{}
+}
+
+// The selected position in a callee determines the source position in
+// each caller. Propagate backwards instead of enumerating the Cartesian
+// product of all possible argument positions in a mutual recursion group.
+// https://github.com/leanprover/lean4/blob/eb6da6ecf8b718bb28d488c7c641ddd3c64bec8c/src/Lean/Elab/PreDefinition/WF/GuessLex.lean#L581-L662
+@private
+func propagate(@borrow_mut g Graph, layout Layout, @borrow_mut work List<usize>,
+		@borrow_mut measure Measure, start, ordinal usize) Result<bool> {
+	work.clear()
+	(g.nodes.at_mut(start)?).measure = ordinal
+	work.append(start)?
+	var cursor usize
+	for cursor < work.len {
+		id := work[cursor]
+		cursor++
+		node := g.nodes.at(id)?
+		entry := node.predecessors
+		for entry != 0 {
+			edge := g.edges.at(entry - 1)?
+			entry = edge.reverse
+			if edge.progress || (g.nodes.at(edge.caller)?).component != node.component {
+				continue
+			}
+			fact := argument(layout, edge, node.measure)?
+			if fact.parameter == 0 {
+				return false
+			}
+			measure.include(fact)
+			if !measure.rising && !measure.falling {
+				return false
+			}
+			@borrow_mut caller := g.nodes.at_mut(edge.caller)?
+			if caller.measure == 0 {
+				caller.measure = fact.parameter
+				work.append(edge.caller)?
+			} else if caller.measure != fact.parameter {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+@private
+func candidate(@borrow_mut g Graph, component Component, layout Layout, @borrow_mut work List<usize>,
+		start, ordinal usize) Result<Rank?> {
+	var measure Measure
+	for pos in component.first..component.limit {
+		(g.nodes.at_mut(g.members.at(pos)?)?).measure = 0
+	}
+	if !propagate(g, layout, work, measure, start, ordinal)? {
+		return null
+	}
+	// A previous dimension may already have cut this component into parts.
+	for pos in component.first..component.limit {
+		id := g.members.at(pos)?
+		if (g.nodes.at(id)?).measure == 0 && !propagate(g, layout, work, measure, id, ordinal)? {
+			return null
+		}
+	}
+	if measure.stride == 0 {
+		return null
+	}
+	if !measure.restrict(g, component, layout)? {
+		return null
+	}
+	return Rank{transitions: measure.count()}
+}
+
+// Test the shortest remaining input list. Each candidate visits each
+// remaining call at most once and requires no recursive graph search.
+func choose(@borrow_mut g Graph, group usize, layout Layout, @borrow_mut work List<usize>) Result<Rank?> {
+	component := g.components.at(group)?
+	count := ~usize(0)
+	var start usize
+	for pos in component.first..component.limit {
+		node := g.nodes.at(g.members.at(pos)?)?
+		for i in node.first..node.limit {
+			edge := g.edges.at(i)?
+			if edge.progress || (g.nodes.at(edge.target)?).component != group {
+				continue
+			}
+			if edge.transfer <= 0 {
+				return null
+			}
+			proof := layout.transfers.at(edge.transfer - 1)?
+			size := checked(proof.limit - proof.first)?
+			if size < count {
+				count = size
+				start = edge.target
+			}
+		}
+	}
+	if count == ~usize(0) {
+		return null
+	}
+	var best Rank?
+	for i in usize(0)..count {
+		if rank := candidate(g, component, layout, work, start, i + 1)? {
+			if best == null || rank.transitions < best.transitions {
+				best = rank
+				for pos in component.first..component.limit {
+					@borrow_mut node := g.nodes.at_mut(g.members.at(pos)?)?
+					node.selected = node.measure
+				}
+			}
+		}
+	}
+	return best
+}
+
+@no_heap
+func advance(@borrow_mut g Graph, group usize, layout Layout, rank Rank) Result {
+	component := g.components.at(group)?
+	for pos in component.first..component.limit {
+		node := g.nodes.at(g.members.at(pos)?)?
+		for i in node.first..node.limit {
+			edge := g.edges.at(i)?
+			if !edge.progress && (g.nodes.at(edge.target)?).component == group &&
+					(argument(layout, edge, (g.nodes.at(edge.target)?).selected)?).stride != 0 {
+				@borrow_mut strict := g.edges.at_mut(i)?
+				strict.progress = true
+				strict.previous = component.incoming
+				component.incoming = checked(i + 1)?
+			}
+		}
+	}
+	@borrow_mut selected := g.components.at_mut(group)?
+	selected.incoming = component.incoming
+	selected.dimensions = checked(selected.dimensions + 1)?
+	// (old + 1) * (steps + 1) - 1. A saturated number of transitions
+	// can still cost zero additional bytes when every cycle is a tail loop.
+	a := selected.transitions
+	b := rank.transitions
+	if a == ~uint64(0) || b > (~uint64(0) - a) / (a + 1) {
+		selected.transitions = ~uint64(0)
+	} else {
+		selected.transitions = checked(a + (a + 1) * b)?
+	}
+}

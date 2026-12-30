@@ -12,7 +12,9 @@ from compiler.frontend.syntax.directives import Symbols
 from compiler.frontend.syntax.tree import Syntax
 from compiler.target.platform import Target, hosted_targets
 from std.fs.path import Path
-import std.os.arguments as os
+import std.os
+from std.os.process import Command
+from std.concurrent import gather
 
 // Check the stored spans, independent of how a diagnostic is displayed.
 // Columns are one-based byte positions. The end is exclusive.
@@ -127,50 +129,90 @@ func check_file(file, standard Path) Result<void, Error> {
 			release := mode == 0
 			result := check_pair(file, standard, source, target, release)
 			if result is Result.Err {
-				eprintln(file, target, "release", release)
-				return_err move(result.error)
+				pending cause := move(result.error)
+				return_err Error.with_cause(f"{file} {target} release {release}"?, move(cause))?
 			}
 		}
 	}
 }
 
-func visit(folder, standard Path, @borrow_mut count usize) Result<void, Error> {
+func collect(folder Path, @borrow_mut paths List<@owned Path>) Result {
 	scoped files := folder.files()?
 	for name in files {
 		if name.ends_with(".atl") {
-			check_file(checked(folder / name)?, standard)?
-			count = checked(count + 1)?
-			if count % 32 == 0 {
-				println("Checked", count, "diagnostic pairs through", folder.name(), name)
-			}
+			paths.append(folder.join(name)?)?
 		}
 	}
 	scoped dirs := folder.directories()?
 	for name in dirs {
-		visit(checked(folder / name)?, standard, count)?
+		collect(checked(folder / name)?, paths)?
+	}
+}
+
+// Keep compiler state isolated and amortize process startup over several
+// fixtures. A child receives explicit paths and never schedules more work.
+func batches(files Path[], standard Path) Result<void, Error> {
+	scoped program := Path.program()?
+	scoped commands := List<@owned string>.new()?
+	var next usize
+	for next < files.len {
+		scoped command := Command.new(program)?
+		command.arg("--batch")?
+		command.path(standard)?
+		for _ in 0..16 {
+			if next == files.len {
+				break
+			}
+			command.path(files.at(next)?)?
+			checked(next++)?
+			if command.command_line().len >= 8192 {
+				break
+			}
+		}
+		commands.append(command.command_line().clone()?)?
+	}
+	cpus := usize.try_from(os.parallelism())?
+	workers := cpus > 1 ? cpus / 2 : usize(1)
+	scoped results := gather(commands.view(), os.run_command, workers)?
+	for results.remaining > 0 {
+		if results.next()? != 0 {
+			return_err Error.literal("diagnostic batch failed")
+		}
 	}
 }
 
 func run() Result<void, Error> {
-	scoped root := Path.argument(0)?
 	scoped standard := Path.argument(1)?
+	if os.arg(0)? == "--batch" {
+		for index in int64(2)..int64(os.arg_count()) {
+			scoped file := Path.argument(index)?
+			check_file(file, standard)?
+		}
+		return
+	}
+	scoped root := Path.argument(0)?
 	check_layout(false)?
 	check_layout(true)?
 	check_names()?
-	var count usize
+	scoped files := List<@owned Path>.new()?
 	if os.arg_count() == 2 {
-		visit(root, standard, count)?
+		collect(root, files)?
 	} else {
 		for index in int64(2)..int64(os.arg_count()) {
-			name := os.arg(index)?
-			check_file(checked(root / name)?, standard)?
-			count = checked(count + 1)?
+			files.append(root.join(os.arg(index)?)?)?
 		}
 	}
-	if count == 0 {
+	if files.len == 0 {
 		return_err Error.literal("empty rejection corpus")
 	}
-	println("Verified", count, "diagnostic pairs in both modes on", hosted_targets.len, "targets")
+	if files.len > 16 && os.arg_count() == 2 && os.parallelism() > 1 {
+		batches(files.view(), standard)?
+	} else {
+		for file in files {
+			check_file(file, standard)?
+		}
+	}
+	println("Verified", files.len, "diagnostic pairs in both modes on", hosted_targets.len, "targets")
 }
 
 func main() int32 {

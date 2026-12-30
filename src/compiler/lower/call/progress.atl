@@ -1,0 +1,166 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Capture the argument after evaluation and before the ABI moves overwrite
+// its identity. Entry values follow the same invalidation rules as old(...).
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Analysis/ScalarEvolution.cpp#L11522-L11573
+
+from compiler.frontend.analysis.bindings import Value, Trend
+from compiler.frontend.analysis.ranges import range_of
+from compiler.frontend.analysis.relations.facts import place
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.types.model import Form, Mode, Model
+from compiler.ir.code import Code
+from compiler.ir.frame import Action
+from compiler.ir.values.collections import descriptor_length
+from compiler.lower.call.contracts import original
+from compiler.stack.frames import Argument, Transfer
+
+@private @pure
+func measure(m Model, @borrow v Value) Result<Value> {
+	if v.form.numeric() && v.mode == Mode.plain {
+		return v
+	}
+	if v.form.slice_view() || v.form == Form.text {
+		return descriptor_length(m, v)
+	}
+	return Value{}
+}
+
+func remember_parameters(m Model, @borrow_mut c Code) Result {
+	c.flow.relations.trace_calls = true
+	c.first_argument = c.unit.stack.arguments.len
+	for i in usize(0)..c.flow.locals.len {
+		input := measure(m, c.flow.locals[i].value)?
+		if input.slot != 0 {
+			c.flow.relations.save(input, original(m, input))?
+		}
+	}
+}
+
+@private @pure
+func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argument> {
+	value := measure(m, actual)?
+	if value.typ == 0 {
+		return Argument{}
+	}
+	t := m.typ(value.typ)
+	mask := t.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
+	bounds := range_of(c.flow.relations.refined(m, value), t)
+	fact := Argument{typ: value.typ, signed: mask != 0, low: bounds.lo ^ mask, high: bounds.hi ^ mask}
+	after := place(value)
+	source := c.flow.relations.predecessor(m, after, value.typ)
+	if source > 0 && source <= c.flow.locals.len && c.flow.locals[source - 1].parameter {
+		index = usize(source - 1)
+	}
+	if index >= c.flow.locals.len {
+		return fact
+	}
+	@borrow local := c.flow.locals[index]
+	if !local.parameter || local.dead {
+		return fact
+	}
+	input := measure(m, local.value)?
+	if input.typ != value.typ || input.slot == 0 {
+		return fact
+	}
+	@borrow relations := c.flow.relations
+	entry := place(original(m, input))
+	before := place(input)
+	if relations.change(m, entry, before, input.typ).trend != (Trend.at_most | Trend.at_least) {
+		if input.indirect || !local.value.form.numeric() || input.slot <= 0 {
+			return fact
+		}
+		fact.pending_slot = input.slot
+	}
+	fact.parameter = index + 1
+	prior := range_of(relations.refined(m, input), t)
+	fact.input_low = prior.lo ^ mask
+	fact.input_high = prior.hi ^ mask
+	if after.same(before) {
+		fact.nondecreasing = true
+		fact.nonincreasing = true
+		return fact
+	}
+	change := relations.change(m, before, after, input.typ)
+	fact.nondecreasing = change.trend.has(Trend.at_least) || fact.low >= fact.input_high
+	fact.nonincreasing = change.trend.has(Trend.at_most) || fact.high <= fact.input_low
+	fact.stride = change.distance
+	if fact.high < fact.input_low || fact.low > fact.input_high {
+		if fact.stride == 0 {
+			fact.stride = 1
+		}
+	}
+	if !fact.nonincreasing && !fact.nondecreasing {
+		if guard := relations.stopping_value(before, after, input.typ)? {
+			fact.conditional = true
+			fact.stop = guard.bits ^ mask
+			fact.nondecreasing = guard.rising
+			fact.nonincreasing = !guard.rising
+			fact.stride = 1
+		}
+	}
+	if fact.input_low >= mask && (prior.lo != 0 || prior.nonzero) &&
+			relations.halves(before, after, input.typ, input.size)? {
+		fact.halves = true
+		fact.nonincreasing = true
+		fact.stride = 1
+	}
+	return fact
+}
+
+func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int64> {
+	if c.checking || c.collecting {
+		return 0
+	}
+	info := m.info(fn)
+	ret := m.typ(info.typ)
+	first := usize.try_from(start)?
+	if ret.returns_buffer() && !ret.returns_address(info.mode) {
+		first = checked(first + 1)?
+	}
+	if info.receiver != 0 && !m.tree.has(m.node(fn).attrs, Modifier.static_decl) {
+		first = checked(first + 1)?
+	}
+	transfer := Transfer{caller: c.body_id, callee: fn, token: token, first: c.unit.stack.arguments.len}
+	for i in first..c.args.len {
+		fact := argument(m, c, i - first, c.args.at(i)?)?
+		if fact.pending_slot != 0 {
+			c.unit.stack.pending_slots = true
+		}
+		c.unit.stack.arguments.append(fact)?
+	}
+	transfer.limit = c.unit.stack.arguments.len
+	c.unit.stack.transfers.append(transfer)?
+	return int64.try_from(c.unit.stack.transfers.len)
+}
+
+// A conservative loop join may discard a parameter's equality to old(...)
+// before we know the modes of every argument. Check the completed frame.
+// A single write, address exposure or reference anywhere invalidates this
+// fallback. No path sensitive facts are inferred from an incomplete body.
+func confirm_inputs(@borrow_mut c Code) Result {
+	@borrow_mut layout := c.unit.stack
+	layout.pending_slots = false
+	layout.changed.clear()
+	layout.changed.resize(checked(c.frame.slots.len + 1)?)?
+	for i in c.header_moves..c.frame.moves.len {
+		@borrow use := c.frame.moves[i]
+		if use.slot > 0 && (use.action.writes() || use.action == Action.address ||
+				use.action == Action.buffer || use.reference || use.indirect) {
+			layout.changed.set(use.slot, 1)?
+		}
+	}
+	for i in c.first_argument..layout.arguments.len {
+		slot := (layout.arguments.at(i)?).pending_slot
+		if slot > 0 && layout.changed.at(slot)? != 0 {
+			@borrow_mut item := layout.arguments.at_mut(i)?
+			item.parameter = 0
+			item.stride = 0
+			item.nondecreasing = false
+			item.nonincreasing = false
+			item.conditional = false
+			item.halves = false
+		}
+	}
+}
