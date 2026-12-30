@@ -23,9 +23,9 @@ from root_proj.another_module import (
 - Static fields initialize at process startup, not at first use.
 - Each file is a compilation unit. Load files breadth-first from the entry, following imports in source order.
   Repeated imports of a file share one set of declarations and globals.
-- `import app.net` looks for `net.atl`, then `net/export.atl` if the file
-  is absent. A read error or a platform exclusion does not select another file.
-  The same rule applies to `from app.net import Client`.
+- `import app.net` and `from app.net import Client` use either `net.atl` or
+  `net/export.atl`. A sibling `net.atl` and `net/` conflict even when the
+  directory has no `export.atl` or the file has a platform guard.
 - An optional `export.atl` can define names directly or publish them with
   `from app.net.client export Client`. Normal imports stay local.
 - A directory named `internal` is private to its parent directory within

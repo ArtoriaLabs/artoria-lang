@@ -38,7 +38,11 @@ func covers(m Model, a, b Place, typ int64) bool => a.same(b) || declared(m, a, 
 
 struct Stop {
 	var bits uint64
-	var rising bool
+	var rising, missing bool
+}
+
+enum Halving: byte {
+	@default none, down, up
 }
 
 struct Change {
@@ -1439,23 +1443,24 @@ struct Relations {
 	// A source position is only a candidate. The caller must still validate
 	// its type, entry identity and ordering before depending on it.
 	@pure
-	func predecessor(m Model, after Place, typ int64) int64 {
+	func predecessor(m Model, locals List<Local>, after Place, typ int64) int64 {
 		if after.slot <= 0 {
 			return 0
 		}
-		if after.root.id > 0 {
+		if after.root.id > 0 && after.root.id <= locals.len && locals[after.root.id - 1].parameter {
 			return after.root.id
 		}
 		links := this.links.incident(this.head, after)
 		for links.at > 0 && links.at <= this.entries.len {
 			@borrow fact := this.entries[links.at - 1]
 			links.advance(fact)
-			if fact.kind == FactKind.left_operand && fact.typ == typ && fact.b.same(after) && fact.a.root.id > 0 {
+			if fact.kind == FactKind.left_operand && fact.typ == typ && fact.b.same(after) &&
+					fact.a.root.id > 0 && fact.a.root.id <= locals.len && locals[fact.a.root.id - 1].parameter {
 				return fact.a.root.id
 			}
 			if fact.ordered() && fact.applies(m, typ) {
 				other := fact.a.same(after) ? fact.b : fact.a
-				if other.root.id > 0 {
+				if other.root.id > 0 && other.root.id <= locals.len && locals[other.root.id - 1].parameter {
 					return other.root.id
 				}
 			}
@@ -1488,24 +1493,62 @@ struct Relations {
 					return Stop{bits: uint64.wrap(target), rising: pair.op == Operator.wrap_add}
 				}
 			}
+			// A caller may still impose the guard before entering this body.
+			return Stop{missing: true, rising: pair.op == Operator.wrap_add}
 		}
 		return null
 	}
 
-	// Only live operations on this exact input count. Merely observing that
-	// a value is smaller does not justify a logarithmic recursion bound.
-	@readonly @no_heap
-	func halves(before, after Place, typ, width int64) Result<bool> {
-		if this.has_definitions {
-			if pair := definition(this.entries, this.links, this.head, typ, after)? {
-				if pair.source_type == 0 && pair.left.same(before) && pair.right.slot == 0 {
-					divisor := pair.right.offset
-					return (pair.op == Operator.div && divisor >= 2) ||
-						(pair.op == Operator.shr && divisor > 0 && divisor / 8 < width)
+	// n - floor(n / 2) is ceil(n / 2). The complement of a smaller
+	// quotient (e.g. n / 3) does not have that upper bound.
+	@private @readonly @no_heap
+	func reduction(before, after Place, typ, width int64) Result<Halving> {
+		if pair := definition(this.entries, this.links, this.head, typ, after)? {
+			if pair.source_type != 0 || !pair.left.same(before) {
+				return Halving.none
+			}
+			if pair.right.slot == 0 {
+				divisor := pair.right.offset
+				if (pair.op == Operator.div && divisor >= 2) ||
+					(pair.op == Operator.shr && divisor > 0 && divisor / 8 < width) {
+					return Halving.down
+				}
+			} else if pair.op == Operator.sub {
+				if mid := definition(this.entries, this.links, this.head, typ, pair.right)? {
+					if mid.source_type == 0 && mid.left.same(before) && mid.right.slot == 0 &&
+						((mid.op == Operator.div && mid.right.offset == 2) ||
+						(mid.op == Operator.shr && mid.right.offset == 1)) {
+						return Halving.up
+					}
 				}
 			}
 		}
-		return false
+		return Halving.none
+	}
+
+	// Follow a live equality for a saved result such as data[..mid].len.
+	@readonly @no_heap
+	func halves(before, after Place, typ, width int64) Result<Halving> {
+		if !this.has_definitions || after.slot <= 0 {
+			return Halving.none
+		}
+		direct := this.reduction(before, after, typ, width)?
+		if direct != Halving.none {
+			return direct
+		}
+		links := this.links.incident(this.head, after, equal_only: true)
+		for links.at > 0 {
+			@borrow edge := this.entries.at(links.at - 1)?
+			links.advance(edge)
+			if edge.typ == typ && edge.source_type == 0 && edge.ordered() && edge.op == Operator.equal {
+				other := edge.a.same(after) ? edge.b : edge.a
+				step := this.reduction(before, other, typ, width)?
+				if step != Halving.none {
+					return step
+				}
+			}
+		}
+		return Halving.none
 	}
 
 	// Only a proven nonwrapping offset can be moved to the other
@@ -1675,6 +1718,9 @@ struct Relations {
 				})?
 				return this.restore(this.entries.len)
 			}
+		}
+		if this.trace_calls && this.has_definitions {
+			this.define(stop, start, saved, Operator.sub)?
 		}
 		this.require_sum(start, saved, stop, Operator.equal, derived: true)?
 	}
