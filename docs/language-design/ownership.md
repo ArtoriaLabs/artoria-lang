@@ -40,6 +40,9 @@ explicit mechanisms for persistent references. Check functions against contracts
 - `@borrow` parameter: temporary readonly access at the borrowed level.
   `@borrow_mut`: temporary exclusive write access at that level. Neither
   recursively qualifies descendants or transfers cleanup responsibility.
+- A parameter such as `item bytes?` can borrow an `@owned bytes?` field.
+  An empty buffer stays distinct from `null`. If a returned view depends
+  on `item`, the field cannot be replaced until the view's last use.
 - A return type like `Result<@borrow_mut(this) T>` or `@borrow_mut(items) T`
   ties a writable place to a mutable receiver or parameter. An inferred local
   keeps that borrow. With a plain value, `var copy T = expression` requests
