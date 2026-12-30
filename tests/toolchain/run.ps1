@@ -52,6 +52,7 @@ try {
         python -B "$PSScriptRoot/process_exit.py" $tool $work
         python -B "$PSScriptRoot/providers.py" $tool $work
         python -B "$PSScriptRoot/specialization.py" $tool $work
+        python -B "$PSScriptRoot/stack.py" $tool $work
         python -B "$PSScriptRoot/standalone.py" $tool $work
         python -B "$PSScriptRoot/backends.py" $tool $work
         python -B "$PSScriptRoot/cross.py" $tool $work

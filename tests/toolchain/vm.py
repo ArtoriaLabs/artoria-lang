@@ -31,7 +31,7 @@ CACHE_BUDGET = 128 * 1024 * 1024
 MAX_IDLE = 7 * 24 * 60 * 60
 TOOLCHAIN = (
     "arithmetic", "cleanup", "compression_streams", "database", "encoding", "incremental", "network", "objects",
-    "optimizer", "providers", "specialization", "standalone", "backends",
+    "optimizer", "providers", "specialization", "stack", "standalone", "backends",
 )
 
 
