@@ -5,10 +5,12 @@
 // https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/compiler/rustc_borrowck/src/places_conflict.rs#L335-L352
 
 from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.tree import Op, Node
+from compiler.frontend.analysis.flow import local_id
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.ir.code import Code
 from compiler.ir.values.columns import row_field
-from compiler.ir.values.values import indirect, field_value, success_value, error_payload
+from compiler.ir.values.values import indirect, field_value, success_value, error_payload, proven_present, payload, object_slot
 from compiler.frontend.analysis.bindings import Value, shape
 from compiler.frontend.analysis.field_sources import descriptor_source, parameter_data
 from compiler.frontend.analysis.loans import require_base
@@ -20,6 +22,58 @@ from compiler.lower.attributes.query import project
 from compiler.lower.attributes.members import property, annotation
 from compiler.frontend.types.model import Model, Form, Mode
 from compiler.frontend.types.operators import CollectionOp, collection_operator
+
+// Inference runs before evaluation. Resolve only field paths whose slots
+// are already known. Calling a getter or loading a pointer here would
+// evaluate part of the argument twice.
+// https://github.com/dotnet/roslyn/blob/aae15a927a5e85bc9d20adcccb271e45d103445f/src/Compilers/CSharp/Portable/FlowAnalysis/NullableWalker.cs#L6085-L6111
+@pure
+func field_storage(m Model, c Code, @borrow path Node) Result<Value> {
+	if path.op == Op.name {
+		name := m.tree.text(path.token)
+		if name == "this" || name == "base" {
+			return c.receiver
+		}
+		index := local_id(m, c.flow, name)
+		if index > 0 {
+			return (c.flow.locals.at(index - 1)?).value
+		}
+		return Value{}
+	}
+	if path.op != Op.member || m.tree.text(path.third) != "." {
+		return Value{}
+	}
+	base_value := field_storage(m, c, m.tree.node(path.left))?
+	if base_value.form == Form.optional && proven_present(m, c, base_value) && !m.typ(base_value.typ).optional_ref() {
+		base_value = payload(m, base_value)
+	}
+	if !base_value.form.record_like() || base_value.row_projection != 0 {
+		return Value{}
+	}
+	id := m.field(base_value.typ, m.tree.text(path.token))
+	if m.node(id).op != Op.field {
+		return Value{}
+	}
+	if base_value.receiver {
+		if index := c.flow.member(id)? {
+			return (c.flow.locals.at(index)?).value
+		}
+	}
+	info := m.info(id)
+	if m.typ(info.typ).reference_field(info.mode) {
+		return Value{}
+	}
+	if base_value.form == Form.object {
+		if !object_slot(base_value) {
+			return Value{}
+		}
+		base_value.indirect = true
+	}
+	field := shape(m, base_value.part(info.offset, 0), info.typ)
+	field.local = 0
+	field.receiver = false
+	return field
+}
 
 func member(@borrow_mut m Model, @borrow_mut c Code, x Value, token int64) Result<Value, Error> {
 	if x.form == Form.attribute {
@@ -64,8 +118,12 @@ func member(@borrow_mut m Model, @borrow_mut c Code, x Value, token int64) Resul
 		}
 		return_err m.tree.error_at(token, "unknown result member")
 	}
-	if name == "len" && (!x.form.record_like() || collection_operator(m, x.typ, CollectionOp.length) != 0 ||
-		(m.typ(x.typ).view != 0 && m.field(x.typ, name) == 0)) {
+	if x.form == Form.optional {
+		return_err m.tree.issue(token, Reason.wrong_type, "check for null before accessing a member or use ?.")
+	}
+	if name == "len" && (x.form.sequence() || (x.form.record_like() &&
+		(collection_operator(m, x.typ, CollectionOp.length) != 0 ||
+		(m.typ(x.typ).view != 0 && m.field(x.typ, name) == 0)))) {
 		return logical_length(m, c, x, token)
 	}
 	if !x.receiver && m.typ(x.typ).synchronized {
