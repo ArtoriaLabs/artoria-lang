@@ -17,6 +17,7 @@ from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.analysis.copies import check_copy
 from compiler.ir.values.values import snapshot, indirect
 from compiler.backend.foreign import callback_stub
+from compiler.stack.frames import Callback
 from compiler.frontend.analysis.bindings import Storage, Value, shape
 from compiler.frontend.analysis.lifecycle import pass_reference
 from compiler.lower.builtin.words import word_access
@@ -70,8 +71,53 @@ func memory_effect(m Model, @borrow_mut c Code, operation Intrinsic, token int64
 	}
 }
 
+// The entry address follows the platform ABI. Its stack word is a
+// symbolic load: register allocation can still change the answer.
+@private
+func native_callback(@borrow_mut m Model, @borrow_mut c Code, token, args, callee int64, sized bool) Result<Value, Error> {
+	fn := callback(m, c, args, 0)?
+	check_callback(m, fn, token)?
+	c.unit_bound = true
+	var entry Value
+	if m.target.sysv_adapter() && !c.checking {
+		slot := checked(args + m.shift)?
+		c.calls.append(Dependency{target: fn})?
+		callback_stub(c.unit, slot, fn)?
+		entry = symbol_address(m, c, slot)?
+	} else {
+		entry = function_address(m, c, fn)?
+	}
+	tracked := c.unit.stack.track && !c.checking && !c.collecting
+	worker := Callback{source: fn}
+	requirement := Value{immediate: true, size: 8}
+	if sized && tracked {
+		slot := checked(callee + m.shift)?
+		var word byte[8]
+		c.unit.data(slot, 8, 8, word, true)?
+		worker.bound = c.unit.symbols.lookup(slot)
+		requirement = Value{global_id: slot, size: 8}
+	}
+	if tracked {
+		c.unit.stack.callbacks.append(worker)?
+	}
+	if !sized {
+		return entry
+	}
+	decl := resolve_name(m.tree, c.file, m.tree.text(token))
+	typ := m.info(decl).typ
+	if m.typ(typ).size != 16 {
+		return_err m.tree.error_at(token, "expected a native callback descriptor of two machine words")
+	}
+	out := c.temp(m, typ)
+	load(c, entry, Lane.result)
+	store(c, out.part(0, 8))
+	load(c, requirement, Lane.result)
+	store(c, out.part(8, 8))
+	return out
+}
+
 // The binder resolved the std.raw declaration and checked lexical access.
-func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, token, types, args int64) Result<Value, Error> {
+func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, token, types, args, callee int64) Result<Value, Error> {
 	var target int64
 	ownership := operation == Intrinsic.put || operation == Intrinsic.take
 	view := operation == Intrinsic.borrow || operation == Intrinsic.borrow_mut
@@ -165,20 +211,9 @@ func raw_call(@borrow_mut m Model, @borrow_mut c Code, operation Intrinsic, toke
 			arity(m, token, args, 0)?
 			c.emit(Step{op: Operation.pause})
 			return Value{}
-		case Intrinsic.callback:
+		case Intrinsic.callback, Intrinsic.callback_info:
 			arity(m, token, args, 1)?
-			fn := callback(m, c, args, 0)?
-			check_callback(m, fn, token)?
-			if c.unit.stack.track && !c.checking {
-				c.unit.stack.callbacks.append(fn)?
-			}
-			if m.target.sysv_adapter() && !c.checking {
-				slot := unchecked(args + m.shift)
-				c.calls.append(Dependency{target: fn})?
-				callback_stub(c.unit, slot, fn)?
-				return symbol_address(m, c, slot)?
-			}
-			return function_address(m, c, fn)?
+			return native_callback(m, c, token, args, callee, operation == Intrinsic.callback_info)
 		case Intrinsic.invoke:
 			arity(m, token, args, 3)?
 			// The target is an address, so no call graph can prove it allocation-free.

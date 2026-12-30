@@ -4,18 +4,21 @@
 #platform OS_LINUX
 
 import std.raw
+from std.thread.stack import reserve_stack, granularity
 from std.os.linux.pages import map, unmap
 from std.os.linux.mutex import wait_for_exit
 from std.os.linux.system import Call, syscall3
 from std.abi.storage import offset
+from std.memory.layout import max_length
 
 @private @thread_safe @extern func atl_linux_clone(clone_flags, stack, tid uint64) int64
 
+// The kernel clears the first word's low 32 bits at exit. The rest
+// belongs to the joining thread, above all callback frames.
 @private
-const (
-	guard int64 = 4096
-	length int64 = guard + 8 * 1024 * 1024 // 8 MiB stack and a guard page
-)
+struct Handle {
+	var tid, region, size usize
+}
 
 // Shared VM, files, working directory, signal table, thread group and
 // semaphore adjustments. The kernel sets the TID in the parent before
@@ -25,34 +28,40 @@ const flags uint64 = 0x350f00
 
 // Supply a native thread entry and keep its context alive through wait.
 @unsafe @thread_safe
-func spawn(entry, context uint64) uint64 {
+func spawn(callback raw.NativeCallback, context usize) usize {
+	length := reserve_stack(callback.stack_bytes)
+	if unlikely(length < 64 || length > max_length - granularity) {
+		return 0
+	}
 	unsafe {
-		region := map(length)
+		size := length + granularity
+		region := map(size)
 		if region == 0 {
 			return 0
 		}
-		if syscall3(Call.mprotect, region, uint64(guard), 0) != 0 {
-			unmap(region, length)
+		if syscall3(Call.mprotect, region, granularity, 0) != 0 {
+			unmap(region, size)
 			return 0
 		}
-		// Keep the TID above the callback's 32-byte outgoing argument area.
-		tid := offset(region, length - 16)
-		stack := unchecked(tid - 32)
-		raw.store(stack, entry)
+		// Reserve four outgoing words below the handle. Its first two
+		// slots supply the address and context to the child after clone.
+		tid := offset(region, size - 32)
+		stack := offset(region, size - 64)
+		raw.store(tid, Handle{region: region, size: size})
+		raw.store(stack, callback.entry)
 		raw.store(offset(stack, 8), context)
 		if atl_linux_clone(flags, stack, tid) < 0 {
-			unmap(region, length)
+			unmap(region, size)
 			return 0
 		}
-		return region
+		return tid
 	}
 }
 
 // Join each nonzero handle once, from a different thread.
 @unsafe @thread_safe @no_heap
-func wait(handle uint64) {
+func wait(tid usize) {
 	unsafe {
-		tid := offset(handle, length - 16)
 		for {
 			current := raw.atomic_load<uint32>(tid)
 			if current == 0 {
@@ -62,6 +71,7 @@ func wait(handle uint64) {
 			// EAGAIN, so always reload before deciding the stack can be freed.
 			wait_for_exit(tid, current)
 		}
-		unmap(handle, length)
+		handle := raw.load<Handle>(tid)
+		unmap(handle.region, handle.size)
 	}
 }
