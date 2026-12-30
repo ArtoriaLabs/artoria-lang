@@ -1,0 +1,182 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Unit
+from compiler.frontend.types.model import Model, StackLimit
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation
+from compiler.link.object import Part
+from compiler.stack.frames import Site
+from compiler.stack.abi import adapter, callback_size, entry_size, external
+from compiler.stack.graph import Entry, Graph, Issue, Kind, Node
+from std.collections.map import Map
+
+@private
+struct Index {
+	var adapters, slots Map<int64, usize>
+	var site usize
+
+	func symbol(@borrow_mut g Graph, u Unit, id int64) Result<usize> {
+		if id > 0 {
+			def := u.obj.symbols.at(id)?
+			if def.part == Part.code {
+				return usize.try_from(def.value)
+			}
+		}
+		index := this.adapters.entry(id, g.nodes.len)?
+		if index != g.nodes.len {
+			return index
+		}
+		next := g.add(adapter(u, id)?)?
+		return next
+	}
+
+	func dispatch(@borrow_mut g Graph, u Unit, decl int64) Result<usize> {
+		g.indirect_calls = checked(g.indirect_calls + 1)?
+		if decl == 0 {
+			return this.symbol(g, u, 0)
+		}
+		index := this.slots.entry(decl, g.nodes.len)?
+		if index != g.nodes.len {
+			return index
+		}
+		next := g.add(Node{kind: Kind.dispatch, source: decl})?
+		return next
+	}
+
+	@no_heap
+	func origin(u Unit, position usize) Site {
+		if this.site < u.stack.sites.len && u.stack.sites[this.site].position == position {
+			id := u.stack.sites[this.site]
+			this.site++
+			return id
+		}
+		return Site{}
+	}
+
+	func procedure(@borrow_mut g Graph, m Model, u Unit, index usize) Result {
+		first := g.edges.len
+		fn := u.program.functions.at(index)?
+		start := usize.try_from(fn.first)?
+		end := usize.try_from(fn.end)?
+		for position in start..end {
+			step := u.program.steps.at(position)?
+			if step.op != Operation.call && step.op != Operation.import_call && step.op != Operation.dispatch {
+				continue
+			}
+			origin := this.origin(u, position)
+			if origin.native {
+				native := external(m, u, origin.origin, step.value, fn.outgoing)?
+				id := g.add(native)?
+				g.call(id)?
+			} else if step.op == Operation.dispatch {
+				id := this.dispatch(g, u, origin.origin)?
+				g.call(id)?
+			} else {
+				id := this.symbol(g, u, step.value)?
+				g.call(id, origin.origin)?
+			}
+		}
+		g.finish(index, first)?
+	}
+
+	// Reuse the live implementation sets computed by effect analysis. A missing
+	// binding is an open edge, never evidence that a call costs zero.
+	func bind(@borrow_mut g Graph, m Model, c Code, index usize) Result {
+		first := g.edges.len
+		decl := (g.nodes.at(index)?).source
+		info := m.info(decl)
+		for i in info.calls..info.limit {
+			dependency := c.calls.at(i)?
+			id := c.unit.symbols.lookup(dependency.target)
+			target := this.symbol(g, c.unit, id)?
+			g.call(target)?
+		}
+		if first == g.edges.len {
+			(g.nodes.at_mut(index)?).issue = Issue.indirect
+		}
+		g.finish(index, first)?
+	}
+
+	func entry(@borrow_mut g Graph, u Unit, kind Entry, id, overhead, budget int64) Result {
+		if id != 0 {
+			index := this.symbol(g, u, id)?
+			g.root(kind, index, overhead, budget)?
+		}
+	}
+}
+
+// Capture symbolic calls before the backend reuses the symbol value for
+// byte offsets and rewrites individual instructions for its register file.
+func collect(@borrow_mut g Graph, m Model, c Code, budget int64) Result {
+	scoped lookup := Index.new()?
+	@borrow u := c.unit
+	g.procedures = u.program.functions.len
+	g.nodes.reserve(g.procedures)?
+	for index, fn in u.program.functions {
+		source := (u.stack.frames.at(index)?).source
+		g.nodes.append(Node{source: source, symbol: fn.symbol})?
+		if u.settings.library && (u.obj.symbols.at(fn.symbol)?).external {
+			g.root(Entry.exported, index)?
+		}
+	}
+	for i in usize(0)..g.procedures {
+		lookup.procedure(g, m, u, i)?
+	}
+	for i in g.procedures..g.nodes.len {
+		if (g.nodes.at(i)?).kind == Kind.dispatch {
+			lookup.bind(g, m, c, i)?
+		}
+	}
+	overhead := entry_size(m.target)
+	lookup.entry(g, u, Entry.startup, u.program.startup, overhead, budget)?
+	lookup.entry(g, u, Entry.arguments, u.arguments, overhead, budget)?
+	lookup.entry(g, u, Entry.main, u.program.main, overhead, budget)?
+	if m.stack_limits.len != 0 {
+		contracts(g, m, c, lookup)?
+	}
+	for fn in u.stack.callbacks {
+		id := lookup.symbol(g, u, u.symbols.lookup(fn))?
+		g.root(Entry.callback, id, callback_size(m.target))?
+	}
+}
+
+@private
+func obligation(@borrow_mut g Graph, target usize, limit StackLimit) Result {
+	if limit.budget != 0 {
+		g.root(Entry.contract, target, budget: limit.budget, token: limit.token)?
+	}
+}
+
+// Check each concrete specialization, including constant-input clones.
+// Taking an address is a binding obligation even if the user stores that
+// callback without invoking it in this compilation.
+@private
+func contracts(@borrow_mut g Graph, m Model, c Code, @borrow_mut lookup Index) Result {
+	for id in usize(0)..g.procedures {
+		source := (g.nodes.at(id)?).source
+		if source != 0 {
+			obligation(g, id, m.stack_limit(source)?)?
+		}
+	}
+	for edge in c.calls {
+		if edge.signature != 0 {
+			limit := m.stack_limit(int64(edge.signature))?
+			if limit.budget != 0 && m.info(edge.target).live {
+				bound := c.unit.symbols.lookup(edge.target)
+				id := lookup.symbol(g, c.unit, bound)?
+				obligation(g, id, limit)?
+			}
+		}
+	}
+	for decl, claim in m.stack_limits {
+		info := m.info(decl)
+		if info.live && !info.foreign && m.node(decl).third == 0 && info.receiver != 0 {
+			for i in info.calls..info.limit {
+				target := (c.calls.at(i)?).target
+				id := lookup.symbol(g, c.unit, c.unit.symbols.lookup(target))?
+				obligation(g, id, claim)?
+			}
+		}
+	}
+}

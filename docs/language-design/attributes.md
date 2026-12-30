@@ -196,7 +196,7 @@ when `pack` declares a matching second parameter.
 ## Callable and record catalogs
 
 ```atl
-type Handler = func(@borrow_mut ctx Context) Result
+type Handler func(@borrow_mut ctx Context) Result
 
 @meta.attribute(usage: meta.AttributeUsage.function, signature: Handler)
 struct route {

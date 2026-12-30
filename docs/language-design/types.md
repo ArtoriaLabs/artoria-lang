@@ -118,7 +118,7 @@ from std.generics import Integer, TypeKey
 from std.memory.layout import size_of
 
 struct Packets {}
-type Width = func() usize
+type Width func() usize
 
 @pure
 func numeric_width<T Integer>() usize => size_of<T>()
@@ -171,7 +171,7 @@ Use `byte[]` for a borrowed slice.
 ```atl
 from std.generics import Plain
 
-type Transform<I Plain, O Plain> = func(item I) O
+type Transform<I Plain, O Plain> func(item I) O
 
 func apply<I Plain, O Plain>(item I, work Transform<I, O>) O => work(item)
 
