@@ -1,0 +1,80 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A stream may contain several requests in one read. Keep the framing
+// reader alive across the loop and stop on the first incomplete message.
+// https://www.rfc-editor.org/rfc/rfc9112#section-9.3
+
+from std.errors import CommonError
+from std.net.http.protocol import Version
+from std.net.http.reader import Reader
+from std.net.http.server.config import Config
+from std.net.http.server.context import Context
+from std.net.http.server.control import Stop
+from std.net.http.server.http1.input import Incoming
+from std.net.http.server.http1.output import Output
+from std.net.http.server.router import Service
+from std.net.http.server.semantics import validate_reply
+from std.net.http.server.status import reason
+from std.net.stream import ByteStream
+from std.time import Deadline
+
+@private
+func dispatch(service Service, @borrow_mut ctx Context) Result {
+	service.handle(ctx)?
+	if ctx.request.version == Version.http10 && ctx.response.trailers.len != 0 {
+		return_err CommonError.Unsupported
+	}
+	validate_reply(ctx)?
+}
+
+func serve_stream<S ByteStream>(@borrow_mut stream S, service Service, config Config? = null) Result {
+	var stop Stop
+	return run(stream, service, (config ?? Config{}).limits()?, stop)
+}
+
+@internal(module)
+func run<S ByteStream>(@borrow_mut stream S, service Service, limits Config, @borrow stop Stop) Result {
+	scoped input := Reader.new(Deadline.after(limits.timeout))?
+	scoped ctx := Context.new()?
+	scoped output := Output.new()?
+	left := limits.max_requests
+	for {
+		if stop.stopping() || !input.available(stream)? || stop.stopping() {
+			return
+		}
+		deadline := Deadline.after(limits.timeout)
+		input.begin(deadline)
+		ctx.clear()
+		var request Incoming
+		var keep bool
+		switch request.read(input, stream, ctx.request, limits, deadline) {
+			case .Success(reuse):
+				keep = reuse
+			case .Err(error):
+				if error is CommonError.OutOfMemory || error is CommonError.IO {
+					return_err error
+				}
+				code := request.status(error)
+				ctx.text(reason(code), code)?
+				return output.write(stream, ctx, false, Deadline.after(limits.write_timeout))
+		}
+		if left != 0 {
+			left--
+			keep = keep && left != 0
+		}
+		result := dispatch(service, ctx)
+		if result is Result.Err(failure) {
+			ctx.response.clear()
+			ctx.text(reason(500), 500)?
+			output.write(stream, ctx, false, Deadline.after(limits.write_timeout))?
+			return_err failure
+		}
+		keep = keep && !ctx.response.close && !stop.stopping()
+		output.write(stream, ctx, keep, Deadline.after(limits.write_timeout))?
+		if !keep {
+			return
+		}
+		input.begin(Deadline.after(limits.idle_timeout))
+	}
+}

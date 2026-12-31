@@ -1,0 +1,136 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// One absolute deadline covers the request line, header fields and body.
+// https://www.rfc-editor.org/rfc/rfc9112#section-3
+// https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/server.go#L1115-L1199
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Lib/http/server.py#L294-L420
+
+from std.errors import CommonError
+from std.net.http.framing import Framing
+from std.net.http.http1.body import read_fields, read_chunks
+from std.net.http.protocol import Version
+from std.net.http.reader import Reader
+from std.net.http.server.config import Config
+from std.net.http.server.context import Request
+from std.net.http.server.semantics import validate_trailers
+from std.net.stream import ByteStream
+from std.time import Deadline
+
+enum Phase {
+	@default start, headers, expect, body
+}
+
+@private
+func start_line(@borrow_mut message Request, line string) Result {
+	if first := line.cut(" ") {
+		if second := first.after.cut(" ") {
+			protocol := second.after
+			if protocol == "HTTP/1.1" {
+				return message.begin(first.before, second.before, Version.http11)
+			}
+			if protocol == "HTTP/1.0" {
+				return message.begin(first.before, second.before, Version.http10)
+			}
+			if protocol.len == 8 && protocol.starts_with("HTTP/") &&
+				protocol.view()[5].is_ascii_digit() && protocol.view()[6] == '.' &&
+				protocol.view()[7].is_ascii_digit() {
+				return_err CommonError.Unsupported
+			}
+		}
+	}
+	return_err CommonError.InvalidValue
+}
+
+@private
+func authority(@borrow_mut request Request) Result {
+	var found bool
+	for i in usize(0)..request.headers.len {
+		if (request.headers.name(i)?).equal_fold_ascii("host") {
+			if found {
+				return_err CommonError.InvalidValue
+			}
+			request.target.use_authority(request.headers.value(i)?)?
+			found = true
+		}
+	}
+	if !found && request.version == Version.http11 {
+		return_err CommonError.InvalidValue
+	}
+}
+
+@private @pure
+func expect_continue(request Request) Result<bool> {
+	var found bool
+	for i in usize(0)..request.headers.len {
+		if (request.headers.name(i)?).equal_fold_ascii("expect") {
+			if !(request.headers.value(i)?).equal_fold_ascii("100-continue") {
+				return_err CommonError.Unsupported
+			}
+			found = true
+		}
+	}
+	return found && request.version == Version.http11
+}
+
+struct Incoming {
+	@private var phase Phase
+
+	@pure
+	func status(error CommonError) int32 {
+		if error is CommonError.TimedOut {
+			return 408
+		}
+		if error is CommonError.CapacityExceeded {
+			return switch this.phase {
+				.start => 414,
+				.headers => 431,
+				_ => 413,
+			}
+		}
+		if error is CommonError.Unsupported {
+			return switch this.phase {
+				.start => 505,
+				.expect => 417,
+				_ => 501,
+			}
+		}
+		return 400
+	}
+
+	// A request with no explicit framing ends after the header section.
+	// Never consume a pipelined request as a close-delimited body.
+	func read<S ByteStream>(@borrow_mut input Reader, @borrow_mut stream S,
+				@borrow_mut message Request, limits Config, deadline Deadline) Result<bool> {
+		remaining := limits.max_headers
+		for {
+			line := input.line(stream, remaining)?
+			remaining = checked(remaining - line.len - 2)?
+			if line.len != 0 {
+				start_line(message, line)?
+				break
+			}
+		}
+		this.phase = Phase.headers
+		framing := Framing{http10: message.version == Version.http10}
+		read_fields(input, stream, message.headers, framing, remaining, false)?
+		authority(message)?
+		if framing.length > limits.max_body {
+			this.phase = Phase.body
+			return_err CommonError.CapacityExceeded
+		}
+		this.phase = Phase.expect
+		if expect_continue(message)? && (framing.chunked || framing.length != 0) {
+			stream.write(b"HTTP/1.1 100 Continue\r\n\r\n", deadline)?
+		}
+		this.phase = Phase.body
+		if framing.chunked {
+			read_chunks(input, stream, message.payload, message.trailers, limits.max_body, remaining)?
+			validate_trailers(message.trailers)?
+		} else if framing.known {
+			input.take(stream, message.payload, framing.length)?
+		}
+		return !framing.close && (!framing.http10 || framing.keep_alive)
+	}
+}

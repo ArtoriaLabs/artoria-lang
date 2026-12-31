@@ -1,0 +1,100 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Workers borrow the listener and the immutable route table. No native
+// thread or queue is created per client. The caller is one of the workers.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/server.go#L3722-L3807
+
+from std.errors import CommonError
+from std.generics import Owned, Shareable
+from std.net.listener import Connection, Listener
+from std.net.ip import Ip
+from std.net.http.server.config import Config
+from std.net.http.server.control import Stop
+from std.net.http.server.http1.session import run
+from std.net.http.server.router import App, Service
+from std.thread import Job, start_read, join
+from std.time import Deadline, Duration, millisecond
+
+// Services may observe individual connection errors. Listener and worker
+// failures are returned by serve itself.
+interface ErrorObserver {
+	@readonly
+	func on_error(address Ip, port uint16, error CommonError)
+}
+
+@private type SharedService = Service & Shareable & Owned
+
+@no_copy @thread_safe
+struct Server<S SharedService = App> {
+	@required @readonly @borrow var listener Listener
+	@required @readonly @borrow var app S
+	@readonly var config Config
+	@internal var stop Stop
+
+	// A request already being handled may finish. No new request starts
+	// after a worker observes the signal. Idle reads have a deadline.
+	@readonly @no_heap
+	func shutdown() => this.stop.signal()
+
+	@readonly
+	func serve_once(deadline Deadline) Result {
+		limits := this.config.limits()?
+		if this.stop.stopping() {
+			return_err CommonError.Cancelled
+		}
+		scoped client := this.listener.accept(deadline)?
+		run(client, this.app, limits, this.stop)?
+	}
+
+	@internal @readonly
+	func process(client @owned Connection, limits Config) Result {
+		defer client.destroy()
+		result := run(client, this.app, limits, this.stop)
+		if result is Result.Err(failure) {
+			if S is ErrorObserver {
+				this.app.on_error(client.remote, client.port, failure)
+			}
+			if failure is CommonError.OutOfMemory {
+				return_err failure
+			}
+		}
+	}
+
+	@readonly
+	func serve(workers usize = 1) Result {
+		if workers == 0 {
+			return_err CommonError.InvalidArgument
+		}
+		_ = this.config.limits()?
+		scoped jobs := List<@owned Job<Result>>.new(workers - 1)?
+		// Request shutdown before automatic joins if spawning fails.
+		@on_error defer this.shutdown()
+		for jobs.len < jobs.capacity && !this.stop.stopping() {
+			worker := start_read(accept_loop<S>, this)?
+			jobs.push(move(worker))
+		}
+		accept_loop<S>(this)?
+		for jobs.len > 0 {
+			job := jobs.pop()?
+			join(move(job))?
+		}
+	}
+}
+
+@private @thread_safe
+func accept_loop<S SharedService>(@borrow server Server<S>) Result {
+	limits := server.config.limits()?
+	@on_error defer server.shutdown()
+	for !server.stop.stopping() {
+		deadline := Deadline.after(Duration{ns: 250 * millisecond})
+		switch server.listener.accept(deadline) {
+			case .Err(CommonError.TimedOut):
+				continue
+			case .Err(error):
+				return_err error
+			case .Success(connection):
+				server.process(move(connection), limits)?
+		}
+	}
+}

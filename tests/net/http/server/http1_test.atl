@@ -1,0 +1,80 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Exercise the server with fragmented input and parse its responses with
+// the independent client reader, including read-ahead between requests.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/net/http/serve_test.go
+
+import suite.net.http.server.handlers
+from suite.net.http.server.stream import Wire
+from std.net.http.server import App, Config, Context, Method, Version, serve_stream
+from std.net.http.response import receive
+from std.net.http.reader import Reader
+from std.time import Deadline, Duration, second
+
+@private @no_heap
+func deadline() Deadline => Deadline.after(Duration{ns: 10 * second})
+
+@private
+func echo(@borrow_mut ctx Context) Result {
+	assert(ctx.request.authority() == "example.test")?
+	assert((ctx.request.trailers.get("X-Sum") ?? "") == "5")?
+	ctx.response.trailers.add("X-Tail", "ok")?
+	ctx.response.send(ctx.request.body(), "application/octet-stream")?
+}
+
+@test
+func pipelining_and_fragmentation() Result {
+	scoped app := App.new()?
+	app.register<handlers>()?
+	app.post("/echo", echo)?
+	widths := usize[4]{1, 3, 31, 8192}
+	for width in widths {
+		scoped wire := Wire.new()?
+		wire.width = width
+		wire.incoming.extend("HEAD /users/hello HTTP/1.1\r\nHost: example.test\r\n\r\n")?
+		wire.incoming.extend("POST http://example.test/echo HTTP/1.1\r\nHost: other.test\r\n")?
+		wire.incoming.extend("Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n")?
+		wire.incoming.extend(b"2;key=\"a;b\"\r\n\x00\xff\r\n3\r\nabc\r\n0\r\nX-Sum: 5\r\n\r\n")?
+		wire.incoming.extend("POST /users/me HTTP/1.0\r\nContent-Length: 4\r\n\r\ndata")?
+		serve_stream(wire, app)?
+		wire.reverse()?
+		scoped reader := Reader.new(deadline())?
+		scoped head := receive(reader, wire, Method.head, 1024, 4096)?
+		assert(head.status == 200 && head.body().len == 0 && (head.headers.get("content-length") ?? "") == "5")?
+		assert(head.headers.get("Date") != null)?
+		scoped chunked := receive(reader, wire, Method.post, 1024, 4096)?
+		assert(chunked.ok() && chunked.body() == b"\x00\xffabc" && (chunked.trailers.get("X-Tail") ?? "") == "ok")?
+		scoped last := receive(reader, wire, Method.post, 1024, 4096)?
+		assert(last.status == 201 && last.version == Version.http10 && last.body() == b"data")?
+		assert(!reader.available(wire)?)?
+	}
+}
+
+@private
+func rejection(app App, input string, status int32) Result {
+	scoped wire := Wire.new()?
+	wire.incoming.extend(input)?
+	wire.incoming.extend("GET /users/never HTTP/1.1\r\nHost: example.test\r\n\r\n")?
+	serve_stream(wire, app, Config{max_body: 8, max_headers: 128})?
+	wire.reverse()?
+	scoped reader := Reader.new(deadline())?
+	scoped response := receive(reader, wire, Method.get, 1024, 4096)?
+	assert(response.status == status && (response.headers.get("Connection") ?? "") == "close")?
+	assert(!reader.available(wire)?)?
+}
+
+@test
+func request_boundaries() Result {
+	scoped app := App.new()?
+	app.register<handlers>()?
+	rejection(app, "GET /users/me HTTP/1.1\r\n\r\n", 400)?
+	rejection(app, "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 400)?
+	rejection(app, "GET / HTTP/9.2\r\nHost: a\r\n\r\n", 505)?
+	rejection(app, "POST / HTTP/1.1\r\nHost: a\r\nExpect: other\r\n\r\n", 417)?
+	rejection(app, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\nExpect: 100-continue\r\n\r\n", 413)?
+	rejection(app, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\na\r\n", 413)?
+	rejection(app, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n", 400)?
+	rejection(app, "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 400)?
+	rejection(app, "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nHost: b\r\n\r\n", 400)?
+}

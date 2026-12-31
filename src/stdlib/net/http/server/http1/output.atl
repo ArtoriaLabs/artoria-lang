@@ -1,0 +1,106 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// The protocol owns response framing, including HEAD metadata, trailers
+// and the HTTP/1.0 keep-alive opt-in.
+// https://www.rfc-editor.org/rfc/rfc9112#section-6.3
+// https://www.rfc-editor.org/rfc/rfc9112#section-7.1
+
+from std.errors import CommonError
+from std.net.http.protocol import Version
+from std.net.http.server.context import Context
+from std.net.http.server.date import Stamp
+from std.net.http.server.semantics import is_head, no_content
+from std.net.http.server.status import reason
+from std.net.stream import ByteStream
+from std.time import Deadline
+
+@private
+func chunk_header(@borrow_mut buffer bytes, size usize) Result {
+	const digits = b"0123456789abcdef"
+	var text byte[16]
+	pos := text.len
+	remaining := size
+	for pos > 0 {
+		pos--
+		text[pos] = digits[remaining & 15]
+		remaining = remaining >> 4
+		if remaining == 0 {
+			break
+		}
+	}
+	buffer.extend(text.drop(pos))?
+	buffer.extend(b"\r\n")?
+}
+
+struct Output {
+	@private var buffer bytes
+	@private var date Stamp
+
+	@private
+	func header(ctx Context, keep bool) Result {
+		this.buffer.clear()
+		old := ctx.request.version == Version.http10
+		code := ctx.response.status
+		this.buffer.write(old ? "HTTP/1.0 " : "HTTP/1.1 ", code, " ", reason(code), "\r\n")?
+		if ctx.response.headers.get("date") == null {
+			stamp := this.date.value()?
+			this.buffer.write("Date: ", stamp, "\r\n")?
+		}
+		this.buffer.extend(ctx.response.headers.wire())?
+		if !keep {
+			this.buffer.extend(b"Connection: close\r\n")?
+		} else if old {
+			this.buffer.extend(b"Connection: keep-alive\r\n")?
+		}
+		if ctx.response.trailers.len != 0 {
+			if old {
+				return_err CommonError.Unsupported
+			}
+			this.buffer.extend(b"Transfer-Encoding: chunked\r\nTrailer: ")?
+			for i in usize(0)..ctx.response.trailers.len {
+				if i > 0 {
+					this.buffer.extend(b", ")?
+				}
+				this.buffer.extend(ctx.response.trailers.name(i)?)?
+			}
+			this.buffer.extend(b"\r\n")?
+		} else if code != 204 && code != 304 {
+			this.buffer.write("Content-Length: ", ctx.response.body.len, "\r\n")?
+		}
+		this.buffer.extend(b"\r\n")?
+	}
+
+	func write<S ByteStream>(@borrow_mut stream S, ctx Context, keep bool, deadline Deadline) Result {
+		this.header(ctx, keep)?
+		if no_content(ctx.response.status) || is_head(ctx.request) {
+			return stream.write(this.buffer.view(), deadline)
+		}
+		chunked := ctx.response.trailers.len != 0
+		body := ctx.response.body.view()
+		if chunked && body.len != 0 {
+			chunk_header(this.buffer, body.len)?
+		}
+		// Send small replies in a single write. Larger bodies stay in the
+		// handler's storage regardless of the presence of trailers.
+		if body.len <= 4096 {
+			this.buffer.extend(body)?
+		} else {
+			stream.write(this.buffer.view(), deadline)?
+			stream.write(body, deadline)?
+			if !chunked {
+				return
+			}
+			this.buffer.clear()
+		}
+		if chunked {
+			if body.len != 0 {
+				this.buffer.extend(b"\r\n")?
+			}
+			this.buffer.extend(b"0\r\n")?
+			this.buffer.extend(ctx.response.trailers.wire())?
+			this.buffer.extend(b"\r\n")?
+		}
+		stream.write(this.buffer.view(), deadline)?
+	}
+}

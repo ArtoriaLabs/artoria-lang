@@ -252,3 +252,40 @@ handshake without resumption or client credentials.
 The verifier checks a bundled list of distrusted keys and local Windows
 disallow entries. It does not fetch CRLs or OCSP responses or implement
 all system trust policies. The implementation needs independent review.
+
+### HTTP server
+
+`std.net.http.server` serves HTTP/1.0 and HTTP/1.1. Bind an address
+explicitly. Port zero selects a free port. This example uses loopback.
+
+```atl
+from std.net import Ip, Listener
+from std.net.http.server import App, Context, Server
+
+func serve() Result {
+	scoped listener := Listener.new(Ip.parse("127.0.0.1")?, 8080)?
+	scoped app := App.new()?
+	app.get("/hello", func(@borrow_mut ctx Context) Result => ctx.text("Hello"))?
+	@borrow server := Server{listener: listener, app: app}
+	server.serve(workers: 4)?
+}
+```
+
+Use the same handler signature for a named function. In an imported
+module mark functions with `@route(path: "/users/{name}", method: Method.get)`
+and register the module with `app.register<handlers>()?`. Import `route`
+and `Method` from `std.net.http.server`. Registration rolls back on failure.
+Handlers must be safe to run on workers. For application state, implement
+`Service.handle` on your own type, use `Router<T>.resolve(ctx)?` to select
+a typed action and lend the state for that call.
+
+Literal segments take priority over `{name}` and a final `{rest...}`.
+Use `ctx.request.param("name")`, `ctx.query("key", occurrence)` and
+`ctx.request.body()` to read the request. Write through `ctx.response`
+when borrowing request fields. The server sets framing headers.
+
+`workers` counts the calling thread. `server.shutdown()` stops acceptance
+and lets active handlers finish. Idle reads expire on their own deadline.
+`Config` defaults to 30 seconds, 64 KiB of headers and a 16 MiB body.
+`serve_once(deadline)` accepts one connection. `serve_stream(stream, app)?`
+accepts an existing `ByteStream`. The listener uses plaintext TCP.
