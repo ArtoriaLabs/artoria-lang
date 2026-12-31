@@ -1,165 +1,188 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Size classes with available spans and an intrusive free list.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/runtime/mheap.go#L433-L504
+// https://github.com/microsoft/mimalloc/blob/a959ed113802407dfc01bc6a53a5a60fc6ec6f54/src/alloc/page.c#L1003-L1045
 
 #platform OS_LINUX || OS_ANDROID || OS_MACOS
 
+from std.contracts import always, requires
+from std.generics import smallest_typeof
 from std.memory.effects import allocates
 from std.memory.layout import size_of, max_length
 import std.raw
 from std.os.posix.pages import map, unmap, remap
 from std.os.posix.shared import acquire, release
 from std.abi.storage import offset
+#ifdef KERNEL_LINUX
+from std.os.linux.system import terminate
+#else
+from std.os.macos.system import terminate
+#endif
 #ifdef HEAP_STATS
 from std.internal.memory.metrics import request
 #endif
 
-// A size class owns a doubly linked list of spans with available blocks.
-// Fresh blocks use a bump pointer. Frees link into the unused payload.
-// At most one empty span stays mapped per class to absorb short bursts.
 @private
 const (
 	span_bytes usize = 65536
-	largest usize = 131072
+	minimum usize = 16
+	classes usize = 14
+	largest usize = minimum << (classes - 1)
+	max_slots usize = span_bytes / minimum
 )
 
 @private
 struct Bucket {
-	var lock, first uint64
+	var lock, first usize
 }
 
-@private
+// At most one empty span stays mapped per class. Once all recycled
+// blocks have been taken, the remaining slots are a contiguous prefix
+// of fresh storage. Allocate from its end without a separate cursor.
+@private @always(available <= count && count <= max_slots)
 struct Span {
-	var next, prev, free_head, cursor uint64
-	var remaining, live usize
-	var bucket uint64
-	var stride usize
+	type Count = smallest_typeof(max_slots)
+
+	var next, prev, free_head usize
+	var count, available Count
+
+	@thread_safe @no_heap
+	func insert(ptr usize, @borrow_mut head usize) {
+		this.next = head
+		if head != 0 {
+			owner := head
+			unsafe {
+				@borrow_mut following := raw.borrow_mut<Span>(owner, head)
+				following.prev = ptr
+			}
+		}
+		head = ptr
+	}
+
+	@thread_safe @no_heap
+	func unlink(@borrow_mut head usize) {
+		if this.prev == 0 {
+			head = this.next
+		} else {
+			owner := this.prev
+			unsafe {
+				@borrow_mut previous := raw.borrow_mut<Span>(owner, this.prev)
+				previous.next = this.next
+			}
+		}
+		if this.next != 0 {
+			owner := this.next
+			unsafe {
+				@borrow_mut following := raw.borrow_mut<Span>(owner, this.next)
+				following.prev = this.prev
+			}
+		}
+		this.next = 0
+		this.prev = 0
+	}
 }
 
-@private
+// The span pointer is zero for an independent mapping. Capacity is
+// immutable while the block is live, so free can find the lock before
+// touching any mutable span data.
+@private @always(capacity <= max_length)
 struct Block {
-	var span uint64
-	var capacity usize
+	var span, capacity usize
 }
 
 @private @thread_safe
-var buckets Bucket[14] // 16, 32, ..., 131072 bytes
+var buckets Bucket[classes]
 
-@private
-@thread_safe @no_heap
-func insert(ptr uint64, @borrow_mut span Span) {
-	head := offset(span.bucket, 8)
-	unsafe {
-		span.next = raw.load<uint64>(head)
-		if span.next != 0 {
-			raw.store(offset(span.next, 8), ptr)
-		}
-		raw.store(head, ptr)
+@private @thread_safe @pure @inline
+func size_class(size usize) usize {
+	if size <= minimum {
+		return 0
 	}
+	return size_of<usize>() * 8 - ((size - 1) / minimum).leading_zeros()
 }
 
-@private
-@thread_safe @no_heap
-func unlink(@borrow_mut span Span) {
-	unsafe {
-		if span.prev != 0 {
-			raw.store(span.prev, span.next)
-		} else {
-			raw.store(offset(span.bucket, 8), span.next)
-		}
-		if span.next != 0 {
-			raw.store(offset(span.next, 8), span.prev)
-		}
-	}
-	span.next = 0
-	span.prev = 0
-}
-
-// Larger classes need room for the span and block headers as well
-// as two payloads. The stride determines the exact mapping on release.
-@private @inline
-@thread_safe @pure
-func span_size(stride usize) usize {
+@private @thread_safe @pure @inline
+@requires(capacity <= largest)
+func span_size(capacity usize) usize {
+	stride := capacity + size_of<Block>()
 	if stride > span_bytes / 2 {
-		return unchecked(size_of<Span>() + stride * 2)
+		return size_of<Span>() + stride * 2
 	}
 	return span_bytes
 }
 
-@private
-@thread_safe
-func small(size usize) uint64 {
-	var index usize
-	if size > 16 {
-		index = unchecked(usize(60) - (size - 1).leading_zeros())
-	}
+@private @thread_safe
+@requires(index < classes)
+func small(index usize) usize {
+	capacity := minimum << index
+	stride := capacity + size_of<Block>()
 	unsafe {
-		bucket := offset(raw.address(buckets), unchecked(index * size_of<Bucket>()))
-		acquire(bucket)
-		ptr := raw.load<uint64>(offset(bucket, 8))
-		var span Span
+		lock := raw.address(buckets[index].lock)
+		acquire(lock)
+		@borrow_mut head := buckets[index].first
+		ptr := head
 		if unlikely(ptr == 0) {
-			span.stride = unchecked((usize(16) << (index & 63)) + size_of<Block>())
-			mapped_size := span_size(span.stride)
-			ptr = map(mapped_size)
+			mapped := span_size(capacity)
+			ptr = map(mapped)
 			if ptr == 0 {
-				release(bucket)
+				release(lock)
 				return 0
 			}
-			span.bucket = bucket
-			span.cursor = offset(ptr, size_of<Span>())
-			stride := span.stride
-			if stride > 0 {
-				span.remaining = unchecked(mapped_size - size_of<Span>()) / stride
-			}
-			insert(ptr, span)
-		} else {
-			span = raw.load<Span>(ptr)
+			count := (mapped - size_of<Span>()) / stride
+			raw.store(ptr, Span{count: count, available: count})
+			head = ptr
 		}
+		owner := ptr
+		@borrow_mut span := raw.borrow_mut<Span>(owner, ptr)
+		if unlikely(span.available == 0) {
+			terminate(1)
+			return 0
+		}
+		span.available--
 		block := span.free_head
 		if block != 0 {
-			span.free_head = raw.load<uint64>(block)
+			span.free_head = raw.load<usize>(block)
 		} else {
-			block = span.cursor
-			span.cursor = offset(block, span.stride)
-			unchecked(span.remaining--)
+			block = offset(ptr, size_of<Span>() + usize(span.available) * stride)
 		}
-		unchecked(span.live++)
-		if span.free_head == 0 && span.remaining == 0 {
-			unlink(span)
+		if span.available == 0 {
+			span.unlink(head)
 		}
-		raw.store(ptr, span)
-		release(bucket)
-		raw.store(block, Block{span: ptr, capacity: unchecked(span.stride - size_of<Block>())})
+		release(lock)
+		raw.store(block, Block{span: ptr, capacity: capacity})
 		return offset(block, size_of<Block>())
 	}
 }
 
 @thread_safe @allocates
-func alloc(size usize) uint64 {
-	unsafe {
+func alloc(size usize) usize {
 #ifdef HEAP_STATS
-		request(size)
+	request(size)
 #endif
-		if unlikely(size > max_length) {
-			return 0
-		}
-		if size <= largest {
-			return small(size)
-		}
-		ptr := map(size + size_of<Block>())
-		if ptr == 0 {
-			return 0
-		}
-		raw.store(ptr, Block{capacity: size})
-		return offset(ptr, size_of<Block>())
+	index := size_class(size)
+	if index < classes {
+		return small(index)
 	}
+	if unlikely(size > max_length) {
+		return 0
+	}
+	ptr := map(size + size_of<Block>())
+	if ptr == 0 {
+		return 0
+	}
+	unsafe {
+		raw.store(ptr, Block{capacity: size})
+	}
+	return offset(ptr, size_of<Block>())
 }
 
 @thread_safe @allocates
-func alloc_object(size usize) uint64 {
+func alloc_object(size usize) usize {
 	ptr := alloc(size)
-	unsafe {
-		if ptr != 0 && size <= largest {
+	if ptr != 0 && size <= largest {
+		unsafe {
 			raw.zero_bytes(ptr, size)
 		}
 	}
@@ -167,51 +190,65 @@ func alloc_object(size usize) uint64 {
 }
 
 @thread_safe @no_heap
-func free(ptr uint64) {
+func free(ptr usize) {
 	if ptr == 0 {
 		return
 	}
+	if unlikely(ptr < size_of<Block>()) {
+		terminate(1)
+		return
+	}
+	address := ptr - size_of<Block>()
 	unsafe {
-		address := unchecked(ptr - uint64.wrap(size_of<Block>()))
 		block := raw.load<Block>(address)
-		if block.span == 0 {
-			unmap(address, unchecked(block.capacity + size_of<Block>()))
+		index := size_class(block.capacity)
+		if index >= classes {
+			unmap(address, block.capacity + size_of<Block>())
 			return
 		}
-		index := unchecked(usize(59) - block.capacity.leading_zeros())
-		bucket := offset(raw.address(buckets), unchecked(index * size_of<Bucket>()))
-		acquire(bucket)
-		span := raw.load<Span>(block.span)
-		if span.free_head == 0 && span.remaining == 0 {
-			insert(block.span, span)
+		lock := raw.address(buckets[index].lock)
+		acquire(lock)
+		@borrow_mut head := buckets[index].first
+		owner := block.span
+		@borrow_mut span := raw.borrow_mut<Span>(owner, block.span)
+		if unlikely(span.available == span.count) {
+			terminate(1)
+			return
 		}
-		unchecked(span.live--)
-		if span.live == 0 && (span.prev != 0 || span.next != 0) {
-			unlink(span)
-			release(bucket)
-			unmap(block.span, span_size(span.stride))
+		if span.available == 0 {
+			span.insert(block.span, head)
+		}
+		span.available++
+		if span.available == span.count && (span.prev != 0 || span.next != 0) {
+			span.unlink(head)
+			release(lock)
+			unmap(block.span, span_size(minimum << index))
 			return
 		}
 		raw.store(address, span.free_head)
 		span.free_head = address
-		raw.store(block.span, span)
-		release(bucket)
+		release(lock)
 	}
 }
 
 @thread_safe @allocates
-func resize(ptr uint64, size usize) uint64 {
+func resize(ptr, size usize) usize {
 	if unlikely(size > max_length) {
 		return 0
 	}
+	if ptr == 0 {
+		return alloc(size)
+	}
+	header := size_of<Block>()
+	if unlikely(ptr < header) {
+		terminate(1)
+		return 0
+	}
+	address := ptr - header
 	unsafe {
-		if ptr == 0 {
-			return alloc(size)
-		}
-		address := unchecked(ptr - uint64.wrap(size_of<Block>()))
 		block := raw.load<Block>(address)
 #ifdef HEAP_STATS
-		// The move to another size class goes through alloc below.
+		// A move into another size class goes through alloc below.
 		if size <= block.capacity || block.span == 0 {
 			request(size)
 		}
@@ -220,8 +257,7 @@ func resize(ptr uint64, size usize) uint64 {
 			return ptr
 		}
 		if block.span == 0 {
-			header := size_of<Block>()
-			resized := remap(address, unchecked(block.capacity + header), size + header)
+			resized := remap(address, block.capacity + header, size + header)
 			if resized == 0 {
 				return 0
 			}
