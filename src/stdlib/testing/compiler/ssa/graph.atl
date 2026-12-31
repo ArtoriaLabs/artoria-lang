@@ -1,0 +1,184 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.codegen.operators import Operator
+from std.codegen.steps import Operation
+from std.codegen.ssa import Kind, Location
+from std.encoding.binary.reader import input, input_at
+from std.errors import CommonError
+from std.testing.compiler.protocol import Section, read as read_row
+from std.testing.compiler.ssa.blocks import Blocks, Values, read_block
+from std.testing.compiler.ssa.instructions import Instruction, read_instruction, read_operand
+
+enum Stage: byte {
+	initial, scalar, loops, @default final
+
+	@pure
+	func section() Section => switch this {
+		.initial => Section.initial,
+		.scalar => Section.scalar,
+		.loops => Section.loops,
+		.final => Section.final,
+	}
+}
+
+// All views borrow one observation. Offsets point directly to the defining
+// instruction so traversing use/def chains never rescans the graph.
+struct Graph {
+	@readonly @required @borrow var data, offsets, body byte[]
+	var headers, total, block_count, edge_count usize
+	var specialized bool
+
+	@static @no_heap
+	func read(source byte[]) Result<@borrow(source) Graph> {
+		reader := input(source)
+		specialized := reader.read_byte()? != 0
+		slots := usize(reader.read_le<uint32>()?)
+		index := reader.take(checked(slots * 4)?)?
+		body := source.drop(reader.pos)
+		var loops, count, blocks, edges usize
+		for reader.remaining() != 0 {
+			block := read_block(reader)?
+			if block.loop_header {
+				checked(loops++)?
+			}
+			checked(blocks++)?
+			edges = checked(edges + block.successors.len / 4)?
+			start := checked(reader.pos - block.values.len)?
+			part := input(block.values)
+			for part.remaining() != 0 {
+				at := checked(start + part.pos)?
+				value := read_instruction(part)?
+				if value.block != block.id || value.id == 0 || usize(value.id) >= slots ||
+						usize(index.read_le<uint32>(checked(usize(value.id) * 4)?)?) != at {
+					return_err CommonError.InvalidValue
+				}
+				args := input(value.operands)
+				for args.remaining() != 0 {
+					arg := read_operand(args)?
+					if arg.value == 0 || usize(arg.value) >= slots {
+						return_err CommonError.InvalidValue
+					}
+				}
+				checked(count++)?
+			}
+		}
+		return Graph{
+			data: source, offsets: index, body: body, headers: loops, total: count, specialized: specialized,
+			block_count: blocks, edge_count: edges,
+		}
+	}
+
+	@pure
+	func blocks() @borrow(this) Blocks => Blocks{data: this.body}
+
+	@pure
+	func instructions() @borrow(this) Values => Values{data: this.body}
+
+	@readonly @no_heap
+	func instruction(id uint32) Result<@borrow(this) Instruction> {
+		offset := this.offsets.read_le<uint32>(checked(usize(id) * 4)?)?
+		if offset == 0 {
+			return_err CommonError.NotFound
+		}
+		reader := input_at(this.data, usize(offset))?
+		item := read_instruction(reader)?
+		if item.id != id {
+			return_err CommonError.InvalidValue
+		}
+		return item
+	}
+
+	@pure
+	func loop_count() usize => this.headers
+
+	@pure
+	func instruction_count() usize => this.total
+
+	@readonly @no_heap
+	func count(op Operation, include_dead bool = false) usize {
+		var matches usize
+		for inst in this.instructions() {
+			if inst.operation == op && (include_dead || !inst.dead) && matches < this.total {
+				matches++
+			}
+		}
+		return matches
+	}
+
+	@readonly @no_heap
+	func count_kind(kind Kind, expression Operator = Operator.none) usize {
+		var matches usize
+		for inst in this.instructions() {
+			if !inst.dead && inst.kind == kind && (expression == Operator.none || inst.expression == expression) && matches < this.total {
+				matches++
+			}
+		}
+		return matches
+	}
+
+	@readonly @no_heap
+	func contains(op Operation) bool {
+		for inst in this.instructions() {
+			if !inst.dead && inst.operation == op {
+				return true
+			}
+		}
+		return false
+	}
+
+	@readonly @no_heap
+	func packed(op Operation, lane_width byte) bool {
+		for inst in this.instructions() {
+			if !inst.dead && inst.operation == op && inst.lane_width == lane_width {
+				return true
+			}
+		}
+		return false
+	}
+
+	@readonly @no_heap
+	func has_vectors() bool {
+		for inst in this.instructions() {
+			if !inst.dead && inst.operation.vector_operation() {
+				return true
+			}
+		}
+		return false
+	}
+
+	@readonly @no_heap
+	func known_argument(index int64) int64? {
+		for inst in this.instructions() {
+			if inst.kind == Kind.entry && inst.location == Location.argument && inst.index == index && inst.known {
+				return inst.bits
+			}
+		}
+		return null
+	}
+}
+
+struct Function {
+	@readonly @required @borrow var name string
+	@readonly @required @borrow var graph Graph
+}
+
+struct Functions {
+	@readonly @required @borrow var data byte[]
+	var section Section
+	var pos usize
+
+	@no_heap
+	func next() Result<@borrow(this.data) Function?> {
+		reader := input_at(this.data, this.pos)?
+		for reader.remaining() != 0 {
+			row := read_row(reader)?
+			if row.section == this.section {
+				this.pos = reader.pos
+				return Function{name: row.name, graph: Graph.read(row.data)?}
+			}
+		}
+		this.pos = this.data.len
+		return null
+	}
+}

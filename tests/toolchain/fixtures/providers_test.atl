@@ -1,0 +1,100 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project, build, Profile, Targets
+from std.fs.path import Path
+from std.text import StringBuilder
+
+@private
+func platform(project Project, library, supported, excluded string) Result<void, Error> {
+	scoped text := StringBuilder.new()?
+	text.write("from ", library, ` import wait
+@no_heap
+func join_thread(handle uint64) {
+	unsafe {
+		wait(handle)
+	}
+}
+`)?
+	project.write("threads.atl", text.text())?
+	scoped source := project.path("threads.atl")?
+	scoped valid := project.cli("check", "-target", supported, string(source))?
+	valid.require_exit()?
+	scoped rejected := project.cli("check", "-target", excluded, string(source))?
+	rejected.require_exit(1)?
+	for line in rejected.stderr.lines() {
+		if line.contains("E3226") && line.contains(library) && line.contains(excluded) {
+			return
+		}
+	}
+	return_err Error.box(f"missing platform import diagnostic\n{rejected.stderr}"?)?
+}
+
+@private
+func simulate(project Project, program Path, name string, status int32, expected string,
+		@vararg definitions string[]) Result<void, Error> {
+	scoped source := project.input("providers")?
+	scoped file := source.join(name)?
+	scoped cmd := project.tool("build", "-verify-ir", "-o", string(program))?
+	for symbol in definitions {
+		cmd.args("-D", symbol)?
+	}
+	cmd.path(file)?
+	scoped built := cmd.capture(timeout_ms: 30000)?
+	built.require_exit()?
+	scoped run := project.program(program)?
+	scoped output := run.capture(timeout_ms: 10000)?
+	output.require_exit(status)?
+	assert(output.stdout == expected && output.stderr == "")?
+}
+
+@test
+@build(profiles: Profile.release, inputs: "providers\nchip", targets: Targets.host)
+func platform_services(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped binary := project.path(fixture.binary_path.name())?
+	scoped source := project.input("providers")?
+	platform(project, "std.os.windows.threads", "windows-amd64", "linux-amd64")?
+	platform(project, "std.os.linux.threads", "linux-arm64", "android-arm64")?
+	platform(project, "std.os.posix.pthreads", "macos-arm64", "linux-arm64")?
+
+	// Shutdown is in reverse order and only for successful starts.
+	simulate(project, binary, "main.atl", 0, "power start\ntimer start\ntimer stop\npower stop\n")?
+	simulate(project, binary, "main.atl", 1, "power start\ntimer start\npower stop\n", "FAIL_START")?
+	simulate(project, binary, "main.atl", 0, "", "MANUAL")?
+	project.reject("board.clock.ticks", "check", "-D", "UNBOUND", string(source))?
+	project.reject("board.clock.reset", "check", "-D", "RESET", string(source))?
+	project.reject("incompatible signature", "check", "-D", "MISMATCH", string(source))?
+	project.reject("circular subsystem", "check", "-D", "CYCLE", string(source))?
+
+	// Availability queries alone must not activate lifecycle hooks.
+	simulate(project, binary, "query.atl", 17, "")?
+	simulate(project, binary, "query.atl", 23, "", "UNBOUND")?
+	scoped paths := project.cli("explain", string(source), "board.clock")?
+	paths.require_exit()?
+	assert(paths.stderr.contains("board.clock.ticks from board.timer"))?
+
+	// A custom console replaces both streams. Assert messages are uses too.
+	scoped custom := source.join("custom.atl")?
+	simulate(project, binary, "custom.atl", 0, "", "CAPTURE", "NO_HEAP")?
+	simulate(project, binary, "custom.atl", 0, "", "CAPTURE", "BUFFERED")?
+	simulate(project, binary, "custom.atl", 0, "", "CAPTURE", "MESSAGE")?
+	simulate(project, binary, "custom.atl", 0, "", "CAPTURE", "MANUAL", "CALL_HOOK")?
+	scoped allocation := project.cli("check", "-D", "CAPTURE", "-D", "BUFFERED", "-D", "NO_HEAP", string(custom))?
+	allocation.require_exit(1)?
+	assert(allocation.stderr.contains("E3301") && allocation.stderr.contains("custom.atl"))?
+	scoped hook := project.cli("check", "-D", "CAPTURE", "-D", "CALL_HOOK", string(custom))?
+	hook.require_exit(1)?
+
+	// Count live blocks across nested, forwarded and failing switch arms.
+	simulate(project, binary, "subjects.atl", 0, "", "TRACK_HEAP")?
+	simulate(project, binary, "columns.atl", 0, "", "TRACK_HEAP")?
+	simulate(project, binary, "image.atl", 0, "", "VIRTUAL_FILES")?
+	scoped image := source.join("image.atl")?
+	scoped files := project.cli("explain", "-D", "VIRTUAL_FILES", string(image), "std.platform.files")?
+	files.require_exit()?
+	assert(files.stderr.contains("read_into from board.rom"))?
+	scoped missing := project.cli("check", "-D", "VIRTUAL_FILES", "-D", "WRITE", string(image))?
+	missing.require_exit(1)?
+	assert(missing.stderr.contains("missing provider") && missing.stderr.contains("std.platform.files.write_bytes"))?
+}

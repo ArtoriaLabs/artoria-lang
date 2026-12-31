@@ -1,10 +1,13 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.codegen.ssa import Location, Properties
+from compiler.ir.lanes import Lane
+from compiler.frontend.types.model import Form
 from compiler.ir.optimize.layout import Layout
 from compiler.ir.policy import Snapshot
 from compiler.ir.schedule import Schedule
-from compiler.ir.ssa.model import Graph, Value, Kind
+from compiler.ir.ssa.model import Graph, Value, Kind, all_memory, unknown_memory, condition_name
 from compiler.ir.steps import Operation
 from std.encoding.endian import append_le
 from std.testing.compiler.protocol import Section, begin, finish
@@ -18,37 +21,144 @@ func section(stage Snapshot) Section => switch stage {
 }
 
 @private
-func record(@borrow_mut out bytes, id int64, value Value, schedule Schedule, plan Layout, edited bool) Result {
-	var op Operation
-	if value.at >= 0 && value.origin == 0 && value.kind != Kind.projection && value.kind != Kind.literal {
-		op = (schedule.control.steps.at(value.at)?).op
+struct Binding {
+	var location Location
+	var index int64
+}
+
+@private @pure
+func binding(g Graph, value Value) Result<Binding> {
+	if value.kind != Kind.entry && value.kind != Kind.phi && value.kind != Kind.projection {
+		return Binding{}
 	}
-	var flags byte
+	name := value.name
+	if name == all_memory {
+		return Binding{location: Location.memory}
+	}
+	if name == unknown_memory {
+		return Binding{location: Location.unknown_memory}
+	}
+	if name == condition_name {
+		return Binding{location: Location.condition}
+	}
+	if name > g.memory_base {
+		region := g.storage.regions.items.at(checked(name - g.memory_base - 1)?)?
+		return Binding{location: Location.region, index: region.slot}
+	}
+	if name > all_memory {
+		return Binding{location: Location.local, index: name - all_memory}
+	}
+	if name >= int64(Lane.fp0) {
+		return Binding{location: Location.floating, index: name - int64(Lane.fp0)}
+	}
+	if name >= int64(Lane.arg0) && name <= int64(Lane.arg3) {
+		return Binding{location: Location.argument, index: name - int64(Lane.arg0)}
+	}
+	return Binding{location: switch name {
+		int64(Lane.result) => Location.result,
+		int64(Lane.temp) => Location.temporary,
+		int64(Lane.aux) => Location.auxiliary,
+		_ => Location.none,
+	}}
+}
+
+@private @pure
+func properties(value Value, plan Layout, edited bool) Result<Properties> {
+	var flags Properties
 	if value.signed {
-		flags |= 1
+		flags |= Properties.signed
+	}
+	if value.form == Form.real {
+		flags |= Properties.real
 	}
 	if value.observable {
-		flags |= 2
+		flags |= Properties.observable
 	}
 	if value.folded {
-		flags |= 4
+		flags |= Properties.folded
 	}
-	if edited && (!value.live || (value.at >= 0 && plan.removed(value.at)?)) {
-		flags |= 8
+	if value.known {
+		flags |= Properties.known
 	}
+	if value.indirect {
+		flags |= Properties.indirect
+	}
+	if edited {
+		if !value.live {
+			flags |= Properties.dead
+		} else if value.at >= 0 && plan.removed(value.at)? {
+			flags |= Properties.rescheduled
+		}
+	}
+	return flags
+}
+
+@private
+func record(@borrow_mut out bytes, id int64, g Graph, schedule Schedule, plan Layout, edited bool) Result {
+	@borrow value := g.values.at(id)?
+	var op Operation
+	var lane byte
+	width := uint64(value.width)
+	if value.at >= 0 && value.origin == 0 && value.kind != Kind.projection && value.kind != Kind.literal {
+		step := schedule.control.steps.at(value.at)?
+		op = step.op
+		if op.vector_operation() {
+			lane = switch op {
+				.equal_bytes => byte(1),
+				.equal_halves => byte(2),
+				.equal_words => byte(4),
+				_ => step.width,
+			}
+		}
+	} else if value.origin > 0 && width == 0 {
+		transfer := schedule.transfers.at(value.origin - 1)?
+		width = uint64.try_from(transfer.width)?
+	}
+	place := binding(g, value)?
 	append_le(out, uint32.try_from(id)?)?
+	append_le(out, uint32.try_from(value.block)?)?
 	out.append(byte(op))?
 	out.append(byte(value.kind))?
-	out.append(value.width)?
-	out.append(flags)?
+	out.append(byte(value.op))?
+	out.append(byte(properties(value, plan, edited)?))?
+	append_le(out, width)?
+	out.append(lane)?
+	out.append(byte(place.location))?
+	append_le(out, place.index)?
 	append_le(out, value.bits)?
-	append_le(out, uint32.try_from(value.uses)?)?
+
+	var uses uint32
+	cursor := value.uses
+	for cursor != 0 {
+		checked(uses++)?
+		cursor = (g.edges.at(cursor)?).next_use
+	}
+	append_le(out, uses)?
+	append_le(out, uint32.try_from(value.replacement)?)?
+	mark := out.len
+	append_le(out, uint32(0))?
+	var count uint32
+	cursor = value.inputs
+	for cursor != 0 {
+		arg := g.edges.at(cursor)?
+		out.append(byte(arg.role))?
+		append_le(out, uint32.try_from(arg.value)?)?
+		append_le(out, uint32.try_from(arg.edge)?)?
+		checked(count++)?
+		cursor = arg.next_input
+	}
+	out.write_le(mark, count)?
 }
 
 // Group by block in O(blocks + values + edges). Count natural loop
 // headers once even when several latches branch to the same header.
-func observe_graph(@borrow_mut out bytes, name string, stage Snapshot, g Graph, schedule Schedule, plan Layout) Result {
+func observe_graph(@borrow_mut out bytes, name string, stage Snapshot, specialized bool, g Graph, schedule Schedule, plan Layout) Result {
 	mark := begin(out, section(stage), name)?
+	origin := out.len
+	out.append(specialized ? byte(1) : byte(0))?
+	append_le(out, uint32.try_from(g.values.len)?)?
+	offsets := out.len
+	out.resize(checked(offsets + g.values.len * 4)?)?
 	scoped heads := List<int64>.new()?
 	scoped links := List<int64>.new()?
 	scoped headers := List<bool>.new()?
@@ -80,20 +190,23 @@ func observe_graph(@borrow_mut out bytes, name string, stage Snapshot, g Graph, 
 		append_le(out, uint32.try_from(id)?)?
 		append_le(out, uint32.try_from((g.dom.tree.at(id)?).parent)?)?
 		out.append(headers.at(id)? ? byte(1) : byte(0))?
+		append_le(out, uint32.try_from(block.edges)?)?
 		append_le(out, uint32.try_from(checked(block.limit - block.edges)?)?)?
 		for edge in block.edges..block.limit {
 			append_le(out, uint32.try_from(g.cfg.graph.edges.at(edge)?)?)?
 		}
 		position := out.len
 		append_le(out, uint32(0))?
+		first := out.len
 		next := heads.at(id)?
-		var count uint32
 		for next != 0 {
-			record(out, next, g.values.at(next)?, schedule, plan, edited)?
+			index := usize.try_from(next)?
+			offset := uint32.try_from(checked(out.len - origin)?)?
+			out.write_le(checked(offsets + index * 4)?, offset)?
+			record(out, next, g, schedule, plan, edited)?
 			next = links.at(next)?
-			checked(count++)?
 		}
-		out.write_le(position, count)?
+		out.write_le(position, uint32.try_from(checked(out.len - first)?)?)?
 	}
 	finish(out, mark)?
 }
