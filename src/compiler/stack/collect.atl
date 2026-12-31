@@ -1,6 +1,8 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.syntax.predeclared import Modifier
 from compiler.backend.unit import Unit
 from compiler.frontend.types.model import Model, StackLimit, Form
 from compiler.stack.interfaces import key as port_key
@@ -41,13 +43,17 @@ struct Index {
 		if decl == 0 {
 			return this.symbol(g, u, 0)
 		}
-		if view_source != 0 && !(u.stack.views.ports.at(view_source - 1)?).open {
-			key := port_key(uint32.try_from(decl)?, view_source)
-			index := this.methods.entry(key, g.nodes.len)?
-			if index != g.nodes.len {
-				return index
+		if view_source != 0 {
+			point := u.stack.views.ports.at(view_source - 1)?
+			if !point.open || point.supplied {
+				key := port_key(uint32.try_from(decl)?, view_source)
+				index := this.methods.entry(key, g.nodes.len)?
+				if index != g.nodes.len {
+					return index
+				}
+				return g.add(Node{kind: Kind.dispatch, source: decl, view_source: point.open ? 0 : view_source,
+					requires_binding: point.supplied})
 			}
-			return g.add(Node{kind: Kind.dispatch, source: decl, view_source: view_source})
 		}
 		// Positive IDs name declarations, negative IDs name a particular
 		// operation in a closed family of type keys.
@@ -70,7 +76,7 @@ struct Index {
 		return Site{}
 	}
 
-	func indirect(@borrow_mut g Graph, u Unit, origin Site, index usize) Result {
+	func indirect(@borrow_mut g Graph, m Model, u Unit, origin Site, index usize) Result {
 		var parameter usize
 		var transfer int64
 		var operation, view_source uint32
@@ -98,6 +104,9 @@ struct Index {
 			}
 		}
 		id := this.dispatch(g, u, decl, operation, view_source)?
+		if parameter != 0 && u.stack.inspect_module && accepts_input(m, (g.nodes.at(index)?).source, true) {
+			(g.nodes.at_mut(id)?).requires_binding = true
+		}
 		g.call(id, transfer, parameter: parameter)?
 	}
 
@@ -117,7 +126,7 @@ struct Index {
 				id := g.add(native)?
 				g.call(id)?
 			} else if step.op == Operation.dispatch {
-				this.indirect(g, u, origin, index)?
+				this.indirect(g, m, u, origin, index)?
 			} else {
 				id := this.symbol(g, u, step.value)?
 				var proof int64
@@ -192,7 +201,21 @@ struct Index {
 				g.call(target)?
 			}
 		}
-		if first == g.edges.len {
+		if c.unit.stack.inspect_module && info.dispatch_edge {
+			// A derived class can supply an abstract method. Keep all
+			// currently known overrides as unconditional obligations.
+			node.requires_binding = true
+			(g.nodes.at_mut(index)?).requires_binding = true
+		}
+		if node.requires_binding {
+			limit := m.stack_limit(info.dispatch_edge ? info.dependency : node.source)?
+			if limit.budget != 0 {
+				// Each binding must independently satisfy this contract.
+				@borrow_mut slot := g.nodes.at_mut(index)?
+				slot.local = limit.budget
+				slot.requires_binding = false
+			}
+		} else if first == g.edges.len {
 			(g.nodes.at_mut(index)?).issue = Issue.indirect
 		}
 		g.finish(index, first)?
@@ -206,14 +229,39 @@ struct Index {
 	}
 }
 
+// Parameter ports belong to concrete source functions. Position zero
+// may also identify a synthesized dispatch slot or a concrete table.
+@private @pure
+func accepts_input(m Model, id int64, parameter bool) bool {
+	if id == 0 {
+		return false
+	}
+	n := m.node(id)
+	if parameter {
+		if n.op != Op.function || n.third == 0 || m.original(id) != id {
+			return false
+		}
+	} else if n.op != Op.field {
+		return false
+	}
+	// A caller can supply a public interface field on a borrowed
+	// descriptor even when the descriptor belongs to a dependency.
+	return (!parameter || m.tree.unit(m.tree.file_of(n.token)).owner == 0) &&
+		!m.tree.has(n.attrs, Modifier.private) && !m.tree.has(n.attrs, Modifier.internal)
+}
+
 // An interface method forwards each actual argument to the same
 // position in every live implementation. The method receiver itself
 // chooses the narrower target set at the invocation.
 @private
 func connect_views(m Model, @borrow_mut c Code) Result {
+	inspecting := c.unit.stack.inspect_module
 	@borrow_mut views := c.unit.stack.views
 	for i in usize(0)..views.ports.len {
 		point := views.ports.at(i)?
+		if inspecting && !point.concrete && accepts_input(m, point.owner, point.position != 0) {
+			(views.ports.at_mut(i)?).supplied = true
+		}
 		if point.position == 0 {
 			continue
 		}
@@ -226,7 +274,7 @@ func connect_views(m Model, @borrow_mut c Code) Result {
 			}
 		}
 	}
-	views.solve()?
+	views.solve(inspecting)?
 }
 
 // Capture symbolic calls before the backend reuses the symbol value for
@@ -265,13 +313,14 @@ func collect(@borrow_mut g Graph, m Model, @borrow_mut c Code, budget int64) Res
 	if u.stack.views.absence != 0 {
 		specialize_absence(g, u.stack)?
 	}
+	// Report violations at the promise before checking callers that use it.
+	if m.stack_limits.len != 0 {
+		contracts(g, m, c, lookup)?
+	}
 	overhead := entry_size(m.target)
 	lookup.entry(g, u, Entry.startup, u.program.startup, overhead, budget)?
 	lookup.entry(g, u, Entry.arguments, u.arguments, overhead, budget)?
 	lookup.entry(g, u, Entry.main, u.program.main, overhead, budget)?
-	if m.stack_limits.len != 0 {
-		contracts(g, m, c, lookup)?
-	}
 	for fn in u.stack.inspections {
 		id := lookup.symbol(g, u, u.symbols.lookup(fn))?
 		g.root(Entry.inspected, id)?

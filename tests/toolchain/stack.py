@@ -35,7 +35,7 @@ def peaks(compiler, mode, source):
 
 def verify(compiler, work):
     folder = work / "stacks"
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     source = folder / "main.atl"
     manifest = folder / "atl.mod"
     binary = folder / ("program.exe" if sys.platform == "win32" else "program")
@@ -50,11 +50,13 @@ def verify(compiler, work):
             raise RuntimeError(f"Self-tail recursion retained frames ({main} bytes)")
         build = [compiler, "build", mode, "-cache", cache, "-o", binary]
         # The extra root must be checked even if main never invokes it.
-        run([*build, "-D", "RECURSE", source])
-        rejected([*build, "-D", "RECURSE", "-verify-stack", source])
-        run([*build, "-verify-stack", source])
+        rejected([*build, "-D", "RECURSE", source])
+        for command in ("check", "obj", "asm"):
+            output = [] if command == "check" else ["-o", obj]
+            rejected([compiler, command, mode, *output, "-D", "RECURSE", source])
+        run([*build, source])
         expect_status([binary], callback & 127)
-        run([compiler, "obj", mode, "-verify-stack", "-o", obj, source])
+        run([compiler, "obj", mode, "-o", obj, source])
         run([compiler, "link", obj, linked])
         if linked.read_bytes() != binary.read_bytes():
             raise RuntimeError("Stack metadata changed during separate linking")

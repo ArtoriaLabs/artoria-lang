@@ -110,7 +110,6 @@ def main():
     parser.add_argument("--opt", choices=["O0", "O1", "O2", "O3", "Os"],
                         help="override the default optimization level in each mode")
     parser.add_argument("--verify-ir", action="store_true", help="check SSA definitions and uses")
-    parser.add_argument("--verify-stack", action="store_true", help="require verified task stacks for selected ATL tests")
     parser.add_argument("--force", action="store_true", help="rerun unchanged ATL tests")
     parser.add_argument("--clean", action="store_true", help="remove only this runner's VM files and exit")
     args = parser.parse_args()
@@ -137,8 +136,6 @@ def main():
     flags = ["-" + args.opt] if args.opt else []
     if args.verify_ir:
         flags.append("-verify-ir")
-    if args.verify_stack:
-        flags.append("-verify-stack")
     config = dict(targets=targets, cross=cross, modes=modes, paths=paths, flags=flags,
                   force=args.force, clean=args.clean, fetch_android=args.fetch_android)
     # Execute tests as an ordinary account even on VMs reached via a root login.
