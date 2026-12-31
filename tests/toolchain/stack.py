@@ -43,12 +43,17 @@ def verify(compiler, work):
     linked = binary.with_name("linked" + binary.suffix)
     cache = folder / "cache"
     shutil.copyfile(SOURCE / "main.atl", source)
+    # The first file in directory order is deliberately not the entry.
+    shutil.copyfile(SOURCE / "display.atl", folder / "display.atl")
     for mode in ("-debug", "-O3"):
         manifest.write_text("module example\n", encoding="utf-8")
         main, callback = peaks(compiler, mode, source)
         if not 0 < main < 65536:
             raise RuntimeError(f"Self-tail recursion retained frames ({main} bytes)")
         build = [compiler, "build", mode, "-cache", cache, "-o", binary]
+        # A dead caller still introduces a concrete stack contract.
+        for target in ([source], ["-all", folder]):
+            rejected([compiler, "check", mode, "-D", "SMALL_CONTRACT", *target])
         # The extra root must be checked even if main never invokes it.
         rejected([*build, "-D", "RECURSE", source])
         for command in ("check", "obj", "asm"):
@@ -64,7 +69,11 @@ def verify(compiler, work):
         # including when a cached binary from the previous build exists.
         for ceiling in (main, main - 1, main):
             manifest.write_text(f"module example\nstack_size {ceiling}\n", encoding="utf-8")
-            for command in ([compiler, "check", mode, source], [*build, source]):
+            for command in (
+                [compiler, "check", mode, source],
+                [compiler, "check", mode, "-all", folder],
+                [*build, source],
+            ):
                 if ceiling < main:
                     rejected(command)
                 else:
