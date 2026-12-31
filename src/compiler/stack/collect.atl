@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.backend.unit import Unit
-from compiler.frontend.types.model import Model, StackLimit
+from compiler.frontend.types.model import Model, StackLimit, Form
+from compiler.stack.interfaces import key as port_key
 from compiler.ir.code import Code
 from compiler.ir.steps import Operation
 from compiler.link.object import Part
@@ -16,6 +17,7 @@ from std.collections.map import Map
 @private
 struct Index {
 	var adapters, slots Map<int64, usize>
+	var methods Map<uint64, usize>
 	var site usize
 
 	func symbol(@borrow_mut g Graph, u Unit, id int64) Result<usize> {
@@ -33,16 +35,27 @@ struct Index {
 		return next
 	}
 
-	func dispatch(@borrow_mut g Graph, u Unit, decl int64) Result<usize> {
+	func dispatch(@borrow_mut g Graph, u Unit, decl int64, operation, view_source uint32) Result<usize> {
 		g.indirect_calls = checked(g.indirect_calls + 1)?
 		if decl == 0 {
 			return this.symbol(g, u, 0)
 		}
-		index := this.slots.entry(decl, g.nodes.len)?
+		if view_source != 0 && !(u.stack.views.ports.at(view_source - 1)?).open {
+			key := port_key(uint32.try_from(decl)?, view_source)
+			index := this.methods.entry(key, g.nodes.len)?
+			if index != g.nodes.len {
+				return index
+			}
+			return g.add(Node{kind: Kind.dispatch, source: decl, view_source: view_source})
+		}
+		// Positive IDs name declarations, negative IDs name a particular
+		// operation in a closed family of type keys.
+		key := operation != 0 ? -int64(operation) : decl
+		index := this.slots.entry(key, g.nodes.len)?
 		if index != g.nodes.len {
 			return index
 		}
-		next := g.add(Node{kind: Kind.dispatch, source: decl})?
+		next := g.add(Node{kind: Kind.dispatch, source: decl, operation: operation})?
 		return next
 	}
 
@@ -58,11 +71,13 @@ struct Index {
 
 	func indirect(@borrow_mut g Graph, u Unit, origin Site, index usize) Result {
 		var parameter usize
+		var operation, view_source uint32
 		decl := origin.origin
 		if origin.invocation && origin.origin > 0 {
 			proof := u.stack.transfers.at(origin.origin - 1)?
 			decl = proof.callee
-			if proof.caller == (g.nodes.at(index)?).source {
+			view_source = proof.view_source
+			if view_source == 0 && proof.caller == (g.nodes.at(index)?).source {
 				@borrow fact := u.stack.arguments.at(proof.first)?
 				if fact.callback != 0 {
 					target := this.symbol(g, u, u.symbols.lookup(int64(fact.callback)))?
@@ -70,12 +85,13 @@ struct Index {
 					return g.call(target)
 				}
 				parameter = fact.parameter
+				operation = fact.operation
 				if parameter != 0 {
 					g.contextual = true
 				}
 			}
 		}
-		id := this.dispatch(g, u, decl)?
+		id := this.dispatch(g, u, decl, operation, view_source)?
 		g.call(id, parameter: parameter)?
 	}
 
@@ -128,13 +144,47 @@ struct Index {
 	// binding is an open edge, never evidence that a call costs zero.
 	func bind(@borrow_mut g Graph, m Model, c Code, index usize) Result {
 		first := g.edges.len
-		decl := (g.nodes.at(index)?).source
-		info := m.info(decl)
-		for i in info.calls..info.limit {
-			dependency := c.calls.at(i)?
-			id := c.unit.symbols.lookup(dependency.target)
-			target := this.symbol(g, c.unit, id)?
-			g.call(target)?
+		node := g.nodes.at(index)?
+		if node.operation != 0 {
+			// resolve returns null for every absent implementation. An
+			// entirely empty column makes the guarded invocation unreachable.
+			column := m.keys.columns.at(node.operation - 1)?
+			@borrow family := m.keys.families.at(column.family)?
+			use := family.requests.at(column.index)?
+			link := use.first
+			for link != 0 {
+				item := family.bindings.at(link - 1)?
+				id := c.unit.symbols.lookup(item.target)
+				target := this.symbol(g, c.unit, id)?
+				g.call(target)?
+				link = item.next_target
+			}
+			return g.finish(index, first)
+		}
+		info := m.info(node.source)
+		if node.view_source != 0 {
+			@borrow views := c.unit.stack.views
+			link := (views.ports.at(node.view_source - 1)?).targets
+			name := m.tree.text(m.node(node.source).token)
+			for link != 0 {
+				option := views.choices.at(link - 1)?
+				table := m.info(option.table)
+				if table.typ != info.receiver {
+					(g.nodes.at_mut(index)?).issue = Issue.indirect
+					return g.finish(index, first)
+				}
+				id := c.unit.symbols.lookup(m.field(table.receiver, name))
+				target := this.symbol(g, c.unit, id)?
+				g.call(target)?
+				link = option.next
+			}
+		} else {
+			for i in info.calls..info.limit {
+				dependency := c.calls.at(i)?
+				id := c.unit.symbols.lookup(dependency.target)
+				target := this.symbol(g, c.unit, id)?
+				g.call(target)?
+			}
 		}
 		if first == g.edges.len {
 			(g.nodes.at_mut(index)?).issue = Issue.indirect
@@ -150,10 +200,34 @@ struct Index {
 	}
 }
 
+// An interface method forwards each actual argument to the same
+// position in every live implementation. The method receiver itself
+// chooses the narrower target set at the invocation.
+@private
+func connect_views(m Model, @borrow_mut c Code) Result {
+	@borrow_mut views := c.unit.stack.views
+	for i in usize(0)..views.ports.len {
+		point := views.ports.at(i)?
+		if point.position == 0 {
+			continue
+		}
+		info := m.info(point.owner)
+		if m.typ(info.receiver).form == Form.contract {
+			for j in info.calls..info.limit {
+				target := (c.calls.at(j)?).target
+				destination := views.port(target, point.position)?
+				views.connect(uint32.try_from(i + 1)?, destination)?
+			}
+		}
+	}
+	views.solve()?
+}
+
 // Capture symbolic calls before the backend reuses the symbol value for
 // byte offsets and rewrites individual instructions for its register file.
 func collect(@borrow_mut g Graph, m Model, @borrow_mut c Code, budget int64) Result {
 	compose(c.unit.stack)?
+	connect_views(m, c)?
 	scoped lookup := Index.new()?
 	@borrow u := c.unit
 	g.procedures = u.program.functions.len

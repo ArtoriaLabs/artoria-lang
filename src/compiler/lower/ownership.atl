@@ -14,7 +14,7 @@ from compiler.ir.frame import Action
 from compiler.ir.steps import Operation, Cond, Step
 from compiler.ir.lanes import Lane, input_bit
 from compiler.frontend.syntax.operators import Operator
-from compiler.ir.values.machine import load, address, compare_words, word, constant, branch_zero, branch_nonzero
+from compiler.ir.values.machine import load, store, address, compare_words, word, constant, branch_zero, branch_nonzero
 from compiler.ir.values.values import flag, payload, error_payload, tag
 from compiler.lower.call.arguments import invoke_prepared
 from compiler.lower.call.allocator import deallocate
@@ -320,11 +320,67 @@ func destroy_object(@borrow_mut m Lowering, @borrow_mut c Code, @borrow item Val
 	}
 }
 
+// A recursive owner has no finite static call depth. The same plan
+// handles typed values and erased metadata, without a runtime allocation.
+@private
+func drop_recursive(@borrow_mut m Lowering, @borrow_mut c Code, item Value) Result<void, Error> {
+	var layout Value
+	if !c.checking {
+		layout = c.constants.schemas.reference(m, item.typ)?
+	}
+	if !m.typ(item.typ).custom_lifetime {
+		address(c, item, Lane.arg0)
+		address(c, layout, Lane.arg1)
+		c.call(m.tree.find(m.tree.cleanup, "drop_data"), 2)
+		return
+	}
+
+	scoped methods := List<int64>.new()?
+	c.constants.schemas.drop_methods(m, item.typ, methods)?
+	start := m.tree.find(m.tree.cleanup, "start_drop")
+	advance := m.tree.find(m.tree.cleanup, "next_drop")
+	cursor := c.temp(m, m.info(m.node(start).left).typ)
+	address(c, cursor, Lane.arg0)
+	address(c, item, Lane.arg1)
+	address(c, layout, Lane.arg2)
+	c.call(start, 3)
+
+	// The cursor only yields the types in this plan. Leave each call
+	// direct, including user destructors with additional dependencies.
+	resume := c.label()
+	done := c.label()
+	target := c.allocate(8)
+	kind := c.allocate(8)
+	c.mark(resume)
+	address(c, cursor, Lane.arg0)
+	address(c, target, Lane.arg1)
+	c.call(advance, 2)
+	store(c, kind)
+	branch_zero(c, kind, done)
+	for i, typ in methods {
+		next := c.label()
+		if i + 1 < methods.len {
+			compare_words(c, kind, word(typ), Operator.unequal)
+			c.branch(Cond.unequal, next)
+		}
+		field := shape(m, target, typ)
+		field.indirect = true
+		destroy(m, c, field)?
+		c.jump(resume)
+		c.mark(next)
+	}
+	c.mark(done)
+}
+
 // Only the selected payload has been initialized. Skip variants with no
 // cleanup entirely, including in mixed plain and owning unions.
 @private
 func drop_variant(@borrow_mut m Lowering, @borrow_mut c Code, item Value) Result<void, Error> {
-	owner := m.typ(item.typ).decl
+	t := m.typ(item.typ)
+	if t.recursive_owner {
+		return drop_recursive(m, c, item)
+	}
+	owner := t.decl
 	shift := unchecked(owner - m.original(owner))
 	index := m.node(owner).left
 	done := c.label()
@@ -355,7 +411,11 @@ func drop_variant(@borrow_mut m Lowering, @borrow_mut c Code, item Value) Result
 // One procedure per reachable owning record. Reuse each field's ordinary
 // destructor, including recursive calls through pointer-backed storage.
 func drop_fields(@borrow_mut m Lowering, @borrow_mut c Code, item Value) Result<void, Error> {
-	owner := m.typ(item.typ).decl
+	t := m.typ(item.typ)
+	if t.recursive_owner {
+		return drop_recursive(m, c, item)
+	}
+	owner := t.decl
 	member := m.node(owner).left
 	scoped fields := List<Value>.new()?
 	for member != 0 {

@@ -17,6 +17,9 @@ struct LifetimeEdge {
 	var use LifetimeUse
 	var immutable bool
 
+	@pure @inline
+	func stores_owner() bool => this.use == LifetimeUse.field || this.use == LifetimeUse.owned_argument
+
 	// A forward reference has no final layout yet. Use exactly the same
 	// rules for those edges as for fields whose types were already known.
 	@readonly @no_heap
@@ -53,8 +56,7 @@ struct LifetimeEdge {
 			outer.thread_safe = false
 			changed = true
 		}
-		storage := this.use == LifetimeUse.field || this.use == LifetimeUse.owned_argument
-		if storage && !outer.custom_lifetime && inner.resource() && inner.requires_call() {
+		if this.stores_owner() && !outer.custom_lifetime && inner.resource() && inner.requires_call() {
 			outer.custom_lifetime = true
 			changed = true
 		}
@@ -62,14 +64,19 @@ struct LifetimeEdge {
 	}
 }
 
+@private
+struct Links {
+	var first, owners uint32
+}
+
 // Read the child before updating the parent. They can be the same
 // type in a recursive specialization.
 @private
-func propagate(@borrow_mut types Type[], edge LifetimeEdge, users uint32[], @borrow_mut work List<uint32>) Result {
+func propagate(@borrow_mut types Type[], edge LifetimeEdge, users Links[], @borrow_mut work List<uint32>) Result {
 	child := types.at(edge.child)?
 	@borrow_mut parent := types.at_mut(edge.parent)?
 	if edge.apply(parent, child) {
-		first := users.at(edge.parent)?
+		first := (users.at(edge.parent)?).first
 		if first != 0 {
 			work.append(first)?
 		}
@@ -80,13 +87,13 @@ func propagate(@borrow_mut types Type[], edge LifetimeEdge, users uint32[], @bor
 // Type so ordinary type queries never load or copy temporary graph state.
 struct LifetimeGraph {
 	var edges List<LifetimeEdge>
-	@private var users List<uint32>
+	@private var users List<Links>
 	@private var work List<uint32>
 
 	@no_heap
 	func new() {
 		pending this.edges = List<LifetimeEdge>.new()?
-		pending this.users = List<uint32>.new()?
+		pending this.users = List<Links>.new()?
 		this.work = List<uint32>.new()?
 	}
 
@@ -97,14 +104,50 @@ struct LifetimeGraph {
 		this.edges.destroy()
 	}
 
+	// Peel the ownership graph from the leaves. A remaining path can
+	// traverse a list cycle of arbitrary depth. References and borrowed
+	// views do not destroy their contents, so never follow those edges.
+	@private
+	func find_recursive_owners(@borrow_mut types Type[]) Result {
+		for i, edge in this.edges {
+			links := this.users.at(edge.child)?
+			if links.owners == 0 && links.first == i + 1 {
+				this.work.append(links.first)?
+			}
+		}
+		for this.work.len != 0 {
+			id := this.work.pop()?
+			for id != 0 {
+				edge := this.edges.at(id - 1)?
+				if edge.stores_owner() {
+					@borrow_mut parent := this.users.at_mut(edge.parent)?
+					parent.owners = checked(parent.owners - 1)?
+					if parent.owners == 0 && parent.first != 0 {
+						this.work.append(parent.first)?
+					}
+				}
+				id = edge.next
+			}
+		}
+		for edge in this.edges {
+			if (this.users.at(edge.parent)?).owners != 0 {
+				(types.at_mut(edge.parent)?).recursive_owner = true
+			}
+		}
+	}
+
 	func resolve(@borrow_mut types Type[]) Result {
 		// Grow once across batches and reset only touched heads below.
 		if this.users.len < types.len {
 			this.users.resize(types.len)?
 		}
 		for i, (@borrow_mut edge) in this.edges {
-			edge.next = this.users.at(edge.child)?
-			this.users.set(edge.child, uint32.try_from(i + 1)?)?
+			edge.next = (this.users.at(edge.child)?).first
+			(this.users.at_mut(edge.child)?).first = uint32.try_from(i + 1)?
+			if edge.stores_owner() {
+				@borrow_mut parent := this.users.at_mut(edge.parent)?
+				parent.owners = checked(parent.owners + 1)?
+			}
 		}
 		// Each edge runs once initially and at most once per change of a
 		// child flag. Cycles converge in O(types + edges) total work.
@@ -119,8 +162,10 @@ struct LifetimeGraph {
 				id = edge.next
 			}
 		}
+		this.find_recursive_owners(types)?
 		for edge in this.edges {
-			this.users.set(edge.child, 0)?
+			this.users.set(edge.child, Links{})?
+			this.users.set(edge.parent, Links{})?
 			(types.at_mut(edge.parent)?).pending_lifetime = false
 		}
 		this.edges.clear()
