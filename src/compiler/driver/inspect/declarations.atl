@@ -1,0 +1,226 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.frontend.syntax.lexer import Kind, Token
+from compiler.frontend.syntax.tree import Syntax, Node, Op
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.preprocess.output import separate
+from std.text import StringBuilder
+
+// Token ranges always refer to preprocessed declarations. Source offsets
+// alone cannot describe a signature expanded from a parameterized macro.
+struct Extent {
+	var first, header, end int64
+	var grouped bool
+}
+
+@pure
+func hidden(tree Syntax, decl Node) bool =>
+	tree.has(decl.attrs, Modifier.private) || tree.has(decl.attrs, Modifier.internal)
+
+@pure
+func kind(tree Syntax, decl Node, member bool) @borrow(tree) string => switch decl.op {
+	.function => member ? "method" : "func",
+	(.record, .enumeration) => decl.token > 0 ? tree.text(decl.token - 1) : "type",
+	.alias => "alias",
+	.prototype => "callback",
+	.associated => "associated",
+	.field => "field",
+	.variable => tree.has(decl.attrs, Modifier.constant) ? "const" : "var",
+	.enum_member => "member",
+	.variant => "variant",
+	.import_name => "export",
+	_ => "",
+}
+
+// Grouped fields share their type and attributes. Start on the same
+// declaration regardless of which name the caller looked up.
+@private @pure
+func beginning(tree Syntax, decl Node) Result<int64> {
+	first := decl.token
+	if decl.op == Op.field || decl.op == Op.variable {
+		for first >= 2 && tree.text(first - 1) == "," && tree.token(first - 2).kind == Kind.word {
+			first -= 2
+		}
+		if first > 0 && (tree.text(first - 1) == "var" || tree.text(first - 1) == "const") {
+			first--
+		}
+	} else if decl.op != Op.variant && decl.op != Op.enum_member {
+		checked(first--)?
+	}
+	attr := decl.attrs
+	for attr != 0 {
+		a := tree.node(attr)
+		index := a.token
+		if a.modifier != Modifier.constant && index > 0 {
+			for index >= 2 && tree.text(index - 1) == "." {
+				index -= 2
+			}
+			if index > 0 && tree.text(index - 1) == "@" {
+				index--
+			}
+			if index < first {
+				first = index
+			}
+		}
+		attr = a.next
+	}
+	return first
+}
+
+@private @pure
+func close_body(tree Syntax, opening int64) Result<int64> {
+	var depth usize
+	for i in opening..isize(tree.tokens.len) {
+		if tree.token(i).kind == Kind.punctuation {
+			switch tree.text(i) {
+				case "{":
+					checked(depth++)?
+				case "}":
+					if depth == 1 {
+						return i + 1
+					}
+					checked(depth--)?
+			}
+		}
+	}
+	return opening
+}
+
+@pure
+func extent(tree Syntax, decl Node, full bool) Result<Extent> {
+	first := beginning(tree, decl)?
+	if decl.op == Op.function && decl.third != 0 {
+		body := tree.node(decl.third)
+		return Extent{first: first, header: body.token, end: body.third}
+	}
+	container := decl.op == Op.record || decl.op == Op.enumeration
+	item := decl.op == Op.variant || decl.op == Op.enum_member
+	field := decl.op == Op.variable || decl.op == Op.field
+	grouped := field && tree.text(first) != "var" && tree.text(first) != "const" && tree.text(first) != "@"
+	var depth usize
+	end := decl.token
+	for i in decl.token..isize(tree.tokens.len) {
+		t := tree.token(i)
+		if t.kind == Kind.eof {
+			break
+		}
+		if depth == 0 && t.kind == Kind.newline {
+			if container && tree.text(checked(i + 1)?) == "{" {
+				continue
+			}
+			break
+		}
+		if t.kind == Kind.punctuation {
+			symbol := tree.text(i)
+			if depth == 0 {
+				if container && symbol == "{" {
+					return Extent{first: first, header: i, end: full ? close_body(tree, i)? : i}
+				}
+				if symbol == "}" || symbol == ";" || symbol == ")" || (item && symbol == ",") {
+					break
+				}
+			}
+			switch symbol {
+				case "(", "[", "{":
+					checked(depth++)?
+				case ")", "]", "}":
+					checked(depth--)?
+			}
+		}
+		end = i + 1
+	}
+	return Extent{first: first, header: end, end: end, grouped: grouped}
+}
+
+@private
+func render(tree Syntax, start, end int64, prefix string, multiline bool) Result<@owned string> {
+	pending out := StringBuilder.new()?
+	out.append_text(prefix)?
+	var previous Token
+	source := tree.source_data.text()
+	for i in start..end {
+		current := tree.token(i)
+		if current.kind == Kind.newline {
+			if multiline {
+				out.append_ascii('\n')?
+			}
+		} else {
+			if previous.kind == Kind.newline {
+				if !multiline {
+					out.append_ascii(' ')?
+				}
+			} else if previous.kind != Kind.eof && separate(source, previous, current) {
+				out.append_ascii(' ')?
+			}
+			out.append_text(tree.text(i))?
+		}
+		previous = current
+	}
+	return move(out).take_string()
+}
+
+func signature(tree Syntax, decl Node, region Extent) Result<@owned string> {
+	prefix := region.grouped ? (tree.has(decl.attrs, Modifier.constant) ? "const " : "var ") : ""
+	return render(tree, region.first, region.header, prefix, false)
+}
+
+func implementation(tree Syntax, region Extent) Result<@owned string> {
+	first := tree.token(region.first)
+	last := tree.token(checked(region.end - 1)?)
+	if first.line <= last.line && first.start < last.end {
+		// A replacement's pieces can refer to different source lines.
+		// Preserve the original bytes only for a contiguous source span.
+		end := first.start
+		for i in region.first..region.end {
+			token := tree.token(i)
+			if token.start < end || token.end > last.end {
+				return render(tree, region.first, region.end, "", true)
+			}
+			end = token.end
+		}
+		return (tree.source_data.text().slice(first.start, last.end)?).clone()
+	}
+	return render(tree, region.first, region.end, "", true)
+}
+
+@private @pure
+func start_of_line(data byte[], position usize) usize {
+	pos := position
+	for pos > 0 && pos <= data.len && data[pos - 1] != '\n' {
+		pos--
+	}
+	return pos
+}
+
+// Contiguous ordinary line comments describe a declaration. They never
+// change its interpretation or participate in name lookup.
+func documentation(tree Syntax, region Extent) Result<@owned string> {
+	source := tree.source_data.text()
+	offset := tree.token(region.first).start
+	begin := usize.try_from(tree.unit(0).path_end)?
+	text := source.drop(begin)
+	if offset < begin || offset > source.len {
+		return "".clone()
+	}
+	last := start_of_line(text.view(), offset - begin)
+	first := last
+	for first > 0 {
+		previous := start_of_line(text.view(), first - 1)
+		line := (text.slice(previous, first)?).trim_ascii()
+		if !line.starts_with("//") || line.starts_with("// SPDX-") || line.starts_with("// Artoria (") {
+			break
+		}
+		first = previous
+	}
+	pending out := StringBuilder.new()?
+	for row in (text.slice(first, last)?).lines() {
+		if part := row.trim_ascii().cut_prefix("//") {
+			if out.len != 0 {
+				out.append_ascii('\n')?
+			}
+			out.append_text(part.trim_ascii())?
+		}
+	}
+	return move(out).take_string()
+}
