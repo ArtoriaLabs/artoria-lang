@@ -2,6 +2,9 @@
 
 Artoria is a native, cross-platform language with readable and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs/language-design/errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
 
+The overall philosophy of the language is:
+> If an operation can fail, expose the failure. If an operation must not fail, require proof that it cannot fail.
+
 <details>
 
 <summary><strong>AI Disclosure</strong></summary>

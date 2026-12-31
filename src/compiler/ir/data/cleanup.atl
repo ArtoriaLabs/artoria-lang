@@ -5,9 +5,11 @@
 // whose element plans are interned separately. A recursive element type
 // thus adds a link to an existing plan, never an inline expansion.
 from compiler.frontend.syntax.tree import Op
+from compiler.frontend.analysis.edges import Dependency
 from compiler.frontend.types.model import Model, Type, Form, Mode
 from std.abi.lifetime import Drop
 from std.collections.map import Map
+from std.collections.order import reverse
 from compiler.frontend.syntax.predeclared import Modifier
 from std.encoding.endian import append_le
 
@@ -51,6 +53,16 @@ struct Builder {
 		this.visits.destroy()
 	}
 
+	// Visits form a LIFO stack. Records drop in reverse field order,
+	// while union payloads and explicit statements run left to right.
+	@private @no_heap
+	func in_source_order(first usize) {
+		@borrow_mut pending_parts := this.visits.view_mut()
+		if first < pending_parts.len {
+			reverse(pending_parts[first..])
+		}
+	}
+
 	@private
 	func members(m Model, @borrow t Type, base_offset int64) Result {
 		member := m.node(t.decl).left
@@ -66,6 +78,7 @@ struct Builder {
 					guard.tag = m.param_info(t.decl, member).offset
 					current = n.left
 				}
+				first := this.visits.len
 				for current != 0 {
 					info := m.param_info(t.decl, current)
 					if info.mode == Mode.owner {
@@ -78,14 +91,51 @@ struct Builder {
 					}
 					current = m.tree.node(current).next
 				}
+				if n.op == Op.variant {
+					this.in_source_order(first)
+				}
 			}
 			member = n.next
 		}
 	}
 
+	// Only expand straight-line destruction of owned fields. Keep the
+	// original method reachable for ownership, effects and contract checks.
+	// Anything else, including dynamic dispatch, stays an ordinary call.
+	@private
+	func releases(m Model, typ, base_offset int64) Result<bool> {
+		t := m.typ(typ)
+		if !t.recursive_owner || t.recursive_fields || t.subclassed || t.parent != 0 || t.synchronized ||
+			(t.form != Form.resource && t.form != Form.object) {
+			return false
+		}
+		fn := m.destructor(typ)
+		if fn == 0 || m.info(fn).conditions != 0 || m.info(fn).guarantees != 0 {
+			return false
+		}
+		stmt := m.tree.node(m.node(fn).third).left
+		if stmt == 0 {
+			return false
+		}
+		first := this.visits.len
+		for stmt != 0 {
+			field := released_field(m, typ, stmt)
+			if field == 0 {
+				this.visits.truncate(first)?
+				return false
+			}
+			info := m.info(field)
+			this.visits.append(Visit{typ: info.typ, at: checked(base_offset + info.offset)?})?
+			stmt = m.tree.node(stmt).next
+		}
+		this.in_source_order(first)
+		return true
+	}
+
 	// Collect the actual destructor targets even if the layout was interned
 	// by an earlier function. Visit each distinct owner type once.
-	func methods(m Model, typ int64, @borrow_mut targets List<int64>) Result {
+	func methods(m Model, typ int64, @borrow_mut targets List<int64>,
+				@borrow_mut calls List<Dependency>) Result {
 		scoped visited := Map<int64, bool>.new()?
 		this.visits.append(Visit{typ: typ})?
 		for this.visits.len != 0 {
@@ -108,6 +158,8 @@ struct Builder {
 				}
 			} else if t.form == Form.union || t.automatic {
 				this.members(m, t, 0)?
+			} else if this.releases(m, part.typ, 0)? {
+				calls.append(Dependency{target: m.destructor(part.typ)})?
 			} else {
 				targets.append(part.typ)?
 			}
@@ -126,6 +178,10 @@ struct Builder {
 			if part.fixup != 0 {
 				distance := checked(out.len - part.fixup)?
 				out.write_le(checked(part.fixup + 8)?, int32.try_from(distance)?)?
+				continue
+			}
+			if part.condition == Drop.leave_object {
+				emit_step(out, Drop.leave_object, part.at, tag: part.tag)?
 				continue
 			}
 			if part.condition != Drop.end {
@@ -152,15 +208,53 @@ struct Builder {
 						}
 					} else if t.form == Form.union || t.automatic {
 						this.members(m, t, part.at)?
-					} else {
+					} else if !(this.releases(m, part.typ, part.at)?) {
 						emit_step(out, Drop.method, part.at, tag: part.typ)?
 					}
 				case Form.object:
-					emit_step(out, Drop.method, part.at, tag: part.typ)?
+					this.visits.append(Visit{
+						condition: Drop.leave_object, at: part.at, tag: m.info(t.decl).size,
+					})?
+					if this.releases(m, part.typ, 0)? {
+						emit_step(out, Drop.enter_object, part.at)?
+					} else {
+						_ = this.visits.pop()?
+						emit_step(out, Drop.method, part.at, tag: part.typ)?
+					}
 				default:
 					return_err Error.literal("unsupported structural cleanup")
 			}
 		}
 		append_le(out, uint32(Drop.end))?
 	}
+}
+
+@private @pure
+func released_field(m Model, typ, stmt int64) int64 {
+	n := m.tree.node(stmt)
+	if n.op != Op.statement {
+		return 0
+	}
+	call := m.tree.node(n.left)
+	if call.op != Op.call || call.right != 0 {
+		return 0
+	}
+	method := m.tree.node(call.left)
+	if method.op != Op.member || m.tree.text(method.token) != "destroy" {
+		return 0
+	}
+	field := m.tree.node(method.left)
+	if field.op != Op.member {
+		return 0
+	}
+	root := m.tree.node(field.left)
+	if root.op != Op.name || m.tree.text(root.token) != "this" {
+		return 0
+	}
+	id := m.declared_field(typ, m.tree.text(field.token))
+	if id == 0 || m.node(id).op != Op.field || m.info(id).mode != Mode.owner ||
+		m.tree.has(m.node(id).attrs, Modifier.static_decl) {
+		return 0
+	}
+	return id
 }

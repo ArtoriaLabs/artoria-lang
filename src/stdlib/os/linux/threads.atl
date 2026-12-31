@@ -4,13 +4,20 @@
 #platform OS_LINUX
 
 import std.raw
+from std.contracts import stack_limit
+from std.errors import CommonError
+from std.os.posix.abi import thread_failure
 from std.thread.stack import reserve_stack, granularity
-from std.os.linux.pages import map, unmap
+from std.os.linux.pages import map_anonymous, unmap
 from std.os.linux.mutex import wait_for_exit
 from std.os.linux.system import Call, syscall3
 from std.abi.storage import offset
 from std.memory.layout import max_length
 
+// The AMD64 adapter saves two registers below its return address.
+// Other Linux targets keep both the parent SP and link register in place.
+// The child runs on the separately sized callback stack.
+@stack_limit(24)
 @private @thread_safe @extern func atl_linux_clone(clone_flags, stack, tid uint64) int64
 
 // The kernel clears the first word's low 32 bits at exit. The rest
@@ -28,20 +35,22 @@ const flags uint64 = 0x350f00
 
 // Supply a native thread entry and keep its context alive through wait.
 @unsafe @thread_safe
-func spawn(callback raw.NativeCallback, context usize) usize {
+func spawn(callback raw.NativeCallback, context usize) Result<usize> {
 	length := reserve_stack(callback.stack_bytes)
 	if unlikely(length < 64 || length > max_length - granularity) {
-		return 0
+		return_err CommonError.CapacityExceeded
 	}
 	unsafe {
 		size := length + granularity
-		region := map(size)
-		if region == 0 {
-			return 0
+		mapping := map_anonymous(size)
+		if unlikely(mapping < 0) {
+			return_err thread_failure(mapping)
 		}
-		if syscall3(Call.mprotect, region, granularity, 0) != 0 {
+		region := usize(mapping)
+		protected := syscall3(Call.mprotect, region, granularity, 0)
+		if unlikely(protected != 0) {
 			unmap(region, size)
-			return 0
+			return_err thread_failure(protected)
 		}
 		// Reserve four outgoing words below the handle. Its first two
 		// slots supply the address and context to the child after clone.
@@ -50,9 +59,10 @@ func spawn(callback raw.NativeCallback, context usize) usize {
 		raw.store(tid, Handle{region: region, size: size})
 		raw.store(stack, callback.entry)
 		raw.store(offset(stack, 8), context)
-		if atl_linux_clone(flags, stack, tid) < 0 {
+		created := atl_linux_clone(flags, stack, tid)
+		if unlikely(created < 0) {
 			unmap(region, size)
-			return 0
+			return_err thread_failure(created)
 		}
 		return tid
 	}
