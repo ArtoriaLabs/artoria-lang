@@ -4,6 +4,7 @@
 // https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/trigger.c#L1266-L1488
 
 from std.collections.bitset import BitSet
+from std.contracts import always, ensures
 from std.database.sqlite3.relations.enforce import Enforcement
 from std.database.sqlite3.session.files import Files
 from std.database.sqlite3.session.schemas import Directory
@@ -11,24 +12,64 @@ from std.database.sqlite3.session.store import Store
 from std.database.sqlite3.session.triggers import limit
 from std.errors import CommonError
 
+// Trigger programs and foreign-key actions can invoke one another.
+// Both count against the statement's single nesting limit.
+// https://github.com/sqlite/sqlite/blob/b09c88c14082339b66c7b7158d609a771e64ca69/src/vdbe.c#L7470-L7510
+@private const program_limit = 128
+
+@always(depth <= program_limit)
 struct Triggers {
 	@private var active BitSet
-	@private var nesting usize
 	var linked BitSet
 	var assigned BitSet
 	var recursive bool
-	var constraints Enforcement
-	@private var others List<@owned Enforcement>
-	var depth usize
+	var foreign_keys ForeignKeys
+	var depth uint16
 	var home usize?
 
-	func rules(number usize) Result<@borrow_mut(this) Enforcement> {
+	@no_heap @inline
+	@ensures(this.depth == old(this.depth) + 1)
+	func descend() Result {
+		if unlikely(this.depth >= program_limit) {
+			return_err CommonError.CapacityExceeded
+		}
+		this.depth++
+	}
+
+	// Keep one bit per schema program so membership stays constant
+	// time even when a chain visits many different triggers.
+	func activate(id usize, schemas Directory) Result<bool> {
+		if this.recursive {
+			return true
+		}
+		if this.active.limit == 0 {
+			count := this.linked.limit
+			this.active.resize(count == 0 ? limit(schemas)? : count)?
+		}
+		return this.active.insert(id)
+	}
+
+	@no_heap
+	func deactivate(id usize) Result {
+		if !this.recursive {
+			_ = this.active.remove(id)?
+		}
+	}
+}
+
+// Each attached database has separate constraints and deferred changes.
+// Borrowing one does not expose the active trigger set or its depth.
+struct ForeignKeys {
+	var primary Enforcement
+	@private var others List<@owned Enforcement>
+
+	func at(number usize) Result<@borrow_mut(this) Enforcement> {
 		if number == 0 {
-			return this.constraints
+			return this.primary
 		}
 		for this.others.len < number {
 			pending state := Enforcement.new()?
-			state.policy = this.constraints.policy
+			state.policy = this.primary.policy
 			this.others.append(move(state))?
 		}
 		return this.others.at_mut(number - 1)
@@ -40,7 +81,7 @@ struct Triggers {
 			return
 		}
 		db := schemas.at(file.slot)?
-		@borrow_mut state := this.rules(file.slot)?
+		@borrow_mut state := this.at(file.slot)?
 		state.immediate.verify(db.catalog, file.pager)?
 		if file.transactions.active() {
 			file.deferred.retain(state.deferred)?
@@ -50,39 +91,12 @@ struct Triggers {
 	}
 
 	func verify(@borrow_mut files Files, schemas Directory) Result {
-		if !this.constraints.policy.enabled {
+		if !this.primary.policy.enabled {
 			return
 		}
 		this.validate(files.active, schemas)?
 		for @borrow_mut other in files.attached {
 			this.validate(other, schemas)?
 		}
-	}
-
-	// Keep one bit per schema program so membership stays constant
-	// time even when a chain visits many different triggers.
-	func enter(id usize, schemas Directory) Result<bool> {
-		if !this.recursive {
-			if this.active.limit == 0 {
-				count := this.linked.limit
-				this.active.resize(count == 0 ? limit(schemas)? : count)?
-			}
-			if !this.active.insert(id)? {
-				return false
-			}
-		}
-		if this.nesting >= 128 {
-			return_err CommonError.CapacityExceeded
-		}
-		this.nesting = this.nesting + 1
-		return true
-	}
-
-	@no_heap
-	func leave(id usize) Result {
-		if !this.recursive {
-			_ = this.active.remove(id)?
-		}
-		this.nesting = checked(this.nesting - 1)?
 	}
 }

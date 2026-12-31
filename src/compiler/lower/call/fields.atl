@@ -1,13 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.analysis.bindings import Value, shape, Trend
 from compiler.frontend.analysis.projections import Tracked, original
 from compiler.frontend.analysis.ranges import range_of
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.relations.facts import place
-from compiler.frontend.types.model import Form, Model
+from compiler.frontend.types.model import Form, Model, Mode
 from compiler.frontend.types.invariants import FieldRange
 from compiler.ir.code import Code
 from compiler.ir.values.values import object_slot
@@ -31,7 +32,9 @@ func projection_base(owner Value) Value {
 @private @pure
 func project(m Model, @borrow owner Value, member int64) Value {
 	field := shape(m, projection_base(owner).part(m.info(member).offset, 0), m.info(member).typ)
-	field.order_field = member
+	if m.info(member).field_range != 0 {
+		field.order_field = member
+	}
 	field.derive_field(owner, member)
 	return field
 }
@@ -43,7 +46,32 @@ func remember(m Model, @borrow_mut c Code, @borrow owner Value, position usize) 
 	if !owner.form.record_like() || owner.slot == 0 {
 		return
 	}
-	id := m.typ(owner.typ).invariants
+	t := m.typ(owner.typ)
+	if t.form == Form.record && owner.mode == Mode.plain {
+		// A private by-value parameter also admits measures without a
+		// type invariant. Snapshot the integer fields, never padding.
+		shift := checked(t.decl - m.original(t.decl))?
+		current := m.node(t.decl).left
+		for current != 0 {
+			node := m.tree.node(current)
+			member := checked(current + shift)?
+			current = node.next
+			if node.op != Op.field || m.tree.has(node.attrs, Modifier.static_decl) {
+				continue
+			}
+			info := m.info(member)
+			if info.mode != Mode.plain || info.field_range != 0 || !m.typ(info.typ).numeric() {
+				continue
+			}
+			field := project(m, owner, member)
+			entry := original(m, field)
+			c.flow.relations.save(field, entry)?
+			location := place(field)
+			location.field = member
+			c.flow.tracked.append(Tracked{location: location, initial: place(entry), position: position})?
+		}
+	}
+	id := t.invariants
 	for id > 0 {
 		@borrow head := m.invariants.at(id - 1)?
 		for @borrow domain in m.field_ranges.slice(head.fields_start, head.fields_end)? {
@@ -96,16 +124,33 @@ func relation(m Model, c Code, input FieldInput, @borrow value Value) Result<Arg
 		}
 		owner = local.value
 	}
-	old_value := original(m, project(m, owner, input.member))
+	current := project(m, owner, input.member)
+	old_value := original(m, current)
 	@borrow relations := c.flow.relations
 	change := relations.progress(m, old_value, value)?
-	if change.trend == Trend.unknown {
-		return null
-	}
 	t := m.typ(value.typ)
 	mask := t.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
 	prior := range_of(relations.refined(m, old_value), t)
 	bounds := range_of(relations.refined(m, value), t)
+	if change.trend == Trend.unknown {
+		// Disjoint domains also prove a step. A guard on the live field
+		// constrains entry only while the two are provably equal.
+		if relations.change(m, place(old_value), place(current), current.typ).trend == (Trend.at_least | Trend.at_most) {
+			prior = range_of(relations.refined(m, current), t)
+		}
+		if (bounds.lo ^ mask) >= (prior.hi ^ mask) {
+			change.trend |= Trend.at_least
+		}
+		if (bounds.hi ^ mask) <= (prior.lo ^ mask) {
+			change.trend |= Trend.at_most
+		}
+		if change.trend == Trend.unknown {
+			return null
+		}
+		if (bounds.lo ^ mask) > (prior.hi ^ mask) || (bounds.hi ^ mask) < (prior.lo ^ mask) {
+			change.distance = 1
+		}
+	}
 	return Argument{
 		typ: value.typ, signed: mask != 0, parameter: input.position,
 		input_low: prior.lo ^ mask, input_high: prior.hi ^ mask,
@@ -133,7 +178,7 @@ func field_domain(m Model, @borrow value Value, position usize) Argument {
 func relay(m Model, @borrow_mut c Code, fn int64, position usize, @borrow owner Value) Result {
 	for i in usize(0)..c.flow.tracked.len {
 		watch := c.flow.tracked[i]
-		if watch.directions == Trend.unknown || !c.flow.overlaps(m, watch.location.root, owner.origin()) {
+		if watch.effect == 0 || watch.directions == Trend.unknown || !c.flow.overlaps(m, watch.location.root, owner.origin()) {
 			continue
 		}
 		member := watch.location.field
@@ -149,6 +194,9 @@ func relay(m Model, @borrow_mut c Code, fn int64, position usize, @borrow owner 
 @no_heap
 func finish_effects(@borrow_mut c Code) Result {
 	for @borrow watch in c.flow.tracked {
+		if watch.effect == 0 {
+			continue
+		}
 		directions := watch.directions
 		if watch.location.shared && c.flow.shared_writes != 0 {
 			directions = Trend.unknown
@@ -175,7 +223,7 @@ func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
 		if fact := relation(m, c, input, value)? {
 			projection.fact = fact
 		} else {
-			if watch.owns(owner) {
+			if watch.effect != 0 && watch.owns(owner) {
 				// No hypothesis enters the regular range proofs. Resolve
 				// this weak order only after validating every helper.
 				projection.obligation = watch.effect
@@ -198,12 +246,18 @@ func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
 
 // Read every projection at the same instant. Earlier arguments have
 // been evaluated and all exclusive reborrows are still in force.
-func capture_fields(m Model, @borrow_mut c Code, @borrow receiver Value, first usize) Result {
+func capture_fields(m Model, @borrow_mut c Code, @borrow receiver Value, first usize, chain bool) Result {
 	c.unit.stack.prepared_fields = 0
-	capture(m, c, receiver, 1)?
+	// In a traversal an earlier handler may have changed the receiver
+	// or any shared location. Value arguments are replayed from copies.
+	if !chain {
+		capture(m, c, receiver, 1)?
+	}
 	for i in first..c.args.len {
 		value := c.args.at(i)?
-		capture(m, c, value, checked((i - first) + 2)?)?
+		if !chain || value.by_value {
+			capture(m, c, value, checked((i - first) + 2)?)?
+		}
 	}
 }
 
@@ -220,7 +274,7 @@ func confirm_fields(m Model, @borrow_mut c Code, path, first usize) Result {
 			member := pending_field.input.member
 			value := shape(m, Value{
 				slot: pending_field.slot, offset: pending_field.offset,
-				indirect: pending_field.indirect, order_field: member,
+				indirect: pending_field.indirect, order_field: m.info(member).field_range == 0 ? 0 : member,
 			}, m.info(member).typ)
 			if fact := relation(m, c, pending_field.input, value)? {
 				@borrow_mut item := c.unit.stack.projections.at_mut(pending_field.projection)?

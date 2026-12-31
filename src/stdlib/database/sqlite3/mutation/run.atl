@@ -102,6 +102,44 @@ func program(@borrow_mut stack Triggers, @borrow_mut child Frame, db Schemas,
 }
 
 @private
+func run_trigger(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
+	@borrow_mut files Files, @borrow_mut target Target, event Event, trigger Trigger, plan Plan) Result<bool, Failure> {
+	@readonly outer := stack.depth
+	stack.descend()?
+	result := dispatch_trigger(stack, frame, db, files, target, event, trigger, plan)
+	stack.depth = outer
+	return result
+}
+
+@private
+func dispatch_trigger(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
+	@borrow_mut files Files, @borrow_mut target Target, event Event, trigger Trigger, plan Plan) Result<bool, Failure> {
+	target.publish(frame, db.catalog, files.active.pager)?
+	scoped child := Frame.new()?
+	child.configure(plan.tree, frame.context)?
+	bind_event(child, plan.tree, target.rows.layout, event)?
+	swap_storage(child.data, frame.data)
+	parent := stack.home
+	stack.home = null
+	if trigger.slot != 1 {
+		stack.home = trigger.slot
+	}
+	status := program(stack, child, db, files, target, trigger, plan, event.policy)
+	stack.home = parent
+	frame.context.total_changes = child.context.total_changes
+	swap_storage(child.data, frame.data)
+	if status is Result.Err(problem) {
+		failure := child.signal.take(problem)
+		if failure.action == Halt.ignore {
+			return false
+		}
+		swap_storage(child.signal.message, frame.signal.message)
+		return_err failure
+	}
+	return true
+}
+
+@private
 func fire(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, @borrow_mut target Target, event Event) Result<bool, Failure> {
 	count := target.triggers.len
@@ -113,33 +151,19 @@ func fire(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		if !matches(def, plan.tree, target.rows.layout, event)? {
 			continue
 		}
-		if !stack.enter(trigger.ordinal, db.directory)? {
+		if !stack.activate(trigger.ordinal, db.directory)? {
 			continue
 		}
-		target.publish(frame, db.catalog, files.active.pager)?
-		scoped child := Frame.new()?
-		child.configure(plan.tree, frame.context)?
-		bind_event(child, plan.tree, target.rows.layout, event)?
-		swap_storage(child.data, frame.data)
-		parent := stack.home
-		stack.home = null
-		if trigger.slot != 1 {
-			stack.home = trigger.slot
+		switch run_trigger(stack, frame, db, files, target, event, trigger, plan) {
+			case .Err(problem):
+				stack.deactivate(trigger.ordinal)?
+				return_err problem
+			case .Success(proceed):
+				stack.deactivate(trigger.ordinal)?
+				if !proceed {
+					return false
+				}
 		}
-		status := program(stack, child, db, files, target, trigger, plan, event.policy)
-		stack.home = parent
-		frame.context.total_changes = child.context.total_changes
-		swap_storage(child.data, frame.data)
-		if status is Result.Err(problem) {
-			failure := child.signal.take(problem)
-			if failure.action == Halt.ignore {
-				stack.leave(trigger.ordinal)?
-				return false
-			}
-			swap_storage(child.signal.message, frame.signal.message)
-			return_err failure
-		}
-		stack.leave(trigger.ordinal)?
 	}
 	return true
 }
@@ -162,13 +186,10 @@ struct Action {
 
 	func upsert(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		@borrow_mut files Files, @borrow_mut target Target, plan Plan, conflict Collision,
-		candidate Cell[], @borrow_mut output Batch) Result<bool, Failure> {
-		if conflict.clause == 0 {
-			return false
-		}
-		clause := plan.conflicts.at(conflict.clause - 1)?
+		candidate Cell[], @borrow_mut output Batch) Result<void, Failure> {
+		clause := plan.conflicts.at(checked(conflict.clause - 1)?)?
 		if clause.assignments == 0 {
-			return true
+			return
 		}
 		scoped layout := Layout.new()?
 		excluded_columns(target.rows.layout, layout)?
@@ -185,27 +206,30 @@ struct Action {
 				reader := select_query.Reader{files: files, db: db, home: stack.home}
 				assign(frame, plan.tree, changes.view(), combined.view(), updated.view_mut(), reader)?
 			}
-			change(stack, frame, db, files, target, plan, this, conflict.row,
+			_ = change(stack, frame, db, files, target, plan, this, conflict.row,
 				original.view(), updated.view_mut(), changes.view(), output)?
 		}
-		return true
 	}
 }
 
+// Only the INSERT caller can receive a conflict clause. It handles
+// DO NOTHING or a single DO UPDATE after this attempt has returned.
 @private
 func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
-	@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action, index usize,
-	old Cell[], @borrow_mut row Cell[], edits Assignment[], @borrow_mut output Batch) Result<void, Failure> {
-	inserting := old.len == 0
+	@borrow_mut files Files, @borrow_mut target Target, plan Plan, @borrow_mut action Action, existing usize?,
+	old Cell[], @borrow_mut row Cell[], edits Assignment[], @borrow_mut output Batch) Result<Collision?, Failure> {
+	inserting := existing == null
+	index := existing ?? 0
 	mode := inserting || action.statement.kind == K.update_kw ? action.statement.mode : K.abort_kw
 	kind := inserting ? K.insert_kw : K.update_kw
 	if target.entry.kind == K.view_kw {
 		if !fire(stack, frame, db, files, target, Event{
 			kind: kind, policy: mode, timing: K.instead_kw, before: old, after: row, assignments: edits,
 		})? {
-			return
+			return null
 		}
-		return action.changed(frame, plan, row, output, db, files, stack.home)
+		action.changed(frame, plan, row, output, db, files, stack.home)?
+		return null
 	}
 	@borrow schema := db.catalog.definition(target.entry)?
 	if unlikely(inserting ? target.before_insert : target.before_update) {
@@ -219,20 +243,20 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		if !fire(stack, frame, db, files, target, Event{
 			kind: kind, policy: mode, timing: K.before_kw, before: old, after: row, assignments: edits,
 		})? {
-			return
+			return null
 		}
 		if automatic {
 			row.set(identity, Cell{})?
 		} else if !inserting {
 			if target.removed.at(index)? {
-				return
+				return null
 			}
 			reload_unassigned(stack.assigned, target, index, edits, row)?
 		}
 	}
 	target.normalize_id(frame.data, row, inserting)?
 	if !target.validation.check(frame.data, schema, target.table, row, mode)? {
-		return
+		return null
 	}
 	target.discover(frame, db.catalog, files.active.pager, row)?
 	var recheck bool
@@ -240,14 +264,13 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		probe := action.order.at(pos)?
 		destination := inserting ? target.rows.count : index
 		if conflict := target.collision(frame.data, db.catalog, row, destination, probe)? {
-			if inserting && action.statement.upsert != 0 &&
-					action.upsert(stack, frame, db, files, target, plan, conflict, row, output)? {
-				return
+			if inserting && action.statement.upsert != 0 && conflict.clause != 0 {
+				return conflict
 			}
 			policy := mode == K.eof ? conflict.policy : mode
 			switch policy {
 				case K.ignore_kw:
-					return
+					return null
 				case K.replace_kw:
 					if stack.recursive && target.on_delete {
 						scoped original := List<Cell>.copy_of(target.rows.row(conflict.row)?)?
@@ -282,6 +305,7 @@ func change(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 			kind: kind, policy: mode, timing: K.after_kw, before: old, after: row, assignments: edits,
 		})?
 	}
+	return null
 }
 
 @private
@@ -292,7 +316,10 @@ func store_input(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas
 	var edits Assignment[0]
 	frame.mutation_started = true
 	input.fill_defaults(frame, db.catalog, target)?
-	change(stack, frame, db, files, target, plan, action, 0, old[..], input.row.view_mut(), edits[..], output)?
+	if conflict := change(stack, frame, db, files, target, plan, action, null,
+			old[..], input.row.view_mut(), edits[..], output)? {
+		action.upsert(stack, frame, db, files, target, plan, conflict, input.row.view(), output)?
+	}
 }
 
 @private
@@ -410,7 +437,7 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 				prior.clear()
 				prior.extend(target.rows.row(index)?)?
 				@borrow_mut replacement := updates.replacements.row_mut(i)?
-				change(stack, frame, db, files, target, plan, action, index,
+				_ = change(stack, frame, db, files, target, plan, action, index,
 					prior.view(), replacement, updates.edits.view(), output)?
 			}
 		}
@@ -449,7 +476,7 @@ func modify(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 				reader := select_query.Reader{files: files, db: db, home: stack.home}
 				assign(frame, plan.tree, changes.view(), original.view(), row.view_mut(), reader)?
 			}
-			change(stack, frame, db, files, target, plan, action, index,
+			_ = change(stack, frame, db, files, target, plan, action, index,
 				original.view(), row.view_mut(), changes.view(), output)?
 		}
 	}
@@ -531,6 +558,16 @@ func apply(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 @private
 func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		@borrow_mut files Files, source Entry, index usize, changes History) Result<void, Failure> {
+	@readonly outer := stack.depth
+	stack.descend()?
+	result := cascade_rows(stack, frame, db, files, source, index, changes)
+	stack.depth = outer
+	return result
+}
+
+@private
+func cascade_rows(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
+		@borrow_mut files Files, source Entry, index usize, changes History) Result<void, Failure> {
 	@borrow plan := db.catalog.definition(source)?
 	name := db.catalog.text(source.name)?
 	scoped child := Target.new()?
@@ -562,7 +599,7 @@ func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 		if child.removed.at(i)? {
 			continue
 		}
-		if match := actions.find(stack.rules(db.slot)?, changes, child.rows.row(i)?, frame.data, files.active.pager)? {
+		if match := actions.find(stack.foreign_keys.at(db.slot)?, changes, child.rows.row(i)?, frame.data, files.active.pager)? {
 			before.clear()
 			before.extend(child.rows.row(i)?)?
 			if match.deleting && match.action == K.cascade_kw {
@@ -582,15 +619,13 @@ func cascade(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 				}
 				after.set(pair.child, value)?
 			}
-			change(stack, frame, db, files, child, plan, action, i,
+			_ = change(stack, frame, db, files, child, plan, action, i,
 				before.view(), after.view_mut(), edits.view(), output)?
 		}
 	}
 	frame.context.total_changes = checked(frame.context.total_changes + action.count)?
 	if child.history.len() != 0 {
-		stack.depth = checked(stack.depth + 1)?
 		finish(stack, frame, db, files, child)?
-		stack.depth = checked(stack.depth - 1)?
 	}
 }
 
@@ -604,11 +639,8 @@ func finish(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	if !target.tracking {
 		return
 	}
-	if stack.depth >= 128 {
-		return_err Failure.abort(CommonError.CapacityExceeded)
-	}
 	if !dropping {
-		(stack.rules(db.slot)?).children(db.catalog, target.entry, target.rows.layout, target.history, frame.data, files.active.pager)?
+		(stack.foreign_keys.at(db.slot)?).children(db.catalog, target.entry, target.rows.layout, target.history, frame.data, files.active.pager)?
 	}
 	if !target.history.has_old {
 		return
@@ -684,7 +716,7 @@ func explain(@borrow_mut frame Frame, db Schemas, files Files, plan Plan) Result
 	select_query.prepare_common(frame, plan.tree, select_query.Reader{files: files, db: db}, statement.ctes, demand: Demand.description)?
 	scoped output := Batch.new()?
 	if statement.query != 0 {
-		reader.read_nested(frame, plan.tree, statement.query, 0, Demand.description, output)?
+		reader.read_nested(frame, plan.tree, statement.query, Demand.description, output)?
 		scoped transfer := Exchange.new()?
 		if output.layout.len() != operation.input.slots.len &&
 				!transfer.prepare(frame, reader, plan.tree, statement, target)? {
@@ -713,7 +745,7 @@ func explain(@borrow_mut frame Frame, db Schemas, files Files, plan Plan) Result
 func execute(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, plan Plan, statement Statement, @borrow_mut output Batch) Result<void, Failure> {
 	scoped target := Target.new()?
-	target.tracking = stack.constraints.policy.enabled
+	target.tracking = stack.foreign_keys.primary.policy.enabled
 	name := plan.name(statement.relation.name)
 	target.load(frame, db, files, name, qualifier(plan.tree, statement.relation), plan.tree, statement)?
 	if apply(stack, frame, db, files, target, plan, statement, output) is Result.Err(problem) {
@@ -746,11 +778,11 @@ func revisit(plan Plan, target Target) bool {
 func repeat(@borrow_mut stack Triggers, @borrow_mut frame Frame, db Schemas,
 	@borrow_mut files Files, plan Plan, values Cell[], count usize, @borrow_mut output Batch) Result<void, Failure> {
 	item := plan.statement
-	if stack.constraints.policy.enabled {
+	if stack.foreign_keys.primary.policy.enabled {
 		for i in usize(0)..count {
 			frame.bind_row(plan.tree, values, i)?
 			execute(stack, frame, db, files, plan, item, output)?
-			@borrow_mut state := stack.rules(db.slot)?
+			@borrow_mut state := stack.foreign_keys.at(db.slot)?
 			state.immediate.verify(db.catalog, files.active.pager)?
 			state.immediate.issues.clear()
 		}
