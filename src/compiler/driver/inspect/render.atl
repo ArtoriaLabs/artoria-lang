@@ -5,45 +5,144 @@ from compiler.driver.inspect.arguments import Settings
 import compiler.driver.inspect.declarations as describe
 from compiler.frontend.syntax.tree import Syntax, Node
 from compiler.frontend.syntax.predeclared import predeclared, Builtin, language_attribute, Modifier
+from compiler.frontend.syntax.lexer import Token
+from std.memory.ownership import swap_storage
 from std.text import StringBuilder
+from compiler.driver.inspect.paths import first
 import std.encoding.json
 
 @json.json_serializable
 struct Declaration {
 	@json.json_field @owned var module, owner, name, kind, file string
 	@json.json_field var line, column int32
-	@json.json_field @owned var signature, doc, source string
+	@json.json_field @owned var signature, doc, source, import_path, import_name string
 	@json.json_field var global bool
+	var priority usize
 }
 
 @pure
 func global_name(name string) bool =>
 	predeclared(name) != Builtin.absent || language_attribute(name) != Modifier.absent
 
+// Bound storage by the requested count per tier. A common substring
+// cannot evict a later exact hit. Ties keep deterministic source order.
+@private
+enum Rank: byte {
+	@default exact, module, prefix, substring, member, forward
+}
+
+@private @pure
+func rank(name, needle string, member, module, exported bool) Rank {
+	if name.equal_fold_ascii(needle) {
+		return Rank.exact
+	}
+	if module {
+		return Rank.module
+	}
+	if name.prefix(needle.len).equal_fold_ascii(needle) {
+		return Rank.prefix
+	}
+	if member {
+		return Rank.member
+	}
+	return exported ? Rank.forward : Rank.substring
+}
+
 struct Output {
 	var settings Settings
 	@private_set var count usize
 	@private var buffer StringBuilder
+	// The parser splits >> and qualifies names in place. Retain the
+	// original token spans for just the file currently being displayed.
+	var tokens List<Token>
+	@private var results List<@owned Declaration>
+	@private var counts usize[6]
+	@private var written usize
+	@private var public_path, public_name, needle StringBuilder
 
-	@no_heap
-	func new(config Settings) {
+	func new(config Settings, query string) {
 		this.settings = config
 		pending this.buffer = StringBuilder.new()?
+		pending this.tokens = List<Token>.new()?
+		pending this.results = List<@owned Declaration>.new()?
+		pending this.public_path = StringBuilder.new()?
+		pending this.public_name = StringBuilder.new()?
+		pending this.needle = StringBuilder.new()?
+		this.needle.append_text(query)?
 	}
 
 	@no_heap
-	func destroy() => this.buffer.destroy()
+	func destroy() {
+		this.needle.destroy()
+		this.public_name.destroy()
+		this.public_path.destroy()
+		this.results.destroy()
+		this.tokens.destroy()
+		this.buffer.destroy()
+	}
+
+	// Carry the requested public spelling through a chain of re-exports.
+	func surface(module, name string) Result {
+		this.public_path.clear()
+		this.public_name.clear()
+		this.public_path.append_text(module)?
+		this.public_name.append_text(name)?
+	}
 
 	@private @no_heap
-	func selected() Result<bool> {
+	func selected(tier Rank) Result<bool> {
 		checked(this.count++)?
-		return this.settings.limit == 0 || this.count <= this.settings.limit
+		if !this.settings.search {
+			return this.settings.limit == 0 || this.count <= this.settings.limit
+		}
+		index := usize(tier)
+		if index >= this.counts.len {
+			return false
+		}
+		checked(this.counts[index]++)?
+		return this.settings.limit == 0 || this.counts[index] <= this.settings.limit
+	}
+
+	@private
+	func record(entry @owned Declaration, child bool, tier Rank) Result {
+		pending item := move(entry)
+		item.priority = usize(tier)
+		use_surface := this.public_name.len > 0 && !this.settings.search
+		scope := use_surface ? this.public_path.text() : item.module
+		symbol := use_surface ? this.public_name.text() : first(item.owner.len == 0 ? item.name : item.owner)
+		item.global = item.kind != "module" && (scope == "std.builtin" || global_name(symbol))
+		if !item.global {
+			item.import_path = scope.clone()?
+		}
+		item.import_name = symbol.clone()?
+		if this.settings.search {
+			this.results.append(move(item))?
+			return
+		}
+		this.emit(item, child)?
+		item.destroy()
+	}
+
+	func namespace(tree Syntax, module, leaf string) Result {
+		tier := rank(leaf, this.needle.text(), false, true, false)
+		if this.selected(tier)? {
+			pending item := Declaration.new()?
+			item.module = module.clone()?
+			item.name = leaf.clone()?
+			item.kind = "module".clone()?
+			item.file = tree.path(0).clone()?
+			item.line = 1
+			item.column = 1
+			item.signature = f"import {module}"?
+			this.record(move(item), false, tier)?
+		}
 	}
 
 	@private
 	func emit(d Declaration, child bool) Result {
+		checked(this.written++)?
 		if this.settings.json {
-			if this.count > 1 {
+			if this.written > 1 {
 				this.buffer.append_ascii(',')?
 			}
 			scoped encoded := json.encode(d)?
@@ -51,6 +150,10 @@ struct Output {
 			return
 		}
 		if this.settings.search {
+			if d.kind == "module" {
+				this.buffer.append_text(f"{d.module}  (module)\n"?)?
+				return
+			}
 			this.buffer.append_text(f"{d.module}."?)?
 			if d.owner.len > 0 {
 				this.buffer.append_text(f"{d.owner}."?)?
@@ -61,15 +164,15 @@ struct Output {
 			this.buffer.append_text(d.signature)?
 			this.buffer.append_ascii('\n')?
 		} else {
-			if this.count != 1 {
+			if this.written != 1 {
 				this.buffer.append_ascii('\n')?
 			}
 			this.buffer.append_text(f"{d.file}:{d.line}:{d.column}\n"?)?
-			imported := d.owner.len == 0 ? d.name : d.owner
+			imported := d.import_name
 			if d.global {
 				this.buffer.append_text(f"global {imported}\n"?)?
 			} else {
-				this.buffer.append_text(f"from {d.module} import {imported}\n"?)?
+				this.buffer.append_text(f"from {d.import_path} import {imported}\n"?)?
 			}
 			if d.doc.len != 0 {
 				for line in d.doc.lines() {
@@ -84,14 +187,15 @@ struct Output {
 	}
 
 	func declaration(tree Syntax, decl Node, module, owner string, child bool) Result {
-		if !this.selected()? {
+		name := tree.text(decl.token)
+		tier := this.settings.search ? rank(name, this.needle.text(), owner.len != 0, false, false) : Rank.exact
+		if !this.selected(tier)? {
 			return
 		}
 		full := this.settings.source && !child
 		region := describe.extent(tree, decl, full)?
 		token := tree.token(decl.token)
-		name := tree.text(decl.token)
-		scoped entry := Declaration.new()?
+		pending entry := Declaration.new()?
 		entry.module = module.clone()?
 		entry.owner = owner.clone()?
 		entry.name = name.clone()?
@@ -99,25 +203,25 @@ struct Output {
 		entry.file = tree.path(0).clone()?
 		entry.line = token.line
 		entry.column = token.column
-		entry.signature = describe.signature(tree, decl, region)?
+		entry.signature = describe.signature(tree, this.tokens.view(), decl, region)?
 		if full {
-			entry.source = describe.implementation(tree, region)?
+			entry.source = describe.implementation(tree, this.tokens.view(), region)?
 		}
 		if !child || this.settings.json {
 			entry.doc = describe.documentation(tree, region)?
 		}
-		entry.global = module == "std.builtin" || global_name(owner.len == 0 ? name : owner)
-		this.emit(entry, child)?
+		this.record(move(entry), child, tier)?
 	}
 
 	func exposes(tree Syntax, decl Node, module, origin string, child bool) Result {
-		if !this.selected()? {
+		name := tree.text(decl.left)
+		tier := rank(name, this.needle.text(), false, false, true)
+		if !this.selected(tier)? {
 			return
 		}
 		token := tree.token(decl.left)
-		name := tree.text(decl.left)
 		original := tree.text(decl.token)
-		scoped entry := Declaration.new()?
+		pending entry := Declaration.new()?
 		entry.module = module.clone()?
 		entry.name = name.clone()?
 		entry.kind = "export".clone()?
@@ -125,12 +229,24 @@ struct Output {
 		entry.line = token.line
 		entry.column = token.column
 		entry.signature = original == name ? f"from {origin} export {name}"? : f"from {origin} export {original} as {name}"?
-		entry.global = module == "std.builtin"
-		this.emit(entry, child)?
+		this.record(move(entry), child, tier)?
 	}
 
-	@readonly
 	func finish(target string) Result {
+		if this.settings.search {
+			scoped entries := List<@owned Declaration>.new()?
+			swap_storage(this.results, entries)
+			for index in usize(0)..this.counts.len {
+				for @borrow item in entries {
+					if this.settings.limit > 0 && this.written >= this.settings.limit {
+						break
+					}
+					if item.priority == index {
+						this.emit(item, false)?
+					}
+				}
+			}
+		}
 		truncated := this.settings.limit != 0 && this.count > this.settings.limit
 		if this.settings.json {
 			scoped platform := json.encode(target)?
