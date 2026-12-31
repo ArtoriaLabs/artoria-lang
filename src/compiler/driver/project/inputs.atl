@@ -1,6 +1,10 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from compiler.incremental.syntax.files import capture, restore
+from compiler.frontend.syntax.tree import Syntax
+from compiler.frontend.syntax.directives import Symbols
+from compiler.driver.project.timings import Totals
 from compiler.driver.cache.digest import checksum, Key
 from compiler.driver.project.namespaces import Namespaces
 from std.collections.byte_table import ByteTable
@@ -10,13 +14,39 @@ from std.fs.path import Path
 from std.text import StringBuilder
 
 @private
+enum ParseMode: byte {
+	@default empty, normal, sdk, global_methods, documentation, complete
+}
+
+@private @pure
+func mode(tree Syntax, documentation bool) ParseMode {
+	if documentation {
+		return ParseMode.documentation
+	}
+	if tree.check_all {
+		return ParseMode.complete
+	}
+	if tree.global_type {
+		return ParseMode.global_methods
+	}
+	return tree.sdk_methods ? ParseMode.sdk : ParseMode.normal
+}
+
+enum Reuse: byte {
+	@default skip, capture_file, restored
+}
+
+@private
 struct Input {
 	@owned var text string
-	var absent bool
+	var absent, conditional bool
+	var parsed bytes
+	var context ParseMode
 	var root usize
 
 	func new(path Path, limit usize) {
 		this.root = limit
+		pending this.parsed = bytes.new()?
 		result := path.read_text()
 		if result is Result.Err(CommonError.NotFound) {
 			result.ignore_error()
@@ -28,7 +58,10 @@ struct Input {
 	}
 
 	@no_heap
-	func destroy() => this.text.destroy()
+	func destroy() {
+		this.parsed.destroy()
+		this.text.destroy()
+	}
 }
 
 // One coherent view for a group of compilations of the same source. Record
@@ -36,6 +69,8 @@ struct Input {
 // No directory traversal. Cost is proportional to distinct paths observed.
 struct Inputs {
 	var active, untracked bool
+	var timings Totals
+	@private var previous_bytes, previous_nodes, previous_tokens usize
 	@private var index ByteTable<usize>
 	@private var files List<@owned Input>
 	@private var namespaces Namespaces
@@ -65,9 +100,10 @@ struct Inputs {
 		return i
 	}
 
-	func source(path Path, limit usize, @borrow_mut buffer StringBuilder) Result<void, Error> {
+	func source(path Path, limit usize, @borrow_mut buffer StringBuilder) Result<usize, Error> {
 		if !this.active {
-			return path.read_text_into(buffer)
+			path.read_text_into(buffer)?
+			return 0
 		}
 		before := this.files.len
 		i := this.load(path, limit)?
@@ -79,6 +115,61 @@ struct Inputs {
 			this.namespaces.check(path, limit)?
 		}
 		buffer.append_text(file.text)?
+		return checked(i + 1)?
+	}
+
+	// The original source remains immutable for this build group. Only
+	// reuse unbound syntax when the preprocessor could not change tokens.
+	// Binding, analysis and target-dependent layout always run again.
+	func reuse(id usize, @borrow_mut tree Syntax, symbols Symbols, start, stop int64, documentation bool) Result<Reuse, Error> {
+		@borrow file := this.files.at(checked(id - 1)?)?
+		if file.conditional {
+			return Reuse.skip
+		}
+		for option in symbols.definitions {
+			if file.text.contains(option.prefix(option.index_byte('=') ?? option.len)) {
+				return Reuse.skip
+			}
+		}
+		if file.context != mode(tree, documentation) {
+			return Reuse.capture_file
+		}
+		restore(tree, file.parsed, start, stop)?
+		checked(this.timings.restored++)?
+		return Reuse.restored
+	}
+
+	func remember(id usize, @borrow_mut tree Syntax, documentation bool) Result<void, Error> {
+		@borrow_mut file := this.files.at_mut(checked(id - 1)?)?
+		file.context = ParseMode.empty
+		if capture(tree, file.parsed)? {
+			file.context = mode(tree, documentation)
+		}
+	}
+
+	@no_heap
+	func conditional_file(id usize) Result {
+		(this.files.at_mut(checked(id - 1)?)?).conditional = true
+	}
+
+	@readonly
+	func reserve(@borrow_mut tree Syntax) {
+		tree.source_data.reserve(this.previous_bytes).ignore_error()
+		tree.nodes.reserve(this.previous_nodes).ignore_error()
+		tree.tokens.reserve(this.previous_tokens).ignore_error()
+	}
+
+	@no_heap
+	func size_hint(tree Syntax) {
+		if this.previous_bytes < tree.source_data.len {
+			this.previous_bytes = tree.source_data.len
+		}
+		if this.previous_tokens < tree.tokens.len {
+			this.previous_tokens = tree.tokens.len
+		}
+		if this.previous_nodes < tree.nodes.len {
+			this.previous_nodes = tree.nodes.len
+		}
 	}
 
 	func manifest(path Path) Result<@owned string> {

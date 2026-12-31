@@ -1,0 +1,99 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.ir.optimize.layout import Layout
+from compiler.ir.policy import Snapshot
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Value, Kind
+from compiler.ir.steps import Operation
+from std.encoding.endian import append_le
+from std.testing.compiler.protocol import Section, begin, finish
+
+@private @pure
+func section(stage Snapshot) Section => switch stage {
+	.initial => Section.initial,
+	.scalar => Section.scalar,
+	.loops => Section.loops,
+	_ => Section.final,
+}
+
+@private
+func record(@borrow_mut out bytes, id int64, value Value, schedule Schedule, plan Layout, edited bool) Result {
+	var op Operation
+	if value.at >= 0 && value.origin == 0 && value.kind != Kind.projection && value.kind != Kind.literal {
+		op = (schedule.control.steps.at(value.at)?).op
+	}
+	var flags byte
+	if value.signed {
+		flags |= 1
+	}
+	if value.observable {
+		flags |= 2
+	}
+	if value.folded {
+		flags |= 4
+	}
+	if edited && (!value.live || (value.at >= 0 && plan.removed(value.at)?)) {
+		flags |= 8
+	}
+	append_le(out, uint32.try_from(id)?)?
+	out.append(byte(op))?
+	out.append(byte(value.kind))?
+	out.append(value.width)?
+	out.append(flags)?
+	append_le(out, value.bits)?
+	append_le(out, uint32.try_from(value.uses)?)?
+}
+
+// Group by block in O(blocks + values + edges). Count natural loop
+// headers once even when several latches branch to the same header.
+func observe_graph(@borrow_mut out bytes, name string, stage Snapshot, g Graph, schedule Schedule, plan Layout) Result {
+	mark := begin(out, section(stage), name)?
+	scoped heads := List<int64>.new()?
+	scoped links := List<int64>.new()?
+	scoped headers := List<bool>.new()?
+	heads.resize(g.cfg.graph.blocks.len)?
+	links.resize(g.values.len)?
+	headers.resize(heads.len)?
+	n := g.values.len
+	for n > 1 {
+		n--
+		@borrow value := g.values[n]
+		if (value.kind == Kind.phi || value.kind == Kind.projection) && value.uses == 0 {
+			continue
+		}
+		links.set(n, heads.at(value.block)?)?
+		heads.set(value.block, isize(n))?
+	}
+	for id in g.dom.preorder {
+		block := g.cfg.graph.blocks.at(id)?
+		for edge in block.edges..block.limit {
+			target := g.cfg.graph.edges.at(edge)?
+			if g.dom.dominates(target, id)? {
+				headers.set(target, true)?
+			}
+		}
+	}
+	edited := stage == Snapshot.scalar || stage == Snapshot.loops
+	for id in g.dom.preorder {
+		block := g.cfg.graph.blocks.at(id)?
+		append_le(out, uint32.try_from(id)?)?
+		append_le(out, uint32.try_from((g.dom.tree.at(id)?).parent)?)?
+		out.append(headers.at(id)? ? byte(1) : byte(0))?
+		append_le(out, uint32.try_from(checked(block.limit - block.edges)?)?)?
+		for edge in block.edges..block.limit {
+			append_le(out, uint32.try_from(g.cfg.graph.edges.at(edge)?)?)?
+		}
+		position := out.len
+		append_le(out, uint32(0))?
+		next := heads.at(id)?
+		var count uint32
+		for next != 0 {
+			record(out, next, g.values.at(next)?, schedule, plan, edited)?
+			next = links.at(next)?
+			checked(count++)?
+		}
+		out.write_le(position, count)?
+	}
+	finish(out, mark)?
+}
