@@ -1,0 +1,119 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.generics import name_of
+from std.testing.compiler import Fixture, Project, build, Profile, Optimization, Inspect
+
+@private
+func ceiling(project Project, limit, peak int64, action string, @vararg arguments string[]) Result<void, Error> {
+	if limit < peak {
+		project.reject("E3306", action, arguments: arguments)?
+	} else {
+		project.expect(action, arguments: arguments)?
+	}
+}
+
+@test
+@build(profiles: Profile.all, optimization: Optimization.O0 | Optimization.O3, inspect: Inspect.stack)
+func entry_limits(@borrow_mut fixture Fixture) Result<void, Error> {
+	entry := fixture.root(name_of(main))?
+	callback := fixture.root("callback")?
+	assert(entry.bounded && entry.peak > 0 && entry.peak < 65536 && callback.bounded)?
+	expected := int32.try_from(callback.peak & 127)?
+	scoped actual := fixture.run(timeout_ms: 10000)?
+	actual.require_exit(expected)?
+
+	scoped project := Project.temporary()?
+	scoped subject := fixture.subject()?
+	project.write("main.atl", subject)?
+	// The first file in directory order must not become the entry.
+	project.write("display.atl", `from std.contracts import stack_limit
+from std.generics import Any
+
+@stack_limit(1)
+func display<T Any>(value T) => println("hello")
+`)?
+	project.write("atl.mod", "module example\n")?
+	scoped source := project.path("main.atl")?
+	scoped obj := project.path("program.o")?
+	scoped binary := project.path(fixture.binary_path.name())?
+	scoped linked := project.path(fixture.target.starts_with("windows-") ? "linked.exe" : "linked")?
+
+	// A dead caller still introduces a concrete stack contract.
+	project.reject("E3306", "check", "-D", "SMALL_CONTRACT", string(source))?
+	project.reject("E3306", "check", "-D", "SMALL_CONTRACT", "-all", string(project.root))?
+
+	// Every output mode checks the extra callback root.
+	project.reject("E3306", "check", "-D", "RECURSE", string(source))?
+	modes := string[3]{"obj", "asm", "build"}
+	for action in modes {
+		project.reject("E3306", action, "-D", "RECURSE", "-o", string(obj), string(source))?
+	}
+
+	project.expect("build", "-o", string(binary), string(source))?
+	scoped program := project.program(binary)?
+	scoped initial := program.capture(timeout_ms: 10000)?
+	initial.require_exit(expected)?
+	project.expect("obj", "-o", string(obj), string(source))?
+	scoped link := project.command("link", string(obj), string(linked))?
+	scoped result := link.capture(timeout_ms: 30000)?
+	result.require_exit()?
+	scoped direct := binary.read_bytes()?
+	scoped separate := linked.read_bytes()?
+	assert(direct.view().equal(separate))?
+
+	// Edit only the manifest. A failing build must leave the old
+	// executable intact, and restoring the limit must work from cache.
+	limits := int64[3]{entry.peak, checked(entry.peak - 1)?, entry.peak}
+	for limit in limits {
+		scoped manifest := f"module example\nstack_size {limit}\n"?
+		project.write("atl.mod", manifest)?
+		ceiling(project, limit, entry.peak, "check", string(source))?
+		ceiling(project, limit, entry.peak, "check", "-all", string(project.root))?
+		ceiling(project, limit, entry.peak, "build", "-o", string(binary), string(source))?
+		scoped latest := program.capture(timeout_ms: 10000)?
+		latest.require_exit(expected)?
+	}
+}
+
+#fixture
+
+import std.raw
+#ifdef SMALL_CONTRACT
+from example.display import display
+
+func unused() => display(42)
+#endif
+
+@pure
+func alternate(n, left, right uint32) uint32 {
+	if n == 0 {
+		return left
+	}
+	return alternate(n - 1, right, left)
+}
+
+@pure
+func worker(n uint64) uint32 {
+#ifdef RECURSE
+	return worker(n)
+#else
+	return uint32.wrap(n)
+#endif
+}
+
+// Report the descriptor to the host through the exit code. No system
+// services are needed in the verified program.
+@no_heap
+func main() int32 {
+	if alternate(1000001, 1, 2) != 2 {
+		return 255
+	}
+	unsafe {
+		callback := raw.callback_info(worker)
+		if callback.entry == 0 {
+			return 255
+		}
+		return int32.wrap(callback.stack_bytes & 127)
+	}
+}
