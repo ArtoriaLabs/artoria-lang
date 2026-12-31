@@ -1,0 +1,248 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// As in LLVM loop deletion and GCC DCE, require invariant outputs,
+// no observable effects and a proof of termination.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/LoopDeletion.cpp#L55-L103
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/tree-ssa-dce.cc#L630-L665
+
+from compiler.ir.optimize.constants.domain import width_mask
+from compiler.ir.optimize.loops.induction import displacement, follows, source_value
+from compiler.ir.schedule import Schedule
+from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.steps import Cond, Operation
+
+// The exit may be the taken edge (ordinary loop) or fall through to
+// a base case, with the recursive paths outlined after the return.
+@private
+struct Region {
+	var header, first, last, entry_edge int64
+
+	@pure
+	func contains(block int64) bool =>
+		block == this.header || (block >= this.first && block <= this.last)
+
+	// Every iteration is a forward-only graph ending at the header.
+	// This excludes early exits, secondary entries and nested cycles.
+	@pure
+	func removable(g Graph) Result<bool> {
+		for pred in g.cfg.predecessors(this.header)? {
+			if pred.edge != this.entry_edge && (pred.block < this.first || pred.block > this.last) {
+				return false
+			}
+		}
+		for id in this.first..checked(this.last + 1)? {
+			@borrow block := g.cfg.graph.blocks.at(id)?
+			if !block.reachable || block.edges == block.limit {
+				return false
+			}
+			for pred in g.cfg.predecessors(id)? {
+				if !this.contains(pred.block) || pred.block >= id {
+					return false
+				}
+			}
+			for edge in block.edges..block.limit {
+				next := g.cfg.graph.edges.at(edge)?
+				if next != this.header && (next <= id || next > this.last) {
+					return false
+				}
+			}
+			for at in block.first..block.end {
+				@borrow value := g.values.at((g.sites.at(at)?).value)?
+				if value.observable && value.kind != Kind.control {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	@pure
+	func invariant(g Graph, id int64) Result<bool> {
+		@borrow value := g.values.at(id)?
+		if value.block != this.header {
+			return !this.contains(value.block)
+		}
+		if value.kind != Kind.phi || value.width == 0 {
+			return false
+		}
+		next := value.inputs
+		for next != 0 {
+			@borrow edge := g.edges.at(next)?
+			if edge.edge != this.entry_edge && !follows(g, edge.value, id, value.width)? {
+				return false
+			}
+			next = edge.next_input
+		}
+		return true
+	}
+
+	// Only the header can reach the exit. Its sole computation is a
+	// private predicate, so every escaping definition must be a phi.
+	@pure
+	func closed(g Graph) Result<bool> {
+		for id in g.joins {
+			@borrow phi := g.values.at(id)?
+			if phi.block != this.header {
+				continue
+			}
+			next := phi.uses
+			for next != 0 {
+				@borrow edge := g.edges.at(next)?
+				if !this.contains((g.values.at(edge.user)?).block) {
+					if !this.invariant(g, id)? {
+						return false
+					}
+					break
+				}
+				next = edge.next_use
+			}
+		}
+		return true
+	}
+
+	@pure
+	func stable_limit(g Graph, id int64) Result<bool> {
+		@borrow value := g.values.at(id)?
+		if value.kind == Kind.literal {
+			return true
+		}
+		if value.kind != Kind.load || value.indirect {
+			return false
+		}
+		def := g.input(id, Role.operand)?
+		return def != 0 && this.invariant(g, def)?
+	}
+
+	@pure
+	func finite(g Graph, predicate int64, cc Cond) Result<bool> {
+		width := (g.values.at(predicate)?).width
+		if width == 0 || width > 8 {
+			return false
+		}
+		left := g.input(predicate, Role.left)?
+		right := g.input(predicate, Role.right)?
+		if (g.values.at(left)?).width != width || (g.values.at(right)?).width != width {
+			return false
+		}
+		reversed := !this.stable_limit(g, right)?
+		if reversed && !this.stable_limit(g, left)? {
+			return false
+		}
+		id := source_value(g, reversed ? right : left, width)?
+		@borrow phi := g.values.at(id)?
+		if phi.kind != Kind.phi || phi.block != this.header || phi.name <= all_memory || phi.width != width {
+			return false
+		}
+		var strict, descending, signed bool
+		switch cc {
+			case .less, .less_equal, .greater, .greater_equal:
+				signed = true
+				strict = cc == Cond.less || cc == Cond.greater
+				descending = (cc == Cond.greater || cc == Cond.greater_equal) != reversed
+			case .below, .below_equal, .above, .above_equal:
+				strict = cc == Cond.below || cc == Cond.above
+				descending = (cc == Cond.above || cc == Cond.above_equal) != reversed
+			case .equal, .unequal:
+			default:
+				return false
+		}
+		// Rank the bound in the direction of travel. The last step
+		// starts at most at bound - 1 for a strict comparison. Even
+		// an unknown invariant bound therefore permits a unit step.
+		var room uint64
+		@borrow bound := g.values.at(reversed ? left : right)?
+		if bound.kind == Kind.literal {
+			mask := width_mask(width)
+			rank := uint64.wrap(bound.bits) & mask
+			if signed {
+				rank = rank ^ (mask ^ (mask >> 1))
+			}
+			room = descending ? rank : mask ^ rank
+		}
+		var stride uint64
+		next := phi.inputs
+		for next != 0 {
+			@borrow edge := g.edges.at(next)?
+			next = edge.next_input
+			if edge.edge == this.entry_edge {
+				continue
+			}
+			step := displacement(g, edge.value, id, width, descending)?
+			if step == 0 {
+				return false
+			}
+			if cc == Cond.unequal {
+				// A fixed odd step visits every bit pattern modulo 2^N.
+				if (step & 1) == 0 || (stride != 0 && stride != step) {
+					return false
+				}
+			} else if cc != Cond.equal && (strict ? step - 1 : step) > room {
+				return false
+			}
+			stride = step
+		}
+		return stride != 0
+	}
+}
+
+// Fold the guard before sparse propagation. It will follow only the
+// exit edge and remove the discarded phi inputs and dead instructions.
+// Tail-call progress obligations remain in the separate stack graph.
+@no_heap
+func delete_loops(@borrow_mut g Graph, s Schedule) Result<int64> {
+	var count int64
+	if !g.cfg.graph.backward {
+		return count
+	}
+	for branch in g.checks {
+		node := g.values.at(branch)?
+		if node.kind != Kind.control || node.folded {
+			continue
+		}
+		header := node.block
+		pred := g.cfg.predecessors(header)?
+		if pred.len < 2 || pred[0].block >= header {
+			continue
+		}
+		last := pred[pred.len - 1].block
+		if last <= header || !g.dom.dominates(header, last)? {
+			continue
+		}
+		head := g.cfg.graph.blocks.at(header)?
+		predicate := g.input(branch, Role.condition)?
+		test := g.values.at(predicate)?
+		if test.kind != Kind.predicate || !test.form.numeric() || test.block != header ||
+				checked(head.limit - head.edges)? != 2 || (g.edges.at(test.uses)?).next_use != 0 {
+			continue
+		}
+		var simple bool = true
+		for at in head.first..node.at {
+			op := (s.control.steps.at(at)?).op
+			if at != test.at && op != Operation.label && op != Operation.location {
+				simple = false
+				break
+			}
+		}
+		if !simple {
+			continue
+		}
+		taken := g.cfg.graph.edges.at(head.edges)?
+		fallthrough := g.cfg.graph.edges.at(checked(head.edges + 1)?)?
+		exit_taken := g.dom.dominates(fallthrough, last)?
+		first := exit_taken ? fallthrough : taken
+		region := Region{header: header, first: first, last: last, entry_edge: pred[0].edge}
+		if first <= header || first > last || region.contains(exit_taken ? taken : fallthrough) ||
+				!g.dom.dominates(first, last)? {
+			continue
+		}
+		cc := (s.control.steps.at(node.at)?).cc
+		if region.removable(g)? && region.finite(g, predicate, exit_taken ? cc.inverse() : cc)? && region.closed(g)? {
+			@borrow_mut guard := g.values.at_mut(branch)?
+			guard.folded = true
+			guard.bits = exit_taken ? int64(1) : int64(0)
+			count = checked(count + 1)?
+		}
+	}
+	return count
+}
