@@ -33,9 +33,33 @@ def peaks(compiler, mode, source):
     return int(by_kind[b"main"]), int(by_kind[b"callback"])
 
 
+def check_finite_tail(compiler, folder):
+    source = SOURCE.parent / "finite_tail.atl"
+    program = folder / ("tail.exe" if sys.platform == "win32" else "tail")
+    listing = folder / "tail.ssa"
+    for mode in ("-debug", "-O1", "-O2", "-O3", "-Os"):
+        # Frame reuse must be safe independently of optimization. With
+        # RESET, reaching 15 restarts an infinite sequence through -1.
+        rejected([compiler, "check", mode, "-D", "RESET", source])
+        result = run([compiler, "stack-report", mode, "-verify-stack", source], capture=True)
+        proof = re.search(rb"max steps=(\d+) retained per step=(\d+)", result.stdout)
+        if proof is None or tuple(map(int, proof.groups())) != (21_474_836_469_990, 0):
+            raise AssertionError(f"{mode} failed to prove bounded tail recursion")
+        if mode == "-debug":
+            continue
+        result = run([compiler, "ssa", mode, "-verify-ir", "-opt-report", "-o", listing, source], capture=True)
+        if not re.search(rb"^opt hallo .*\bdeleted-loops=1\b", result.stdout + result.stderr, re.M):
+            raise AssertionError(f"{mode} did not delete the finite tail loop")
+        # A regression must fail promptly even if a report is misleading.
+        run([compiler, "build", mode, "-o", program, source])
+        if run([program], capture=True, timeout=10).stdout.strip() != b"0":
+            raise AssertionError(f"{mode} changed the result of the tail call")
+
+
 def verify(compiler, work):
     folder = work / "stacks"
     folder.mkdir(parents=True, exist_ok=True)
+    check_finite_tail(compiler, folder)
     source = folder / "main.atl"
     manifest = folder / "atl.mod"
     binary = folder / ("program.exe" if sys.platform == "win32" else "program")

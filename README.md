@@ -68,7 +68,7 @@ byte for byte, including both objects and the executable.
 
 Run `python scripts/release.py --dry-run` to preview the next tag and verify
 the builds. `python scripts/release.py` includes all nonignored changes on
-`master`, updates `std.version.VERSION`, and publishes the seven host
+`master`, updates `std.version.VERSION`, and publishes the host
 distributions and `SHA256SUMS`. It refreshes `.local-build/toolchain` after
 publication. The default bump is one patch. Use `--minor` or `--major` for a larger bump.
 

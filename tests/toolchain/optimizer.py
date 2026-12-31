@@ -689,6 +689,22 @@ def check_vector_shapes(compiler, listing):
             raise AssertionError("regrouped a non-associative recurrence")
 
 
+def check_deletion(compiler, listing):
+    for level in ("-O1", "-O3"):
+        remarks = {}
+        graphs = inspect(compiler, listing, "deletion_test.atl", level, remarks=remarks)
+        for function, count in (("sequential", 2), ("odd_stride", 1)):
+            if remarks[function]["deleted-loops"] != count or live(graphs, function, "branch"):
+                raise AssertionError(f"{level} did not remove the finite loops in {function}")
+        for function in ("changes_limit", "record_step"):
+            if not live(graphs, function, "branch"):
+                raise AssertionError(f"{level} lost observable changes in {function}")
+        # Other levels can specialize the entry arguments. At -O1 an
+        # arbitrary start may never reach a stop of different parity.
+        if level == "-O1" and not live(graphs, "stays_in_residue_class", "branch"):
+            raise AssertionError("even stride with an unknown residue was assumed to terminate")
+
+
 def check_induction(compiler, listing):
     initial = inspect(compiler, listing, "induction_test.atl", stage="initial")
     final = inspect(compiler, listing, "induction_test.atl")
@@ -1053,6 +1069,7 @@ def verify(compiler, work):
     check_mutable_reuse(compiler, listing)
     check_floating(compiler, listing)
     check_algebra(compiler, listing)
+    check_deletion(compiler, listing)
     check_induction(compiler, listing)
     check_expressions(compiler, listing)
     check_vector_shapes(compiler, listing)
