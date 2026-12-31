@@ -126,4 +126,4 @@ selection. A new port needs no changes to the seed or a Go installation.
   sources in a fresh directory. Repeat `& $atl build -timings .local-tmp/graph`
   to measure cache validation.
 - [Examples](examples) and [tests](tests) show current syntax.
-  [Design notes](docs/language-design.md) include proposals.
+  [Language and compiler guides](docs/language-design.md) explain the rules.

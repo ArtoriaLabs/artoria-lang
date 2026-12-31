@@ -159,7 +159,7 @@ ownership and borrowing qualifiers at the use site. Alias cycles are errors.
 
 ```atl
 type PacketId = uint32
-type Inbox = List<@owned Packet>
+type Inbox = List<@owned string>
 ```
 
 `byte` and `bytes` are built-in aliases for `uint8` and `List<byte>`. A buffer from `data := bytes.new(256)?` has
@@ -182,6 +182,15 @@ func widen(item int32) int64 => int64(item)
 `apply(12, widen)` infers both types from the signature. Write
 `identity<int32>` to pass a particular specialization of a generic function.
 The callback must match the parameter modes, result and caller obligations.
+A [stack contract](../compiler/stack.md#limits-and-trust) belongs on a
+named callable such as `type Lookup func(i usize) byte`. A transparent
+alias cannot add one.
+
+An inline function literal has the same parameter and return syntax, with
+no name. For example, `apply(12, @pure func(item int32) int64 => int64(item))`
+uses a single expression. A braced body can contain multiple statements.
+A function value carries a code address. Pass local state as an explicit
+argument instead of capturing it.
 
 ## Distinct integers
 
@@ -321,6 +330,9 @@ Import contracts from `std.contracts`. They add no runtime checks or metadata.
 | `@always` | The caller establishes it at entry. Every change must preserve it, including on error paths. |
 | `@ensures` | Every successful exit establishes it, including fallthrough. A failing `Result` promises nothing. |
 
+The compiler also uses these facts to bound [recursive calls](../compiler/stack.md#recursion).
+The separate `@stack_limit` contract limits peak bytes across calls.
+
 ```atl
 from std.contracts import always, requires, ensures
 
@@ -352,10 +364,19 @@ field or length at entry, after argument evaluation. It costs no storage.
 A constructor has no entry value for `this`. The result has no entry value.
 
 ```atl
-@requires(items.len <= this.capacity - this.len)
-@ensures(this.len == old(this.len) + items.len && this.capacity == old(this.capacity))
-@no_heap
-func extend_reserved(items T[]) { ... }
+from std.contracts import always, requires, ensures
+
+@always(len <= capacity)
+struct Cursor {
+	var len, capacity usize
+
+	@requires(items.len <= this.capacity - this.len)
+	@ensures(this.len == old(this.len) + items.len && this.capacity == old(this.capacity))
+	@no_heap
+	func advance(items byte[]) {
+		this.len += items.len
+	}
+}
 ```
 
 For unsigned integers, `@requires` and `@ensures` can bound a two-term sum
@@ -384,6 +405,9 @@ Wrap a restricted call in a function that proves its entry conditions before
 passing it as an unrestricted callback.
 
 ```atl
+from std.contracts import always
+from std.generics import Any, Comparable
+
 struct Operations<T Any> {
 	@always(T is Comparable) @pure
 	func same(a, b T) bool => a == b

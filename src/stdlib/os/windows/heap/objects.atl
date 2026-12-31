@@ -1,0 +1,167 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+#platform OS_WINDOWS
+
+from std.contracts import always, requires, stack_limit
+from std.internal.abi.stack import native_stack
+from std.memory.effects import allocates
+import std.raw
+from std.os.windows.heap.process import free, zeroed
+#ifdef HEAP_STATS
+from std.internal.memory.metrics import request
+#endif
+
+@stack_limit(native_stack)
+@thread_safe @extern(kernel32) func TlsAlloc() uint32
+@stack_limit(native_stack)
+@thread_safe @no_heap @extern(kernel32) func TlsSetValue(index uint32, value usize) int32
+@stack_limit(native_stack)
+@thread_safe @no_heap @extern(kernel32) func TlsGetValue(index uint32) usize
+
+@private @thread_safe
+var cache_slot uint32
+
+@private @thread_safe
+var main_heap ThreadHeap
+
+@private
+const (
+	alignment usize = 8
+	classes usize = 16
+	cache_limit usize = 32768
+	no_slot uint32 = 0xffffffff
+)
+
+// A thread can reuse a block released here even when another thread
+// allocated it. Only idle storage contains a link. Size classes use
+// the same index on both paths and need no per-object header.
+@always(held <= cache_limit)
+struct ThreadHeap {
+	@private var held usize
+	@private var heads usize[classes]
+
+	@thread_safe @no_heap
+	func enter() {
+		if cache_slot != no_slot {
+			unsafe {
+				_ = TlsSetValue(cache_slot, raw.address(this))
+			}
+		}
+	}
+
+	@thread_safe @no_heap
+	func leave() {
+		if cache_slot == no_slot {
+			return
+		}
+		unsafe {
+			_ = TlsSetValue(cache_slot, 0)
+		}
+		if this.held == 0 {
+			return
+		}
+		for @borrow_mut head in this.heads {
+			for head != 0 {
+				ptr := head
+				unsafe {
+					head = raw.load<usize>(ptr)
+				}
+				free(ptr)
+			}
+		}
+		this.held = 0
+	}
+
+	@requires(index < classes)
+	@internal @inline @thread_safe @no_heap
+	func take(index usize) usize {
+		ptr := this.heads[index]
+		size := (index + 1) * alignment
+		if ptr == 0 || size > this.held {
+			return 0
+		}
+		unsafe {
+			this.heads[index] = raw.load<usize>(ptr)
+			raw.zero_bytes(ptr, size)
+		}
+		this.held -= size
+		return ptr
+	}
+
+	@requires(index < classes)
+	@internal @inline @thread_safe @no_heap
+	func put(index, ptr usize) bool {
+		size := (index + 1) * alignment
+		if size > cache_limit - this.held {
+			return false
+		}
+		unsafe {
+			raw.store(ptr, this.heads[index])
+		}
+		this.heads[index] = ptr
+		this.held += size
+		return true
+	}
+}
+
+@startup
+func init_cache() {
+	unsafe {
+		cache_slot = TlsAlloc()
+	}
+	main_heap.enter()
+}
+
+@private @always(index < classes)
+struct Slot {
+	var address, index usize
+}
+
+// A missing TLS slot, an unregistered thread or a different object
+// size simply uses the process heap.
+@private @inline @thread_safe @no_heap
+func current(size usize) Slot? {
+	if size >= alignment && size <= classes * alignment && (size & (alignment - 1)) == 0 && cache_slot != no_slot {
+		unsafe {
+			address := TlsGetValue(cache_slot)
+			if address != 0 {
+				return Slot{address: address, index: (size - 1) / alignment}
+			}
+		}
+	}
+	return null
+}
+
+@thread_safe @allocates
+func alloc_object(size usize) usize {
+#ifdef HEAP_STATS
+	// Count the caller's request regardless of physical reuse.
+	request(size)
+#endif
+	if slot := current(size) {
+		handle := slot.address
+		unsafe {
+			@borrow_mut cache := raw.borrow_mut<ThreadHeap>(handle, slot.address)
+			ptr := cache.take(slot.index)
+			if ptr != 0 {
+				return ptr
+			}
+		}
+	}
+	return zeroed(size)
+}
+
+@thread_safe @no_heap
+func free_object(ptr, size usize) {
+	if slot := current(size) {
+		handle := slot.address
+		unsafe {
+			@borrow_mut cache := raw.borrow_mut<ThreadHeap>(handle, slot.address)
+			if cache.put(slot.index, ptr) {
+				return
+			}
+		}
+	}
+	free(ptr)
+}

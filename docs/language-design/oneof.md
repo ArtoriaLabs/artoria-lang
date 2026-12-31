@@ -93,11 +93,10 @@ switch state {
   ownership obligations.
 
 ```atl
-func failed(state DownloadState) bool {
-	return switch state {
-		.Failed => true,
-		_ => false,
-	}
+@pure
+func failed(state DownloadState) bool => switch state {
+	.Failed => true,
+	_ => false,
 }
 ```
 
@@ -134,6 +133,7 @@ func show(@owned input Input) {
 	input.destroy()
 }
 
+@no_heap
 func take_text(@owned input Input) @owned string? {
 	switch move(input) {
 		case .Empty:

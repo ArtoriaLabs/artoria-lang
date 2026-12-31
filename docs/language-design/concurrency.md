@@ -5,10 +5,22 @@
 ```atl
 import std.thread
 
-func both(data byte[]) Result<int64> {
-	pending job := thread.start_read(checksum, data)?
-	other_work()?
-	return thread.join(move(job))
+@thread_safe @pure
+func count_zeroes(data byte[]) Result<usize> {
+	var count usize
+	for value in data {
+		if value == 0 {
+			count = checked(count + 1)?
+		}
+	}
+	return count
+}
+
+func both(left, right byte[]) Result<usize> {
+	pending job := thread.start_read(count_zeroes, left)?
+	total := count_zeroes(right)?
+	rest := thread.join(move(job))?
+	return checked(total + rest)
 }
 ```
 
@@ -21,6 +33,18 @@ callback and the input.
 | `start` | `Worker<I, R>` | Reuse the original plain value immediately |
 | `start_read` | `Reader<I, R>` | Keep reading the shared input |
 | `start_mut` | `Writer<I, R>` | Leave the input to the worker exclusively |
+
+ATL [verifies the worker entry](../compiler/stack.md) separately and
+passes its byte bound to the platform when starting the thread. The
+platform adds room for native entry code and rounds the reservation.
+A start can still fail. For example, Linux reports `OutOfMemory` for
+a failed stack mapping with `ENOMEM` and `Busy` for a thread limit
+reported as `EAGAIN`.
+
+For platform code, `raw.callback_info(entry)` in an unsafe block returns
+the native address and verified `stack_bytes`, including adapter code.
+A zero-byte peak is valid for a frameless leaf. Native launch code still
+needs its own stack allowance.
 
 `thread.join(move(job))` returns the original result, including its error
 type. Dropping a job waits and discards the result. A pending job therefore

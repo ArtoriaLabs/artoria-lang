@@ -90,18 +90,21 @@ class MyClass {
 ## Variadic calls
 
 ```atl
-@no_heap
-func sum(@vararg values int32[]) int32 {
-	var result int32
+@pure
+func sum(@vararg values int32[]) Result<int32> {
+	var total int32
 	for value in values {
-		result = unchecked(result + value)
+		total = checked(total + value)?
 	}
-	return result
+	return total
 }
 
-sum()
-sum(1, 2, 3)
-sum(values: numbers.view())
+@pure
+func sum_twice(numbers int32[]) Result<int32> {
+	first := sum(1, 2, 3)?
+	second := sum(values: numbers)?
+	return checked(first + second)
+}
 ```
 
 Use one trailing readonly slice of copyable values or borrowed strings.
@@ -117,6 +120,8 @@ immediately before its call, with separate type inference. Explicit type
 arguments apply to every call.
 
 ```atl
+from std.generics import Integer
+
 @each(between: comma, after: newline) @no_heap
 func emit<T Integer>(value T) => print(value)
 
@@ -219,6 +224,7 @@ class Child: Parent {
 		this.data = bytes.new()?
 	}
 
+	@no_heap
 	func destroy() {
 		defer base.destroy()
 		this.data.destroy()
@@ -261,19 +267,20 @@ arguments refer to the same storage across participants.
 
 ```atl
 class Node {
-	@traversal
+	@traversal @no_heap
 	func notification(what NotificationType) {
 		// Node work
 	}
 }
 
 class Sprite: Node {
-	@extend_traversal
+	@extend_traversal @no_heap
 	func notification(what NotificationType) {
 		// Sprite work
 	}
 }
 
+@no_heap
 func notify(@borrow_mut sprite Sprite, what NotificationType) {
 	sprite.notification(what)         // Node, then Sprite
 	sprite.notification.reverse(what) // Sprite, then Node
@@ -289,11 +296,11 @@ Reject explicit `base.notification(...)` calls for that traversal. Other
 base methods remain accessible. Diagnostic suppression cannot enable
 duplicate calls.
 
-Reject direct calls that forward the same unchanged arguments to the same
-traversal on `this`, including `.reverse(...)`. Allow calls on other objects
-and nested events such as `EnterTree` triggering `EnterWorld` on the same
-object. Developers are responsible for cycles between events. No transitive
-cycle analysis or runtime recursion guard.
+A traversal cannot directly forward the same unchanged arguments to
+itself on `this`, including via `.reverse(...)`. Nested events such as
+`EnterTree` triggering `EnterWorld` are allowed. A reachable cycle through
+other events, callbacks or objects must pass the ordinary
+[recursion proof](../compiler/stack.md#recursion).
 
 Use immutable per-class metadata and shared dispatch code without allocating
 or registering handlers per instance.
@@ -312,9 +319,8 @@ enum State: uint8 {
 	waiting = 5
 	ready
 
-	func usable() bool {
-		return this == ready
-	}
+	@pure
+	func usable() bool => this == ready
 }
 
 var initial State            // State.idle

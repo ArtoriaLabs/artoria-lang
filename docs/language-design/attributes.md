@@ -205,9 +205,8 @@ struct route {
 }
 
 @route(path: "/users", method: Method.post)
-func create(@borrow_mut ctx Context) Result {
-	ctx.create_user()?
-}
+@no_heap
+func create(@borrow_mut ctx Context) Result => ctx.create_user()
 ```
 
 The compiler checks parameter types, ownership modes and results when
@@ -218,7 +217,13 @@ public declarations share one uniqueness scope. GET and POST can reuse
 a path. A duplicate GET fails. `meta.methods<action>(Store)` selects
 unbound methods with an explicit first receiver.
 
+To encapsulate discovery in a library, accept a compile-time module
+parameter such as `func register<const SOURCE meta.Module>()`. The caller
+imports `handlers` and calls `register<handlers>()`. Inside the function
+use `meta.functions<route>(SOURCE)`, once per supported marker.
+
 ```atl
+import std.attributes as meta
 import std.encoding.protobuf as pb
 import app.protocol
 

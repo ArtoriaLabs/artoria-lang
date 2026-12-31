@@ -58,10 +58,10 @@ output path, the system and the architecture. Both paths are absolute.
 Write the artifact to the given path and exit zero to publish it. A failing
 process leaves the previous artifact intact. Custom names select source
 conditions and identify the target to the tool. For example, `lab-spark`
-defines `LAB` and `SPARK` in source files and manifests. A nonzero
-`module.stack_size` provides the requested stack bytes and selects
-`module.image_base` as the load address. The emitter places the stack
-separately from the module's globals. The current data model
+defines `OS_LAB` and `ARCH_SPARK` in source files and manifests. Custom
+boot images specify both `image_base` and `stack_size`, in bytes. A base
+of zero is valid. The emitter owns frame layout, stack verification and
+placement of the stack separately from globals. The current data model
 uses 64-bit pointers and little-endian words.
 
 ## Reading a program
@@ -69,7 +69,7 @@ uses 64-bit pointers and little-endian words.
 ```atl
 import std.codegen
 
-scoped data := input.read_text()?
+scoped data := input.read_bytes()?
 scoped module := codegen.read(data)?
 for fn in module.program.functions {
 	for step in module.program.steps.slice(fn.first, fn.end)? {

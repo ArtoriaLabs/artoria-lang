@@ -17,12 +17,18 @@ func load() Result<@owned string> {
 For named arguments, use `Parser` from `std.cli`.
 
 ```atl
-scoped parser := Parser.new()?
-parser.option("config", 'c', required: true)?
-parser.flag("verbose", 'v')?
-scoped args := parser.process()?
-path := args.require("config")?
-verbose := args.boolean("verbose")? ?? false
+from std.cli import Parser
+
+func options() Result<void, Error> {
+	scoped parser := Parser.new()?
+	parser.option("config", 'c', required: true)?
+	parser.flag("verbose", 'v')?
+	scoped args := parser.process()?
+	path := args.require("config")?
+	if args.boolean("verbose")? ?? false {
+		println(path)
+	}
+}
 ```
 
 `parse(words)` accepts separated arguments. `parse_text(text)` splits

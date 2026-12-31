@@ -12,11 +12,20 @@ and overrides must agree on the attribute. Safe function values and thread
 entry points cannot transport that obligation.
 
 ```atl
-#ifdef WINDOWS
-@private @thread_safe @extern(kernel32, "QueryPerformanceCounter")
+#platform OS_WINDOWS
+
+from std.contracts import stack_limit
+
+@stack_limit(65536)
+@private @thread_safe @no_heap @extern(kernel32, "QueryPerformanceCounter")
 func counter(@borrow_mut value int64) int32
-#endif
 ```
+
+For `@extern`, the binding author is responsible for the
+[stack contract](stack.md#limits-and-trust). The example budgets below
+are assumptions. Check them for the actual implementation and target.
+The following declarations use the same `stack_limit` import. Direct
+`@extern(syscall)` stubs have compiler-known stack costs.
 
 Pass scalar values or explicit borrows of plain data. Return a scalar or
 void. The binding must keep borrowed storage valid and respect write access.
@@ -35,6 +44,7 @@ The optional second argument names the imported symbol.
   Call numbers and memory layouts depend on the target.
 
 ```atl
+@stack_limit(65536)
 @extern("libm.so.6", "frexp")
 func split(x float64, @borrow_mut exponent int32) float64
 ```
@@ -43,6 +53,7 @@ Declare every C variadic argument with its promoted type. For example,
 macOS ARM64 places `mode` on the stack for this binding.
 
 ```atl
+@stack_limit(262144)
 @extern(libSystem)
 func open(path uint64, flags int32, @vararg mode int32) int32
 ```
@@ -57,6 +68,7 @@ signature must match the declaration. For example, Linux can call a clock
 function in the kernel-provided vDSO without a C library.
 
 ```atl
+@stack_limit(65536)
 @private @thread_safe @no_heap @extern(indirect)
 func vdso(address, id uint64, @borrow_mut time Timespec) int32
 ```
@@ -79,7 +91,10 @@ atl link app.o account.o rate.o app
 ```
 
 A library roots its entry file's `@export` functions. Declare the same
-name and signature with bare `@extern` in each consumer. Both sides use
+name and signature with bare `@extern` in each consumer. Set a matching
+`@stack_limit` on the export and its declaration. ATL verifies the export's
+body when building the provider and trusts the declaration when compiling
+the consumer. Both sides use
 ATL's calling convention, which also accepts plain aggregates and borrowed
 strings as arguments. Build all objects for the same target. Libraries
 cannot require runtime initialization of globals. The linker checks missing

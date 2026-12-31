@@ -18,10 +18,14 @@ image_base 0x40200000
 #ifdef ARCH_RISCV64
 image_base 0x80200000
 #endif
+#ifdef ARCH_AMD64
+image_base 0x200000
+#endif
 ```
 
 The native ELF writer requires a 4096-byte aligned base and a positive
-16-byte aligned stack below 2 GiB. Address zero is valid. The entry object
+16-byte aligned stack below 2 GiB. The [entry peak](stack.md) must fit
+this capacity. Address zero is valid. The entry object
 records the base and reserves the stack in BSS. Use `atl obj -lib` for
 additional objects and `atl link entry.o drivers.o firmware.elf` to link them.
 
@@ -39,7 +43,7 @@ There are no OS guard pages.
 | RV64G | Machine mode with physical addressing |
 
 Startup sets the stack pointer, enables floating point on ARM64 and RV64G,
-runs initializers and selected startup hooks, then calls `func main() int32`. Returning from
+runs initializers and selected startup hooks, then calls `main`. Returning from
 `main` parks the processor. Supply shutdown or reset in board code when
 the return status matters.
 

@@ -19,6 +19,7 @@ Handles use ordinary `scoped`, `pending` and `destroy()` rules.
 ```atl
 from std.memory.tracked import Weak
 
+@no_heap
 func update(link Weak<Scene>) Result {
 	scoped access := link.write()?
 	access.value().advance()
@@ -146,9 +147,9 @@ Any local mutable struct or class can supply the two public, nonvirtual
 methods below. `@allocator` binds the owner to that instance at compile time.
 Keep every successful reservation stable, exclusive and suitably aligned.
 
-```atl
-@unsafe func allocate(size, alignment int64) uint64
-@unsafe func deallocate(address uint64, failed bool)
+```text
+@unsafe func allocate(size, alignment usize) usize
+@unsafe func deallocate(address usize, failed bool)
 ```
 
 Zero means allocation failed and no reservation exists. On success ATL zeros
@@ -190,10 +191,15 @@ the completed object after `Type.new(...)?` succeeds. There is no
 
 ### Destruction error policy
 
-- `func destroy()` has no result and consumes the owner. A conforming allocator
+- `@no_heap func destroy()` consumes the owner and returns no result.
+  Cleanup must work even after an allocation failure. Calls from cleanup
+  participate in [stack verification](../compiler/stack.md). For recursively
+  owned records the compiler can traverse structural field cleanup
+  iteratively. Custom recursive work still needs a bound.
+- A conforming allocator
   must accept deallocation of its valid live allocations without a recoverable
   failure. Unexpected failure to uphold that contract is a fatal runtime/allocator
-  fault; it does not restore a usable, possibly partially destroyed object.
+  fault. The partially destroyed object cannot be reused.
 - Fallible work such as saving, flushing, or committing has a separate `Result`
   operation. Developers may explicitly discard such errors, e.g. a failed WebSocket
   close handshake followed by local destruction. Destruction does not silently

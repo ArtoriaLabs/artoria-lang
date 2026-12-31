@@ -93,6 +93,7 @@ function from it gives that function no additional permissions.
 ```atl
 import std.raw
 
+@no_heap
 func replace_word(@borrow_mut word uint32, value uint32) uint32 {
 	unsafe {
 		ptr := raw.address(word)
@@ -132,7 +133,8 @@ struct Page {
 	var block uint8[4096]
 }
 
-func inspect(@borrow page Page) int64 {
+@pure
+func inspect(@borrow page Page) usize {
 	return page.block.len
 }
 

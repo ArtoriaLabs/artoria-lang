@@ -37,7 +37,7 @@ temp.write_text(data)?
   Use explicit calls for other cleanup methods such as `release()` and `join()`.
 
 ```atl
-func collect(size int64) Result<bytes> {
+func collect(size usize) Result<@owned bytes> {
 	pending data := bytes.new()?
 	data.resize(size)?
 	return data
@@ -46,33 +46,9 @@ func collect(size int64) Result<bytes> {
 
 ## Typed results
 
-```atl
-from std.generics import Any
-
-oneof Result<T Any = void, E Any = CommonError> {
-	Success(T)
-	Err(E)
-}
-
-oneof CommonError {
-	Overflow
-	DivisionByZero
-	Bounds
-	OutOfMemory
-	InvalidValue
-	Inexact
-	NotFound
-	IO
-	CapacityExceeded
-	InvalidArgument
-	AlreadyExists
-	PermissionDenied
-	Unsupported
-	TimedOut
-	Cancelled
-	AssertionFailed
-}
-```
+The built-in [`Result<T, E>`](../../src/stdlib/builtin.atl) has two cases,
+`Success(T)` and `Err(E)`. Its defaults are `void` and
+[`CommonError`](../../src/stdlib/errors/export.atl).
 
 - `void` has one zero-sized value. Plain `Result` omits both arguments.
   `Result<T>` omits only the error type. `E` can be any suitable payload
@@ -88,6 +64,9 @@ oneof CommonError {
 ## Propagation
 
 ```atl
+from std.errors import CommonError
+from std.time import Duration, Time
+
 oneof DatabaseError {
 	RecordNotFound
 	ConnectionUnavailable
@@ -96,25 +75,22 @@ oneof DatabaseError {
 oneof LoginError {
 	UserNotFound
 	InvalidPassword
-	AccountLocked(until Timestamp)
+	AccountLocked(until Time)
 	ServiceUnavailable
 	Floodwait(try_in Duration)
 	InternalError(cause CommonError)
 
-	@from_err
-	static func from_common(err CommonError) LoginError {
-		return LoginError.InternalError(err)
-	}
+	@from_err @pure
+	static func from_common(err CommonError) LoginError => LoginError.InternalError(err)
 
-	@from_err
-	static func from_database(err DatabaseError) LoginError {
-		return switch err {
-			.RecordNotFound => .UserNotFound,
-			.ConnectionUnavailable => .ServiceUnavailable,
-		}
+	@from_err @pure
+	static func from_database(err DatabaseError) LoginError => switch err {
+		.RecordNotFound => .UserNotFound,
+		.ConnectionUnavailable => .ServiceUnavailable,
 	}
 }
 
+@pure
 func check_rate(delay Duration) Result<void, LoginError> {
 	if delay.ns > 0 {
 		return_err LoginError.Floodwait(delay)
@@ -145,6 +121,7 @@ func check_rate(delay Duration) Result<void, LoginError> {
 ## Handling results
 
 ```atl
+@no_heap
 func retry_delay(result Result<void, LoginError>) Result<Duration, LoginError> {
 	switch result {
 		case .Success:

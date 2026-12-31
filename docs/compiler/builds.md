@@ -6,7 +6,11 @@
 - Returning from `func main()` exits with status zero. Use `func main() int32`
   to choose the status. Tests and benchmarks use generated entry points. Calls,
   callbacks, dispatch, cleanup and selected hooks determine which code and
-  storage a build needs. `check` also analyzes unused imported bodies.
+  storage a build needs. `check` checks unused bodies in the loaded project.
+  A normal import can leave unused parts of the SDK unloaded.
+- Native checks and builds enforce [stack safety](stack.md). Use
+  `atl stack-report -calls main.atl` to inspect paths and recursive limits.
+  `-timings` includes the time spent on stack analysis.
 - `atl check -all src/stdlib` checks every source in a directory tree for
   the selected target. It skips nested modules, hidden directories, tests
   and benchmarks. It does not link an application.
@@ -48,7 +52,7 @@ func parse_count(@borrow_mut t testing.T) Result {
 	t.check(count == 42, "unexpected count")
 }
 
-@bench
+@bench @no_heap
 func count_items(@borrow_mut b testing.B) {
 	for b.loop() {
 		b.checksum = unchecked(b.checksum + 1)

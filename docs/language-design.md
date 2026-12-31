@@ -1,39 +1,24 @@
 # Artoria language design
 
-These notes include proposals. Use the [executable suites](../tests) for current behavior.
+Artoria (ATL) is a statically typed native language. Compile `.atl`
+sources with `atl`. The [executable suites](../tests) exercise the
+rules below, including programs the compiler must reject.
 
-## Purpose
+## Design priorities
 
-- A strongly typed native language inspired from mature languages/ecosystems.
-- Add features for actual project needs. Avoid legacy features and speculative
-  generality; improve heavily used features instead.
-- Fast development builds and fast generated programs are both priorities.
-- Keep algorithms shared when only the data varies. Avoid specializing a
-  whole algorithm for each schema, even if the optimizer can merge it later.
-- Write less while retaining explicit control. Infer obvious information, such as
-  a local's type, and avoid temporary variables or wrappers with no useful purpose.
-- Explicitness should expose meaningful choices, not repetitive syntax. Frequently
-  used features such as string interpolation must stay concise and readable.
-- Separate host and target so new systems can supply their own platform modules.
-- Source extension `.atl`, compiler command `atl`.
-
-Intended projects:
-
-| Project | Local source | Motivation |
-| --- | --- | --- |
-| WGodot | `E:\woto\programming\cpp\wgodot` | Own Godot fork; C++ build times impede iteration, including after gd2cpp improved GDScript execution. |
-| freqtrade | `D:\aliwoto\programming\py\crypto\freqtrade` | Rewrite a growing Python codebase in ATL in future; work on `master_strategy.py` stalled despite using NumPy/pandas. |
-| Other backends | Various | Use Artoria for everyday project development. |
-
-The WGodot rewrite targets the engine's workloads. Even recent Godot versions
-carry legacy systems. Exclude the GDScript VM, ObjectDB, ClassDB, Godot's
-reflection system and `get_instance_id()`. Avoid reproducing anti-patterns
-such as a file dialog registering itself with an editor pool during
-construction. The owning window or dock decides where to attach it.
+- Keep rebuilds fast and generated code efficient, from interactive game
+  development to long-running services and freestanding systems.
+- Make ownership, errors and platform dependencies visible. Infer local
+  detail when it adds no useful choice for the reader.
+- Share algorithms across types and schemas where only the data varies.
+  Keep platform code separate so a project can supply its own services.
 
 ## Topics
 
 - [Compiler and native builds](compiler/builds.md)
+- [Stack safety, recursion and stack reports](compiler/stack.md)
+- [External calls and object libraries](compiler/interop.md)
+- [Freestanding images](compiler/firmware.md)
 - [Optimization levels and SSA inspection](compiler/optimization.md)
 - [Intermediate representation and external backends](compiler/backends.md)
 - [Declarations, enums, bitflags, generics and nullable values](language-design/syntax.md)
@@ -47,3 +32,5 @@ construction. The owning window or dock decides where to attach it.
 - [Imports, modules and dependencies](language-design/projects.md)
 - [Platform services and startup](language-design/platforms.md)
 - [Concurrency and embedded systems](language-design/concurrency.md)
+- [System services, databases and networking](language-design/stdlib/system.md)
+- [Hashing](language-design/stdlib/hashing.md)
