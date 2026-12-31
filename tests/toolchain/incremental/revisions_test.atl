@@ -1,0 +1,172 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, build, Profile, Optimization
+from suite.toolchain.incremental.checks import reference
+from std.text import StringBuilder
+from std.errors import CommonError
+from std.fs.path import Path
+from std.fs.file import File
+
+@private
+func largest(folder Path, names List<@owned string>, extension string) Result<usize?> {
+	var best usize?
+	var maximum int64
+	for index, name in names {
+		if Path(name).extension() == extension {
+			scoped path := folder.join(name)?
+			scoped file := File.open(path)?
+			size := file.size()?
+			if size > maximum {
+				best = index
+				maximum = size
+			}
+		}
+	}
+	return best
+}
+
+@private
+func corrupt(cache Path) Result {
+	scoped names := cache.files()?
+	extensions := string[4]{".syntax", ".ir", ".native", ".delta"}
+	for extension in extensions {
+		if index := largest(cache, names, extension)? {
+			scoped path := cache.join(names.at(index)?)?
+			scoped data := path.read_bytes()?
+			middle := data.len / 2
+			if middle < data.len {
+				data[middle] ^= 128
+				path.write_bytes(data)?
+			}
+		}
+	}
+}
+
+// Both checksums remain valid, but the content is under the wrong key.
+@private
+func exchange(cache Path) Result {
+	scoped names := cache.files()?
+	first := largest(cache, names, ".native")?
+	second := largest(cache, names, ".syntax")?
+	if first == null || second == null {
+		return_err CommonError.NotFound
+	}
+	scoped native := cache.join(names.at(first)?)?
+	scoped syntax := cache.join(names.at(second)?)?
+	scoped a := native.read_bytes()?
+	scoped b := syntax.read_bytes()?
+	native.write_bytes(b)?
+	syntax.write_bytes(a)?
+}
+
+@private
+func compare(project Project) Result<@owned string, Error> {
+	scoped image := project.build("world")?
+	assert(!image.cached)?
+	reference(project, image, "world")?
+	scoped result := image.run()?
+	result.require_exit()?
+	return result.stdout.clone()?
+}
+
+@private
+func revisions() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("world/atl.mod", "module world\n")?
+	project.write("world/scale.atl", `@pure @inline
+func scale(x int64) int64 => unchecked(x * 3)
+`)?
+	// Rebinding must disambiguate Tile.Value, Tile.Group.Value and
+	// the transparent alias in the file's outer scope.
+	project.write("world/grid.atl", `import world.scale
+from std.generics import Any
+from std.memory.layout import bit_cast
+interface Cell {
+	@pure func normalized() Self
+	@pure func read() Item
+	type Item Any
+}
+
+struct Tile {
+	@static @pure
+	func with_count(n int64) Value => Value{count: n}
+
+	struct Group {
+		struct Value {
+			var label byte
+		}
+	}
+
+	struct Value {
+		type Item = int64
+		var count int64
+
+		@pure func normalized() Tile.Value => this
+		@pure func read() Item => this.count
+	}
+}
+
+type Value = Tile.Value
+
+@pure
+func tile<T Cell>(value T) T.Item => value.normalized().read()
+
+@pure
+func step(x int64) int64 {
+	item := tile<Value>(Tile.with_count(x))
+	return scale . scale(bit_cast<int64>(int64[1]{item}))
+}
+`)?
+	scoped simulation := StringBuilder.new()?
+	simulation.write("from world.grid import step\n")?
+	for i in 0..160 {
+		simulation.write("@pure\nfunc work", i, "(x int64) int64 => step(unchecked(x + ", i, ")) ^ ", 17 * i, "\n")?
+	}
+	simulation.write("@pure\nfunc update(x int64) int64 {\n")?
+	for i in 0..160 {
+		simulation.write("\tx = work", i, "(x)\n")?
+	}
+	simulation.write("\treturn x\n}\n")?
+	project.write("world/simulation.atl", simulation.text())?
+	project.write("world/offset.atl", "@pure\nfunc offset() int64 => 5\n")?
+	const body = `func main() int32 {
+	println(update(offset()))
+	return 0
+}
+`
+	const update = "from world.simulation import update\n"
+	const offset = "from world.offset import offset\n"
+	scoped original := f"{update}{offset}{body}"?
+	project.write("world/main.atl", original)?
+	scoped value := compare(project)?
+	scoped reversed := f"{offset}{update}{body}"?
+	project.write("world/main.atl", reversed)?
+	scoped repeated := compare(project)?
+	assert(value == repeated)?
+	project.write("world/scale.atl", "@pure @inline\nfunc scale(x int64) int64 => unchecked(x * 3 + 1)\n")?
+	scoped changed := compare(project)?
+	assert(value != changed)?
+	project.write("world/offset.atl", `@pure
+func base_value() int64 => 12
+
+@pure
+func offset() int64 => base_value()
+`)?
+	scoped shifted := compare(project)?
+	corrupt(project.cache)?
+	project.write("world/offset.atl", "@pure\nfunc offset() int64 => 7\n")?
+	scoped recovered := compare(project)?
+	exchange(project.cache)?
+	project.write("world/offset.atl", "@pure\nfunc offset() int64 => 9\n")?
+	scoped repaired := compare(project)?
+	assert(shifted != recovered && recovered != repaired)?
+}
+
+@test
+@build(inputs: "", profiles: Profile.release, optimization: Optimization.O2 | Optimization.O3, verify_ir: true)
+func optimized_revisions() Result<void, Error> => revisions()
+
+@test
+@build(inputs: "", profiles: Profile.debug, optimization: Optimization.O0, verify_ir: true)
+func debug_revisions() Result<void, Error> => revisions()

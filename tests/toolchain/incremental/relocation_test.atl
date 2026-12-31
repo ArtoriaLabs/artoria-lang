@@ -1,0 +1,132 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, Build, build, Optimization, Profile
+from std.fs.file import File, OpenMode
+from std.fs.path import Path
+from std.os.process import Child
+from std.errors import CommonError
+from suite.toolchain.incremental.checks import same, expect_output
+
+@private const original = "source/game"
+@private const relocated = "moved 计数/game"
+
+@private
+func cached_file(folder Path, extension string) Result<@owned Path> {
+	scoped names := folder.files()?
+	for name in names {
+		if Path(name).extension() == extension {
+			return folder.join(name)
+		}
+	}
+	return_err CommonError.NotFound
+}
+
+// Damage of the same size and a truncated receipt must each force
+// independent recovery, even when the checkout moved between builds.
+@private
+func recovery(project Project, expected Build) Result {
+	// Windows stores the linkable object to avoid reopening a new PE.
+	extension := expected.native && expected.binary_path.extension() == ".exe" ? ".o" : expected.binary_path.extension()
+	scoped artifact := cached_file(project.cache, extension)?
+	scoped data := artifact.read_bytes()?
+	middle := data.len / 2
+	if middle >= data.len {
+		return_err CommonError.InvalidValue
+	}
+	data[middle] ^= 1
+	artifact.write_bytes(data)?
+	scoped repaired := project.build(relocated)?
+	assert(!repaired.cached)?
+	same(repaired, expected)?
+	scoped graph := cached_file(project.cache, ".deps")?
+	graph.write_text("truncated")?
+	scoped restored := project.build(original)?
+	assert(!restored.cached)?
+	same(restored, expected)?
+}
+
+@private
+func modes(project Project) Result {
+	scoped first := project.build(original, profile: Profile.debug)?
+	scoped second := project.build(relocated, profile: Profile.debug)?
+	assert(!first.cached && !second.cached)?
+	scoped fresh := project.build(relocated, profile: Profile.debug, cache_dir: "clean")?
+	same(second, fresh)?
+	scoped optimized := project.build(original, optimization: Optimization.O2)?
+	scoped hit := project.build(relocated, optimization: Optimization.O2)?
+	assert(!optimized.cached && hit.cached)?
+	same(optimized, hit)?
+}
+
+@private
+func compile_batch(project, race Project, expected, edited Build, count usize) Result {
+	scoped children := List<@owned Child>.new(count)?
+	scoped directory := race.root.temporary_directory()?
+	for i in usize(0)..count {
+		scoped source := project.path(i % 2 == 0 ? original : relocated)?
+		scoped name := f"game-{i}.exe"?
+		scoped output := directory.join(name)?
+		scoped cmd := race.tool("build", "-o", string(output), string(source), string(project.standard))?
+		children.append(cmd.start()?)?
+	}
+	for index in usize(0)..children.len {
+		assert(children[index].wait(timeout_ms: 60000)? == 0)?
+		scoped name := f"game-{index}.exe"?
+		scoped output := directory.join(name)?
+		scoped image := output.read_bytes()?
+		scoped reference := index % 2 == 0 ? expected.binary_path.read_bytes()? : edited.binary_path.read_bytes()?
+		assert(image.view() == reference.view())?
+	}
+}
+
+@private
+func set_stamp(path Path, stamp int64) Result {
+	scoped file := File.open(path, OpenMode.read_write)?
+	file.set_modified_ns(stamp)?
+	file.close()?
+	scoped reopened := File.open(path)?
+	assert(reopened.modified_ns()? == stamp)?
+}
+
+@test
+@build(inputs: "", profiles: Profile.release, optimization: Optimization.O1)
+func relocated_checkout() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("source/game/atl.mod", "module game\nrequire ../engine\n")?
+	project.write("source/game/main.atl", `from engine.core import score
+func main() int32 {
+	println(score())
+	return 0
+}
+`)?
+	project.write("source/engine/atl.mod", "module engine\n")?
+	project.write("source/engine/core.atl", "@pure\nfunc score() int32 => 42\n")?
+	scoped source := project.path("source")?
+	project.copy_tree(source, "moved 计数")?
+	scoped dependency := project.path("moved 计数/engine/core.atl")?
+	const stamp int64 = 1700000000000000000
+	set_stamp(dependency, stamp)?
+	scoped first := project.build(original)?
+	scoped second := project.build(relocated)?
+	assert(!first.cached && second.cached)?
+	same(first, second)?
+	recovery(project, first)?
+	modes(project)?
+
+	// Same size and same timestamp. Only the dependency contents change.
+	dependency.write_text("@pure\nfunc score() int32 => 43\n")?
+	set_stamp(dependency, stamp)?
+	scoped edited := project.build(relocated)?
+	assert(!edited.cached)?
+	scoped fresh := project.build(relocated, cache_dir: "cold")?
+	same(edited, fresh)?
+	expect_output(first, "42")?
+	expect_output(edited, "43")?
+
+	// Independent builds use the same logical names and one cache.
+	scoped race := Project.temporary()?
+	compile_batch(project, race, first, edited, 4)?
+	compile_batch(project, race, first, edited, 4)?
+	compile_batch(project, race, first, edited, 2)?
+}

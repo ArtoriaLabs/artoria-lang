@@ -1,0 +1,96 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, build, Cpu, Inspect, Profile, Optimization, Targets
+from std.testing.compiler.assembly.amd64 import Opcode, Args
+from std.collections.maps.fixed import FixedMap
+from suite.toolchain.incremental.checks import reference, same
+
+@private type Masks = FixedMap<int64, bool, 2>
+
+@private
+func shuffle_masks(project Project) Result<Masks> {
+	scoped image := project.inspect("lanes/main.atl", Inspect.assembly | Inspect.ssa)?
+	var masks Masks
+	functions := image.functions()?
+	for item := functions.next()? {
+		code := image.amd64(item.name)?
+		for ins in code.instructions() {
+			if ins.op == Opcode.pshufb {
+				assert(ins.args == Args.load && ins.target != 0)?
+				masks.set(ins.target, true)?
+			}
+		}
+	}
+	return masks
+}
+
+// Inspect instructions without assuming that the machine running the
+// compiler can execute the selected instruction set.
+@test
+@build(inputs: "", targets: Targets.linux_amd64, profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func cpu_profiles() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("lanes/atl.mod", "module lanes\n")?
+	project.write("lanes/sample.atl", `from std.simd import U32x4, rotate_right_u32x4 as rotate
+
+@pure
+func sample(input U32x4) int32 {
+	a := rotate(input, 8)
+	b := rotate(input, 16)
+	x := a.get(1) ?? 0
+	y := b.get(3) ?? 0
+	return int32.wrap(x ^ y)
+}
+`)?
+	const imports = "from lanes.config import seed\nfrom lanes.sample import sample\n"
+	scoped entry := f"{imports}@pure\nfunc main() int32 => sample(seed())\n"?
+	project.write("lanes/main.atl", entry)?
+	project.write("lanes/config.atl", `from std.simd import U32x4
+@pure
+func seed() U32x4 => U32x4{1, 2, 3, 4}
+`)?
+	scoped folder := project.path("lanes")?
+	scoped output := project.path("default")?
+	scoped result := project.cli("build", "-release", "-O2", "-verify-ir", "-target", "linux-amd64",
+		"-cache", string(project.cache), "-o", string(output), string(folder))?
+	result.require_exit()?
+	project.cpu = Cpu.baseline
+	scoped baseline := project.build("lanes")?
+	assert(baseline.cached)?
+	assert((shuffle_masks(project)?).len == 0)?
+
+	project.cpu = Cpu.amd64_v2
+	scoped specialized := project.build("lanes")?
+	assert(!specialized.cached)?
+	before := shuffle_masks(project)?
+	assert(before.len == 2)?
+	reference(project, specialized, "lanes")?
+	project.cpu = Cpu.baseline
+	scoped restored := project.build("lanes")?
+	assert(restored.cached)?
+	same(baseline, restored)?
+
+	// Both masks move. Only sample can reuse native code.
+	scoped changed := f"{imports}@pure\nfunc main() int32 => sample(seed()) ^ 1\n"?
+	project.write("lanes/main.atl", changed)?
+	project.write("lanes/config.atl", `from std.simd import U32x4, add_u32x4 as add
+const offsets = U32x4{7, 8, 9, 10}
+
+@pure
+func initial() U32x4 => U32x4{11, 12, 13, 14}
+
+@pure
+func seed() U32x4 => add(initial(), offsets)
+`)?
+	project.cpu = Cpu.amd64_v2
+	scoped edited := project.build("lanes")?
+	reuse := (edited.module("lanes")?).native
+	assert(!edited.cached && reuse.hits == 1 && reuse.misses == 3)?
+	after := shuffle_masks(project)?
+	assert(after.len == 2)?
+	for symbol in before.keys() {
+		assert(!after.contains(symbol))?
+	}
+	reference(project, edited, "lanes")?
+}
