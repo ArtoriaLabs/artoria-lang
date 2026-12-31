@@ -1,8 +1,15 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.testing.compiler import Fixture, build, Optimization, Inspect, Profile, UnitTests
+from std.testing.compiler.ssa import Graph, Stage, Kind, Operation, Operator, Role
+from std.generics import name_of
+from std.collections import Slice
 from std.errors import CommonError
 from std.memory.layout import bit_cast
+
+@test
+const units = UnitTests{inputs: "", profiles: Profile.all, optimization: Optimization.all, verify_ir: true}
 
 var ticks int64
 @no_heap
@@ -642,4 +649,117 @@ func relative_addresses() Result {
 	values[0] = 7
 	values[255] = 32
 	assert(wrap_index(values, 255)? == 39)?
+}
+
+@private @no_heap
+func has_block_load(graph Graph) bool {
+	for inst in graph.instructions() {
+		if !inst.dead && inst.kind == Kind.load && (inst.width == 16 || inst.width == 32) {
+			return true
+		}
+	}
+	return false
+}
+
+@private @no_heap
+func indirect_accesses(graph Graph, kind Kind, dead bool = false) Result<usize> {
+	var count usize
+	for inst in graph.instructions() {
+		if inst.dead == dead && inst.kind == kind && inst.indirect {
+			checked(count++)?
+		}
+	}
+	return count
+}
+
+@test @no_heap
+@build(inputs: "", optimization: Optimization.O0 | Optimization.O3, inspect: Inspect.ssa)
+func forwarding_and_snapshots(@borrow_mut fixture Fixture) Result {
+	original := fixture.optimization == Optimization.O0
+	assert((fixture.ssa(name_of(local_store), Stage.scalar)?).contains(Operation.branch) == original)?
+	assert(has_block_load(fixture.ssa(name_of(joined), Stage.scalar)?) == original)?
+	forwarded := string[3]{name_of(read_after_disjoint_store), name_of(read_after_join), name_of(nested_fields)}
+	for name in forwarded {
+		reads := indirect_accesses(fixture.ssa(name, Stage.scalar)?, Kind.load)?
+		assert((reads > 0) == original)?
+	}
+	if original {
+		assert(has_block_load(fixture.ssa(name_of(Slice<byte>.get_le), Stage.scalar)?))?
+		return
+	}
+
+	assert((fixture.ssa(name_of(joined_store), Stage.scalar)?).contains(Operation.branch))?
+	assert(has_block_load(fixture.ssa(name_of(late_argument), Stage.scalar)?))?
+	masked := fixture.ssa(name_of(masked_digit), Stage.scalar)?
+	assert(!masked.contains(Operation.branch) && masked.count_kind(Kind.element) > 0)?
+	variable := fixture.ssa(name_of(variable_digit), Stage.scalar)?
+	assert(variable.branches(Operator.greater_equal, 8)? == 1 && variable.count(Operation.branch) == 1)?
+
+	windows := string[2]{name_of(read_window), name_of(window_fields)}
+	for name in windows {
+		graph := fixture.ssa(name, Stage.scalar)?
+		lower := graph.branches(Operator.less, 8)?
+		upper := graph.branches(Operator.greater, 8)?
+		assert(checked(lower + upper)? == 2)?
+		assert(graph.count(Operation.branch) == 2 && graph.count_kind(Kind.element) > 0)?
+		assert(!has_block_load(graph))?
+	}
+
+	// Only the length of this private, overwritten window is observable.
+	changed := fixture.ssa(name_of(change_window), Stage.scalar)?
+	assert(changed.branches(Operator.less, 8)? == 1 && changed.count(Operation.branch) == 1)?
+	assert(changed.count_kind(Kind.element) == 0)?
+}
+
+@test @no_heap
+@build(inputs: "", optimization: Optimization.O3, inspect: Inspect.ssa)
+func element_and_field_versions(@borrow_mut fixture Fixture) Result {
+	expanded := fixture.ssa(name_of(pair_at), Stage.initial)?
+	scalar := fixture.ssa(name_of(pair_at), Stage.scalar)?
+	assert(expanded.branches(Operator.greater_equal, 8)? == 4 && expanded.count_kind(Kind.element) == 4)?
+	assert(scalar.branches(Operator.greater_equal, 8)? == 2 && scalar.count_kind(Kind.element) == 2)?
+	assert((fixture.ssa(name_of(neighbors), Stage.scalar)?).count_kind(Kind.element) == 2)?
+	assert((fixture.ssa(name_of(update_neighbors), Stage.scalar)?).count_kind(Kind.element) == 2)?
+	assert((fixture.ssa(name_of(invalidated), Stage.scalar)?).branches(Operator.greater_equal, 8)? == 2)?
+
+	independent := string[4]{
+		name_of(independent_fields), name_of(changed_field), name_of(expanded_fields), name_of(expanded_change),
+	}
+	for name in independent {
+		assert(indirect_accesses(fixture.ssa(name, Stage.scalar)?, Kind.load)? == 1)?
+	}
+	assert(indirect_accesses(fixture.ssa(name_of(conditional_update), Stage.scalar)?, Kind.load)? == 2)?
+	assert(indirect_accesses(fixture.ssa(name_of(read_after_replacement), Stage.scalar)?, Kind.load)? > 0)?
+	assert(indirect_accesses(fixture.ssa(name_of(read_across_loop), Stage.scalar)?, Kind.load)? > 0)?
+}
+
+@test @no_heap
+@build(inputs: "", optimization: Optimization.O3, inspect: Inspect.ssa)
+func observable_writes(@borrow_mut fixture Fixture) Result {
+	replaced := string[4]{name_of(overwrite), name_of(replace_on_both_paths), name_of(save_constant), name_of(save_result)}
+	for name in replaced {
+		assert(indirect_accesses(fixture.ssa(name, Stage.scalar)?, Kind.assign, dead: true)? == 1)?
+	}
+	assert(indirect_accesses(fixture.ssa(name_of(loop_with_final_store), Stage.scalar)?, Kind.assign, dead: true)? == 2)?
+	observed := string[3]{name_of(observe_on_one_path), name_of(replace_after_loop), name_of(observe_between_stores)}
+	for name in observed {
+		assert(indirect_accesses(fixture.ssa(name, Stage.scalar)?, Kind.assign, dead: true)? == 0)?
+	}
+
+	// Only a mutating call supplies a new memory version to a load.
+	graph := fixture.ssa(name_of(overwrite), Stage.scalar)?
+	var version uint32?
+	for inst in graph.instructions() {
+		if !inst.dead && inst.kind == Kind.load {
+			if id := inst.operand(Role.memory) {
+				if (graph.instruction(id)?).operation == Operation.direct {
+					if previous := version {
+						assert(previous == id)?
+					}
+					version = id
+				}
+			}
+		}
+	}
+	assert(version != null)?
 }

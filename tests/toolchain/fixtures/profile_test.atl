@@ -1,0 +1,120 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.generics import name_of
+from std.testing.compiler import Fixture, Project, build, Optimization, Inspect
+from std.testing.compiler.ssa import Operation
+from std.encoding.binary.reader import input_at
+
+@private @no_heap
+func worker_counts(data byte[]) Result {
+	assert(data.starts_with(b"ATLPGO01"))?
+	reader := input_at(data, 40)?
+	var calls usize
+	var common, rare bool
+	for reader.remaining() != 0 {
+		switch reader.read_le<uint64>()? {
+			case 8188:
+				checked(calls++)?
+			case 8178:
+				common = true
+			case 11:
+				rare = true
+		}
+	}
+	assert(calls >= 2 && common && rare)?
+}
+
+@test
+@build(inputs: "", optimization: Optimization.O3, inspect: Inspect.ssa)
+func profile_guided_inlining(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped source := project.path("main.atl")?
+	scoped binary := project.path(fixture.binary_path.name())?
+	scoped profile := project.path("training run.atlp")?
+	scoped subject := fixture.subject()?
+	source.write_text(subject)?
+	scoped train := project.cli("build", "-O1", "-verify-ir", "-cache", string(project.cache),
+		"-profile-generate", string(profile), "-o", string(binary), string(source))?
+	train.require_exit()?
+	scoped test_run := project.program(binary)?
+	test_run.arg("return-nonzero")?
+	scoped exit := test_run.capture(timeout_ms: 10000)?
+	exit.require_exit(12)?
+	scoped data := profile.read_bytes()?
+	worker_counts(data)?
+
+	scoped trained := project.inspect("main.atl", Inspect.ssa, feedback: string(profile))?
+	hot := name_of(sample)
+	cold := name_of(exercise)
+	before := (fixture.ssa(hot)?).count(Operation.direct)
+	after := (trained.ssa(hot)?).count(Operation.direct)
+	assert(before == checked(after + 1)?)?
+	assert((fixture.ssa(cold)?).count(Operation.direct) == (trained.ssa(cold)?).count(Operation.direct))?
+	scoped result := trained.run()?
+	result.require_exit()?
+
+	// A same-path edit must invalidate the cached build.
+	project.expect("build", "-profile-use", string(profile), "-o", string(binary), string(source))?
+	assert(data.len > 0)?
+	profile.write_bytes(data[..data.len - 1])?
+	mismatch := "optimization profile does not match"
+	project.reject(mismatch, "build", "-profile-use", string(profile), "-o", string(binary), string(source))?
+	profile.write_bytes(data)?
+	scoped object := project.path("bad.o")?
+	project.reject(mismatch, "obj", "-profile-use", string(profile), "-D", "DIFFERENT", "-o", string(object), string(source))?
+	if fixture.target.ends_with("amd64") {
+		scoped other := project.cli("obj", "-O3", "-profile-use", string(profile), "-cpu", "amd64-v2",
+			"-o", string(object), string(source))?
+		other.require_exit(1)?
+		assert(other.stderr.contains(mismatch))?
+	}
+	if pair := subject.cut("4094") {
+		source.write_text(f"{pair.before}4093{pair.after}"?)?
+	} else {
+		assert(false)?
+	}
+	project.reject(mismatch, "build", "-profile-use", string(profile), "-o", string(binary), string(source))?
+}
+
+#fixture
+import std.thread
+import std.os.arguments as os
+
+@pure
+func adjust(x int64) int64 {
+	v := unchecked(x * 5)
+	if x < 5 {
+		return unchecked(v + 17)
+	}
+	return unchecked(v - 1)
+}
+
+@pure
+func sample(limit int64) Result<int64> {
+	var total int64
+	for i in int64(0)..limit {
+		if i < 4094 {
+			total = unchecked(total + adjust(i))
+		} else {
+			total = unchecked(total + 1)
+		}
+	}
+	return total
+}
+
+func exercise() Result {
+	pending first := thread.start(sample, int64(4096))?
+	pending next := thread.start(sample, int64(4096))?
+	assert(thread.join(move(first))? == 41887853)?
+	assert(thread.join(move(next))? == 41887853)?
+	// This call remains cold despite sharing a callee with both workers.
+	assert(adjust(4) == 37)?
+}
+
+func main() int32 {
+	if exercise() is Result.Err {
+		return 1
+	}
+	return os.arg_count() > 0 ? 12 : 0
+}

@@ -1,0 +1,155 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Check the reported dominators independently of the compiler's tree
+// algorithm. Each pass solves 64 columns of the dominance relation.
+// Scratch storage stays linear in the block and edge ID ranges.
+from std.testing.compiler.ssa import Graph, Instruction, Operation, Kind, Location, Role
+
+@private
+struct Node {
+	var live bool
+	var incoming usize
+	var parent uint32
+	var column uint64
+}
+
+@private
+struct Arc {
+	var live bool
+	var from_id, to_id, last_phi uint32
+}
+
+@private @pure
+func bit(id, group uint32) uint64 => (id >> 6) == group ? uint64(1) << (id & 63) : 0
+
+@private @no_heap
+func solve(@borrow_mut nodes Node[], order uint32[], arcs Arc[], group uint32) Result {
+	for id in order {
+		@borrow_mut row := nodes.at_mut(id)?
+		row.column = id == 0 ? bit(0, group) : ~uint64(0)
+	}
+	// Intersections only lose bits. A successor always dominates itself.
+	changed := true
+	for changed {
+		changed = false
+		for arc in arcs {
+			if !arc.live {
+				continue
+			}
+			incoming := (nodes.at(arc.from_id)?).column | bit(arc.to_id, group)
+			@borrow_mut target := nodes.at_mut(arc.to_id)?
+			current := target.column & incoming
+			if current != target.column {
+				target.column = current
+				changed = true
+			}
+		}
+	}
+	for id in order {
+		if id == 0 {
+			continue
+		}
+		row := nodes.at(id)?
+		parent := nodes.at(row.parent)?
+		assert(parent.live && parent.column == (row.column ^ bit(id, group)))?
+	}
+}
+
+// Running must see the incoming memory on entry and the prior advance
+// on a loop back edge. An arbitrary memory join is insufficient.
+@private @no_heap
+func memory_cycle(graph Graph, phi Instruction, nodes Node[], arcs Arc[]) Result {
+	assert(phi.input_count() == 2 && graph.count(Operation.direct) == 2)?
+	var initial, carried bool
+	for arg in phi.inputs() {
+		arc := arcs.at(arg.edge)?
+		source := nodes.at(arc.from_id)?
+		value := graph.instruction(arg.value)?
+		if (source.column & bit(phi.block, phi.block >> 6)) == 0 {
+			assert(value.block == 0 && value.kind == Kind.entry && value.location == Location.memory)?
+			initial = true
+		} else {
+			assert(value.operation == Operation.direct)?
+			if id := value.operand(Role.memory) {
+				test := graph.instruction(id)?
+				assert(test.block == phi.block && test.operation == Operation.direct)?
+				assert((test.operand(Role.memory) ?? 0) == phi.id)?
+				carried = true
+			}
+		}
+	}
+	assert(initial && carried)?
+}
+
+func verify(graph Graph, pump bool) Result {
+	var last, edge_limit uint32
+	for block in graph.blocks() {
+		if block.id > last {
+			last = block.id
+		}
+		for edge in block.edges() {
+			if edge.id >= edge_limit {
+				edge_limit = checked(edge.id + 1)?
+			}
+		}
+	}
+	scoped nodes := List<Node>.new()?
+	scoped order := List<uint32>.new(graph.block_count)?
+	scoped arcs := List<Arc>.new()?
+	nodes.resize(checked(usize(last) + 1)?)?
+	arcs.resize(usize(edge_limit))?
+	for block in graph.blocks() {
+		order.append(block.id)?
+		@borrow_mut row := nodes.at_mut(block.id)?
+		assert(!row.live)?
+		row.live = true
+		row.parent = block.dominator
+	}
+	for block in graph.blocks() {
+		for edge in block.edges() {
+			@borrow_mut arc := arcs.at_mut(edge.id)?
+			assert(!arc.live && edge.target != 0)?
+			arc.live = true
+			arc.from_id = block.id
+			arc.to_id = edge.target
+			@borrow_mut target := nodes.at_mut(edge.target)?
+			assert(target.live)?
+			checked(target.incoming++)?
+		}
+	}
+	root := nodes.at(0)?
+	assert(root.live && root.parent == 0)?
+	for id in order {
+		assert(id == 0 || (nodes.at(id)?).incoming > 0)?
+	}
+
+	// Each argument must refer to a different edge into this block.
+	// Distinct edges from one predecessor remain distinct.
+	for phi in graph.instructions() {
+		if phi.kind != Kind.phi {
+			continue
+		}
+		assert(phi.input_count() == (nodes.at(phi.block)?).incoming)?
+		for arg in phi.inputs() {
+			assert(arg.role == Role.incoming)?
+			@borrow_mut arc := arcs.at_mut(arg.edge)?
+			assert(arc.live && arc.to_id == phi.block && arc.last_phi != phi.id)?
+			arc.last_phi = phi.id
+		}
+	}
+
+	var checked_memory bool
+	for group in uint32(0)..((last >> 6) + 1) {
+		solve(nodes.view_mut(), order, arcs, group)?
+		if pump {
+			for phi in graph.instructions() {
+				if phi.kind == Kind.phi && phi.location == Location.memory && (phi.block >> 6) == group {
+					memory_cycle(graph, phi, nodes, arcs)?
+					checked_memory = true
+				}
+			}
+		}
+	}
+	assert(!pump || checked_memory)?
+}

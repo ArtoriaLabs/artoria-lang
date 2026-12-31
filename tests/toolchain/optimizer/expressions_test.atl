@@ -1,0 +1,209 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project, Optimization, Inspect, Targets, build
+from std.testing.random import Generator
+from std.text import StringBuilder
+from std.errors import CommonError
+
+// Compare the generated loop to an independently evaluated scalar tree.
+// Each expression has a column of reference values and its source spelling.
+@private
+enum Op: byte {
+	add, sub, mul, xor, either, both
+
+	@pure
+	func symbol() string => switch this {
+		.add => "+",
+		.sub => "-",
+		.mul => "*",
+		.xor => "^",
+		.either => "|",
+		.both => "&",
+	}
+
+	@pure
+	func apply(a, b uint64) uint64 => switch this {
+		.add => unchecked(a + b),
+		.sub => unchecked(a - b),
+		.mul => unchecked(a * b),
+		.xor => a ^ b,
+		.either => a | b,
+		.both => a & b,
+	}
+}
+
+@private type Column = uint64[129]
+
+@private
+struct Terms {
+	var text List<@owned string>
+	var columns List<Column>
+	var mask uint64
+
+	@no_heap
+	func new(width usize) {
+		pending this.text = List<@owned string>.new()?
+		pending this.columns = List<Column>.new()?
+		if width == 0 || width > 64 {
+			return_err CommonError.InvalidArgument
+		}
+		this.mask = ~uint64(0) >> (64 - width)
+	}
+
+	@no_heap
+	func destroy() {
+		this.columns.destroy()
+		this.text.destroy()
+	}
+
+	func add(@owned label string, values Column) Result<usize> {
+		index := this.columns.len
+		this.text.append(move(label))?
+		this.columns.append(values)?
+		return index
+	}
+
+	func join(@borrow_mut rng Generator, left, right usize) Result<usize> {
+		op := Op.new(byte.try_from(rng.below(6)?)?)?
+		pending label := f"({this.text.at(left)?} {op.symbol()} {this.text.at(right)?})"?
+		@borrow a := this.columns.at(left)?
+		@borrow b := this.columns.at(right)?
+		var values Column
+		for i in usize(0)..values.len {
+			values[i] = op.apply(a[i], b[i]) & this.mask
+		}
+		return this.add(move(label), values)
+	}
+}
+
+@private
+func literal(@borrow_mut out StringBuilder, kind string, values Column, size usize) Result {
+	out.write(kind, "[", size, "]{")?
+	for i in usize(0)..size {
+		if i != 0 {
+			out.write(", ")?
+		}
+		out.write(values.at(i)?)?
+	}
+	out.write("}\n")?
+}
+
+@private
+func kernel(@borrow_mut rng Generator, @borrow_mut out StringBuilder, width, index usize) Result {
+	lanes := checked(128 / width)?
+	sizes := usize[10]{1, checked(lanes - 1)?, lanes, checked(lanes + 1)?, 31, 41, 64, 67, 97, 129}
+	size := sizes[index % 10]
+	streams := 1 + index % 3
+	constants := (index % 7 + 4) % 7
+	scoped kind := f"uint{width}"?
+	scoped name := f"map_{width}_{index}"?
+	scoped terms := Terms.new(width)?
+	scoped args := StringBuilder.new()?
+	scoped bindings := StringBuilder.new()?
+	scoped loads := StringBuilder.new()?
+	scoped factors := List<usize>.new()?
+	names := string[3]{"out", "x", "y"}
+	out.write("@no_heap\nfunc ", name, "(")?
+	for i in usize(0)..streams {
+		field := names.at(i)?
+		if i != 0 {
+			out.write(", ")?
+			args.write(", ")?
+		}
+		out.write(i == 0 ? "@borrow_mut " : "@borrow ", field, " ", kind, "[", size, "]")?
+		args.write(field)?
+		var values Column
+		for j in usize(0)..size {
+			values.set(j, rng.next_u64() & terms.mask)?
+		}
+		bindings.write("\t", field, " := ")?
+		literal(bindings, kind, values, size)?
+		loads.write("\t\t", field, "_value := ", field, "[i]\n")?
+		_ = terms.add(f"{field}_value"?, values)?
+	}
+	for i in usize(0)..constants {
+		value := (rng.next_u64() & terms.mask) | 1
+		out.write(", factor_", i, " ", kind)?
+		args.write(", ", value)?
+		var values Column
+		for @borrow_mut slot in values {
+			slot = value
+		}
+		factors.append(terms.add(f"factor_{i}"?, values)?)?
+	}
+	out.write(") Result {\n\tfor i in int64(0)..", size, " {\n", loads)?
+	leaves := terms.columns.len
+	// Start with a right-nested tree, then vary sharing, invariant
+	// arguments and evaluation pressure independently.
+	value := streams - 1
+	for i in usize(1)..streams {
+		value = terms.join(rng, streams - 1 - i, value)?
+	}
+	if index % 4 == 3 {
+		out.write("\t\tshared := unchecked(", terms.text.at(value)?, ")\n")?
+		column := terms.columns.at(value)?
+		shared := terms.add("shared".clone()?, column)?
+		child := terms.join(rng, shared, 0)?
+		value = terms.join(rng, shared, child)?
+	}
+	for i in usize(0)..(index % 6) {
+		factors.append(rng.below(leaves)?)?
+	}
+	var start usize
+	if index % 3 == 1 {
+		for start < factors.len && factors.len - start > 1 {
+			left := factors.at(start)?
+			right := factors.at(start + 1)?
+			factors.append(terms.join(rng, left, right)?)?
+			start += 2
+		}
+	}
+	for i in start..factors.len {
+		factor := factors[i]
+		value = index % 3 == 0 ? terms.join(rng, factor, value)? : terms.join(rng, value, factor)?
+	}
+	out.write("\t\tout[i] = unchecked(", terms.text.at(value)?, ")\n\t}\n}\n\n")?
+	out.write("@test @pure\nfunc check_", width, "_", index, "() Result {\n", bindings)?
+	out.write("\t", name, "(", args, ")?\n\texpected := ")?
+	literal(out, kind, terms.columns.at(value)?, size)?
+	out.write("\tfor i in int64(0)..", size, " {\n\t\tassert(out[i] == expected[i])?\n\t}\n}\n\n")?
+}
+
+@test
+@build(inputs: "", targets: Targets.host | Targets.linux_amd64 | Targets.linux_arm64,
+	optimization: Optimization.O3, verify_ir: true)
+func generated_expressions(@borrow_mut fixture Fixture) Result<void, Error> {
+	rng := Generator.seeded(48067)
+	scoped code := StringBuilder.new()?
+	widths := usize[4]{8, 16, 32, 64}
+	for width in widths {
+		for i in usize(0)..21 {
+			kernel(rng, code, width, i)?
+		}
+	}
+	scoped project := Project.temporary()?
+	project.write("expressions_test.atl", code.text())?
+	scoped optimized := project.inspect("expressions_test.atl", Inspect.ssa, tests: true)?
+	functions := optimized.functions()?
+	var packed, total usize
+	for item := functions.next()? {
+		if item.name.starts_with("map_") {
+			checked(total++)?
+			if item.graph.has_vectors() {
+				checked(packed++)?
+			}
+		}
+	}
+	assert(total == 84)?
+	if fixture.target.ends_with("amd64") || fixture.target.ends_with("arm64") {
+		assert(checked(packed * 3)? >= total)?
+	}
+	if fixture.runnable {
+		scoped baseline := optimized.build(Optimization.O0)?
+		scoped scalar := baseline.run()?
+		scalar.require_exit()?
+		scoped vector := optimized.run()?
+		vector.require_exit()?
+	}
+}
