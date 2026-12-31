@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Flatten inline fields in reverse declaration order. Stop at lists,
+// whose element plans are interned separately. A recursive element type
+// thus adds a link to an existing plan, never an inline expansion.
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.model import Model, Type, Form, Mode
+from std.abi.lifetime import Drop
+from std.encoding.endian import append_le
+
+@private
+struct Visit {
+	var typ, at int64
+	var condition Drop
+	var selector, width, tag int64
+	var fixup usize
+}
+
+struct Link {
+	var typ int64
+	var instruction usize
+}
+
+@private
+func emit_step(@borrow_mut out bytes, op Drop, at int64, link int64 = 0,
+				width int64 = 0, tag int64 = 0) Result {
+	append_le(out, uint8(op))?
+	append_le(out, uint8.try_from(width)?)?
+	append_le(out, uint16(0))?
+	append_le(out, uint32.try_from(at)?)?
+	append_le(out, int32.try_from(link)?)?
+	append_le(out, uint32.try_from(tag)?)?
+}
+
+struct Builder {
+	@private var visits List<Visit>
+	var links List<Link>
+
+	@no_heap
+	func new() {
+		pending this.visits = List<Visit>.new()?
+		pending this.links = List<Link>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.links.destroy()
+		this.visits.destroy()
+	}
+
+	@private
+	func members(m Model, @borrow t Type, base_offset int64) Result {
+		member := m.node(t.decl).left
+		for member != 0 {
+			n := m.tree.node(member)
+			if n.op == Op.field || n.op == Op.variant {
+				var guard Visit
+				current := member
+				if n.op == Op.variant {
+					guard.condition = Drop.choice
+					guard.selector = checked(base_offset + t.count)?
+					guard.width = m.typ(t.elem).size
+					guard.tag = m.param_info(t.decl, member).offset
+					current = n.left
+				}
+				for current != 0 {
+					info := m.param_info(t.decl, current)
+					if info.mode == Mode.owner {
+						guard.typ = info.typ
+						guard.at = checked(base_offset + info.offset)?
+						this.visits.append(guard)?
+					}
+					if n.op == Op.field {
+						break
+					}
+					current = m.tree.node(current).next
+				}
+			}
+			member = n.next
+		}
+	}
+
+	// The key starts with a zero marker to separate it from reflection
+	// descriptors. Before relocation, list links hold the element type.
+	func build(m Model, typ int64, @borrow_mut out bytes) Result<void, Error> {
+		out.clear()
+		append_le(out, int64(0))?
+		append_le(out, uint32.try_from(m.typ(typ).size)?)?
+		this.visits.append(Visit{typ: typ})?
+		for this.visits.len != 0 {
+			part := this.visits.pop()?
+			if part.fixup != 0 {
+				distance := checked(out.len - part.fixup)?
+				out.write_le(checked(part.fixup + 8)?, int32.try_from(distance)?)?
+				continue
+			}
+			if part.condition != Drop.end {
+				this.visits.append(Visit{fixup: out.len})?
+				emit_step(out, part.condition, part.selector, width: part.width, tag: part.tag)?
+			}
+			t := m.typ(part.typ)
+			switch t.form {
+				case Form.text:
+					emit_step(out, Drop.text, part.at)?
+				case Form.optional:
+					this.visits.append(Visit{
+						typ: t.elem, at: part.at, condition: Drop.optional,
+						selector: checked(part.at + t.count)?, width: m.presence_width(t),
+					})?
+				case Form.resource, Form.union:
+					if m.list_storage(t) {
+						slot := m.list_element(t)
+						if slot.mode == Mode.owner {
+							this.links.append(Link{typ: slot.typ, instruction: out.len})?
+							emit_step(out, Drop.list, part.at, slot.typ)?
+						} else {
+							emit_step(out, Drop.buffer, part.at)?
+						}
+					} else if t.form == Form.union || t.automatic {
+						this.members(m, t, part.at)?
+					} else {
+						return_err Error.literal("custom lifetime requires a destructor call")
+					}
+				default:
+					return_err Error.literal("unsupported structural cleanup")
+			}
+		}
+		append_le(out, uint32(Drop.end))?
+	}
+}

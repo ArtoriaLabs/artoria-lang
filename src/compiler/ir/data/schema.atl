@@ -1,16 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from std.encoding.endian import append_le
 from compiler.target.abi.layout import aligned
 from compiler.backend.unit import Unit
-from compiler.ir.data.descriptors import Projection, Binding
+from compiler.ir.data.descriptors import Projection, Binding, Child
 from std.collections.byte_table import ByteTable
 from compiler.frontend.analysis.bindings import Value
 from compiler.link.object import Part, Fix, Relocation
-from compiler.frontend.syntax.tree import Op
-from compiler.frontend.types.model import Model, Type, Form, Mode
-from std.abi.lifetime import layout_size, entry_size, Drop
+from compiler.frontend.types.model import Model
+from compiler.ir.data.cleanup import Builder
 
 struct Handler {
 	var offset, target int64
@@ -26,15 +24,16 @@ struct Schemas {
 	var bindings List<Binding>
 	var layouts_by_shape ByteTable<int64>
 	var key bytes
-	var heads, strings, enums, edges, writes, catalogs List<int64>
+	var heads, strings, enums, writes, catalogs List<int64>
+	var edges List<Child>
 	@private var layouts List<int64>
-	@private var queue_types List<int64>
+	@private var cleanup Builder
 
 	@no_heap
 	func new() {
 		pending this.data = bytes.new()?
 		pending this.layouts = List<int64>.new()?
-		pending this.queue_types = List<int64>.new()?
+		pending this.cleanup = Builder.new()?
 		pending this.catalogs = List<int64>.new()?
 		pending this.handlers = List<Handler>.new()?
 		pending this.bindings = List<Binding>.new()?
@@ -43,7 +42,7 @@ struct Schemas {
 		pending this.queue = List<Projection>.new()?
 		pending this.heads = List<int64>.new()?
 		pending this.strings = List<int64>.new()?
-		pending this.edges = List<int64>.new()?
+		pending this.edges = List<Child>.new()?
 		pending this.writes = List<int64>.new()?
 		pending this.enums = List<int64>.new()?
 	}
@@ -61,7 +60,7 @@ struct Schemas {
 		this.bindings.destroy()
 		this.handlers.destroy()
 		this.catalogs.destroy()
-		this.queue_types.destroy()
+		this.cleanup.destroy()
 		this.layouts.destroy()
 		this.data.destroy()
 	}
@@ -81,150 +80,49 @@ struct Schemas {
 
 	@private
 	func layout(m Model, typ int64) Result<int64, Error> {
-		if typ >= this.layouts.len {
-			this.layouts.resize(usize(typ) + 1)?
+		id := usize.try_from(typ)?
+		if id >= this.layouts.len {
+			this.layouts.resize(checked(id + 1)?)?
 		}
-		known := this.layouts.at(typ)?
-		if known != 0 {
-			return unchecked(known - 1)
+		known := this.layouts.at(id)?
+		if known > 0 {
+			return known - 1
 		}
-		t := m.typ(typ)
-		var count int64
-		// Two structural records can have identical destruction even if
-		// they use different attributes. Marker zero separates cleanup
-		// keys from projections. A child type ID also covers recursion.
-		share := t.form == Form.resource && t.automatic
-		if share {
-			this.key.clear()
-			append_le(this.key, int64(0))?
-			append_le(this.key, t.size)?
+		first := this.cleanup.links.len
+		this.cleanup.build(m, typ, this.key)?
+		index := this.layouts_by_shape.intern(this.key, 0)?
+		shared := this.layouts_by_shape.value(index)?
+		if shared > 0 {
+			this.cleanup.links.truncate(first)?
+			this.layouts.set(id, shared)?
+			return shared - 1
 		}
-		if (t.form == Form.resource && !m.list_storage(t)) || t.form == Form.union {
-			first := m.node(t.decl).left
-			for first != 0 {
-				item := m.tree.node(first)
-				if item.op == Op.field {
-					info := m.param_info(t.decl, first)
-					if info.mode == Mode.owner {
-						unchecked(count++)
-						if share {
-							append_le(this.key, info.offset)?
-							append_le(this.key, info.typ)?
-						}
-					}
-				} else if item.op == Op.variant {
-					arg := item.left
-					for arg != 0 {
-						if m.param_info(t.decl, arg).mode == Mode.owner {
-							unchecked(count++)
-						}
-						arg = m.tree.node(arg).next
-					}
-				}
-				first = item.next
-			}
+		// The marker belongs only to the compiler's interning key.
+		start := this.reserve(m, 0)?
+		plan := this.key.view().drop(8)
+		count := int64.try_from(plan.len)?
+		if checked(start + count)? > 2147483647 {
+			return_err Error.literal("static metadata exceeds 2 GiB")
 		}
-		if share {
-			id := this.layouts_by_shape.intern(this.key.view(), typ)?
-			other := this.layouts_by_shape.value(id)?
-			if other != typ {
-				existing := this.layouts.at(other)?
-				this.layouts.set(typ, existing)?
-				return unchecked(existing - 1)
-			}
+		this.data.extend(plan)?
+		this.layouts.set(id, checked(start + 1)?)?
+		this.layouts_by_shape.set(index, checked(start + 1)?)?
+		for i in first..this.cleanup.links.len {
+			@borrow_mut link := this.cleanup.links[i]
+			link.instruction = checked(usize(start) + link.instruction - 8)?
 		}
-		start := this.reserve(m, unchecked(layout_size + count * entry_size))?
-		this.layouts.set(typ, unchecked(start + 1))?
-		this.queue_types.append(typ)?
-		this.data.write_le(start, uint32.try_from(t.size)?)?
-		this.data.write_le(unchecked(start + 8), uint32.try_from(count)?)?
 		return start
-	}
-
-	@private
-	func members(m Model, @borrow t Type, start int64) Result<void, Error> {
-		pos := unchecked(start + layout_size)
-		member := m.node(t.decl).left
-		for member != 0 {
-			n := m.tree.node(member)
-			if n.op == Op.variant || n.op == Op.field {
-				var tag int64
-				current := member
-				if n.op == Op.variant {
-					tag = m.param_info(t.decl, member).offset
-					current = n.left
-				}
-				for current != 0 {
-					info := m.param_info(t.decl, current)
-					if info.mode == Mode.owner {
-						child := this.layout(m, info.typ)?
-						this.data.write_le(pos, uint32.try_from(info.offset)?)?
-						this.data.write_le(unchecked(pos + 4), int32.try_from(unchecked(child - start))?)?
-						this.data.write_le(unchecked(pos + 8), uint32.try_from(tag)?)?
-						pos = unchecked(pos + entry_size)
-					}
-					if n.op == Op.field {
-						break
-					}
-					current = m.tree.node(current).next
-				}
-			}
-			member = n.next
-		}
-	}
-
-	@private
-	func write_lifetime(m Model, typ int64) Result<void, Error> {
-		t := m.typ(typ)
-		layout := this.layouts.at(typ)?
-		start := unchecked(layout - 1)
-		var op Drop
-		var child, width int64
-		switch t.form {
-			case Form.text:
-				op = Drop.text
-			case Form.optional:
-				op = Drop.optional
-				element := this.layout(m, t.elem)?
-				child = unchecked(element - start)
-				width = m.presence_width(t)
-				this.data.write_le(unchecked(start + 8), uint32.try_from(t.count)?)?
-			case Form.resource, Form.union:
-				if m.list_storage(t) {
-					op = Drop.buffer
-					slot := m.list_element(t)
-					if slot.mode == Mode.owner {
-						op = Drop.list
-						element := this.layout(m, slot.typ)?
-						child = unchecked(element - start)
-					}
-				} else {
-					if t.form == Form.union {
-						op = Drop.choice
-						child = t.count
-						width = m.typ(t.elem).size
-					} else if !t.automatic {
-						return_err Error.literal("custom lifetime requires a destructor call")
-					}
-					this.members(m, t, start)?
-				}
-			default:
-				return_err Error.literal("unsupported structural cleanup")
-		}
-		this.data.write_le(unchecked(start + 4), int32.try_from(child)?)?
-		this.data.set(unchecked(start + 12), uint8(op))?
-		this.data.set(unchecked(start + 13), uint8.try_from(width)?)?
 	}
 
 	func reference(m Model, typ int64) Result<Value, Error> {
 		start := this.layout(m, typ)?
-		var i int64
-		for i < this.queue_types.len {
-			current := this.queue_types.at(i)?
-			this.write_lifetime(m, current)?
-			i++
+		for this.cleanup.links.len != 0 {
+			link := this.cleanup.links.pop()?
+			target := this.layout(m, link.typ)?
+			base_offset := int64.try_from(link.instruction)?
+			delta := int32.try_from(checked(target - base_offset)?)?
+			this.data.write_le(checked(base_offset + 8)?, delta)?
 		}
-		this.queue_types.clear()
 		return Value{global_id: this.symbol, offset: start, reference: true}
 	}
 

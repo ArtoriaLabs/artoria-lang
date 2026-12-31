@@ -1,8 +1,12 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// Reuse storage from dead objects, as in CPython's deferred destruction
+// chain. The links here belong to one traversal, never a thread or GC.
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Objects/object.c#L3196-L3255
 
 import std.raw
-from std.abi.lifetime import Layout, Entry, Drop, layout_size, entry_size
+from std.abi.lifetime import Entry, Drop, layout_size, entry_size
 from std.abi.storage import offset, Buffer
 from std.platform.heap import free
 
@@ -20,50 +24,97 @@ func tag(at usize, width uint8) uint32 {
 	}
 }
 
-// Only erased records need a layout to identify their owning fields.
-// Statically typed records call their field destructors directly.
-@thread_safe @no_heap
-func drop_data(ptr, descriptor usize) {
-	unsafe {
-		layout := raw.load<Layout>(descriptor)
-		switch layout.op {
-			case Drop.text:
-				text := raw.take<string>(ptr)
-				text.destroy()
-			case Drop.buffer:
-				data := raw.load<Buffer>(ptr).data
-				if data != 0 {
-					free(data)
-				}
-			case Drop.list:
-				list := raw.load<Buffer>(ptr)
-				child := offset(descriptor, int64(layout.child))
-				width := usize(raw.load<uint32>(child))
-				i := list.len
-				for i != 0 {
-					i--
-					drop_data(offset(list.data, unchecked(i * width)), child)
-				}
+// A list whose ownership we have consumed no longer needs its three
+// descriptor words. Preserve the allocation until the first element
+// has been destroyed. At that point the instruction gives us the
+// displacement back to the containing record.
+@private
+struct Resume {
+	var parent, instruction, first usize
+}
+
+@private
+struct Cursor {
+	var record, instruction, parent usize
+
+	@thread_safe @no_heap
+	func enter(address, child usize) {
+		unsafe {
+			list := raw.load<Buffer>(address)
+			if list.len == 0 {
 				if list.data != 0 {
 					free(list.data)
 				}
-			case Drop.optional:
-				if tag(unchecked(ptr + usize(layout.count)), layout.tag_width) != 0 {
-					drop_data(ptr, offset(descriptor, int64(layout.child)))
+				this.instruction = offset(this.instruction, entry_size)
+				return
+			}
+			width := usize(raw.load<uint32>(child))
+			raw.store(address, Resume{parent: this.parent, instruction: this.instruction, first: list.data})
+			this.parent = address
+			this.record = list.element(list.len - 1, width)
+			this.instruction = offset(child, layout_size)
+		}
+	}
+
+	@thread_safe @no_heap
+	func resume() {
+		unsafe {
+			frame := raw.load<Resume>(this.parent)
+			step := raw.load<Entry>(frame.instruction)
+			if this.record == frame.first {
+				free(frame.first)
+				this.record = offset(this.parent, -int64(step.offset))
+				this.instruction = offset(frame.instruction, entry_size)
+				this.parent = frame.parent
+			} else {
+				child := offset(frame.instruction, step.link)
+				width := raw.load<uint32>(child)
+				this.record = offset(this.record, -int64(width))
+				this.instruction = offset(child, layout_size)
+			}
+		}
+	}
+}
+
+// Inline fields are ordered by the compiler. Only a list can introduce
+// data-dependent depth. No allocation or recursive call during teardown.
+@thread_safe @no_heap
+func drop_data(ptr, descriptor usize) {
+	cursor := Cursor{record: ptr, instruction: offset(descriptor, layout_size)}
+	unsafe {
+		for {
+			// The terminator has no operands. Never read a full entry there.
+			if raw.load<Drop>(cursor.instruction) == Drop.end {
+				if cursor.parent == 0 {
+					return
 				}
-			case Drop.fields, Drop.choice:
-				var active uint32
-				if layout.op == Drop.choice {
-					active = tag(offset(ptr, int64(layout.child)), layout.tag_width)
-				}
-				i := int64(layout.count)
-				for i != 0 {
-					unchecked(i--)
-					field := raw.load<Entry>(offset(descriptor, unchecked(layout_size + i * entry_size)))
-					if field.tag == active {
-						drop_data(unchecked(ptr + usize(field.offset)), offset(descriptor, int64(field.child)))
+				cursor.resume()
+				continue
+			}
+			step := raw.load<Entry>(cursor.instruction)
+			address := offset(cursor.record, step.offset)
+			switch step.op {
+				case Drop.text:
+					text := raw.take<string>(address)
+					text.destroy()
+				case Drop.buffer:
+					data := raw.load<Buffer>(address).data
+					if data != 0 {
+						free(data)
 					}
-				}
+				case Drop.list:
+					cursor.enter(address, offset(cursor.instruction, step.link))
+					continue
+				case Drop.optional, Drop.choice:
+					active := tag(address, step.tag_width)
+					if step.op == Drop.optional ? active == 0 : active != step.tag {
+						cursor.instruction = offset(cursor.instruction, step.link)
+						continue
+					}
+				case Drop.end:
+					return
+			}
+			cursor.instruction = offset(cursor.instruction, entry_size)
 		}
 	}
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 from std.encoding.endian import append_le
+from std.collections.lists.small import SmallList
 from compiler.ir.data.schema import Schemas
 from compiler.ir.data.shapes import shape, store_shape, write_type
 from compiler.frontend.syntax.predeclared import Modifier
@@ -18,10 +19,15 @@ struct Binding {
 	var marker, index, next int64
 }
 
+struct Child {
+	var index int64
+	var repeated bool
+}
+
 struct Projection {
 	var typ, marker, start, count, stride int64
 	var first, limit, restricted, ordered int64
-	var checked_write bool
+	var depth int64
 }
 
 @pure
@@ -266,7 +272,7 @@ func write_field(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection,
 		write_type(m, arena, child, Info{typ: inner.elem, mode: inner.mode})?
 	} else if field.kind == Kind.record {
 		index := reserve(m, arena, id, row.marker, token)?
-		arena.edges.append(index)?
+		arena.edges.append(Child{index: index, repeated: field.options.has(Option.repeated)})?
 		child := arena.queue.at(index)?
 		field.child = int32.try_from(unchecked(child.start - pos))?
 	}
@@ -355,37 +361,79 @@ func emit(m Model, @borrow_mut arena Schemas, @borrow_mut row Projection, token 
 	}
 }
 
-// A read and a later write share the same rows. Only writers require a
-// structural cleanup image. Visit each reachable child once, including
-// through recursive lists, without recursive compiler calls.
+@private
+struct Path {
+	var index, next, parents int64
+}
+
+@private
+func prepare_write(m Model, @borrow_mut arena Schemas, index int64) Result<Path, Error> {
+	row := arena.queue.at(index)?
+	if row.ordered != 0 {
+		return_err m.tree.issue(row.ordered, Reason.invariant, "a mutable view cannot establish @always, decode the fields separately and validate them before construction")
+	}
+	if row.restricted != 0 {
+		return_err m.tree.issue(row.restricted, Reason.metadata_access, "fresh writes require mutable owned storage and a structural default")
+	}
+	t := m.typ(row.typ)
+	if t.resource() && !t.custom_lifetime && !t.may_retain() && t.form != Form.object {
+		layout := arena.reference(m, row.typ)?
+		displacement := int32.try_from(checked(layout.offset - row.start)?)?
+		arena.data.write_le(checked(row.start + 24)?, displacement)?
+	}
+	row.depth = -1
+	arena.queue.set(index, row)?
+	return Path{index: index, next: row.first}
+}
+
+// Replacing a list transfers its buffer whole. Visit element projections
+// as separate roots, so only inline children contribute to the scratch
+// depth. Each writable projection and its edges are processed once.
 @private
 func writable_projection(m Model, @borrow_mut arena Schemas, index int64) Result<void, Error> {
+	if (arena.queue.at(index)?).depth > 0 {
+		return
+	}
+	scoped path := SmallList<Path, 8>.new()?
 	arena.writes.clear()
 	arena.writes.append(index)?
-	var i int64
-	for i < arena.writes.len {
-		current := arena.writes.at(i)?
-		i++
-		row := arena.queue.at(current)?
-		if row.checked_write {
+	for arena.writes.len != 0 {
+		root := arena.writes.pop()?
+		if (arena.queue.at(root)?).depth > 0 {
 			continue
 		}
-		if row.ordered != 0 {
-			return_err m.tree.issue(row.ordered, Reason.invariant, "a mutable view cannot establish @always, decode the fields separately and validate them before construction")
-		}
-		if row.restricted != 0 {
-			return_err m.tree.issue(row.restricted, Reason.metadata_access, "fresh writes require mutable owned storage and a structural default")
-		}
-		row.checked_write = true
-		arena.queue.set(current, row)?
-		t := m.typ(row.typ)
-		if t.resource() && !t.custom_lifetime && !t.may_retain() && t.form != Form.object {
-			layout := arena.reference(m, row.typ)?
-			arena.data.write_le(unchecked(row.start + 24), int32.try_from(unchecked(layout.offset - row.start))?)?
-		}
-		for j in row.first..row.limit {
-			child := arena.edges.at(j)?
-			arena.writes.append(child)?
+		frame := prepare_write(m, arena, root)?
+		for {
+			row := arena.queue.at(frame.index)?
+			if frame.next < row.limit {
+				edge := arena.edges.at(frame.next)?
+				frame.next++
+				child := arena.queue.at(edge.index)?
+				if edge.repeated {
+					if child.depth == 0 {
+						arena.writes.append(edge.index)?
+					}
+				} else if child.depth == 0 {
+					path.append(frame)?
+					frame = prepare_write(m, arena, edge.index)?
+				} else if child.depth < 0 {
+					return_err Error.literal("recursive inline record layout")
+				} else if frame.parents < child.depth {
+					frame.parents = child.depth
+				}
+				continue
+			}
+			parents := uint16.try_from(frame.parents)?
+			arena.data.write_le(checked(row.start + 22)?, parents)?
+			row.depth = int64(parents) + 1
+			arena.queue.set(frame.index, row)?
+			if path.len == 0 {
+				break
+			}
+			frame = path.pop()?
+			if frame.parents < row.depth {
+				frame.parents = row.depth
+			}
 		}
 	}
 }
