@@ -1,0 +1,181 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.encoding.endian import append_le
+import std.encoding.base64
+from std.fs.path import Path
+from std.testing.compiler import Fixture, Project, Profile, build
+from std.testing.random import Generator
+from std.text import StringBuilder
+from suite.toolchain.tools import identical
+
+@private
+func framed(@borrow_mut out bytes, value byte[]) Result {
+	append_le(out, uint32.try_from(value.len)?)?
+	out.extend(value)?
+}
+
+// Construct both representations without using either record codec.
+// The ratio column pairs CPython's shortest decimal text with its
+// independent IEEE binary64 bit pattern (seed 123).
+@private
+func reading(@borrow_mut rng Generator, @borrow_mut text StringBuilder, @borrow_mut wire bytes,
+		index usize, ratio string, bits uint64) Result {
+	scoped fields := bytes.new()?
+	identifier := rng.next_u64()
+	active := (index & 1) != 0
+	text.write(`{"active":`, active, `,"id":`, identifier, `,"label":"`, index,
+		` \u03c0\ud83d\ude80\n\u0000\"\\","samples":[`)?
+	append_le(fields, identifier)?
+	scoped label := f"{index} π🚀\n\x00\"\\"?
+	framed(fields, label.view())?
+	count := index % 32
+	append_le(fields, uint32(count))?
+	for i in usize(0)..count {
+		if i > 0 {
+			text.append_ascii(',')?
+		}
+		sample := int32.wrap(rng.next_u64())
+		text.write(sample)?
+		append_le(fields, sample)?
+	}
+	var data byte[256]
+	assert(index <= data.len)?
+	rng.fill(data[..index])
+	scoped encoded := base64.encode(data[..index])?
+	text.write(`],"payload":"`, encoded, `","point":`)?
+	framed(fields, data[..index])?
+	if index % 3 == 0 {
+		offset := int16.try_from(index)?
+		y := checked(int16(-32768) + offset)?
+		text.write(`{"y":`, y, `,"x":32767}`)?
+		fields.append(1)?
+		append_le(fields, uint32(4))?
+		append_le(fields, int16(32767))?
+		append_le(fields, y)?
+	} else {
+		text.write("null")?
+		fields.append(0)?
+	}
+	text.write(`,"ratio":`, ratio, "}")?
+	append_le(fields, bits)?
+	fields.append(active ? 1 : 0)?
+	wire.append(1)?
+	framed(wire, fields.view())?
+}
+
+@private
+func exchange(fixture Fixture, source, packed, reference, decoded Path) Result<void, Error> {
+	scoped program := fixture.command()?
+	program.args(string(source), string(packed), string(reference), string(decoded))?
+	scoped output := program.capture(timeout_ms: 30000)?
+	output.require_exit()?
+	identical(packed, reference)?
+}
+
+@test
+@build(inputs: "ratios.txt", profiles: Profile.all)
+func ordered_binary(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped input := project.input("ratios.txt")?
+	scoped ratios := input.read_text()?
+	scoped source := project.path("readings.json")?
+	scoped packed := project.path("readings.bin")?
+	scoped reference := project.path("reference.bin")?
+	scoped decoded := project.path("decoded.json")?
+	scoped check := project.path("second.json")?
+
+	rng := Generator.seeded(123)
+	scoped text := StringBuilder.new()?
+	scoped wire := bytes.new()?
+	text.append_ascii('[')?
+	append_le(wire, uint32(257))?
+	var count usize
+	for line in ratios.lines() {
+		if pair := line.cut(" ") {
+			if count > 0 {
+				text.append_ascii(',')?
+			}
+			reading(rng, text, wire, count, pair.after, uint64.parse(pair.before)?)?
+			checked(count++)?
+		}
+	}
+	assert(count == 257)?
+	text.append_ascii(']')?
+	source.write_text(text.text())?
+	reference.write_bytes(wire.view())?
+	exchange(fixture, source, packed, reference, decoded)?
+	// JSON can change field order or escaping. Re-read the generated
+	// text and compare every value against the same hand-built frames.
+	exchange(fixture, decoded, packed, reference, check)?
+}
+
+#fixture
+
+import std.os.arguments as os
+import std.encoding.json
+import std.encoding.binary
+from std.fs.path import Path
+
+@json.json_serializable
+@binary.binary_serializable
+struct Position {
+	@json.json_field
+	@binary.binary_field
+	var x, y int16
+}
+
+@json.json_serializable
+@binary.binary_serializable
+struct Reading {
+	@json.json_field
+	@binary.binary_field
+	var id uint64
+	@json.json_field
+	@binary.binary_field
+	@owned var label string
+	@json.json_field
+	@binary.binary_field
+	var samples List<int32>
+	@json.json_field
+	@binary.binary_field
+	var payload List<uint8>
+	@json.json_field
+	@binary.binary_field
+	var point Position?
+	@json.json_field
+	@binary.binary_field
+	var ratio float64
+	@json.json_field
+	@binary.binary_field
+	var active bool
+}
+
+@binary.binary_serializable
+struct Batch {
+	@binary.binary_field var rows List<@owned Reading>
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}
+
+func run() Result<void, Error> {
+	scoped text := Path(os.arg(0)?).read_text()?
+	scoped batch := Batch.new()?
+	batch.rows = json.decode<List<@owned Reading>>(text)?
+	scoped wire := binary.encode(batch)?
+	Path(os.arg(1)?).write_bytes(wire)?
+
+	scoped reference := Path(os.arg(2)?).read_bytes()?
+	scoped other := binary.decode<Batch>(reference)?
+	scoped result := json.encode(other.rows)?
+	Path(os.arg(3)?).write_text(result)?
+}

@@ -1,0 +1,191 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project, Profile, Optimization, build
+import std.compress.deflate
+import std.compress.zlib
+import std.compress.gzip
+import std.compress.zstd
+from suite.toolchain.fixtures.compression.corpus import corpus, vector
+
+@private const chunks = usize[11]{1, 2, 1, 17, 8192, 4096, 257, 65536, 131, 131, 4096}
+
+@private @pure
+func quality(index usize) string => switch index {
+	(1, 7) => "fast",
+	(2, 10) => "best",
+	3 => "literals",
+	4 => "store",
+	6 => "dense",
+	_ => "balanced",
+}
+
+@private
+func check_stream(fixture Fixture, project Project, index usize, codec string,
+		plain, reference byte[], history byte[]? = null) Result<void, Error> {
+	scoped input := project.path("plain")?
+	scoped encoded := project.path("encoded")?
+	scoped dictionary := project.path("dictionary")?
+	scoped output := project.path(f"{index}.{codec}"?)?
+	input.write_bytes(plain)?
+	encoded.write_bytes(reference)?
+	dictionary.write_bytes(history ?? "".view())?
+	size := chunks.at(index)?
+	scoped program := fixture.command()?
+	scoped chunk := f"{size}"?
+	program.args(codec, chunk, quality(index), string(input), string(encoded), string(dictionary), string(output))?
+	scoped result := program.capture(timeout_ms: 30000)?
+	result.require_exit()?
+
+	scoped wire := output.read_bytes()?
+	scoped restored := switch codec {
+		"deflate" => deflate.decompress(wire.view(), plain.len, history)?,
+		"zlib" => zlib.decompress(wire.view(), plain.len, history)?,
+		"gzip" => gzip.decompress(wire.view(), plain.len)?,
+		_ => zstd.decompress(wire.view(), plain.len, history)?,
+	}
+	assert(restored.view() == plain)?
+	if index >= 8 || ((index == 2 || index == 6 || index == 7) && codec != "gzip" && codec != "zstd") {
+		assert(wire.len < plain.len / 2)?
+	}
+}
+
+@private
+func data(project Project, filename string) Result<@owned string> {
+	scoped path := project.input(filename)?
+	return path.read_text()
+}
+
+@test
+@build(inputs: "vectors\ncorpus.atl", profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func streaming_interchange(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped wrapped := data(project, "vectors/zlib.txt")?
+	scoped members := data(project, "vectors/gzip.txt")?
+	scoped frames := data(project, "vectors/zstd.txt")?
+	scoped dictionaries := data(project, "vectors/dictionary.txt")?
+	scoped trained := vector(dictionaries, 0, b"")?
+	for i in usize(0)..11 {
+		scoped plain := corpus(i)?
+		if i < 8 {
+			scoped frame := vector(wrapped, i, plain.view())?
+			// A zlib frame has a two-byte header, optional dictionary
+			// ID, the raw DEFLATE stream and four checksum bytes.
+			start := i == 6 ? usize(6) : 2
+			end := checked(frame.len - 4)?
+			body := frame.slice(start, end)?
+			if i == 6 {
+				dict := plain.slice(checked(plain.len - 40000)?, plain.len)?
+				check_stream(fixture, project, i, "deflate", plain.view(), body, dict)?
+				check_stream(fixture, project, i, "zlib", plain.view(), frame.view(), dict)?
+			} else {
+				check_stream(fixture, project, i, "deflate", plain.view(), body)?
+				check_stream(fixture, project, i, "zlib", plain.view(), frame.view())?
+			}
+			scoped joined := vector(members, i, plain.view())?
+			check_stream(fixture, project, i, "gzip", plain.view(), joined.view())?
+		}
+		scoped compressed := vector(frames, i, plain.view())?
+		switch i {
+			case 8:
+				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view(), plain.prefix(16384))?
+			case 9:
+				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view(), trained.view())?
+			default:
+				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view())?
+		}
+	}
+}
+
+#fixture
+
+from std.compress import Level, Transform, transfer_buffer
+import std.compress.deflate
+import std.compress.gzip
+import std.compress.zlib
+import std.compress.zstd
+from std.errors import CommonError
+from std.fs.path import Path
+from std.io import SliceReader
+import std.os.arguments as os
+
+func stream(@borrow_mut codec Transform, data byte[], @borrow_mut out bytes, chunk usize) Result {
+	reader := SliceReader{data: data}
+	scoped scratch := bytes.new(chunk)?
+	scratch.resize(chunk)?
+	transfer_buffer(codec, reader, out, scratch.view_mut())?
+}
+
+func exchange(name string, plain, encoded, dictionary byte[], level Level, chunk usize,
+	@borrow_mut result bytes) Result {
+	scoped decoded := bytes.new()?
+	switch name {
+		case "deflate":
+			scoped encoder := deflate.Encoder.new(level)?
+			scoped decoder := deflate.Decoder.new(plain.len)?
+			encoder.set_dictionary(dictionary)?
+			decoder.set_dictionary(dictionary)?
+			stream(decoder, encoded, decoded, chunk)?
+			stream(encoder, plain, result, chunk)?
+		case "gzip":
+			scoped encoder := gzip.Encoder.new(level)?
+			scoped decoder := gzip.Decoder.new(plain.len)?
+			metadata := gzip.Header{name: "data.bin", comment: "Artoria", extra: "AT\x02\x00\x01\x02".view(), checksum: true}
+			encoder.start(metadata, result)?
+			stream(decoder, encoded, decoded, chunk)?
+			stream(encoder, plain, result, chunk)?
+		case "zlib":
+			scoped encoder := zlib.Encoder.new(level)?
+			scoped decoder := zlib.Decoder.new(plain.len)?
+			if dictionary.len != 0 {
+				encoder.set_dictionary(dictionary)?
+				decoder.set_dictionary(dictionary)?
+			}
+			stream(decoder, encoded, decoded, chunk)?
+			stream(encoder, plain, result, chunk)?
+		case "zstd":
+			scoped encoder := zstd.Encoder.new(level, uint64(plain.len))?
+			scoped decoder := zstd.Decoder.new(plain.len)?
+			decoder.set_dictionary(dictionary)?
+			encoder.set_dictionary(dictionary)?
+			stream(decoder, encoded, decoded, chunk)?
+			stream(encoder, plain, result, chunk)?
+		default:
+			return_err CommonError.InvalidArgument
+	}
+	assert(decoded.view() == plain)?
+}
+
+func run() Result {
+	name := os.arg(0)?
+	chunk := usize.parse(os.arg(1)?)?
+	quality := os.arg(2)?
+	level := switch quality {
+		"fast" => Level.fast,
+		"store" => Level.store,
+		"literals" => Level.literals,
+		"dense" => Level.dense,
+		"best" => Level.best,
+		_ => Level.balanced,
+	}
+	scoped plain := Path.argument(3)?
+	scoped encoded := Path.argument(4)?
+	scoped dictionary := Path.argument(5)?
+	scoped output := Path.argument(6)?
+	scoped original := plain.read_bytes()?
+	scoped compressed := encoded.read_bytes()?
+	scoped prefix := dictionary.read_bytes()?
+	scoped result := bytes.new()?
+	exchange(name, original.view(), compressed.view(), prefix.view(), level, chunk, result)?
+	output.write_bytes(result)?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			return 1
+	}
+}
