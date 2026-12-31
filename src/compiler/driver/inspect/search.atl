@@ -1,8 +1,9 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.driver.inspect.paths import first, module_end, module_file, qualified
+from compiler.driver.inspect.paths import first, rest, module_end, module_file, qualified
 from compiler.driver.inspect.render import Output, global_name
+from compiler.driver.inspect.catalog import candidates
 from compiler.driver.inspect.scan import scan, contains
 from compiler.driver.inspect.links import Links, builtin_path
 from compiler.driver.project.modules import Project
@@ -11,6 +12,7 @@ from compiler.frontend.syntax.directives import Symbols
 from compiler.frontend.syntax.tree import Syntax
 from compiler.frontend.syntax.declarations import parse_file
 from std.fs.path import Path
+from std.memory.ownership import swap_storage
 from compiler.driver.project.discovery import module_files
 
 @private
@@ -33,6 +35,42 @@ func inspect_file(@borrow_mut out Output, @borrow_mut links Links, @borrow_mut p
 	}
 }
 
+// An import alone never publishes a name. Skip the whole line in
+// one step, including very long qualified names. Export aliases count.
+@private @pure
+func possible(data, needle byte[]) bool {
+	if needle.len == 0 {
+		return true
+	}
+	var start usize
+	for start < data.len {
+		@borrow tail := data.drop(start)
+		if match := tail.index_of(needle) {
+			line := match
+			for line > 0 && line <= tail.len && tail[line - 1] != '\n' {
+				line--
+			}
+			@borrow row := tail.drop(line)
+			width := row.index_byte('\n') ?? row.len
+			@borrow text := row.prefix(width)
+			if !text.starts_with(b"import ") && (!text.starts_with(b"from ") || text.contains(b"export")) {
+				return true
+			}
+			if width >= row.len {
+				break
+			}
+			remaining := row.len - width - 1
+			if remaining >= data.len - start {
+				break
+			}
+			start = data.len - remaining
+		} else {
+			break
+		}
+	}
+	return false
+}
+
 // Filter by spelling before creating a syntax tree. A source match
 // alone is never a hit. Only declarations in active branches qualify.
 @private
@@ -40,11 +78,17 @@ func browse(@borrow_mut out Output, @borrow_mut links Links, @borrow_mut project
 		symbols Symbols, standard, directory Path, owner int64, query string) Result<void, Error> {
 	scoped root := (project.modules.at(owner)?).root.clone()?
 	scoped module := (project.modules.at(owner)?).name.clone()?
-	scoped files := module_files(directory, include_internal: out.settings.hidden)?
-	scoped data := bytes.new()?
 	needle := first(query)
+	scoped files := List<@owned Path>.new()?
+	indexed := out.settings.root == 0 && directory.same_spelling(standard) && symbols.definitions.len == 0 &&
+		candidates(standard, out.settings.search ? query : needle, out.settings.search, out.settings.hidden, files)?
+	if !indexed {
+		scoped sources := module_files(directory, include_internal: out.settings.hidden)?
+		swap_storage(sources, files)
+	}
+	scoped data := bytes.new()?
 	for @borrow file in files {
-		if query.len > 0 {
+		if !indexed && query.len > 0 && symbols.definitions.len == 0 {
 			data.clear()
 			file.read_into(data)?
 			if out.settings.search {
@@ -53,15 +97,18 @@ func browse(@borrow_mut out Output, @borrow_mut links Links, @borrow_mut project
 				for @borrow_mut b in data {
 					b = b.lower_ascii()
 				}
-				if !data.contains(query.view()) &&
+				if !possible(data.view(), query.view()) &&
 					!(file.name() == "export.atl" && contains(file.parent().name(), query)) && !contains(file.stem(), query) {
 					continue
 				}
-			} else if !data.contains(needle.view()) {
+			} else if !possible(data.view(), needle.view()) {
 				continue
 			}
 		}
 		scoped path := qualified(root, module, file)?
+		if !out.settings.search && !links.claim(path, query)? {
+			continue
+		}
 		inspect_file(out, links, project, symbols, standard, file, owner, path, query)?
 	}
 }
@@ -71,7 +118,11 @@ func route(@borrow_mut out Output, @borrow_mut links Links, @borrow_mut project 
 		symbols Symbols, standard Path, query string) Result<void, Error> {
 	prefix := first(query)
 	owner := project.resolve(0, prefix, symbols, standard)?
-	end := module_end((project.modules.at(owner)?).root, query)?
+	scoped root := (project.modules.at(owner)?).root.clone()?
+	end := module_end(root, query)?
+	if end == prefix.len && !(checked(root / "export.atl")?).is_file()? {
+		return
+	}
 	module := query.prefix(end)
 	selector := query.drop(end)
 	tail := selector.cut_prefix(".") ?? selector
@@ -112,6 +163,11 @@ func lookup(@borrow_mut out Output, symbols Symbols, standard, input Path, query
 	} else if !out.settings.search && wanted.len > 0 && global_name(wanted) {
 		out.surface("std.builtin", wanted)?
 		links.enqueue(builtin_path(wanted), query, "")?
+		if wanted == "usize" || wanted == "isize" {
+			bits := checked(int64(symbols.target.address_bytes()) * 8)?
+			scoped integer := wanted == "usize" ? f"uint{bits}"? : f"int{bits}"?
+			links.enqueue("std.numeric.integers", integer, rest(query))?
+		}
 	} else if !out.settings.search && (wanted == "std" || wanted == module || (project.modules.at(0)?).dependency(wanted) >= 0) {
 		if query == "std" {
 			links.enqueue("std.builtin", "", "")?

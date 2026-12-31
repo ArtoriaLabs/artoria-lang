@@ -1,0 +1,156 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, Profile, build
+import std.encoding.json
+
+@json.json_serializable
+struct Declaration {
+	@json.json_field @owned var name, owner, module, import_path, import_name string
+	@json.json_field @owned var kind, signature, source, doc, file string
+	@json.json_field var line, column int32
+	@json.json_field var global bool
+}
+
+@json.json_serializable
+struct Reply {
+	@json.json_field var declarations List<@owned Declaration>
+	@json.json_field var matches usize
+	@json.json_field var truncated, suggestions bool
+
+	@pure
+	func has(label string) bool {
+		for @borrow decl in this.declarations {
+			if decl.name == label {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+@private
+func query(project Project, @vararg arguments string[]) Result<@owned Reply, Error> {
+	scoped cmd := project.command("inspect", "-json", "-root", string(project.root))?
+	cmd.args(values: arguments)?
+	scoped result := cmd.capture(timeout_ms: 15000)?
+	result.require_exit()?
+	return json.decode<Reply>(result.stdout)?
+}
+
+@private
+func absent(project Project, selector string) Result<void, Error> {
+	scoped output := project.cli("inspect", "-json", "-exact", "-root", string(project.root), selector)?
+	output.require_exit(1)?
+	scoped result := json.decode<Reply>(output.stdout)?
+	assert(result.matches == 0 && result.declarations.len == 0)?
+}
+
+const model = `class Base {
+	@pure @virtual
+	func size() usize => 1
+	@pure
+	func inherited() int32 => 7
+}
+
+class Widget: Base {
+	@private var hidden int32
+	@private_set var width, height usize
+	struct Region {
+		var left, right int32
+	}
+
+	// Include the "frame" in the public size.
+	@pure @override
+	func size() usize => 2
+}
+
+type Area = Widget.Region
+
+#ifdef EXTRA
+@pure
+func enabled() bool => true
+#endif
+`
+
+@test
+@build(inputs: "", profiles: Profile.release)
+func project_lookup() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("atl.mod", "module demo\n")?
+	project.write("ui/model.atl", model)?
+	project.write("ui/export.atl", "from demo.ui.model export Widget as Button\n")?
+	project.write("other/atl.mod", "module other\n")?
+	project.write("other/model.atl", "struct Unrelated {}\n")?
+	project.write("linux.atl", "#platform OS_LINUX\nstruct LinuxTarget {}\n")?
+	project.write("cycle/growing.atl", "type Loop = Loop.Inner\n")?
+	project.write("cycle/a.atl", "from demo.cycle.b export Circular\n")?
+	project.write("cycle/b.atl", "from demo.cycle.a export Circular\n")?
+
+	scoped widget := query(project, "demo.ui.Button")?
+	assert(widget.has("Widget") && widget.has("inherited") && widget.has("size"))?
+	assert(widget.has("width") && widget.has("height") && !widget.has("hidden"))?
+	scoped details := query(project, "-source", "demo.ui.Button.size")?
+	assert(details.matches == 1)?
+	@borrow entry := details.declarations.at(0)?
+	assert(entry.owner == "Widget" && entry.name == "size" && entry.kind == "method")?
+	assert(entry.import_path == "demo.ui" && entry.import_name == "Button")?
+	assert(entry.line > 0 && entry.column > 0 && entry.doc.contains("\"frame\""))?
+	// Paste the inspected override into a second class. A malformed
+	// signature, omitted annotation or truncated expression fails there.
+	project.write("consumer.atl", f"from demo.ui.model import Base\nclass Copy: Base {{\n{entry.source}\n}}\n"?)?
+	scoped consumer := project.path("consumer.atl")?
+	project.expect("check", string(consumer))?
+
+	scoped alias := query(project, "demo.ui.model.Area.left")?
+	assert(alias.has("left"))?
+	scoped hidden := query(project, "-all", "demo.ui.Button.hidden")?
+	assert(hidden.has("hidden"))?
+	absent(project, "demo.ui.Button.hidden")?
+	absent(project, "Unrelated")?
+	absent(project, "demo.cycle.a.Circular")?
+	absent(project, "demo.cycle.growing.Loop.missing")?
+	absent(project, "demo.ui.model.enabled")?
+	scoped active := query(project, "-D", "EXTRA", "demo.ui.model.enabled")?
+	assert(active.has("enabled"))?
+	scoped linux := query(project, "-target", "linux-amd64", "demo.linux.LinuxTarget")?
+	assert(linux.has("LinuxTarget"))?
+	scoped search := query(project, "-search", "-limit", "1", "WiD")?
+	assert(search.truncated && search.matches > 1 && search.declarations.len == 1)?
+	assert(search.has("Widget") && !search.suggestions)?
+	scoped guessed := query(project, "Wid")?
+	assert(guessed.suggestions && guessed.has("Widget"))?
+	scoped exact := query(project, "Widget")?
+	assert(!exact.suggestions && exact.has("size"))?
+}
+
+@test
+@build(inputs: "", profiles: Profile.release)
+func standard_lookup() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("atl.mod", "module demo\n")?
+	scoped methods := query(project, "List")?
+	assert(methods.has("append") && methods.has("capacity") && !methods.has("data"))?
+	scoped copy := query(project, "List.copy_of")?
+	@borrow method := copy.declarations.at(0)?
+	assert(method.global && method.signature.contains("List<@owned T>>"))?
+	scoped alias := query(project, "string.split")?
+	assert(alias.has("split") && (alias.declarations.at(0)?).global)?
+	scoped primitive := query(project, "-source", "byte.rotate_left")?
+	assert(primitive.matches == 1)?
+	@borrow rotate := primitive.declarations.at(0)?
+	assert(rotate.source.contains("uint8") && rotate.source.contains("=>"))?
+	scoped db := query(project, "std.database.sqlite3.Database.open")?
+	assert((db.declarations.at(0)?).import_path == "std.database.sqlite3")?
+	scoped word := query(project, "usize.rotate_left")?
+	assert(word.has("rotate_left") && !word.suggestions)?
+	scoped suggested := project.cli("inspect", "-json", "-std", "-limit", "1", "sqlite")?
+	suggested.require_exit()?
+	scoped modules := json.decode<Reply>(suggested.stdout)?
+	@borrow hit := modules.declarations.at(0)?
+	assert(modules.suggestions && hit.module == "std.database.sqlite3" && hit.kind == "module")?
+	scoped naked := project.cli("inspect", "-json", "-std", "Database.open")?
+	naked.require_exit()?
+	scoped unique := json.decode<Reply>(naked.stdout)?
+	assert(!unique.suggestions && unique.matches == 1 && unique.has("open"))?
+}
