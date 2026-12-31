@@ -1,0 +1,187 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, build, Profile
+from std.fs.file import File, OpenMode
+
+@private
+enum Outcome {
+	passed, cached, failed
+}
+
+@private
+func expect(project Project, outcome Outcome, @vararg flags string[]) Result<void, Error> {
+	scoped suite := project.path("suite_test.atl")?
+	scoped command := project.tool("test", arguments: flags)?
+	command.path(suite)?
+	scoped result := command.capture(timeout_ms: 30000)?
+	result.require_exit(outcome == Outcome.failed ? 1 : 0)?
+	assert(result.stdout.contains("(cached)") == (outcome == Outcome.cached))?
+	if outcome != Outcome.cached {
+		assert(result.stdout.contains("test check_answer"))?
+	}
+}
+
+@private
+func replace(project Project, name, text string) Result {
+	scoped path := project.path(name)?
+	scoped file := File.open(path, OpenMode.read_write)?
+	stamp := file.modified_ns()?
+	file.close()?
+	path.write_text(text)?
+	scoped edited := File.open(path, OpenMode.read_write)?
+	edited.set_modified_ns(stamp)?
+}
+
+@private
+func compile_only(project Project) Result<void, Error> {
+	project.write("atl.mod", "module project\n")?
+	project.write("suite_test.atl", `#ifndef EXPECTED
+#define EXPECTED 42
+#endif
+import std.os.arguments as os
+from project.lib import read as answer
+
+@pure
+func constant() int32 => 42
+
+@no_heap
+func unused() int32 => os.arg_count()
+
+@test @no_heap
+func check_answer() Result {
+#ifdef ALTERNATIVE
+	assert(answer() != EXPECTED)?
+#else
+	assert(answer() == EXPECTED)?
+#endif
+}
+`)?
+	project.write("lib.atl", "from project.suite_test import constant\n@pure func read() int32 => constant()\n")?
+	scoped suite := project.path("suite_test.atl")?
+	scoped output := project.path("compile-only.exe")?
+	project.expect("test", "-c", "-o", string(output), string(suite))?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+	expect(project, Outcome.passed, "-force")?
+	expect(project, Outcome.failed, "-D", "ALTERNATIVE")?
+	expect(project, Outcome.passed, "-D", "EXPECTED=42")?
+	expect(project, Outcome.cached, "-D", "EXPECTED=42")?
+	expect(project, Outcome.failed, "-D", "EXPECTED=43")?
+	expect(project, Outcome.cached)?
+}
+
+@private
+func observations(project Project) Result<void, Error> {
+	project.write("lib.atl", "from project.nested import value\n@pure func read() int32 => value()\n")?
+	project.write("nested.atl", "@pure func value() int32 => 42\n")?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+	replace(project, "nested.atl", "@pure func value() int32 => 43\n")?
+	expect(project, Outcome.failed)?
+	expect(project, Outcome.failed)?
+
+	// External reads remain observable through both inlining and cleanup.
+	project.write("lib.atl", `import std.os.arguments as os
+
+@inline @no_heap
+func read() int32 => unchecked(os.arg_count() + 42)
+`)?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.passed)?
+	project.write("lib.atl", `import std.os.clock as os
+@no_heap
+func audit() {
+	_ = os.monotonic_ns()
+}
+
+@no_heap
+func read() int32 {
+	defer audit()
+	return 42
+}
+`)?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.passed)?
+}
+
+@private
+func dependencies(project Project) Result<void, Error> {
+	// Change only a dependency manifest to redirect a transitive import.
+	project.write("atl.mod", "module project\nrequire \"./shared 计数\"\n")?
+	project.write("lib.atl", "from library.client import query\n@pure func read() int32 => query()\n")?
+	project.write("shared 计数/atl.mod", "module library\nrequire ../v1 as api\n")?
+	project.write("shared 计数/client.atl", "from api.data import value\n@pure func query() int32 => value()\n")?
+	project.write("v1/atl.mod", "module data\nrequire ../ as app\n")?
+	project.write("v1/data.atl", "from app.suite_test import constant\n@pure func value() int32 => constant()\n")?
+	project.write("v2/atl.mod", "module data\n")?
+	project.write("v2/data.atl", "@pure func value() int32 => 41\n")?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+	replace(project, "shared 计数/atl.mod", "module library\nrequire ../v2 as api\n")?
+	expect(project, Outcome.failed)?
+	replace(project, "v2/data.atl", "@pure func value() int32 => 42\n")?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+}
+
+@private
+func imports(project Project) Result<void, Error> {
+	// The short and explicit names of an entry must share one counter.
+	project.write("counts/export.atl", `var counter int32 = 41
+
+@no_heap
+func increment() {
+	counter = unchecked(counter + 1)
+}
+
+@no_heap
+func current() int32 => counter
+`)?
+	project.write("lib.atl", `import project.counts
+from project.counts.export import increment
+
+@no_heap
+func read() int32 {
+	increment()
+	return counts.current()
+}
+`)?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+	project.write("counts.atl", "@pure func current() int32 => 42\n")?
+	scoped suite := project.path("suite_test.atl")?
+	project.reject("ambiguous import path", "test", string(suite))?
+	scoped conflict := project.path("counts.atl")?
+	conflict.remove()?
+
+	// A file ID cached for one importer cannot grant another access.
+	project.write("render/internal/export.atl", "@pure func count() int32 => 21\n")?
+	project.write("render/export.atl", "from project.render.internal export count\n")?
+	project.write("rendering/export.atl", "from project.render export count\n")?
+	project.write("lib.atl", `import project.render
+import project.rendering
+
+@pure
+func read() int32 => unchecked(render.count() + rendering.count())
+`)?
+	expect(project, Outcome.passed)?
+	expect(project, Outcome.cached)?
+	replace(project, "rendering/export.atl", "from project.render.internal export count\n")?
+	scoped library := project.path("lib.atl")?
+	project.reject("E3217", "check", string(library))?
+	project.write("internal/data.atl", "@pure func number() int32 => 42\n")?
+	project.write("v1/data.atl", "from app.internal.data export number\n")?
+	scoped nested := project.path("v1/data.atl")?
+	project.reject("E3217", "check", string(nested))?
+}
+
+@test
+@build(inputs: "", profiles: Profile.release)
+func dependency_edits() Result<void, Error> {
+	scoped project := Project.temporary()?
+	compile_only(project)?
+	observations(project)?
+	dependencies(project)?
+	imports(project)?
+}

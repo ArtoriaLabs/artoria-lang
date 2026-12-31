@@ -1,0 +1,179 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project, Profile, Targets, build
+from std.testing.report import Measurement
+from std.generics import name_of
+from std.errors import CommonError
+
+@private @no_heap
+func fixed(line string, @borrow_mut counts int32[4]) Result {
+	row := Measurement.parse(line)?
+	names := string[4]{name_of(buffers), name_of(arithmetic), "list2", "list3"}
+	operations := int64[4]{5, 5, 2, 3}
+	checksums := int64[4]{210, 105, 2, 3}
+	requests := int64[4]{10, 0, 1, 1}
+	sizes := int64[4]{480, 0, 16, 24}
+	for index, name in names {
+		if row.name == name {
+			assert(row.operations == operations[index] && row.checksum == checksums[index])?
+			assert((row.requests ?? -1) == requests[index] && (row.allocated_bytes ?? -1) == sizes[index])?
+			counts[index] = checked(counts[index] + 1)?
+			return
+		}
+	}
+	return_err CommonError.InvalidValue
+}
+
+// All three entry modes share one cache. Reusing the benchmark driver
+// must still collect fresh samples with each invocation's options.
+@test
+@build(inputs: "", profiles: Profile.release)
+func entry_modes(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped source := fixture.subject()?
+	project.write("measure/runner_bench.atl", source)?
+	scoped path := project.path("measure/runner_bench.atl")?
+	scoped ordinary := project.tool("run", string(path))?
+	scoped program := ordinary.capture()?
+	program.require_exit()?
+	assert(program.stdout.trim_ascii() == "program")?
+	project.expect("test", string(path))?
+	scoped command := project.tool("bench", "-mem", "-n", "5", "-count", "2", "-raw", string(path.parent()))?
+	scoped samples := command.capture()?
+	samples.require_exit()?
+	var counts int32[4]
+	for line in samples.stdout.lines() {
+		fixed(line, counts)?
+	}
+	for count in counts {
+		assert(count == 2)?
+	}
+
+	scoped cached := project.tool("bench", "-mem", "-filter", name_of(buffers), "-n", "7", "-raw", string(path))?
+	scoped result := cached.capture()?
+	result.require_exit()?
+	again := Measurement.parse(result.stdout.trim_ascii())?
+	assert(again.name == name_of(buffers) && again.operations == 7 && (again.requests ?? -1) == 14)?
+
+	scoped image := project.path("benchmark.exe")?
+	project.expect("bench", "-c", "-o", string(image), string(path))?
+	scoped standalone := project.program(image)?
+	standalone.args("-raw", "-filter", name_of(arithmetic), "-time", "2ms")?
+	scoped scaled := standalone.capture(timeout_ms: 30000)?
+	scaled.require_exit()?
+	row := Measurement.parse(scaled.stdout.trim_ascii())?
+	assert(row.name == name_of(arithmetic) && row.ns >= 2000000)?
+	assert(row.checksum == checked(21 * row.operations)? && row.requests == null)?
+
+	project.reject("finish loop", "bench", "-D", "INTERRUPTED", "-filter", "interrupted", "-n", "3", string(path))?
+	project.reject("workload failed", "bench", "-D", "FAILED", "-filter", "failed", "-n", "3", string(path))?
+}
+
+// The measured entry must also survive separate compilation and linking.
+@test
+@build(inputs: "", profiles: Profile.release, targets: Targets.linux_amd64 | Targets.macos_amd64)
+func measured_image(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped source := fixture.subject()?
+	project.write("benchmark.atl", source)?
+	scoped path := project.path("benchmark.atl")?
+	scoped binary := project.path("runner")?
+	scoped object := project.path("runner.o")?
+	scoped linked := project.path("measured")?
+	project.expect("bench", "-c", "-mem", "-o", string(binary), string(path))?
+	project.expect("obj", "-bench", "-mem", "-o", string(object), string(path))?
+	scoped result := project.cli("link", string(object), string(linked))?
+	result.require_exit()?
+	scoped direct := binary.read_bytes()?
+	scoped measured := linked.read_bytes()?
+	assert(direct.view().equal(measured))?
+}
+
+#fixture
+
+import std.testing
+
+const (
+	capacity usize = 4
+	stride = 8
+)
+
+func main() int32 {
+	println("program")
+	return 0
+}
+
+@test @pure
+func ordinary_test() Result => assert(capacity == 4)?
+
+func stored(size usize, value int64, grow bool) Result<int64> {
+	scoped values := List<int64>.new(size)?
+	values.append(value)?
+	if grow {
+		values.reserve(checked(size * 2)?)?
+	}
+	return values.at(0)?
+}
+
+@private @bench
+func buffers(@borrow_mut b testing.B) Result {
+	// Setup, paused work and teardown must not affect either counter.
+	scoped setup := List<int64>.new(1)?
+	var sum int64
+	for b.loop() {
+		b.pause()?
+		scratch := List<int64>.new(1)?
+		scratch.destroy()
+		b.resume()?
+		item := stored(capacity, 42, true)?
+		sum = checked(sum + item)?
+	}
+	b.checksum = sum
+	iterations := b.iterations()
+	assert(sum == checked(iterations * 42)?)?
+#ifdef HEAP_STATS
+	sample := b.result()?
+	assert(sample.requests == checked(iterations * 2)?)?
+	assert(sample.allocated_bytes == checked(iterations * int64(capacity) * 3 * int64(stride))?)?
+#endif
+}
+
+@bench @no_heap
+func arithmetic(@borrow_mut b testing.B) {
+	const (
+		start int64 = 7
+		step = start * 3
+	)
+	var sum int64
+	for b.loop() {
+		sum = unchecked(sum + step)
+	}
+	b.checksum = sum
+}
+
+@bench
+func batches(@borrow_mut b testing.B) Result {
+	for size in uint32(2)..uint32(4) {
+		scoped name := f"list{size}"?
+		b.start()?
+		checksum := stored(size, size, false)?
+		b.report(name, size, checksum)?
+	}
+}
+
+#ifdef INTERRUPTED
+@bench @no_heap
+func interrupted(@borrow_mut b testing.B) {
+	for b.loop() {
+		break
+	}
+}
+#endif
+
+#ifdef FAILED
+@bench @no_heap
+func failed(@borrow_mut b testing.B) Result<void, Error> {
+	return_err Error.literal("workload failed")
+}
+#endif

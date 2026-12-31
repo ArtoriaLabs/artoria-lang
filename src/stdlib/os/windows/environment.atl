@@ -1,0 +1,144 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Windows process environments contain sorted, case-insensitive UTF-16
+// names, including drive-specific entries beginning with '='.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/std/src/sys/process/windows.rs#L922-L955
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/syscall/env_windows.go#L75-L96
+
+#platform OS_WINDOWS
+
+import std.raw
+import std.text.utf16
+from std.abi.storage import offset
+from std.contracts import stack_limit
+from std.internal.abi.stack import service_stack
+from std.platform.process import Environment
+from std.errors import CommonError
+
+@stack_limit(service_stack)
+@private @thread_safe @extern(kernel32) func GetEnvironmentStringsW() uint64
+@stack_limit(service_stack)
+@private @thread_safe @no_heap @extern(kernel32) func FreeEnvironmentStringsW(block uint64) int32
+@stack_limit(service_stack)
+@private @thread_safe @no_heap @extern(kernel32)
+func CompareStringOrdinal(first uint64, first_len int32, second uint64, second_len, insensitive int32) int32
+
+@private @thread_safe @no_heap
+func release(block uint64) {
+	unsafe {
+		_ = FreeEnvironmentStringsW(block)
+	}
+}
+
+@private @thread_safe
+func inherit(@borrow_mut data List<uint16>) Result {
+	unsafe {
+		block := GetEnvironmentStringsW()
+		if block == 0 {
+			return_err CommonError.IO
+		}
+		defer release(block)
+		var count usize
+		ptr := block
+		for raw.load<uint16>(ptr) != 0 {
+			for raw.load<uint16>(ptr) != 0 {
+				ptr = offset(ptr, 2)
+				checked(count++)?
+			}
+			ptr = offset(ptr, 2)
+			checked(count++)?
+		}
+		data.extend(raw.static_slice<uint16>(block, count))?
+	}
+}
+
+@private
+struct Entry {
+	var start, separator, end usize
+
+	@thread_safe @readonly @no_heap
+	func compare(other Entry, data uint16[]) Result<int32> {
+		a := data.slice(this.start, this.separator)?
+		b := data.slice(other.start, other.separator)?
+		if a.len == 0 || b.len == 0 {
+			return_err CommonError.InvalidValue
+		}
+		unsafe {
+			order := CompareStringOrdinal(raw.address(a[0]), int32.try_from(a.len)?, raw.address(b[0]), int32.try_from(b.len)?, 1)
+			if order == 0 {
+				return_err CommonError.IO
+			}
+			return checked(order - 2)?
+		}
+	}
+}
+
+// The inherited block is normally sorted. Appending in that case takes
+// one comparison. Edits use binary search and move only descriptors.
+@private
+func apply(@borrow_mut entries List<Entry>, data uint16[], item Entry) Result {
+	var low usize
+	high := entries.len
+	if high != 0 && entries[high - 1].compare(item, data)? < 0 {
+		low = high
+	}
+	for low < high {
+		middle := low + (high - low) / 2
+		order := (entries.at(middle)?).compare(item, data)?
+		if order == 0 {
+			if item.separator == item.end {
+				_ = entries.remove(middle)?
+			} else {
+				entries.set(middle, item)?
+			}
+			return
+		}
+		if order < 0 {
+			low = checked(middle + 1)?
+		} else {
+			high = middle
+		}
+	}
+	if item.separator != item.end {
+		entries.insert(low, item)?
+	}
+}
+
+@thread_safe
+func compose(variables Environment) Result<@owned List<uint16>> {
+	scoped data := List<uint16>.new()?
+	if !variables.clear {
+		inherit(data)?
+	}
+	for change in variables.changes {
+		if change.len == 0 || change.index_byte(0) != null || change.starts_with("=") {
+			return_err CommonError.InvalidArgument
+		}
+		utf16.append(data, change)?
+		data.append(0)?
+	}
+	scoped entries := List<Entry>.new()?
+	var start, separator usize
+	for end, unit in data {
+		if unit == 61 && end > start && separator == 0 {
+			separator = end
+		} else if unit == 0 {
+			key_end := separator == 0 ? end : separator
+			apply(entries, data, Entry{start: start, separator: key_end, end: end})?
+			start = end + 1
+			separator = 0
+		}
+	}
+
+	pending block := List<uint16>.new(checked(data.len + 2)?)?
+	for item in entries {
+		block.extend(data.slice(item.start, item.end)?)?
+		block.append(0)?
+	}
+	if block.len == 0 {
+		block.append(0)?
+	}
+	block.append(0)?
+	return move(block)
+}
