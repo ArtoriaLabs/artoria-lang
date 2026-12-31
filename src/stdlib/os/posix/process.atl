@@ -6,14 +6,17 @@
 from std.os.posix.environment export env
 import std.raw
 from std.errors import CommonError
+from std.os.posix.files import close_fd, truncate_flags
+from std.os.posix.io import open_file
+from std.os.posix.clock import monotonic_ns, sleep_ns
 from std.abi.storage import offset
 from std.memory import Block
 from std.os.posix.abi import interrupted
 from std.os.posix.arguments import environment_ptr
 #ifdef KERNEL_LINUX
-from std.os.linux.process import launch, wait_process
+from std.os.linux.process import launch, wait_process, duplicate, stop_process
 #else
-from std.os.macos.process import launch, wait_process
+from std.os.macos.process import launch, wait_process, duplicate, stop_process
 #endif
 
 
@@ -24,7 +27,7 @@ func arguments(command string) Result<@owned Block> {
 	var count usize
 	for c in command.view() {
 		if c == 0 {
-			unchecked(count++)
+			checked(count++)?
 		}
 	}
 	argv := Block.new(checked((count + 1) * 8)?)?
@@ -45,38 +48,99 @@ func arguments(command string) Result<@owned Block> {
 }
 
 @private
-func wait(pid uint64) Result<int32> {
+func wait(pid uint64, timeout_ms uint32) Result<int32> {
 	var status int32
+	var deadline int64
+	if timeout_ms != 0 {
+		deadline = checked(monotonic_ns() + int64(timeout_ms) * 1000000)?
+	}
+	var expired bool
 	for {
-		result := wait_process(pid, status)
+		result := wait_process(pid, status, deadline != 0)
 		if result == interrupted {
 			continue
 		}
 		if result < 0 {
 			return_err CommonError.IO
 		}
+		if result == 0 {
+			remaining := checked(deadline - monotonic_ns())?
+			if remaining > 0 {
+				sleep_ns(remaining > 1000000 ? int64(1000000) : remaining)?
+			} else {
+				expired = stop_process(pid)
+				deadline = 0
+			}
+			continue
+		}
 		break
+	}
+	if expired {
+		return_err CommonError.TimedOut
 	}
 	signal := status & 127
 	return signal != 0 ? signal + 128 : (status >> 8) & 255
 }
 
-@thread_safe
-func run_command(command string) Result<int32> {
+@private @thread_safe
+func execute(command string, streams uint64[], timeout_ms uint32) Result<int32> {
 	if command.len == 0 || (command.view().get(0) ?? 0) == 0 || (command.view().get(command.len - 1) ?? 1) != 0 {
 		return_err CommonError.InvalidValue
 	}
 	scoped argv := arguments(command)?
 	var failed bool
 	unsafe {
-		pid := launch(raw.data(command), argv.ptr(), environment_ptr(), failed)
+		pid := launch(raw.data(command), argv.ptr(), environment_ptr(), streams, failed)
 		if pid < 0 {
 			return_err CommonError.IO
 		}
-		status := wait(uint64.wrap(pid))?
+		status := wait(uint64.wrap(pid), timeout_ms)?
 		if failed {
 			return_err CommonError.IO
 		}
 		return status
 	}
+}
+
+@thread_safe
+func run_command(command string) Result<int32> {
+	var streams uint64[]
+	return execute(command, streams, 0)
+}
+
+@private
+func close(handle uint64) {
+	unsafe {
+		_ = close_fd(handle)
+	}
+}
+
+@private
+func stream(path string, flags uint64) Result<uint64> {
+	fd := open_file(path, flags)?
+	if fd >= 3 {
+		return fd
+	}
+	// If any inherited descriptor was already closed, move it above
+	// stderr before installing the child descriptors in numeric order.
+	defer close(fd)
+	copy := duplicate(fd)
+	if copy < 0 {
+		return_err CommonError.IO
+	}
+	return uint64(copy)
+}
+
+@thread_safe
+func run_redirected(command, input, output, errors string, timeout_ms uint32) Result<int32> {
+	reader := stream(input.len == 0 ? "/dev/null" : input, 0)?
+	defer close(reader)
+	writer := stream(output, truncate_flags)?
+	defer close(writer)
+	if errors == output {
+		return execute(command, uint64[3]{reader, writer, writer}, timeout_ms)
+	}
+	diagnostic := stream(errors, truncate_flags)?
+	defer close(diagnostic)
+	return execute(command, uint64[3]{reader, writer, diagnostic}, timeout_ms)
 }

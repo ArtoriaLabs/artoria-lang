@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.driver.cache.digest import checksum, Key
+from compiler.driver.project.namespaces import Namespaces
+from std.collections.byte_table import ByteTable
+from std.encoding.endian import append_le
+from std.errors import CommonError
+from std.fs.path import Path
+from std.text import StringBuilder
+
+@private
+struct Input {
+	@owned var text string
+	var absent bool
+	var root usize
+
+	func new(path Path, limit usize) {
+		this.root = limit
+		result := path.read_text()
+		if result is Result.Err(CommonError.NotFound) {
+			result.ignore_error()
+			this.absent = true
+			pending this.text = "".clone()?
+		} else {
+			pending this.text = result?
+		}
+	}
+
+	@no_heap
+	func destroy() => this.text.destroy()
+}
+
+// One coherent view for a group of compilations of the same source. Record
+// failed probes too, including missing atl.mod and file vs export lookups.
+// No directory traversal. Cost is proportional to distinct paths observed.
+struct Inputs {
+	var active, untracked bool
+	@private var index ByteTable<usize>
+	@private var files List<@owned Input>
+	@private var namespaces Namespaces
+
+	@no_heap
+	func new() {
+		pending this.index = ByteTable<usize>.new()?
+		pending this.files = List<@owned Input>.new()?
+		pending this.namespaces = Namespaces.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.namespaces.destroy()
+		this.files.destroy()
+		this.index.destroy()
+	}
+
+	@private
+	func load(path Path, limit usize) Result<usize> {
+		key := string(path)
+		id := this.index.intern(key, this.files.len)?
+		i := this.index.value(id)?
+		if i == this.files.len {
+			this.files.append(Input.new(path, limit)?)?
+		}
+		return i
+	}
+
+	func source(path Path, limit usize, @borrow_mut buffer StringBuilder) Result<void, Error> {
+		if !this.active {
+			return path.read_text_into(buffer)
+		}
+		before := this.files.len
+		i := this.load(path, limit)?
+		@borrow file := this.files.at(i)?
+		if file.absent {
+			return_err Error.Common(CommonError.NotFound)
+		}
+		if i == before {
+			this.namespaces.check(path, limit)?
+		}
+		buffer.append_text(file.text)?
+	}
+
+	func manifest(path Path) Result<@owned string> {
+		if !this.active {
+			return path.read_text()?
+		}
+		i := this.load(path, 0)?
+		@borrow file := this.files.at(i)?
+		if file.absent {
+			return_err CommonError.NotFound
+		}
+		// A MODULE_EXISTS predicate observes even a directory whose
+		// manifest doesn't become part of the selected dependency graph.
+		if file.text.contains("MODULE_EXISTS") {
+			this.untracked = true
+		}
+		return file.text.clone()?
+	}
+
+	@readonly
+	func encode(key string) Result<@owned bytes> {
+		pending data := bytes.new()?
+		data.resize(32)?
+		for i, file in this.files {
+			name := this.index.key(i + 1)?
+			append_le(data, uint32.try_from(name.len)?)?
+			data.extend(name)?
+			append_le(data, uint32.try_from(file.root)?)?
+			data.append(file.absent ? byte(0) : byte(1))?
+			if !file.absent {
+				data.extend(checksum(file.text)?)?
+			}
+		}
+		digest := seal(key, data.drop(32))?
+		for i, c in digest {
+			data.set(i, c)?
+		}
+		return data
+	}
+}
+
+@private
+func seal(key string, data byte[]) Result<byte[32]> {
+	scoped signature := Key.new()?
+	signature.add(key)?
+	signature.add(data)?
+	return signature.sum()
+}
+
+func unchanged(data byte[], key string) Result<bool, Error> {
+	if data.len <= 32 || data.prefix(32) != seal(key, data.drop(32))? {
+		return false
+	}
+	scoped namespaces := Namespaces.new()?
+	scoped buffer := bytes.new()?
+	var pos usize = 32
+	for pos < data.len {
+		length := usize(data.read_le<uint32>(pos)?)
+		start := checked(pos + 4)?
+		stop := checked(start + length)?
+		path := Path(string.from_utf8(data.slice(start, stop)?)?)
+		root := usize(data.read_le<uint32>(stop)?)
+		present := data.at(checked(stop + 4)?)?
+		pos = checked(stop + 5)?
+		if present == 0 {
+			if path.is_file()? {
+				return false
+			}
+			continue
+		}
+		if root != 0 {
+			namespaces.check(path, root)?
+		}
+		buffer.clear()
+		path.read_into(buffer)?
+		end := checked(pos + 32)?
+		if checksum(buffer)? != data.slice(pos, end)? {
+			return false
+		}
+		pos = end
+	}
+	return true
+}

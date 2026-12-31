@@ -1,0 +1,174 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.memory.ownership import swap_storage
+from compiler.driver.project.inputs import Inputs
+from compiler.driver.options import Action
+from compiler.driver.project.modules import Project
+from compiler.driver.translate import BuildInfo, translate
+from compiler.timing import Timer
+from compiler.frontend.syntax.diagnostics import Report, Span
+from compiler.frontend.syntax.directives import Symbols
+from compiler.frontend.syntax.tree import Syntax
+from std.fs.path import Path
+
+// Inline expectations are attached to the cited source line. A selector
+// restricts an expectation to one negative case in a shared program.
+@private @pure
+func directive(text, marker, selector string) @borrow(text) string? {
+	if pair := text.cut(marker) {
+		if choice := pair.after.cut_prefix("[") {
+			if part := choice.cut("]") {
+				if part.before == selector {
+					return part.after.trim_ascii()
+				}
+			}
+		} else if pair.after.starts_with(" ") {
+			return pair.after.trim_ascii()
+		}
+	}
+	return null
+}
+
+@private @pure
+func token(row string, span Span) Result<@borrow(row) string> {
+	start := checked(span.column - 1)?
+	return row.slice(start, checked(int64(start) + span.length)?)
+}
+
+@private @pure
+func matches(row string, span Span, expected string) Result<bool> {
+	if expected.len == 0 {
+		return true
+	}
+	if quoted := expected.cut_prefix("\"") {
+		if spelling := quoted.cut_suffix("\"") {
+			return token(row, span)? == spelling
+		}
+		return false
+	}
+	if interval := expected.cut("..") {
+		return int32.parse(interval.before)? == span.column &&
+			int64.parse(interval.after)? == checked(int64(span.column) + span.length)?
+	}
+	return false
+}
+
+@private
+func imported_note(tree Syntax, span Span, expected string) Result<void, Error> {
+	if span.file == 0 || span.line == 0 || span.column == 0 || span.length == 0 || span.file >= tree.files.len {
+		return_err Error.literal("expected a related location in an imported source")
+	}
+	name := Path(tree.path(span.file)).name()
+	var line int32
+	for row in tree.source(span.file).lines() {
+		line = checked(line + 1)?
+		if line != span.line {
+			continue
+		}
+		spelling := token(row, span)?
+		if expected.len == 0 {
+			if location := directive(row, "// expect-note", "") {
+				if matches(row, span, location)? {
+					return
+				}
+			}
+		} else if pair := expected.cut(" ") {
+			if name == pair.before && (spelling == pair.after || matches(row, span, pair.after)?) {
+				return
+			}
+		}
+		return_err Error.box(f"expected '// expect-note-in {name} {spelling}' for note at {name}:{line}"?)?
+	}
+	return_err Error.literal("related location outside its source")
+}
+
+// Compare structured diagnostics. A failed build or a word in stderr
+// cannot substitute for the expected diagnostic, severity and span.
+func expect(tree Syntax, source string, start int32, selector string, diagnostic Report) Result<void, Error> {
+	reason := uint16(diagnostic.reason)
+	primary := diagnostic.primary
+	related := diagnostic.related
+	if primary.file != 0 || primary.line < start || primary.length == 0 {
+		return_err Error.literal("diagnostic must point to a token in this fixture")
+	}
+	width := checked(int64(primary.column) + primary.length)?
+	scoped expected := f"E{reason}"?
+	var line int32
+	var found, secondary bool
+	for text in source.lines() {
+		line = checked(line + 1)?
+		if line < start {
+			continue
+		}
+		if error := directive(text, "// expect-error", selector) {
+			if found || primary.line != line || !error.starts_with(expected) ||
+				(error.len > expected.len && (error.view().get(expected.len) ?? 0) != ' ') ||
+				!matches(text, primary, error.drop(expected.len).trim_ascii())? {
+				return_err Error.box(f"expected {error} on line {line}, got {expected} {primary.column}..{width} on line {primary.line}"?)?
+			}
+			found = true
+		}
+		if note := directive(text, "// expect-note-in", selector) {
+			if secondary || note.len == 0 {
+				return_err Error.box(f"invalid imported note expectation on line {line}"?)?
+			}
+			imported_note(tree, related, note)?
+			secondary = true
+		} else if location := directive(text, "// expect-note", selector) {
+			if secondary || related.file != 0 || related.line != line || !matches(text, related, location)? {
+				return_err Error.box(f"incorrect related location on line {line}, got {related.line}:{related.column}"?)?
+			}
+			secondary = true
+		}
+	}
+	if !found {
+		return_err Error.box(f"missing '// expect-error {expected} {primary.column}..{width}' on line {primary.line}"?)?
+	}
+	if related.file != 0 && !secondary {
+		imported_note(tree, related, "")?
+	} else if !secondary && related.line != 0 {
+		end := checked(int64(related.column) + related.length)?
+		return_err Error.box(f"missing '// expect-note {related.column}..{end}' on line {related.line}"?)?
+	}
+}
+
+func verify(path, standard Path, source string, symbols Symbols, selector string, accept bool, @borrow_mut inputs Inputs) Result<void, Error> {
+	scoped tree := Syntax.new()?
+	scoped project := Project.new()?
+	swap_storage(inputs, project.inputs)
+	project.configure(path, symbols)?
+	scoped watch := Timer.new()?
+	scoped info := BuildInfo.new()?
+	result := translate(tree, watch, Action.check, path, standard, project, symbols, info)
+	swap_storage(inputs, project.inputs)
+	for module in project.modules {
+		if module.requires.len != 0 {
+			inputs.untracked = true
+		}
+	}
+	changed := tree.source(0) != source
+	switch move(result) {
+		case .Success(output):
+			output.destroy()
+			if changed {
+				return_err Error.literal("fixture changed while running its test matrix")
+			}
+			if !accept {
+				return_err Error.literal("expected rejection, but the fixture passed checking")
+			}
+			if tree.unit(0).excluded {
+				return_err Error.literal("accepted fixture was excluded by #platform")
+			}
+		case .Err(err):
+			if accept || changed {
+				return_err err
+			}
+			defer err.destroy()
+			report := err.get<Report>()
+			if report == null {
+				return_err Error.box(f"expected a source diagnostic, got {err}"?)?
+			}
+			expect(tree, source, symbols.fixture.line, selector, report)?
+	}
+}
