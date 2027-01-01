@@ -22,6 +22,9 @@ class Task {
 					this.stop(new Error(data.error))
 				} else {
 					this.#reject = undefined
+					if (message.action === "run") {
+						this.stop()
+					}
 					resolve(data.result)
 				}
 			}

@@ -5,142 +5,229 @@ from compiler.backend.wasm.encoding import Code, Op, pc, result
 from std.codegen.steps import Step, Operation
 from std.encoding.leb128 import uleb
 
+// A region begins at a label. Sources before it jump to a block end,
+// sources at or after it jump to a loop header. The outermost region
+// starts at function entry and has no label.
 @private
-struct Label {
-	var index, resume int64
+struct Region {
+	var first, last int64
+	var parent, children, depth, resume int64
 }
 
-// Each label ends a block. Forward edges branch directly to the end
-// of that block. Only backedge destinations need a selector in the loop.
-// Related control flow in Go's WebAssembly assembler
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/internal/obj/wasm/wasmobj.go#L991
 @no_copy
 struct Control {
-	@private var labels List<Label>
-	@private var targets List<int64>
-	@private var total, current int64
+	@private var labels List<int64>
+	@private var regions List<Region>
+	@private var current, depth int64
+	@private var dispatch bool
 
 	@no_heap
 	func new() {
-		pending this.labels = List<Label>.new()?
-		pending this.targets = List<int64>.new()?
+		pending this.labels = List<int64>.new()?
+		pending this.regions = List<Region>.new()?
 	}
 
 	@no_heap
 	func destroy() {
-		this.targets.destroy()
+		this.regions.destroy()
 		this.labels.destroy()
 	}
 
-	@private
-	func destination(label int64) Result {
-		@borrow_mut dest := this.labels.at_mut(label)?
-		if dest.index <= this.current && dest.resume == 0 {
-			this.targets.append(dest.index)?
-			dest.resume = this.targets.len
+	@private @no_heap
+	func edge(label, source int64) Result {
+		index := this.labels.at(label)?
+		@borrow_mut dest := this.regions.at_mut(index)?
+		if source < dest.first {
+			dest.first = source
+		} else if source >= index {
+			dest.last = source
 		}
 	}
 
+	// Nest each single-entry loop through its final backedge. A forward
+	// jump into the middle of a loop or overlapping loop ranges require
+	// dispatch. No CFG duplication, dominance search or recursive walk.
+	@private @no_heap
+	func plan() Result<bool> {
+		var parent int64
+		for i in int64(1)..this.regions.len {
+			item := this.regions.at(i)?
+			for parent != 0 && (this.regions.at(parent)?).last < i {
+				parent = (this.regions.at(parent)?).parent
+			}
+			if item.first < parent || (parent != 0 && item.last > (this.regions.at(parent)?).last) {
+				return false
+			}
+			item.parent = parent
+			if item.first < i {
+				@borrow_mut outer := this.regions.at_mut(parent)?
+				checked(outer.children++)?
+			}
+			// Record how many enclosing forward blocks have ended here.
+			item.depth = (this.regions.at(parent)?).children
+			this.regions.set(i, item)?
+			if item.last != 0 {
+				parent = i
+			}
+		}
+		// Every label's depth is now known before encoding the first
+		// branch. Both kinds of edge use the same relative depth.
+		for i in int64(1)..this.regions.len {
+			item := this.regions.at(i)?
+			outer := this.regions.at(item.parent)?
+			depth := checked(outer.depth + outer.children - item.depth)?
+			if item.parent != 0 {
+				checked(depth++)?
+			}
+			(this.regions.at_mut(i)?).depth = depth
+		}
+		return true
+	}
+
+	@private
+	func blocks(@borrow_mut c Code, count int64) Result {
+		for i in int64(0)..count {
+			c.immediate(Op.block, 0x40)?
+		}
+		this.depth = checked(this.depth + count)?
+	}
+
+	// Irreducible graphs still use direct forward edges. Only backward
+	// destinations take a selector in the outer loop.
+	// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/internal/obj/wasm/wasmobj.go#L991
+	@private
+	func dispatcher(@borrow_mut c Code) Result {
+		var count int64
+		total := int64(this.regions.len)
+		for i in int64(1)..total {
+			@borrow_mut item := this.regions.at_mut(i)?
+			item.depth = total - i
+			if item.last != 0 {
+				checked(count++)?
+				item.resume = count
+			}
+		}
+		c.immediate(Op.loop, 0x40)?
+		this.depth = 1
+		this.blocks(c, checked(int64(this.regions.len) - 1)?)?
+		c.immediate(Op.block, 0x40)?
+		c.get(pc)?
+		c.op(Op.wrap)?
+		c.immediate(Op.table, checked(count + 1)?)?
+		uleb(c.body, 0)?
+		for i, item in this.regions {
+			if item.resume != 0 {
+				uleb(c.body, i)?
+			}
+		}
+		uleb(c.body, 0)?
+		c.op(Op.end)?
+	}
+
 	func open(@borrow_mut c Code, steps Step[]) Result {
-		this.total = 0
 		this.current = 0
-		this.targets.clear()
+		this.depth = 0
+		this.dispatch = false
+		this.regions.clear()
+		this.regions.append(Region{})?
 		for @borrow step in steps {
 			if step.op == Operation.label {
 				if step.value >= this.labels.len {
 					this.labels.resize(checked(usize(step.value + 1))?)?
 				}
-				checked(this.total++)?
-				this.labels.set(step.value, Label{index: this.total})?
+				index := this.regions.len
+				this.labels.set(step.value, index)?
+				this.regions.append(Region{first: index})?
 			}
 		}
-		if this.total == 0 {
+		if this.regions.len == 1 {
 			return
 		}
+		var source int64
 		for @borrow step in steps {
 			switch step.op {
 				case .label:
-					checked(this.current++)?
+					checked(source++)?
 				case .jump, .branch:
-					this.destination(step.value)?
+					this.edge(step.value, source)?
 				case .jump_table:
 					for i in int64(0)..step.target {
-						this.destination(checked(step.value + i)?)?
+						this.edge(checked(step.value + i)?, source)?
 					}
 			}
 		}
-		this.current = 0
-		if this.targets.len > 0 {
-			c.immediate(Op.loop, 0x40)?
+		this.dispatch = !this.plan()?
+		if this.dispatch {
+			return this.dispatcher(c)
 		}
-		for i in int64(0)..this.total {
-			c.immediate(Op.block, 0x40)?
-		}
-		if this.targets.len > 0 {
-			c.immediate(Op.block, 0x40)?
-			c.get(pc)?
-			c.op(Op.wrap)?
-			c.immediate(Op.table, checked(this.targets.len + 1)?)?
-			uleb(c.body, 0)?
-			for index in this.targets {
-				uleb(c.body, index)?
-			}
-			uleb(c.body, 0)?
+		count := (this.regions.at(0)?).children
+		this.blocks(c, count)?
+	}
+
+	@private
+	func end_to(@borrow_mut c Code, limit int64) Result {
+		for this.depth > limit {
 			c.op(Op.end)?
+			checked(this.depth--)?
 		}
 	}
 
 	func mark(@borrow_mut c Code) Result {
 		checked(this.current++)?
-		c.op(Op.end)?
+		item := this.regions.at(this.current)?
+		this.end_to(c, item.depth)?
+		if !this.dispatch && item.last != 0 {
+			c.immediate(Op.loop, 0x40)?
+			checked(this.depth++)?
+			this.blocks(c, item.children)?
+		}
 	}
 
+	@readonly
 	func branch(@borrow_mut c Code, label int64, conditional bool) Result {
-		dest := this.labels.at(label)?
-		if dest.index > this.current {
-			c.immediate(conditional ? Op.br_if : Op.br, checked(dest.index - this.current - 1)?)?
-		} else {
+		index := this.labels.at(label)?
+		dest := this.regions.at(index)?
+		depth := dest.depth
+		if this.dispatch && index <= this.current {
 			c.constant(dest.resume)?
 			c.set(pc)?
-			c.immediate(conditional ? Op.br_if : Op.br, checked(this.total - this.current)?)?
+			depth = 0
 		}
+		c.immediate(conditional ? Op.br_if : Op.br, checked(this.depth - depth - 1)?)?
 	}
 
+	@readonly
 	func table(@borrow_mut c Code, first, count int64) Result {
-		// The IR uses a one-based selector. The guard in the predecessor
-		// excludes both zero and indices past the final entry.
-		var backward bool
-		for i in int64(0)..count {
-			if (this.labels.at(checked(first + i)?)?).index <= this.current {
-				backward = true
-			}
-		}
-		if backward {
+		// The IR uses a one-based selector. The predecessor excludes
+		// both zero and indices past the final entry.
+		if this.dispatch {
 			for i in int64(0)..count {
-				c.get(result)?
-				c.constant(i + 1)?
-				c.op(Op.eq)?
-				this.branch(c, checked(first + i)?, true)?
+				if this.labels.at(checked(first + i)?)? <= this.current {
+					for j in int64(0)..count {
+						c.get(result)?
+						c.constant(j + 1)?
+						c.op(Op.eq)?
+						this.branch(c, checked(first + j)?, true)?
+					}
+					c.op(Op.trap)?
+					return
+				}
 			}
-			c.op(Op.trap)?
-			return
 		}
 		c.get(result)?
 		c.op(Op.wrap)?
 		c.immediate(Op.table, checked(count + 1)?)?
 		uleb(c.body, 0)?
 		for i in int64(0)..count {
-			dest := this.labels.at(checked(first + i)?)?
-			uleb(c.body, checked(dest.index - this.current - 1)?)?
+			index := this.labels.at(checked(first + i)?)?
+			dest := this.regions.at(index)?
+			uleb(c.body, checked(this.depth - dest.depth - 1)?)?
 		}
 		uleb(c.body, 0)?
 	}
 
-	@readonly
 	func close(@borrow_mut c Code) Result {
-		if this.targets.len != 0 {
-			c.op(Op.end)?
-		}
+		this.end_to(c, 0)?
 		c.op(Op.trap)?
 		c.op(Op.end)?
 	}
