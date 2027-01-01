@@ -5,19 +5,19 @@ from std.errors import CommonError
 from std.encoding.endian import append_le
 from compiler.frontend.syntax.declarations import parse_file
 from compiler.frontend.syntax.features import Feature, MemberSpan, MethodUse
-from compiler.frontend.syntax.tree import Syntax, Nested, ReceiverContract, Unit
+from compiler.frontend.syntax.tree import Syntax, FunctionScope, Nested, ReceiverContract, Unit
 from compiler.incremental.syntax.nodes import encode_nodes, decode_nodes, node_size, shifted
 from compiler.incremental.syntax.tokens import encode_tokens, decode_tokens, token_size
 
 // A snapshot ends before import binding. Rebuild the name index, imported
 // declarations, provider bindings and attribute identities on every load.
 @private
-const header int64 = 108
+const header int64 = 110
 
 @private
 struct Start {
 	var nodes, names, lexical, declarations int64
-	var peak, contracts, methods, members usize
+	var peak, contracts, methods, members, scopes usize
 	var features Feature
 	var paths, constraints bool
 
@@ -26,6 +26,7 @@ struct Start {
 		outer := Start{
 			nodes: s.nodes.len, lexical: s.lexical.len, names: s.qualified.len,
 			contracts: s.receiver_contracts.len, methods: s.methods.len, members: s.members.len,
+			scopes: s.function_scopes.len,
 			declarations: s.declarations, peak: s.peak_names, features: s.features,
 			paths: s.has_paths, constraints: s.has_constraints,
 		}
@@ -57,7 +58,8 @@ func capture(@borrow_mut s Syntax, @borrow_mut data bytes) Result<bool, Error> {
 	// fields. Larger files still parse and compile normally.
 	contracts := checked(s.receiver_contracts.len - start.contracts)?
 	methods := checked(s.methods.len - start.methods)?
-	if tokens > 65535 || nodes > 65535 || contracts > 65535 || methods > 65535 ||
+	scopes := checked(s.function_scopes.len - start.scopes)?
+	if s.literal_head != 0 || scopes > 65535 || tokens > 65535 || nodes > 65535 || contracts > 65535 || methods > 65535 ||
 		checked(s.qualified.len - start.names)? > 65535 {
 		start.merge(s)
 		return false
@@ -83,12 +85,23 @@ func capture(@borrow_mut s Syntax, @borrow_mut data bytes) Result<bool, Error> {
 	data.write_le(103, file.excluded ? byte(1) : byte(0))?
 	data.write_le(104, uint16(contracts))?
 	data.write_le(106, uint16(methods))?
+	data.write_le(108, uint16(scopes))?
 	start.merge(s)
 	if !encode_tokens(data, header, s, file.first, usize.try_from(file.path_end)?, usize.try_from(start.names)?)? {
 		return false
 	}
 	if !encode_nodes(data, usize(header) + tokens * token_size, s, start.nodes, file.first)? {
 		return false
+	}
+	// A function literal is a separate declaration. Preserve the
+	// enclosing function and the head of each literal list as local IDs.
+	node_delta := checked(1 - start.nodes)?
+	for i in start.scopes..s.function_scopes.len {
+		owner := s.function_scopes.keys().at(i)?
+		scope := s.function_scopes.values().at(i)?
+		append_le(data, checked(uint16(owner - start.nodes))?)?
+		append_le(data, uint16.try_from(shifted(scope.enclosing, node_delta)?)?)?
+		append_le(data, uint16.try_from(shifted(scope.first, node_delta)?)?)?
 	}
 	for @borrow item in s.nested.slice(file.first_nested, file.end_nested)? {
 		append_le(data, item.decl)?
@@ -139,13 +152,14 @@ func restore(@borrow_mut s Syntax, data byte[], start, stop int64) Result<void, 
 	}
 	contracts := data.read_le<uint16>(104)?
 	methods := data.read_le<uint16>(106)?
+	scopes := data.read_le<uint16>(108)?
 	if unlikely(tokens > 65535 || nodes < 0 || nodes > 65535 || nested < 0 || lexical < 0) {
 		return_err Error.Common(CommonError.InvalidValue)
 	}
 	// Load the spelling arena first so relocated spans can be checked
 	// against their own storage, including names produced by macros.
 	at := header + int64(tokens) * int64(token_size)
-	spellings := checked(at + nodes * node_size + nested * 32 + lexical * 8 +
+	spellings := checked(at + nodes * node_size + int64(scopes) * 6 + nested * 32 + lexical * 8 +
 		int64(contracts) * 4 + int64(methods) * 10)?
 	if unlikely(spellings > data.len || data.len - spellings > 65535) {
 		return_err Error.Common(CommonError.InvalidValue)
@@ -157,6 +171,19 @@ func restore(@borrow_mut s Syntax, data byte[], start, stop int64) Result<void, 
 	member_base := s.members.len
 	decode_nodes(s, data, usize(at), nodes, checked(isize(s.tokens.len) - isize(tokens) - 1)?, node_base - 1)?
 	at = checked(at + nodes * node_size)?
+	for i in uint16(0)..scopes {
+		owner := data.read_le<uint16>(at)?
+		enclosing := data.read_le<uint16>(checked(at + 2)?)?
+		first_literal := data.read_le<uint16>(checked(at + 4)?)?
+		if owner >= nodes || enclosing > nodes || first_literal > nodes {
+			return_err Error.Common(CommonError.InvalidValue)
+		}
+		s.function_scopes.set(checked(node_base + int64(owner))?, FunctionScope{
+			enclosing: shifted(enclosing, node_base - 1)?,
+			first: shifted(first_literal, node_base - 1)?,
+		})?
+		at = checked(at + 6)?
+	}
 	for i in int64(0)..nested {
 		s.nested.append(Nested{
 			decl: shifted(data.read_le<int64>(at)?, node_shift)?,
