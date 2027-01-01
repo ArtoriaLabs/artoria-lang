@@ -222,6 +222,28 @@ func make_frame() Result {
 	frame.append(3)? // May grow. Propagate allocation failure.
 	assert(frame[5] == 3)? // append's postcondition proves the index.
 }
+
+struct Row {
+	var id, quantity int64
+}
+
+@pure
+func row_view(rows Row[], index usize) Result<@borrow(rows) Row> =>
+	rows.at(index) // Forward the Result. The caller keeps the slice alive.
+
+@pure
+func row_copy(rows Row[], index usize) Result<Row> =>
+	rows.at(index)? // Propagate Bounds, copy a successful row into a new Result.
+
+@test @pure
+func edit_rows() Result {
+	var rows Row[2]
+	rows[0].quantity = 3
+	before := row_copy(rows, 0)?
+	rows[0].quantity = 7 // The copy is independent.
+	@borrow current := row_view(rows, 0)?
+	assert(before.quantity == 3 && current.quantity == 7)?
+}
 ```
 On a function `@always` must hold at entry and throughout. `@ensures(return < items.len)` can prove a successful result is an index.
 Contracts require static proof. Use guards before mutation or access. An unproved condition is a compile error.

@@ -148,6 +148,10 @@ When only disjoint fields of a private record are observed, a copy can
 load those fields at the original copy site, even across a branch with a
 default value. For `lookup(i).tag` this can mean a single load from the
 record. Exposing the destination address keeps the full snapshot.
+For whole records passed through inlined helpers, private stack slots
+can share one value when the source stays unchanged through every use.
+The optimizer checks each link against the original source, including
+loop back edges and outlined error paths.
 
 Within a block, neighboring array accesses can share one scaled address.
 The base, stride and index definition must agree. Each access keeps its

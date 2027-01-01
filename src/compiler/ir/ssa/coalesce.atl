@@ -1,0 +1,108 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Merge private stack objects before the memory graph is built.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/MemCpyOptimizer.cpp#L1608-L1661
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/MemCpyOptimizer.cpp#L1758-L1795
+
+from compiler.ir.frame import Action, Frame, Slot, Transfer
+from compiler.ir.steps import Operation
+
+// One entry per frame slot. Non-private or split slots stay disabled.
+// Transfer numbers start at one. A block is named by its first primitive.
+struct Lifetime {
+	var first, last_write, block, source int64
+	var enabled, crosses_block bool
+}
+
+@private @pure @inline
+func boundary(op Operation) bool => switch op {
+	(.label, .jump, .branch, .jump_table, .ret) => true,
+	_ => false,
+}
+
+// The transfer stream is in source order. Outlined regions begin at a
+// label and end in a terminator, so moving them cannot split a block.
+@private @no_heap
+func collect(frame Frame, @borrow_mut spans List<Lifetime>) Result {
+	var cursor, block int64
+	for i, (@borrow use) in frame.moves {
+		if use.slot == 0 {
+			continue
+		}
+		@borrow_mut span := spans.at_mut(use.slot)?
+		if !span.enabled {
+			continue
+		}
+		for cursor < use.at {
+			@borrow step := frame.body.at(cursor)?
+			cursor++
+			if boundary(step.op) {
+				block = cursor
+			}
+		}
+		if span.first == 0 {
+			span.first = i + 1
+			span.block = block
+		} else if span.block != block {
+			span.crosses_block = true
+		}
+		if use.action.writes() {
+			span.last_write = i + 1
+		}
+	}
+}
+
+// A whole private snapshot must be its slot's first and only write.
+// If the uses cross a block boundary, all source writes must be in
+// the initializing block before the copy. On every loop iteration
+// they then run together, with no exit or destination read in between.
+@private @pure
+func reusable(slots List<Slot>, spans List<Lifetime>, @borrow src, dst Transfer, id int64) Result<bool> {
+	if src.slot <= 0 || dst.slot <= 0 || src.slot == dst.slot || dst.width <= 8 ||
+			src.global_id != 0 || dst.global_id != 0 || src.action != Action.operand ||
+			src.offset != 0 || dst.offset != 0 || src.width != dst.width ||
+			src.indirect || dst.indirect || src.reference || dst.reference {
+		return false
+	}
+	@borrow target := spans.at(dst.slot)?
+	if target.first != id || target.last_write != id {
+		return false
+	}
+	@borrow origin := spans.at(src.slot)?
+	if !origin.enabled || origin.last_write == 0 || origin.last_write >= id {
+		return false
+	}
+	if target.crosses_block && (origin.crosses_block || origin.block != target.block) {
+		return false
+	}
+	return (slots.at(src.slot - 1)?).width == src.width && (slots.at(dst.slot - 1)?).width == dst.width
+}
+
+// Chase no chains. Earlier operands already refer to the ultimate
+// source. Recheck that source's lifetime at every successive copy.
+@no_heap
+func coalesce(@borrow_mut frame Frame, @borrow_mut spans List<Lifetime>) Result<int64> {
+	collect(frame, spans)?
+	var merged int64
+	for i in 0..frame.moves.len {
+		slot := frame.moves[i].slot
+		if slot == 0 {
+			continue
+		}
+		@borrow span := spans.at(slot)?
+		if !span.enabled {
+			continue
+		}
+		if span.source != 0 {
+			frame.moves[i].slot = span.source
+		} else if i != 0 && frame.moves[i].action == Action.copy {
+			@borrow input := frame.moves[i - 1]
+			if reusable(frame.slots, spans, input, frame.moves[i], i + 1)? {
+				(spans.at_mut(slot)?).source = input.slot
+				merged = checked(merged + 1)?
+			}
+		}
+	}
+	return merged
+}
