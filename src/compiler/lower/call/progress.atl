@@ -49,16 +49,10 @@ func remember_parameters(m Model, @borrow_mut c Code) Result {
 @private
 func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argument> {
 	if actual.form == Form.callable {
-		return Argument{callback: actual.callback}
+		return callable(c, actual)
 	}
-	if actual.form == Form.optional && actual.view_source != 0 {
-		if actual.view_source == c.unit.stack.views.absence {
-			return Argument{nullable: true, absent: true}
-		}
-		@borrow entry := c.unit.stack.views.ports.at(actual.view_source - 1)?
-		if entry.nullable && entry.owner == c.body_id && int64(entry.position) == actual.local {
-			return Argument{nullable: true, parameter: usize(entry.position)}
-		}
+	if actual.view_source != 0 && (actual.form == Form.contract || actual.form == Form.optional) {
+		return Argument{view_source: actual.view_source}
 	}
 	value := measure(m, actual)?
 	if value.typ == 0 {
@@ -237,40 +231,51 @@ func confirm_steps(m Model, @borrow_mut c Code, entry, first usize) Result {
 	c.unit.stack.steps.truncate(first)?
 }
 
-// The target is sampled before evaluating the arguments. A mutable
-// parameter is useful only if no instruction can change it on any path.
-func invocation(@borrow_mut c Code, signature int64, @borrow value Value) Result<int64> {
+// A named callback is exact. A parameter or initialized local is
+// provisional until confirm_inputs has seen every write in the frame.
+@private @pure
+func callable(c Code, @borrow value Value) Result<Argument> {
+	if value.callback != 0 {
+		return Argument{callback: value.callback}
+	}
+	if value.local <= 0 || value.mode != Mode.plain || value.indirect || value.slot <= 0 {
+		return Argument{}
+	}
+	index := usize(value.local) - 1
+	@borrow local := c.flow.locals.at(index)?
+	if local.value.slot != value.slot || local.value.typ != value.typ ||
+			local.value.offset != value.offset || local.value.indirect {
+		return Argument{}
+	}
+	if local.parameter {
+		return Argument{parameter: index + 1, pending_slot: value.slot}
+	}
+	lookup := c.unit.stack.lookup(value.slot)
+	if lookup.operation == 0 && lookup.callback == 0 {
+		return Argument{}
+	}
+	return Argument{callback: lookup.callback, operation: lookup.operation, pending_slot: value.slot}
+}
+
+// Record the selector separately from the arguments passed to it. This
+// preserves constants, ranking relations and field facts when an indirect
+// call resolves to a particular body, including after inline expansion.
+func invocation(m Model, @borrow_mut c Code, signature, start int64, @borrow value Value) Result<int64> {
 	if c.checking {
 		return 0
 	}
-	fact := Argument{callback: value.callback}
-	if fact.callback == 0 {
-		if value.local <= 0 || value.mode != Mode.plain || value.indirect || value.slot <= 0 {
-			return 0
-		}
-		index := usize(value.local) - 1
-		@borrow local := c.flow.locals.at(index)?
-		if local.value.slot != value.slot || local.value.typ != value.typ ||
-				local.value.offset != value.offset || local.value.indirect {
-			return 0
-		}
-		if local.parameter {
-			fact.parameter = index + 1
-		} else {
-			fact.operation = c.unit.stack.lookup(value.slot).operation
-			if fact.operation == 0 {
-				return 0
-			}
-		}
-		fact.pending_slot = value.slot
+	fact := callable(c, value)?
+	if fact.pending_slot == 0 && fact.callback == 0 {
+		return 0
+	}
+	if fact.pending_slot != 0 {
 		c.unit.stack.pending_slots = true
 	}
-	first := c.unit.stack.arguments.len
 	c.unit.stack.arguments.append(fact)?
-	c.unit.stack.transfers.append(Transfer{
-		caller: c.body_id, callee: signature, first: first, limit: c.unit.stack.arguments.len,
-	})?
-	return int64.try_from(c.unit.stack.transfers.len)
+	selector := uint32.try_from(c.unit.stack.arguments.len)?
+	id := transfer_id(m, c, signature, start, c.flow.step)?
+	(c.unit.stack.transfers.at_mut(checked(id - 1)?)?).selector = selector
+	return id
 }
 
 func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int64> {
@@ -289,13 +294,16 @@ func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int
 	transfer := Transfer{caller: c.body_id, callee: fn, token: token, first: c.unit.stack.arguments.len}
 	for i in first..c.args.len {
 		fact := argument(m, c, i - first, c.args.at(i)?)?
+		if fact.view_source != 0 || fact.callback != 0 || (fact.typ == 0 && fact.parameter != 0) {
+			transfer.passes_inputs = true
+		}
 		if c.flow.relations.has_splits && fact.typ != 0 {
 			actual := c.args.at(i)?
 			fact.partition = partition_id(m, c, actual)?
 		}
 		if fact.pending_slot != 0 {
 			c.unit.stack.pending_slots = true
-			if c.flow.induction.active.serial != 0 && !fact.conditional && fact.divisor == 0 {
+			if fact.typ != 0 && c.flow.induction.active.serial != 0 && !fact.conditional && fact.divisor == 0 {
 				record_step(c, fact)?
 			}
 		}
@@ -376,11 +384,13 @@ func confirm_inputs(@borrow_mut c Code) Result {
 		(layout.arguments.at_mut(i)?).pending_slot = 0
 		last := layout.changed.at(slot)?
 		if last != 0 {
-			if (layout.arguments.at(i)?).operation != 0 && last <= layout.lookup(slot).initialized {
+			@borrow saved := layout.arguments.at(i)?
+			if (saved.operation != 0 || saved.callback != 0) && last <= layout.lookup(slot).initialized {
 				continue
 			}
 			@borrow_mut item := layout.arguments.at_mut(i)?
 			item.operation = 0
+			item.callback = 0
 			item.parameter = 0
 			item.stride = 0
 			item.nondecreasing = false

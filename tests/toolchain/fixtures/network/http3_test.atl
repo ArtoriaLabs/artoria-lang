@@ -1,0 +1,334 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Exercise the public client over both its normal UDP socket and a
+// user-provided datagram endpoint that deliberately loses packets.
+
+from std.testing.compiler import Fixture, Profile, build
+from suite.toolchain.fixtures.network.peers.golang import serve, Protocol
+
+@test
+@build(profiles: Profile.release)
+func quic_multiplex_trailers_and_datagram_loss(@borrow_mut fixture Fixture) Result<void, Error> =>
+	serve(fixture, Protocol.http3, server)
+
+@private const server = `// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Use Go's own HTTP/3 test server via a test-only source overlay.
+// https://github.com/golang/go/blob/7b2881024c95a11ddb86663a616340aa3a88b67f/src/net/http/clientserver_test.go#L293-L323
+
+package http_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// One association, pinned to this test's loopback server. Returning
+// only the TCP port makes the client discover the UDP port on the wire.
+func relayATLHTTP3(t *testing.T, address string) string {
+	t.Helper()
+	origin := netip.MustParseAddrPort(address)
+	if !origin.Addr().Is4() || !origin.Addr().IsLoopback() {
+		t.Fatal("expected IPv4 loopback server")
+	}
+
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{
+		IP: net.IPv4(127, 0, 0, 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Cleanup(func() {
+		listener.Close()
+	})
+	udp, err := net.ListenUDP("udp4", &net.UDPAddr{
+		IP: net.IPv4(127, 0, 0, 1),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		udp.Close()
+		listener.Close()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		wire, err := listener.AcceptTCP()
+		if err != nil {
+			return
+		}
+
+		defer wire.Close()
+		wire.SetDeadline(time.Now().Add(10 * time.Second))
+		greeting := make([]byte, 3)
+		if _, err := io.ReadFull(wire, greeting); err != nil ||
+			!bytes.Equal(greeting, []byte{5, 1, 0}) {
+			t.Error("bad SOCKS5 greeting")
+			return
+		}
+		wire.Write([]byte{5, 0})
+		request := make([]byte, 10)
+		if _, err := io.ReadFull(wire, request); err != nil ||
+			!bytes.Equal(request, []byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0}) {
+			t.Error("bad UDP ASSOCIATE request")
+			return
+		}
+
+		bound := []byte{5, 0, 0, 1, 127, 0, 0, 1}
+		wire.Write(
+			binary.BigEndian.AppendUint16(bound, udp.LocalAddr().(*net.UDPAddr).AddrPort().Port()),
+		)
+
+		header := binary.BigEndian.AppendUint16([]byte{0, 0, 0, 1, 127, 0, 0, 1}, origin.Port())
+		data := make([]byte, 65535+len(header))
+		var client netip.AddrPort
+		for {
+			n, from, err := udp.ReadFromUDPAddrPort(data[len(header):])
+			if err != nil {
+				return
+			}
+
+			chunk := data[:len(header)+n]
+			if from == origin && client.IsValid() {
+				copy(chunk, header)
+				udp.WriteToUDPAddrPort(chunk, client)
+			} else if (!client.IsValid() || from == client) &&
+				bytes.HasPrefix(chunk[len(header):], header) {
+				client = from
+				udp.WriteToUDPAddrPort(chunk[2*len(header):], origin)
+			}
+		}
+	}()
+	return fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+}
+
+func TestATLHTTP3(t *testing.T) {
+	root := "."
+	cert, err := tls.LoadX509KeyPair(
+		filepath.Join(root, "leaf.chain"),
+		filepath.Join(root, "leaf.key"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	released := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/first", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-released:
+			fmt.Fprint(w, "first")
+		case <-r.Context().Done():
+			return
+		}
+	})
+	mux.HandleFunc("/second", func(w http.ResponseWriter, r *http.Request) {
+		released <- struct{}{}
+		fmt.Fprint(w, "second")
+	})
+	mux.HandleFunc(
+		"/echo",
+		func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.Header.Get("X-Source") != "ATL" ||
+				r.URL.RawQuery != "full=true" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+
+			data, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+
+			w.Header().Add("Trailer", "X-Finished")
+			w.Write(data)
+			w.Header().Set("X-Finished", "yes")
+		},
+	)
+	mux.HandleFunc("/empty", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Protocol", r.Proto)
+		fmt.Fprint(w, r.Proto)
+	})
+
+	server := &http.Server{
+		Addr:      "127.0.0.1:0",
+		Protocols: new(http.Protocols),
+		Handler:   mux,
+		TLSConfig: &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS13,
+		},
+	}
+	http.ProtocolSetHTTP3(server.Protocols)
+	ready := registerHTTP3Server(server)
+	started := make(chan error, 1)
+	go func() {
+		started <- server.ListenAndServeTLS("", "")
+	}()
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case endpoint := <-ready:
+		origin := "https://" + endpoint.LocalAddr().String()
+		if err := publish(origin + "\n" + relayATLHTTP3(t, endpoint.LocalAddr().String())); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+			t.Fatal(err)
+		}
+	case err := <-started:
+		t.Fatalf("starting HTTP/3 server: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("HTTP/3 endpoint startup timeout")
+	}
+}
+`
+
+#fixture
+
+import std.os.arguments as os
+from std.fs.path import Path
+from std.errors import CommonError
+from std.net.http import Client, Destination, Headers, Method, Network, Qpack, Transport, TrustStore, Version, Versions
+from std.net.http.http3.session import Session as Http3
+from std.net.proxy import Socks5
+from std.net.tls import Version as TLS
+from std.net.udp import Udp
+from std.time import Deadline
+
+bitflags Lost: byte {
+	none = 0, initial, upload, download
+}
+
+@private var dropped Lost
+
+struct Link {
+	@private var socket Udp
+
+	func new(host string, port uint16, deadline Deadline) {
+		this.socket = Udp.new(host, port, deadline.budget()?)?
+	}
+
+	@no_heap
+	func destroy() => this.socket.destroy()
+
+	func send_until(data byte[], deadline Deadline) Result {
+		if !dropped.has(Lost.initial) {
+			dropped |= Lost.initial
+			return
+		}
+		if !dropped.has(Lost.upload) && data.len > 1000 && data[0] & 0x80 == 0 {
+			dropped |= Lost.upload
+			return
+		}
+		this.socket.send_until(data, deadline)?
+	}
+
+	func receive_until(@borrow_mut buffer bytes, limit usize, deadline Deadline) Result<usize> {
+		start := buffer.len
+		count := this.socket.receive_until(buffer, limit, deadline)?
+		if !dropped.has(Lost.download) && count > 1000 && start < buffer.len && buffer[start] & 0x80 == 0 {
+			dropped |= Lost.download
+			buffer.truncate(start)?
+			return this.socket.receive_until(buffer, limit, deadline)
+		}
+		return count
+	}
+}
+
+struct Lossy {
+	type Connection = Http3<@owned Link>
+
+	@readonly
+	func open(destination Destination, deadline Deadline) Result<Connection> {
+		socket := Link.new(destination.host, destination.port, deadline)?
+		return Connection.new(move(socket), destination, deadline, qpack: Qpack{})
+	}
+}
+
+func exchange<T Transport>(client Client<T>, origin string, copies usize) Result<void, Error> {
+	pending session := client.open(origin).return_err("opening HTTP/3")
+	assert(session.version() == Version.http3 && session.tls_info().version() == TLS.tls13)?
+	first := session.submit(Method.get, "/first").return_err("submitting first request")
+	next := session.submit(Method.get, "/second").return_err("submitting second request")
+	scoped later := session.receive(next).return_err("receiving concurrent response")
+	scoped earlier := session.receive(first).return_err("receiving unblocked response")
+	assert(later.body() == b"second" && earlier.body() == b"first")?
+	scoped headers := Headers.new()?
+	headers.add("X-Source", "ATL")?
+	scoped data := b"hello\x00\xff".repeat(copies)?
+	scoped echo := session.post("/echo?full=true#client", data, headers).return_err("binary HTTP/3 exchange")
+	assert(echo.body() == data.view() && (echo.trailers.get("x-finished") ?? "") == "yes")?
+	discard := session.submit(Method.get, "/empty")?
+	keep := session.submit(Method.get, "/empty")?
+	session.cancel(discard).return_err("cancelling HTTP/3")
+	switch session.cancel(discard) {
+		case .Err(CommonError.NotFound):
+		case .Err(error):
+			return_err Error.Common(error)
+		case .Success:
+			return_err Error.literal("accepted an already released HTTP/3 request")
+	}
+	scoped empty := session.receive(keep).return_err("reusing HTTP/3 connection")
+	assert(empty.status == 204 && empty.body().len == 0 && session.ready())?
+	move(session).close().return_err("closing HTTP/3")
+}
+
+func run() Result<void, Error> {
+	scoped file := Path.argument(0)?
+	scoped pem := file.read_text()?
+	scoped roots := TrustStore.from_pem(pem)?
+	origin := os.arg(1)?
+	client := Client{versions: Versions.http3, trust: roots}
+	scoped basic := client.get(origin).return_err("one-shot HTTP/3")
+	assert(basic.version == Version.http3 && basic.body() == b"HTTP/3.0")?
+	assert((basic.headers.get("x-protocol") ?? "") == "HTTP/3.0")?
+	route := Socks5{host: "127.0.0.1", port: uint16.parse(os.arg(2)?)?}
+	scoped relayed := client.via_datagrams(route).get(origin).return_err("SOCKS5 HTTP/3")
+	assert(relayed.version == Version.http3 && relayed.body() == b"HTTP/3.0")?
+	// Go's HTTP/3 test server closes both QPACK instruction streams.
+	// Run the cancellation scenarios in static-table mode.
+	network := Network{qpack: Qpack{}}
+	allowed := Versions.http3 | Versions.http2 | Versions.http11
+	exchange(Client{transport: network, versions: allowed, trust: roots}, origin, 720001)?
+	lossy := Client<Lossy>{transport: Lossy{}, trust: roots}
+	exchange(lossy, origin, 65537)?
+	assert(dropped.has(Lost.initial | Lost.upload | Lost.download))?
+}
+
+func main() int32 {
+	switch run() {
+		case .Success:
+			return 0
+		case .Err(error):
+			eprintln(error)
+			error.destroy()
+			return 1
+	}
+}

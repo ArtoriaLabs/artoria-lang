@@ -1,154 +1,302 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
-//
-// A callback argument can identify a smaller call graph even in debug
-// builds where specializing the machine body would be inappropriate.
-// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/FunctionSpecialization.cpp#L612-L690
-// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/devirtualize/devirtualize.go#L181-L212
 
+// Track interface receiver and callback provenance through forwarding bodies without cloning
+// machine code. A stack path chooses one outgoing call at a time. Thus
+// independent receiver parameters combine by max, never by a Cartesian
+// product of their tables. The original procedure remains available for
+// unknown callers, address-taken functions and @stack_limit obligations.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/IPO/FunctionSpecialization.cpp#L838-L948
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/devirtualize/devirtualize.go#L171-L246
+
+from std.collections.map import Map
+from std.memory.ownership import swap_storage
+from compiler.stack.graph import Graph, Kind, Node, Edge
+from compiler.stack.frames import Layout, Transfer
+from compiler.stack.interfaces import key
 from compiler.backend.unit import Unit
 from compiler.link.object import Part
-from compiler.stack.graph import Edge, Graph, Node
-from std.memory.ownership import swap_storage
 
-@private
-struct Parameter {
-	var position, fallback usize
+// Share a single indirect target set across every use of (method, port).
+// Null asks the caller to keep its conservative dispatch slot.
+func dispatch_table(@borrow_mut g Graph, @borrow_mut methods Map<uint64, usize>,
+		layout Layout, decl int64, source uint32) Result<usize?> {
+	point := layout.views.ports.at(checked(source - 1)?)?
+	if point.open && !point.supplied {
+		return null
+	}
+	index := methods.entry(key(uint32.try_from(decl)?, source), g.nodes.len)?
+	if index == g.nodes.len {
+		_ = g.add(Node{kind: Kind.dispatch, source: decl, view_source: point.open ? 0 : source,
+			requires_binding: point.supplied})?
+	}
+	return index
 }
 
 @private
 struct Body {
-	var first, limit, shared usize
+	var inputs, incoming, shared usize
+}
+
+@private
+struct Incoming {
+	var caller, edge, previous usize
+}
+
+@private
+struct Input {
+	var body, first, previous usize
+	// A callback has no interface port. Position identifies the
+	// explicit parameter within this invocation, starting at one.
+	var port, position uint32
+}
+
+@private
+struct Use {
+	// Forward to another input, or dispatch here when destination is zero.
+	var edge, destination, previous usize
 }
 
 @private
 struct Path {
-	var node, target usize
+	var node, input usize
+	var origin uint32
 }
 
 @private
-struct Contexts {
-	var bodies List<Body>
-	var parameters List<Parameter>
-	var paths List<Path>
+struct Binding {
+	var port, position, source uint32
+}
 
-	// Repeated invocations of a parameter have the same retained frame
-	// and the same maximum. Keep just one entry per parameter.
-	func index(@borrow_mut g Graph) Result {
-		scoped seen := List<usize>.new()?
-		for i in usize(0)..g.procedures {
-			node := g.nodes.at(i)?
-			part := Body{first: this.parameters.len}
-			for j in node.first..node.limit {
+@private @pure
+func parameter(layout Layout, owner int64, source uint32) Result<Binding> {
+	if source != 0 {
+		@borrow point := layout.views.ports.at(source - 1)?
+		if point.owner == owner && point.position != 0 {
+			return Binding{port: source, position: point.position, source: source}
+		}
+	}
+	return Binding{source: source}
+}
+
+@private @pure
+func selector(layout Layout, call Transfer) Result<Binding> {
+	if call.selector != 0 {
+		@borrow fact := layout.arguments.at(call.selector - 1)?
+		return Binding{position: uint32.try_from(fact.parameter)?}
+	}
+	return parameter(layout, call.caller, call.view_source)
+}
+
+@private @pure
+func actual(layout Layout, call Transfer, input Input) Result<Binding> {
+	if input.position == 0 || usize(input.position) > checked(call.limit - call.first)? {
+		return Binding{}
+	}
+	slot := checked(call.first + usize(input.position - 1))?
+	@borrow fact := layout.arguments.at(slot)?
+	if input.port == 0 {
+		return Binding{position: uint32.try_from(fact.parameter)?, source: fact.callback}
+	}
+	return parameter(layout, call.caller, fact.view_source)
+}
+
+@private @pure
+func through(body Node, index usize) Result<Node> =>
+	Node{source: body.source, symbol: body.symbol, body: body.body != 0 ? body.body : checked(index + 1)?}
+
+@private
+struct Routes {
+	@private var bodies List<Body>
+	@private var callers List<Incoming>
+	@private var inputs List<Input>
+	@private var uses List<Use>
+	@private var input_ids, path_ids Map<uint64, usize>
+	@private var work List<Path>
+
+	// Each demanded input enters the queue once, even through a cycle.
+	@private
+	func demand(body usize, value Binding, edge, destination usize) Result {
+		id := this.input_ids.entry(key(uint32.try_from(body)?, value.position), checked(this.inputs.len + 1)?)?
+		if id > this.inputs.len {
+			@borrow_mut part := this.bodies.at_mut(body)?
+			this.inputs.append(Input{body: body, port: value.port, position: value.position, previous: part.inputs})?
+			part.inputs = id
+		}
+		@borrow_mut input := this.inputs.at_mut(checked(id - 1)?)?
+		this.uses.append(Use{edge: edge, destination: destination, previous: input.first})?
+		input.first = this.uses.len
+	}
+
+	// Walk back from table calls to just the parameters they use.
+	// An incoming call is visited at most once per demanded argument.
+	func discover(g Graph, layout Layout) Result {
+		this.bodies.resize(g.nodes.len)?
+		for i, body in g.nodes {
+			if body.kind != Kind.procedure {
+				continue
+			}
+			for j in body.first..body.limit {
 				edge := g.edges.at(j)?
-				if edge.callback_parameter == 0 {
+				if edge.transfer <= 0 || edge.tail {
 					continue
 				}
-				pos := edge.callback_parameter - 1
-				if pos >= seen.len {
-					seen.resize(edge.callback_parameter)?
-				}
-				if seen.at(pos)? != i + 1 {
-					seen.set(pos, i + 1)?
-					this.parameters.append(Parameter{position: pos, fallback: edge.target})?
+				@borrow call := layout.transfers.at(edge.transfer - 1)?
+				if call.view_source != 0 || call.selector != 0 {
+					value := selector(layout, call)?
+					if value.position != 0 {
+						this.demand(i, value, j, 0)?
+					}
+				} else if call.passes_inputs {
+					@borrow child := g.nodes.at(edge.target)?
+					if child.kind == Kind.procedure && child.source == call.callee {
+						@borrow_mut part := this.bodies.at_mut(edge.target)?
+						this.callers.append(Incoming{caller: i, edge: j, previous: part.incoming})?
+						part.incoming = this.callers.len
+					}
 				}
 			}
-			if this.parameters.len != part.first {
-				part.limit = this.parameters.len
-				this.bodies.append(part)?
-				(g.nodes.at_mut(i)?).bindings = this.bodies.len
+		}
+		var cursor usize
+		for cursor < this.inputs.len {
+			input := this.inputs[cursor]
+			cursor++
+			link := (this.bodies.at(input.body)?).incoming
+			for link != 0 {
+				item := this.callers.at(link - 1)?
+				edge := g.edges.at(item.edge)?
+				@borrow call := layout.transfers.at(checked(edge.transfer - 1)?)?
+				value := actual(layout, call, input)?
+				if value.position != 0 {
+					this.demand(item.caller, value, item.edge, cursor)?
+				}
+				link = item.previous
 			}
 		}
 	}
 
-	// The alternatives are siblings, so their costs combine by max.
-	// All non-parameter calls share one path through the physical body.
-	// Storage is linear in live edges + supplied arguments, even for a
-	// large dispatcher called with many distinct callback combinations.
-	func route(@borrow_mut g Graph, u Unit, edge Edge) Result {
+	@private
+	func route(@borrow_mut g Graph, id usize, source uint32, transfer int64) Result {
+		token := key(uint32.try_from(id)?, source)
+		index := this.path_ids.entry(token, g.nodes.len)?
+		if index == g.nodes.len {
+			body := (this.inputs.at(checked(id - 1)?)?).body
+			path := through(g.nodes.at(body)?, body)?
+			_ = g.add(path)?
+			this.work.append(Path{node: index, input: id, origin: source})?
+		}
+		g.call(index, transfer)?
+	}
+
+	// A shared path includes the callee's own frame and all uses which
+	// are independent of this body's parameters. Forwarded uses belong
+	// to the matching parameter path, even if arguments change positions.
+	func emit(@borrow_mut g Graph, layout Layout, edge Edge, shared bool) Result {
 		if edge.transfer <= 0 || edge.tail {
 			return g.edges.append(edge)
 		}
-		node := g.nodes.at(edge.target)?
-		if node.bindings == 0 {
+		@borrow call := layout.transfers.at(edge.transfer - 1)?
+		if call.view_source != 0 || call.selector != 0 {
+			if !shared || (selector(layout, call)?).position == 0 {
+				g.edges.append(edge)?
+			}
+			return
+		}
+		if !call.passes_inputs {
 			return g.edges.append(edge)
 		}
-		proof := u.stack.transfers.at(edge.transfer - 1)?
-		@borrow_mut part := this.bodies.at_mut(node.bindings - 1)?
-		var known bool
-		for i in part.first..part.limit {
-			pos := (this.parameters.at(i)?).position
-			if pos >= checked(proof.limit - proof.first)? {
-				return g.edges.append(edge)
-			}
-			if (u.stack.arguments.at(checked(proof.first + pos)?)?).callback != 0 {
-				known = true
-			}
-		}
-		if !known {
+		part := this.bodies.at(edge.target)?
+		if part.inputs == 0 || (g.nodes.at(edge.target)?).source != call.callee {
 			return g.edges.append(edge)
-		}
-		path := Node{source: node.source, symbol: node.symbol, body: checked(edge.target + 1)?}
-		if part.shared == 0 {
-			part.shared = g.add(path)?
 		}
 		g.call(part.shared, edge.transfer)?
-		for i in part.first..part.limit {
-			slot := this.parameters.at(i)?
-			fn := (u.stack.arguments.at(checked(proof.first + slot.position)?)?).callback
-			target := slot.fallback
-			if fn != 0 {
-				symbol := u.symbols.lookup(int64(fn))
-				if symbol > 0 {
-					def := u.obj.symbols.at(symbol)?
-					if def.part == Part.code {
-						target = usize.try_from(def.value)?
-					}
-				}
+		id := part.inputs
+		for id != 0 {
+			input := this.inputs.at(id - 1)?
+			value := actual(layout, call, input)?
+			absent := input.port != 0 && value.source != 0 && value.source == layout.views.absence
+			if !absent && !(shared && value.position != 0) {
+				this.route(g, id, value.source == 0 ? input.port : value.source, edge.transfer)?
 			}
-			id := g.add(path)?
-			this.paths.append(Path{node: id, target: target})?
-			g.call(id, edge.transfer)?
+			id = input.previous
 		}
 	}
 
-	func finish(@borrow_mut g Graph) Result {
-		for part in this.bodies {
-			if part.shared != 0 {
-				first := g.edges.len
-				id := (g.nodes.at(part.shared)?).body
-				body := g.nodes.at(checked(id - 1)?)?
-				for i in body.first..body.limit {
-					edge := g.edges.at(i)?
-					if edge.callback_parameter == 0 {
-						g.edges.append(edge)?
-					}
-				}
-				g.finish(part.shared, first)?
-			}
-		}
-		for path in this.paths {
+	// Only reachable (input, producer) pairs are expanded. An unknown
+	// origin always falls back to the original table of the dispatch.
+	func expand(@borrow_mut g Graph, u Unit, original Edge[], @borrow_mut methods Map<uint64, usize>) Result {
+		var cursor usize
+		for cursor < this.work.len {
+			path := this.work[cursor]
+			cursor++
 			first := g.edges.len
-			g.call(path.target)?
+			input := this.inputs.at(checked(path.input - 1)?)?
+			link := input.first
+			for link != 0 {
+				use := this.uses.at(link - 1)?
+				edge := original.at(use.edge)?
+				if use.destination != 0 {
+					this.route(g, use.destination, path.origin, edge.transfer)?
+				} else {
+					slot := g.nodes.at(edge.target)?
+					if input.port == 0 {
+						if path.origin != 0 {
+							symbol := u.symbols.lookup(int64(path.origin))
+							if symbol > 0 {
+								def := u.obj.symbols.at(symbol)?
+								if def.part == Part.code {
+									edge.target = usize.try_from(def.value)?
+								}
+							}
+						}
+					} else if slot.kind == Kind.dispatch && slot.source != 0 {
+						if target := dispatch_table(g, methods, u.stack, slot.source, path.origin)? {
+							edge.target = target
+						}
+					}
+					g.edges.append(edge)?
+				}
+				link = use.previous
+			}
 			g.finish(path.node, first)?
 		}
 	}
+
+	func build(@borrow_mut g Graph, u Unit, @borrow_mut methods Map<uint64, usize>) Result {
+		this.discover(g, u.stack)?
+		if this.inputs.len == 0 {
+			return
+		}
+		for i, (@borrow_mut part) in this.bodies {
+			if part.inputs != 0 {
+				path := through(g.nodes.at(i)?, i)?
+				part.shared = g.add(path)?
+			}
+		}
+		scoped original := List<Edge>.new()?
+		swap_storage(original, g.edges)
+		g.edges.reserve(original.len)?
+		for i in usize(0)..this.bodies.len {
+			body := g.nodes.at(i)?
+			first := g.edges.len
+			for j in body.first..body.limit {
+				this.emit(g, u.stack, original.at(j)?, false)?
+			}
+			g.finish(i, first)?
+			part := this.bodies.at(i)?
+			if part.inputs != 0 {
+				start := g.edges.len
+				for j in body.first..body.limit {
+					this.emit(g, u.stack, original.at(j)?, true)?
+				}
+				g.finish(part.shared, start)?
+			}
+		}
+		this.expand(g, u, original, methods)?
+	}
 }
 
-func specialize(@borrow_mut g Graph, u Unit) Result {
-	scoped contexts := Contexts.new()?
-	contexts.index(g)?
-	scoped original := List<Edge>.new()?
-	swap_storage(original, g.edges)
-	g.edges.reserve(original.len)?
-	end := g.nodes.len
-	for i in usize(0)..end {
-		node := g.nodes.at(i)?
-		first := g.edges.len
-		for j in node.first..node.limit {
-			contexts.route(g, u, original.at(j)?)?
-		}
-		g.finish(i, first)?
-	}
-	contexts.finish(g)?
+func specialize(@borrow_mut g Graph, u Unit, @borrow_mut methods Map<uint64, usize>) Result {
+	scoped routes := Routes.new()?
+	routes.build(g, u, methods)?
 }

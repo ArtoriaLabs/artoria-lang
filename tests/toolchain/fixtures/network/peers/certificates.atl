@@ -1,0 +1,126 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Issue short-lived identities inside a single test's directory. No keys
+// or trusted roots are shared with other tests or installed on the host.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/crypto/x509/verify_test.go#L86-L205
+
+from std.testing.compiler import Fixture, Project
+from std.os.process import Command
+
+enum Chains {
+	@default server, negotiation, paths
+}
+
+@private
+enum Key {
+	@default p256, p384, rsa
+}
+
+@private const root_ca = `basicConstraints=critical,CA:true,pathlen:1
+keyUsage=critical,keyCertSign,cRLSign
+`
+
+@private const intermediate_ca = `basicConstraints=critical,CA:true,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+`
+
+@private const server_auth = `basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,DNS:*.test.localhost,IP:127.0.0.1,IP:::1
+`
+
+@private const client_only = `basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=clientAuth
+subjectAltName=DNS:localhost,DNS:*.test.localhost,IP:127.0.0.1,IP:::1
+`
+
+@private const wrong_host = `basicConstraints=critical,CA:false
+keyUsage=critical,digitalSignature
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:127.0.0.1
+`
+
+@private
+func openssl(cmd Command) Result<void, Error> {
+	scoped result := cmd.capture(timeout_ms: 20000)?
+	result.require_exit()?
+}
+
+@private
+func issue(project Project, serial int32, name, extensions string, issuer string = "",
+		subject string = "", key Key = Key.p256, pss bool = false) Result<void, Error> {
+	project.write("extensions.cnf", extensions)?
+	scoped request := project.command("req", "-new", "-config", "request.cnf", "-nodes", "-newkey")?
+	if key == Key.rsa {
+		request.arg("rsa:2048")?
+	} else {
+		request.args("ec", "-pkeyopt", key == Key.p256 ? "ec_paramgen_curve:P-256" : "ec_paramgen_curve:P-384")?
+	}
+	scoped private_key := f"{name}.key"?
+	scoped identity := f"/CN={subject.len == 0 ? name : subject}"?
+	request.args("-keyout", private_key, "-subj", identity, "-out", "request.csr")?
+	openssl(request)?
+
+	scoped signer := project.command("x509", "-req", "-in", "request.csr")?
+	if issuer.len == 0 {
+		signer.args("-signkey", private_key)?
+	} else {
+		scoped ca := f"{issuer}.pem"?
+		scoped ca_key := f"{issuer}.key"?
+		signer.args("-CA", ca, "-CAkey", ca_key)?
+	}
+	if pss {
+		signer.args("-sigopt", "rsa_padding_mode:pss", "-sigopt", "rsa_pss_saltlen:digest")?
+	}
+	scoped number := f"{serial}"?
+	scoped pem := f"{name}.pem"?
+	signer.args("-sha384", "-days", "2", "-set_serial", number, "-extfile", "extensions.cnf", "-out", pem)?
+	openssl(signer)?
+}
+
+@private
+func chain(project Project, name, parents string) Result {
+	scoped data := bytes.new()?
+	for part in parents.fields() {
+		scoped source := project.path(f"{part}.pem"?)?
+		scoped pem := source.read_bytes()?
+		data.extend(pem.view())?
+	}
+	project.write_bytes(f"{name}.chain"?, data.view())?
+}
+
+func prepare(@borrow_mut project Project, @borrow_mut fixture Fixture, purpose Chains = Chains.server) Result<void, Error> {
+	if !project.set_cli("openssl")? {
+		fixture.skip("OpenSSL CLI is required to issue temporary loopback certificates")
+		return
+	}
+	project.write("request.cnf", "[req]\ndistinguished_name=dn\n[dn]\n")?
+	issue(project, 1, "root", root_ca, key: purpose == Chains.server ? Key.p256 : Key.rsa)?
+	issue(project, 2, "intermediate", intermediate_ca, "root", key: Key.p384)?
+	issue(project, 3, "leaf", server_auth, "intermediate")?
+	chain(project, "leaf", "leaf intermediate")?
+	if purpose != Chains.server {
+		issue(project, 4, "other", root_ca, subject: "root")?
+		issue(project, 5, "rsa", server_auth, "root", key: Key.rsa, pss: true)?
+		chain(project, "rsa", "rsa")?
+	}
+	if purpose == Chains.paths {
+		issue(project, 6, "alternate", intermediate_ca, "root", subject: "intermediate")?
+		issue(project, 7, "wrong", wrong_host, "intermediate", subject: "localhost")?
+		issue(project, 8, "client", client_only, "intermediate")?
+		scoped critical := f"{server_auth}1.2.3.4=critical,DER:05:00\n"?
+		issue(project, 9, "unknown", critical, "intermediate")?
+		issue(project, 10, "extra", intermediate_ca, "intermediate")?
+		issue(project, 11, "deep", server_auth, "extra")?
+		for entry in "root intermediate leaf other rsa alternate wrong client unknown extra deep".fields() {
+			scoped input := f"{entry}.pem"?
+			scoped output := f"{entry}.der"?
+			scoped cmd := project.command("x509", "-in", input, "-outform", "DER", "-out", output)?
+			openssl(cmd)?
+		}
+	}
+	project.reset_cli()
+}

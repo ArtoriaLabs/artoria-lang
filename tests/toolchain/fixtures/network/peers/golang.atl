@@ -1,0 +1,158 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Build independent peers from the installed Go tree without changing
+// GOROOT or downloading modules. The HTTP/3 tests use a read-only overlay.
+// https://github.com/golang/go/blob/7b2881024c95a11ddb86663a616340aa3a88b67f/src/net/http/clientserver_test.go#L293-L323
+
+from std.testing.compiler import Fixture, Project
+from std.os.process import Command
+from std.fs.path import Path
+from std.encoding.json.wire import append_string
+from suite.toolchain.fixtures.network.peers.certificates import prepare
+from suite.toolchain.fixtures.network.peers.loopback import exchange
+
+enum Protocol {
+	@default http2, custom, http3, websocket3
+}
+
+@private const publish = `
+func publish(endpoints string) error {
+	if err := os.WriteFile("endpoints.tmp", []byte(endpoints), 0600); err != nil {
+		return err
+	}
+	return os.Rename("endpoints.tmp", "ready")
+}
+`
+
+@private const main = `package main
+
+import (
+	"crypto/tls"
+	"fmt"
+	"io"
+	"os"
+)
+
+func ready(endpoints string) error {
+	if err := publish(endpoints); err != nil {
+		return err
+	}
+	_, err := io.Copy(io.Discard, os.Stdin)
+	return err
+}
+
+func main() {
+	cert, err := tls.LoadX509KeyPair("leaf.chain", "leaf.key")
+	if err == nil {
+		err = serve(cert)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+`
+
+@private
+func configure(@borrow_mut cmd Command) Result {
+	cmd.env("GOTOOLCHAIN", "local")?
+	cmd.env("GOPROXY", "off")?
+	cmd.env("GOWORK", "off")?
+}
+
+@private
+func compile(@borrow_mut cmd Command) Result<void, Error> {
+	configure(cmd)?
+	scoped result := cmd.capture(timeout_ms: 180000)?
+	result.require_exit()?
+}
+
+@private
+func available(folder Path, name, symbol string) Result<bool> {
+	scoped file := folder.join(name)?
+	if !file.is_file()? {
+		return false
+	}
+	scoped source := file.read_text()?
+	return source.contains(symbol)
+}
+
+@private
+func overlay(project Project, folder Path, code string) Result {
+	scoped source := project.path("client_peer_test.go")?
+	scoped virtual := folder.join("atl_peer_test.go")?
+	source.write_text(f"{code}{publish}"?)?
+	scoped mapping := bytes.new()?
+	mapping.extend(b"{\"Replace\":{")?
+	append_string(mapping, string(virtual))?
+	mapping.append(':')?
+	append_string(mapping, string(source))?
+	mapping.extend(b"}}")?
+	project.write_bytes("overlay.json", mapping.view())?
+}
+
+func serve(@borrow_mut fixture Fixture, protocol Protocol, code string) Result<void, Error> {
+	if !fixture.runnable {
+		fixture.skip("a target runner is required to exercise the client")
+		return
+	}
+	scoped project := Project.temporary()?
+	if !project.set_cli("go")? {
+		fixture.skip("Go was not found on PATH")
+		return
+	}
+	scoped env := project.command("env", "GOROOT")?
+	configure(env)?
+	scoped result := env.capture(timeout_ms: 10000)?
+	result.require_exit()?
+	scoped src := Path(result.stdout.trim_ascii()).join("src")?
+#ifdef OS_WINDOWS
+	const binary = "peer.exe"
+#else
+	const binary = "peer"
+#endif
+	is_overlay := protocol == Protocol.http3 || protocol == Protocol.websocket3
+	if is_overlay {
+		package := protocol == Protocol.http3 ? "net/http" : "vendor/golang.org/x/net/internal/http3"
+		scoped folder := src.join(package)?
+		if protocol == Protocol.http3 {
+			if !available(folder, "clientserver_test.go", "func registerHTTP3Server(")? ||
+				!available(folder, "export_test.go", "ProtocolSetHTTP3")? {
+				fixture.skip("this Go distribution has no net/http HTTP/3 test server")
+				return
+			}
+		} else if !available(folder, "qpack_decode.go", "package http3")? {
+			fixture.skip("this Go distribution has no HTTP/3 codec")
+			return
+		}
+		overlay(project, folder, code)?
+		scoped cmd := project.command("test", "-c", "-overlay", "overlay.json", "-o", binary, package)?
+		compile(cmd)?
+	} else {
+		scoped http := src.join("net/http")?
+		if protocol == Protocol.http2 && !available(http, "http.go", "SetUnencryptedHTTP2")? {
+			fixture.skip("this Go distribution lacks HTTP/2 prior knowledge support")
+			return
+		}
+		project.write("main.go", f"{main}{publish}"?)?
+		project.write("server.go", code)?
+		scoped cmd := project.command("build", "-o", binary, "main.go", "server.go")?
+		compile(cmd)?
+	}
+	prepare(project, fixture)?
+	if fixture.skipped() {
+		return
+	}
+	scoped file := project.path(binary)?
+	scoped server := Command.new(file)?
+	server.set_dir(project.root)?
+	if is_overlay {
+		test := protocol == Protocol.http3 ? "-test.run=^TestATLHTTP3$" : "-test.run=^TestATLWebSocket$"
+		server.args(test, "-test.timeout=90s")?
+	}
+	if protocol == Protocol.http2 {
+		server.env("GODEBUG", "http2xconnect=1")?
+	}
+	exchange(fixture, project, server, true, timeout_ms: 70000)?
+}
