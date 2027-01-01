@@ -8,7 +8,8 @@ from std.os.buffered import flush
 from std.os.process import Command, Captured
 from std.hash.sha256 import sha256
 from std.encoding.json import encode
-from vm.plan import Plan
+from vm.plan import Plan, launcher_entry
+from vm.output import redirected, Limit
 
 // The only remote shell is the bootstrap for a VM without ATL. Drop
 // privileges before taking the lock or writing a byte. The only dynamic
@@ -30,6 +31,13 @@ plan="plan-$4.partial"
 kind=$5
 base=$6
 target=$7
+entry=$8
+launch() {
+    runner=$(mktemp ./runner.XXXXXXXX)
+    unzip -p "$source" "$entry" >"$runner"
+    chmod 700 "$runner"
+    "$runner" "$file" "$1" "$target" 9<&-
+}
 check_base() {
     if [ "$kind" != full ]; then
         echo "$base  snapshot.zip" | sha256sum -c --status - 2>/dev/null || exit 77
@@ -79,13 +87,13 @@ case "$1" in
                 rm -- "$file"
                 file="$source"
                 ;;
-            refresh) source="$file" ;;
+            refresh)
+                launch apply
+                file="$source"
+                ;;
             reuse) file="$source" ;;
         esac
-        runner=$(mktemp ./runner.XXXXXXXX)
-        unzip -p "$source" runner >"$runner"
-        chmod 700 "$runner"
-        "$runner" "$file" "$plan" "$target" 9<&-
+        launch "$plan"
         ;;
 esac
 ' atl-vm`
@@ -99,6 +107,7 @@ struct Upload {
 	@required @readonly @borrow var settings Path
 	var size usize
 	var mode Mode
+	var multiple bool
 
 	@readonly
 	func remote(action string, count usize = 0) Result<Command, Error> {
@@ -113,9 +122,9 @@ struct Upload {
 			.full => "full",
 			.reuse => "reuse",
 			.delta_only => "delta",
-			.delta_with_runner => "refresh",
+			.replace_runner => "refresh",
 		}
-		cmd.arg(f"{bootstrap} {action} {this.digest} {count} {this.config} {kind} {this.baseline} {this.target}"?)?
+		cmd.arg(f"{bootstrap} {action} {this.digest} {count} {this.config} {kind} {this.baseline} {this.target} {launcher_entry}"?)?
 		return move(cmd)
 	}
 
@@ -193,6 +202,9 @@ func direct(request Upload, file Path, plan, payload byte[]) Result<int32, Error
 		file.write_bytes(packet.view())?
 	}
 	scoped cmd := request.remote("direct", plan.len)?
+	if request.multiple {
+		return redirected(cmd, request.settings.parent(), Limit.inactivity, file)?
+	}
 	scoped child := cmd.start_from(file)?
 	return child.wait(timeout_ms: 60000)?
 }
@@ -205,7 +217,7 @@ struct Transfer {
 	@required @readonly @borrow var scratch, snapshot Path
 	@required @readonly @borrow var target, instructions byte[]
 	@required @readonly @borrow var config, fingerprint string
-	var cache bool
+	var cache, multiple bool
 
 	@readonly
 	func attempt(previous byte[], mode Mode) Result<bool, Error> {
@@ -217,7 +229,7 @@ struct Transfer {
 		scoped base_hash := sha256(previous)?
 		request := Upload{
 			host: this.host, digest: digest, config: this.config, settings: settings,
-			baseline: base_hash, target: this.fingerprint, size: payload.len, mode: mode,
+			baseline: base_hash, target: this.fingerprint, size: payload.len, mode: mode, multiple: this.multiple,
 		}
 		if mode == Mode.reuse {
 			println("Reusing VM snapshot", this.target.len, "bytes")
@@ -234,8 +246,12 @@ struct Transfer {
 				return false
 			}
 			scoped cmd := request.remote("run")?
-			scoped child := cmd.start()?
-			status = child.wait(timeout_ms: 60000)?
+			if request.multiple {
+				status = redirected(cmd, this.scratch, Limit.inactivity)?
+			} else {
+				scoped child := cmd.start()?
+				status = child.wait(timeout_ms: 60000)?
+			}
 		}
 		if status == 77 {
 			return false
@@ -267,6 +283,8 @@ func transfer(host string[], scratch, snapshot Path, previous, target byte[], pl
 		host: host, scratch: scratch, snapshot: snapshot,
 		target: target, instructions: data.view(), config: config,
 		fingerprint: fingerprint, cache: plan.cache_bundle,
+		multiple: plan.rebuild || plan.paths.len > 1 || plan.guests.len > 1 ||
+			(plan.release && plan.debug) || (plan.linux && plan.macos),
 	}
 	if previous.len != 0 {
 		mode := choose(previous, target)?

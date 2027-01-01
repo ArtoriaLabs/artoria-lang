@@ -7,7 +7,7 @@ from std.fs.path import Path
 from std.fs.walk import DirectoryWalk
 from vm.seed import Inputs
 from std.os.process import Command
-from vm.plan import Plan
+from vm.plan import Plan, launcher_entry
 import suite.toolchain.delta
 
 @private
@@ -45,13 +45,15 @@ func folder(@borrow_mut out Writer, root Path, name string, @borrow_mut inputs I
 			if name != "licenses" && !included(source.extension()) {
 				continue
 			}
-			scoped relative := source.relative_to(root, portable: true)?
-			buffer.clear()
-			source.read_into(buffer)?
-			if name == "src" {
-				inputs.add(string(relative), buffer.view())?
+			pending relative := source.relative_to(root, portable: true)?
+			if name == "src" || name == "licenses" {
+				inputs.capture(out, move(relative), source)?
+			} else {
+				buffer.clear()
+				source.read_into(buffer)?
+				out.add(string(relative), buffer.view(), Method.store)?
+				relative.destroy()
 			}
-			out.add(string(relative), buffer.view(), Method.store)?
 		}
 	}
 }
@@ -59,19 +61,15 @@ func folder(@borrow_mut out Writer, root Path, name string, @borrow_mut inputs I
 // The guest reconstructs each seed's library from the single checked-out
 // source tree. Never send a second copy or the host's local SDK cache.
 func package(compiler, root, scratch Path, plan Plan, previous byte[]) Result<@owned bytes, Error> {
-	scoped driver := scratch.join("runner")?
+	scoped driver := scratch.join(launcher_entry)?
 	compile(compiler, driver)?
 	scoped program := driver.read_bytes()?
 	pending data := bytes.new()?
 	{
 		scoped archive := Writer.new(data)?
-		archive.add("runner", program.view(), Method.store)?
+		archive.add(launcher_entry, program.view(), Method.store)?
 		if !plan.clean {
-			inputs := Inputs{cache: plan.cache_bundle}
-			if plan.cache_bundle {
-				scoped producer := compiler.read_bytes()?
-				inputs.add("compiler", producer.view())?
-			}
+			scoped inputs := Inputs.new(compiler, plan.cache_bundle)?
 			scoped license := (checked(root / "LICENSE")?).read_bytes()?
 			archive.add("LICENSE", license.view(), Method.store)?
 			folder(archive, root, "licenses", inputs)?
@@ -79,10 +77,10 @@ func package(compiler, root, scratch Path, plan Plan, previous byte[]) Result<@o
 			folder(archive, root, "examples", inputs)?
 			folder(archive, root, "tests", inputs)?
 			if plan.linux {
-				inputs.seed(archive, compiler, root, scratch, "linux", previous)?
+				inputs.seed(archive, compiler, scratch, "linux", previous)?
 			}
 			if plan.macos {
-				inputs.seed(archive, compiler, root, scratch, "macos", previous)?
+				inputs.seed(archive, compiler, scratch, "macos", previous)?
 			}
 		}
 		archive.finish()?
@@ -90,12 +88,12 @@ func package(compiler, root, scratch Path, plan Plan, previous byte[]) Result<@o
 	return move(data)
 }
 
-// The first entry in each snapshot is the guest executable. A changed
-// runner must be available before the guest can interpret a new patch.
+// The previous launcher may decode a compatible delta, but only the
+// current executable is allowed to interpret the plan and run tests.
 @private
 func same_runner(previous, program byte[]) Result<bool> {
 	scoped archive := Archive.new(previous)?
-	entry := archive.get("runner")?
+	entry := archive.get(launcher_entry)?
 	return (entry.raw()?).equal(program)
 }
 
@@ -103,7 +101,7 @@ enum Mode {
 	full
 	reuse
 	delta_only
-	delta_with_runner
+	replace_runner
 }
 
 func choose(previous, target byte[]) Result<Mode> {
@@ -114,11 +112,11 @@ func choose(previous, target byte[]) Result<Mode> {
 		return Mode.reuse
 	}
 	scoped archive := Archive.new(target)?
-	entry := archive.get("runner")?
+	entry := archive.get(launcher_entry)?
 	// A damaged local cache is disposable.
 	same := same_runner(previous, entry.raw()?)
 	if same is Result.Success(matches) {
-		return matches ? Mode.delta_only : Mode.delta_with_runner
+		return matches ? Mode.delta_only : Mode.replace_runner
 	}
 	same.ignore_error()
 	return Mode.full
@@ -135,11 +133,6 @@ func pack(previous, target byte[], mode Mode) Result<@owned bytes> {
 			archive.add("workspace.zip", target, Method.deflate, Level.fast)?
 		} else {
 			scoped changes := delta.encode(previous, target)?
-			if mode == Mode.delta_with_runner {
-				scoped snapshot := Archive.new(target)?
-				entry := snapshot.get("runner")?
-				archive.add("runner", entry.raw()?, Method.deflate, Level.fast)?
-			}
 			archive.add("changes.bin", changes.view(), Method.deflate, Level.fast)?
 		}
 		archive.finish()?

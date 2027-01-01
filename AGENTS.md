@@ -180,7 +180,7 @@ ATL tests should be smart like Go's tests, whereas if the compiler can prove a t
 
 ### Linux, Darling and QEMU checks
 
-From the repository root, use `atl run scripts/test-vm -- tests/ownership`. Select `--target linux` or `--target macos`, `--mode release` or `--mode debug`, `--jobs N`, `--verify-ir`, `--opt O2`, `--compiler PATH` or `--force`. Defaults are both systems, both profiles and `.local-build/toolchain/atl`. Omit paths to self-host, compare compilers and run all suites, including rejection pairs and compiler fixtures. Use ATL test paths for focused runs.
+From the repository root, use `atl run scripts/test-vm -- tests/ownership`. Select `--target linux` or `--target macos`, `--mode release` or `--mode debug`, `--jobs N`, `--verify-ir`, `--opt O2`, `--compiler PATH` or `--force`. Defaults are both systems, both profiles and `.local-build/toolchain/atl`. Omit paths to self-host, compare compilers and run all suites, including rejection pairs and compiler fixtures. Use ATL test paths for focused runs or `--bootstrap-only` for just the selected compiler rebuilds. Each compiler command has a one-minute limit. Multi-command SSH sessions time out after a minute without progress.
 
 The ATL host reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. The Linux AMD64 guest needs the usual shell tools, flock and unzip. macOS uses Darling in a disposable unprivileged prefix. Never use or stop a shared Darling session. Test peers such as protoc, Go, Python and sqlite3 are optional. On Linux, `--tool-dir /absolute/path` prepends a reference tool directory to PATH.
 
