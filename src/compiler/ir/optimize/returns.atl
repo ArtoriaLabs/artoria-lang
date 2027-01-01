@@ -1,0 +1,75 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Named return value optimization. ATL's caller supplies fresh storage
+// for an aggregate result. A private local can occupy it throughout its
+// lifetime if the final whole copy is the only use of that destination.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/CodeGen/CGDecl.cpp#L1560-L1599
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/MemCpyOptimizer.cpp#L938-L977
+
+from compiler.ir.frame import Action, Frame, Transfer
+
+// Ordinary field accesses can be redirected. Address-taking and calls
+// may retain a view or make the identity of the original local observable.
+@private @pure
+func redirectable(@borrow use Transfer) bool =>
+	!use.indirect && !use.reference && use.global_id == 0 && switch use.action {
+		(.read, .write, .clear, .operand, .copy) => true,
+		_ => false,
+	}
+
+@private @pure
+func candidate(frame Frame, result_slot, typ, width int64) Result<int64> {
+	uses := frame.moves.view()
+	if uses.len < 4 {
+		return 0
+	}
+	at := uses.len - 3
+	@borrow input := uses[0]
+	@borrow source := uses[at]
+	@borrow copy := uses[at + 1]
+	@borrow output := uses[at + 2]
+	if input.slot != result_slot || input.indirect || input.action != Action.write ||
+		output.slot != result_slot || output.indirect || output.action != Action.read ||
+		copy.slot != result_slot || !copy.indirect || copy.action != Action.copy ||
+		copy.offset != 0 || copy.width != width || copy.reference || copy.typ != typ ||
+		source.action != Action.operand || source.width != width || source.offset != 0 ||
+		source.slot <= 0 || source.at != copy.at || !redirectable(source) {
+		return 0
+	}
+	@borrow slot := frame.slots.at(source.slot - 1)?
+	if slot.parameter || slot.width != width || slot.typ != typ {
+		return 0
+	}
+	// No other return path, deferred action or escaped pointer may
+	// access the buffer independently of this local.
+	for @borrow use in uses[1..at] {
+		if use.slot == result_slot || (use.slot == source.slot && !redirectable(use)) {
+			return 0
+		}
+	}
+	return source.slot
+}
+
+// Removal of two adjacent transfers preserves instruction numbering.
+// A cold range ends before the final return-address reload.
+@no_heap
+func forward_result(@borrow_mut frame Frame, result_slot, typ, width int64) Result {
+	source := candidate(frame, result_slot, typ, width)?
+	if source == 0 || frame.moves.len < 4 {
+		return
+	}
+	at := frame.moves.len - 3
+	for @borrow region in frame.cold {
+		if region.end > at {
+			return
+		}
+	}
+	for @borrow_mut use in frame.moves[..at] {
+		if use.slot == source {
+			use.slot = result_slot
+			use.indirect = true
+		}
+	}
+	frame.moves.remove_range(at, at + 2)?
+}
