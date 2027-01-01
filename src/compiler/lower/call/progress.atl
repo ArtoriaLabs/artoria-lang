@@ -7,6 +7,7 @@
 
 from compiler.ir.lanes import with_origin, callback_call
 from compiler.frontend.analysis.bindings import Value, Trend
+from compiler.frontend.analysis.flow import Flow
 from compiler.frontend.analysis.ranges import Interval, limits, range_of, singleton
 from compiler.frontend.analysis.relations.facts import place, Place
 from compiler.frontend.syntax.predeclared import Modifier
@@ -47,10 +48,7 @@ func remember_parameters(m Model, @borrow_mut c Code) Result {
 }
 
 @private
-func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argument> {
-	if actual.form == Form.callable {
-		return callable(c, actual)
-	}
+func argument(m Model, flow Flow, index usize, @borrow actual Value, @borrow_mut exits List<uint64>) Result<Argument> {
 	if actual.view_source != 0 && (actual.form == Form.contract || actual.form == Form.optional) {
 		return Argument{view_source: actual.view_source}
 	}
@@ -58,13 +56,13 @@ func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argumen
 	if value.typ == 0 {
 		return Argument{}
 	}
-	t := m.typ(value.typ)
+	@borrow t := m.typ(value.typ)
 	mask := t.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
-	bounds := range_of(c.flow.relations.refined(m, value), t)
+	bounds := range_of(flow.relations.refined(m, value), t)
 	fact := Argument{typ: value.typ, signed: mask != 0, low: bounds.lo ^ mask, high: bounds.hi ^ mask}
 	after := place(value)
-	@borrow locals := c.flow.locals.view()
-	source := c.flow.relations.predecessor(m, locals, after, value.typ, index)
+	@borrow locals := flow.locals.view()
+	source := flow.relations.predecessor(m, locals, after, value.typ, index)
 	if source > 0 && source <= locals.len && locals[source - 1].parameter {
 		index = usize(source - 1)
 	}
@@ -79,7 +77,7 @@ func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argumen
 	if input.typ != value.typ || input.slot == 0 {
 		return fact
 	}
-	@borrow relations := c.flow.relations
+	@borrow relations := flow.relations
 	saved := original(m, input)
 	before := place(input)
 	if relations.change(m, place(saved), before, input.typ).trend != (Trend.at_most | Trend.at_least) {
@@ -114,18 +112,29 @@ func argument(m Model, c Code, index usize, @borrow actual Value) Result<Argumen
 		}
 	}
 	if !fact.nonincreasing && !fact.nondecreasing {
-		if guard := relations.stopping_value(before, after, input.typ)? {
+		start := exits.len
+		if step := relations.stopping_values(m, before, after, input.typ, mask, exits)? {
 			fact.conditional = true
-			fact.needs_guard = guard.missing
-			if guard.missing {
+			fact.width = byte.try_from(input.size)?
+			if start >= exits.len {
+				fact.needs_guard = true
 				endpoints := limits(t)
-				fact.stop = (guard.rising ? endpoints.hi : endpoints.lo) ^ mask
+				fact.stop = (step.rising ? endpoints.hi : endpoints.lo) ^ mask
 			} else {
-				fact.stop = guard.bits ^ mask
+				fact.first_exit = uint32.try_from(start)?
+				fact.past_exit = uint32.try_from(exits.len)?
+				// Retain an order-independent common barrier for branches
+				// with different transfers. Exact steps use the whole set.
+				fact.stop = exits[start]
+				for limit in exits[start..] {
+					if step.rising ? limit > fact.stop : limit < fact.stop {
+						fact.stop = limit
+					}
+				}
 			}
-			fact.nondecreasing = guard.rising
-			fact.nonincreasing = !guard.rising
-			fact.stride = 1
+			fact.nondecreasing = step.rising
+			fact.nonincreasing = !step.rising
+			fact.stride = step.stride
 		}
 	}
 	if fact.input_low >= mask && (prior.lo != 0 || prior.nonzero) {
@@ -295,7 +304,9 @@ func transfer_id(m Model, @borrow_mut c Code, fn, start, token int64) Result<int
 	}
 	transfer := Transfer{caller: c.body_id, callee: fn, token: token, first: c.unit.stack.arguments.len}
 	for i in first..c.args.len {
-		fact := argument(m, c, i - first, c.args.at(i)?)?
+		@borrow value := c.args.at(i)?
+		fact := value.form == Form.callable ? callable(c, value)? :
+			argument(m, c.flow, i - first, value, c.unit.stack.exits)?
 		if fact.view_source != 0 || fact.callback != 0 || (fact.typ == 0 && fact.parameter != 0) {
 			transfer.passes_inputs = true
 		}
