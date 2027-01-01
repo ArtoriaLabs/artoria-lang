@@ -1,11 +1,16 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+//
+// High-resolution waits with a fallback for older Windows releases.
+// https://github.com/rust-lang/rust/blob/dc61092e6355ba87a9beba2b868efde69a068993/library/std/src/sys/thread/windows.rs
+// https://github.com/python/cpython/blob/3a0eb3f880110ba409cb9bc1db6799e8f603495a/Modules/timemodule.c#L2402-L2437
 
 #platform OS_WINDOWS
 
 from std.contracts import stack_limit
 from std.internal.abi.stack import native_stack
 from std.sync.atomic import Atomic
+from std.os.windows.handles import CloseHandle, WaitForSingleObject
 
 @stack_limit(native_stack)
 @private @thread_safe @no_heap @extern(kernel32) func GetSystemTimePreciseAsFileTime(@borrow_mut ticks int64)
@@ -15,6 +20,13 @@ from std.sync.atomic import Atomic
 @private @thread_safe @no_heap @extern(kernel32) func QueryPerformanceCounter(@borrow_mut ticks int64) int32
 @stack_limit(native_stack)
 @private @thread_safe @no_heap @extern(kernel32) func QueryPerformanceFrequency(@borrow_mut frequency int64) int32
+
+@stack_limit(native_stack)
+@private @thread_safe @no_heap @extern(kernel32)
+func CreateWaitableTimerExW(security, name uint64, flags, access uint32) uint64
+@stack_limit(native_stack)
+@private @thread_safe @no_heap @extern(kernel32)
+func SetWaitableTimer(handle uint64, @borrow due int64, period int32, callback, argument uint64, resume int32) int32
 
 @private @readonly var rate Atomic<uint64>
 
@@ -55,17 +67,42 @@ func unix_ns() int64 {
 	}
 }
 
+// Request a private, one-shot timer. It does not change the system timer
+// resolution and cannot be rearmed by another concurrent sleeper.
+@private @no_heap
+func wait_relative(due int64) bool {
+	const high_resolution uint32 = 2
+	const modify_and_wait uint32 = 0x00100002
+	unsafe {
+		timer := CreateWaitableTimerExW(0, 0, high_resolution, modify_and_wait)
+		if timer == 0 {
+			return false
+		}
+		ok := SetWaitableTimer(timer, due, 0, 0, 0, 0) != 0 && WaitForSingleObject(timer, 0xffffffff) == 0
+		_ = CloseHandle(timer)
+		return ok
+	}
+}
+
 @no_heap
 func sleep_ns(ns int64) Result {
+	if ns <= 0 {
+		return
+	}
+	// Negative counts are relative 100 ns intervals. Round upward without
+	// adding to the full delay, which may already be the largest int64.
+	due := -((ns - 1) / 100 + 1)
+	if likely(wait_relative(due)) {
+		return
+	}
+	// Older kernels reject the high-resolution flag. Keep INFINITE out
+	// of the millisecond timeout, including for very long sleeps.
+	ms := uint64(ns - 1) / 1000000 + 1
 	unsafe {
-		if ns > 0 {
-			// Keep INFINITE out of the timeout, including on very long sleeps.
-			var ms int64 = (ns - 1) / 1000000 + 1
-			for ms >= 4294967295 {
-				Sleep(4294967294)
-				ms = ms - 4294967294
-			}
-			Sleep(uint32.wrap(ms))
+		for ms >= 4294967295 {
+			Sleep(4294967294)
+			ms = ms - 4294967294
 		}
+		Sleep(uint32(ms))
 	}
 }

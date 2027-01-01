@@ -63,7 +63,29 @@ func count_items(@borrow_mut b testing.B) {
 A test can omit its context. `t.check` and `t.fail` mark the test failed
 and continue. Use `assert(condition)?` to return early. Each test starts
 with a fresh context. The runner reports errors, runs subsequent tests
-and exits unsuccessfully if any test failed.
+and exits unsuccessfully if any test failed. Call `t.skip(reason)` then
+return when an optional dependency is unavailable. A failure takes
+precedence over a skip. Neither result is cached.
+
+`atl test -list tests` discovers names. `-explain` shows the build matrix
+without executing it. Use `-filter NAME` to narrow the selection, `-jobs N`
+to limit concurrent compilers and `-timings` for per-file wall time.
+
+An `@test @build` function runs on the host. A `#fixture` below it supplies
+the target program. Choose profiles, optimization levels, targets and
+reports in `@build`. Use `Project.temporary()` to build more files.
+Declare `inputs: ""` only for a self-contained controller. List additional
+paths relative to the test file with `\n` between them. Leave `inputs`
+out when results depend on external tools, the clock or the network.
+
+```sh
+atl test -target linux-arm64 -exec qemu-aarch64 -exec-arg -L -exec-arg /usr/aarch64-linux-gnu tests/ownership
+```
+
+The launcher wraps target binaries, including `Project.program` and
+nested `Project.tool` runs, tests and benchmarks. Controllers, compile-only
+commands and raw `Project.cli` calls run directly. With `-exec`, ATL can
+reuse a compiled artifact but always executes it.
 
 ## Target selection
 

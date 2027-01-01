@@ -1,0 +1,124 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Paired transfers and overlap direction informed by
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/runtime/memmove_arm64.s#L35-L53
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/runtime/memclr_arm64.s#L14-L42
+
+from compiler.backend.arm64.encoding import binary, unary, zr
+from compiler.backend.risc.text import Text
+from compiler.backend.unit import Unit
+from std.contracts import requires
+
+// X0 points to the destination. Moves use X1 as the source and X2 as
+// the count. Clears take the count in X1. Only volatile registers are used.
+@private
+func pair(@borrow_mut t Text, backwards, zero bool) {
+	if zero {
+		t.emit(0xac810000) // STP Q0,Q0,[X0],#32
+	} else if backwards {
+		t.emit(0xadff0420) // LDP Q0,Q1,[X1,#-32]!
+		t.emit(0xadbf0400) // STP Q0,Q1,[X0,#-32]!
+	} else {
+		t.emit(0xacc10420) // LDP Q0,Q1,[X1],#32
+		t.emit(0xac810400) // STP Q0,Q1,[X0],#32
+	}
+}
+
+// A post-increment consumes the next chunk. A negative pre-increment
+// consumes the previous one. The load always precedes an overlapping store.
+@private @requires(bit <= 5)
+func chunk(@borrow_mut t Text, bit uint32, backwards, zero bool) {
+	if bit == 5 {
+		pair(t, backwards, zero)
+		return
+	}
+	op := switch bit {
+		0 => uint32(0x38000000), // STRB
+		1 => uint32(0x78000000), // STRH
+		2 => uint32(0xb8000000), // STR W
+		3 => uint32(0xf8000000), // STR X
+		_ => uint32(0x3c800000), // STR Q
+	}
+	size := uint32(1) << bit
+	mode := backwards ? ((512 - size) << 12) | 0xc00 : (size << 12) | 0x400
+	data := bit == 4 ? uint32(0) : (zero ? zr : uint32(3))
+	if !zero {
+		t.emit(unary(op | mode | 0x00400000, data, 1))
+	}
+	t.emit(unary(op | mode, data, 0))
+}
+
+@private
+func transfer(@borrow_mut t Text, backwards, zero, strict bool) Result {
+	count := zero ? uint32(1) : uint32(2)
+	again := t.label()?
+	if strict {
+		// With the MMU off neither pointer has a Normal-memory alignment guarantee.
+		t.mark(again)?
+		chunk(t, 0, backwards, zero)
+		t.emit(unary(0xf1000400, count, count)) // SUBS count,count,#1
+		t.branch(again, true)?
+		t.emit(0x54000001) // B.NE
+		return
+	}
+	if zero {
+		t.emit(0x4f00e400) // MOVI V0.16B,#0
+	}
+	tail := t.label()?
+	t.emit(unary(0xf1010000, zr, count)) // CMP count,#64
+	t.branch(tail, true)?
+	t.emit(0x54000003) // B.LO
+	t.mark(again)?
+	pair(t, backwards, zero)
+	pair(t, backwards, zero)
+	t.emit(unary(0xd1010000, count, count)) // SUB count,count,#64
+	t.emit(unary(0xf1010000, zr, count))
+	t.branch(again, true)?
+	t.emit(0x54000002) // B.HS
+	t.mark(tail)?
+	// Each set bit consumes its exact width. TBZ skips one store or one
+	// load/store pair. No tail reads past the end or revisits overwritten data.
+	for i in uint32(0)..6 {
+		bit := 5 - i
+		t.emit(0x36000000 | (bit << 19) | (zero ? uint32(2 << 5) : uint32(3 << 5)) | count)
+		chunk(t, bit, backwards, zero)
+	}
+}
+
+@private
+func helper(@borrow_mut t Text, zero, strict bool) Result {
+	done := t.label()?
+	t.branch(done, true)?
+	t.emit(0xb4000000 | (zero ? uint32(1) : uint32(2))) // CBZ count
+	if !zero {
+		forward := t.label()?
+		// Only a destination strictly inside the source needs a backwards copy.
+		t.emit(binary(0xcb000000, 3, 0, 1))
+		t.branch(done, true)?
+		t.emit(0xb4000003) // CBZ X3
+		t.emit(binary(0xeb000000, zr, 3, 2))
+		t.branch(forward, true)?
+		t.emit(0x54000002) // B.HS
+		t.emit(binary(0x8b000000, 0, 0, 2))
+		t.emit(binary(0x8b000000, 1, 1, 2))
+		transfer(t, true, false, strict)?
+		t.emit(0xd65f03c0)
+		t.mark(forward)?
+	}
+	transfer(t, false, zero, strict)?
+	t.mark(done)?
+	t.emit(0xd65f03c0)
+}
+
+func memory_helpers(@borrow_mut t Text, @borrow_mut u Unit) Result<void, Error> {
+	strict := u.settings.target.strict_alignment()
+	if u.helpers.zero_bytes != 0 {
+		t.primitive(u.obj, u.helpers.zero_bytes)?
+		helper(t, true, strict)?
+	}
+	if u.helpers.move_bytes != 0 {
+		t.primitive(u.obj, u.helpers.move_bytes)?
+		helper(t, false, strict)?
+	}
+}
