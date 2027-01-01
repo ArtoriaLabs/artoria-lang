@@ -169,21 +169,21 @@ from root.something_else.other_impl import (
 
 Keep binaries and archives out of tracked directories and Git history. Make outputs reproducible from source. Use `.local-build` for reusable artifacts and `.local-tmp` for disposable ones. Consult the owner before any exception, including release assets.
 
+## LLM SKILL.md
+When adding a new feature/syntax/rule to the language, add it to `docs/SKILL.md`, prefer having a real-world proper "code example" in there for it, since LLMs learn better with visual real-world usage examples. Keep the information in there compressed (e.g. remove useless words) but **COMPLETE**, because token usage can be expensive, but knowledge is much more important.
+
 ## Tests
 Tests are kept in `./tests` folder.
 Verify compiler/runtime changes with a native rebuild and meaningful end-to-end tests.
 
 ATL tests should be smart like Go's tests, whereas if the compiler can prove a test is truly unchanged, then it simply skips it (with an optional arg to rerun all tests).
 
-### Linux and macOS VM checks
-Use `python -B scripts/test-vm.py tests/ownership` for focused checks. Select a target with `--target linux` or `--target macos`, a build with `--compiler PATH`, or rerun unchanged tests with `--force`. With no paths the runner also self-hosts both compilers, checks the diagnostic pairs and runs the toolchain fixtures.
+### Linux, Darling and QEMU checks
 
-The runner reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. A replacement Linux AMD64 VM needs Python 3.12+, Darling for macOS checks and protoc for protobuf interoperability. All runner code lives in this repository.
+From the repository root, use `atl run scripts/test-vm -- tests/ownership`. Select `--target linux` or `--target macos`, `--mode release` or `--mode debug`, `--jobs N`, `--verify-ir`, `--opt O2`, `--compiler PATH` or `--force`. Defaults are both systems, both profiles and `.local-build/toolchain/atl`. Omit paths to self-host, compare compilers and run all suites, including rejection pairs and compiler fixtures. Use ATL test paths for focused runs.
 
-Use `--target cross` for the Linux guests under qemu-user. A single `--target arm64`, `--target riscv64` or `--target loong64` needs its matching `libc6-<arch>-cross` package on the VM.
-Use `--target android` for Android AMD64 and ARM64. On a fresh VM add `--fetch-android` once to verify and extract pinned Bionic runtimes with debugfs. The VM keeps only the required loader and libraries.
+The ATL host reads the SSH command in `.local-private/linux-vm/nl-vm.md` or accepts `--host SSH_ALIAS`. The Linux AMD64 guest needs the usual shell tools, flock and unzip. macOS uses Darling in a disposable unprivileged prefix. Never use or stop a shared Darling session. Test peers such as protoc, Go, Python and sqlite3 are optional. On Linux, `--tool-dir /absolute/path` prepends a reference tool directory to PATH.
 
-For machine-code changes, `python -B scripts/test-vm.py --target cross` uses Linux qemu-user to rebuild the compiler on ARM64 and RISC-V, compare objects and executables, then execute both test modes. Select `--target arm64` or `--target riscv64` and a test path for a focused run.
-On Ubuntu, install `libc6-arm64-cross` and `libc6-riscv64-cross` for the QEMU C binding tests. The runner selects the matching loader with `-L`.
+Use `atl run scripts/test-vm -- --target cross` for Linux ARM64, RISC-V and LoongArch under qemu-user. Select one with `--target arm64`, `riscv64` or `loong64`. The C binding checks need the corresponding `libc6-<arch>-cross` sysroot. Use `--target android` for both Android architectures. On a new VM, add `--fetch-android` once to verify and extract the pinned Bionic loaders and libraries with debugfs. Without test paths, each guest rebuilds and compares its compiler object and executable before the tests run.
 
-Use the runner's unprivileged, isolated Darling prefix. The shared VM session has stalled in clock and concurrency tests that pass in isolation. Let the runner shut down only its own session. It removes uploaded sources and builds. The most recently used compiler cache per target stays warm. Older test caches expire after seven idle days or are evicted oldest first above a shared 128 MiB budget. Benchmark data stays separate. `python -B scripts/test-vm.py --clean` reclaims its workspace and cache.
+The runner removes uploads and builds and keeps the newest test cache per host. Older caches expire after seven idle days or are evicted oldest first above 128 MiB. `atl run scripts/test-vm -- --clean` also clears the managed tool and Android caches. Benchmark data stays separate.

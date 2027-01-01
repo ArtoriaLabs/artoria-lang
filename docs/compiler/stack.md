@@ -12,7 +12,8 @@ Run from the repository root, or substitute your own entry file. Match
 the target, optimization level, defines and test mode of the failing build.
 
 ```text
-atl stack-report -calls -debug -o stack.txt tests/toolchain/fixtures/stacks
+atl stack-report -calls -debug -o stack.txt examples/numbers
+atl test tests/toolchain/fixtures/stacks_test.atl
 atl stack-report -test -verify-stack tests/collections/order_test.atl
 atl stack-report -target linux-arm64 -O2 src/compiler
 atl check -all src/stdlib

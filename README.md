@@ -5,6 +5,8 @@ Artoria is a native, cross-platform language with readable and non-bloated synta
 The overall philosophy of the language is:
 > If an operation can fail, expose the failure. If an operation must not fail, require proof that it cannot fail.
 
+If you are an LLM agent, you can read the [SKILL.md](docs/SKILL.md) file.
+
 <details>
 
 <summary><strong>AI Disclosure</strong></summary>
@@ -106,14 +108,15 @@ selection. A new port needs no changes to the seed or a Go installation.
 
 ## Working on ATL
 
-- Run `./tests/toolchain/run.ps1` with PowerShell 7.3+ for release, debug,
-  rejection, cache, reachability and bootstrap checks. The suite uses GDB,
-  readelf and objdump when available.
-- A `tests/rejected` fixture must pass with `-D ACCEPT`. Mark the rejected token's
-  line with e.g. `// expect-error E1103 5..8` and its origin with
-  `// expect-note 9..13` when applicable. Columns count bytes from 1, end excluded.
-  Run `& $atl run tests/toolchain/diagnostics -- tests/rejected src/stdlib`
-  to check both versions on every target.
+- Run `atl test -jobs 4 tests` for unit tests, compiler fixtures and rejection
+  pairs. Use `-release` and `-debug` separately to exercise every ordinary
+  test in both profiles. Run one file or directory for a focused check.
+- Each `*_test.atl` file declares its own matrix. A `DiagnosticPair` checks
+  rejection and recompiles with `ACCEPT` defined. Place `#expect-error E1103 5..8`
+  on the failing line and `#expect-note 9..13` at its origin. Columns count
+  bytes from 1, end excluded. A quoted token can replace the column range.
+- `atl run scripts/test-vm -- --help` lists remote Linux, Darling and QEMU checks.
+  The test runner is ATL. Optional reference tools run in temporary projects.
 - `& $atl check src/compiler` checks all bodies in the import graph.
   `build` and `run` emit only reachable code. Release is the default.
 - Use `-timings` for compiler phases, `-force` to rerun cached tests, and

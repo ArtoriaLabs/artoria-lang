@@ -710,3 +710,22 @@ func read(data byte[], i usize) byte {
 }
 ```
 `DiagnosticPair` also compiles with `ACCEPT` defined. Place `#expect-error` and `#expect-note` on diagnostic lines. Comments carry no instructions.
+```atl
+from std.testing.compiler import Fixture, Project, build
+
+@test @build // Reads PATH. Omit inputs so an old pass never hides a changed tool.
+func interoperability(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()? // Private directory, removed on scope exit.
+	if !project.set_executable("go")? { // Looks on PATH or accepts a file path.
+		fixture.skip("Go unavailable")
+		return // Skip records a reason. It does not change control flow.
+	}
+	project.write("peer.go", "package main\nimport \"fmt\"\nfunc main() { fmt.Print(6 * 7) }\n")?
+	scoped result := project.cli("run", "peer.go")? // Runs in the temporary directory.
+	result.require_exit()? // An installed tool failing is a failure.
+	assert(int32.parse(result.stdout)? == 42)?
+	project.reset_executable() // command() and cli() use ATL again.
+}
+```
+For persistent peers, `scoped cmd := project.command(...)?`, `scoped peer := project.start(cmd)?`, `peer.wait_for(marker)?`, run the client, `peer.finish()?`.
+In ordinary tests take `@borrow_mut t testing.T` and use `t.skip(reason)` followed by `return`. Skips are never cached. A failure still wins.

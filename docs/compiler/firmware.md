@@ -56,6 +56,6 @@ board drivers. In an unsafe block,
 access of the specified unsigned width. The caller guarantees that the
 hardware accepts the address and width. Volatile access adds no memory fence.
 
-`tests/toolchain/cross.py` compares direct and separate links and boots the
+`atl test tests/toolchain/cross/firmware` compares direct and separate links and boots the
 firmware when system QEMU is available. The AMD64 test ROM also uses GNU
 `as` and `objcopy` to switch the emulator from reset to long mode.
