@@ -16,7 +16,11 @@
   and benchmarks. It does not link an application.
 - `-timings` prints completed compiler phases as they finish. The slowest
   function bodies include source locations. Optimization passes report
-  elapsed time and invocation count. Times marked included overlap their
+  elapsed time and invocation count. Flow counters distinguish visits to
+  conditions and their leaves. For branch snapshots, compare live locals
+  with first writes, saved records and merges. Snapshot bytes count the
+  records saved across the run, excluding loop back edges and scratch space.
+  Times marked included overlap their
   parent. Cache hits skip work, so compare like builds. Static descriptors
   count toward constants.
 - Debug builds include class-qualified DWARF method names and source lines.
