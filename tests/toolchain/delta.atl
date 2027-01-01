@@ -1,0 +1,130 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Sparse source anchors and backward match extension, inspired by Git.
+// https://github.com/git/git/blob/c44beea485f0f2feaf460e2ac87fdd5608d63cf0/diff-delta.c
+// This is a private transfer format, independent of Git objects and indexes.
+
+from std.memory.layout import bit_cast
+from std.errors import CommonError
+
+const max_snapshot usize = 256 * 1024 * 1024
+@private const copy_mask uint32 = 0x80000000
+@private const stride usize = 32
+@private const minimum usize = 16
+
+// A stream begins with the output size. Each record gives its length,
+// followed by either a source offset (high bit set) or literal bytes.
+@private
+func word(@borrow_mut out bytes, value uint32) Result => out.extend(bit_cast<byte[4]>(value))
+
+@private
+func copy(@borrow_mut out bytes, pos, count usize) Result {
+	word(out, uint32.try_from(count)? | copy_mask)?
+	word(out, uint32.try_from(pos)?)?
+}
+
+@private
+func literal(@borrow_mut out bytes, data byte[]) Result {
+	if data.len != 0 {
+		word(out, uint32.try_from(data.len)?)?
+		out.extend(data)?
+	}
+}
+
+@private @pure @inline
+func bucket(value uint64, mask usize) usize {
+	// Fibonacci hashing uses the high bits of a product modulo 2^64.
+	return usize(unchecked(value * 0x9e3779b97f4a7c15) >> 32) & mask
+}
+
+// Index one position per stride. One probe at each destination byte
+// makes shifts cheap and bounds the work even on repeated byte patterns.
+// A collision only loses a match. Always compare the actual bytes.
+func encode(source, target byte[]) Result<@owned bytes> {
+	if source.len > max_snapshot || target.len > max_snapshot {
+		return_err CommonError.Bounds
+	}
+	pending out := bytes.new()?
+	word(out, uint32.try_from(target.len)?)?
+	pos := source.common_prefix_len(target)
+	if pos != 0 {
+		copy(out, 0, pos)?
+	}
+	if target.len < minimum || pos > target.len - minimum || source.len < minimum {
+		literal(out, target.drop(pos))?
+		return move(out)
+	}
+
+	var slots usize = 256
+	for slots < source.len / (stride / 2) && slots < 0x400000 {
+		slots = slots << 1
+	}
+	mask := checked(slots - 1)?
+	scoped table := List<uint32>.new(slots)?
+	table.resize(slots)?
+	var offset usize
+	for offset <= source.len - minimum {
+		key := bucket(source.read_le<uint64>(offset)?, mask)
+		table.set(key, uint32.try_from(offset + 1)?)?
+		offset += stride
+	}
+
+	start := pos
+	for pos <= target.len - minimum {
+		key := bucket(target.read_le<uint64>(pos)?, mask)
+		entry := usize(table.at(key)?)
+		if entry == 0 {
+			pos++
+			continue
+		}
+		at := entry - 1
+		length := source.drop(at).common_prefix_len(target.drop(pos))
+		if length < minimum {
+			pos++
+			continue
+		}
+		// Recover a partial stride before the anchor, stopping at the
+		// previous record. Each extended byte belongs to just this copy.
+		for at > 0 && pos > start && source.at(at - 1)? == target.at(pos - 1)? {
+			pos--
+			at--
+			length = checked(length + 1)?
+		}
+		literal(out, target.slice(start, pos)?)?
+		copy(out, at, length)?
+		pos = checked(pos + length)?
+		start = pos
+	}
+	literal(out, target.drop(start))?
+	return move(out)
+}
+
+func apply(source, records byte[]) Result<@owned bytes> {
+	size := usize(records.read_le<uint32>(0)?)
+	if size > max_snapshot {
+		return_err CommonError.Bounds
+	}
+	pending out := bytes.new(size)?
+	var pos usize = 4
+	for pos < records.len {
+		tag := records.read_le<uint32>(pos)?
+		pos = checked(pos + 4)?
+		length := usize(tag & ~copy_mask)
+		if length == 0 || out.len > size || length > size - out.len {
+			return_err CommonError.Bounds
+		}
+		if (tag & copy_mask) != 0 {
+			at := usize(records.read_le<uint32>(pos)?)
+			pos = checked(pos + 4)?
+			out.extend(source.slice(at, at + length)?)?
+		} else {
+			out.extend(records.slice(pos, checked(pos + length)?)?)?
+			pos = checked(pos + length)?
+		}
+	}
+	if out.len != size {
+		return_err CommonError.Bounds
+	}
+	return move(out)
+}

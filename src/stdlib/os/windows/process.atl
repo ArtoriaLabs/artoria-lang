@@ -10,7 +10,9 @@ import std.raw
 from std.errors import CommonError
 from std.memory import Block
 from std.os.windows.files import CreateFileW
-from std.os.windows.handles import close, GetLastError, SetLastError, WaitForSingleObject, WriteFile
+from std.os.windows.handles import (
+	close, GetCurrentProcess, GetLastError, GetStdHandle, SetLastError, WaitForSingleObject, WriteFile
+)
 from std.os.windows.unicode import wide, from_wide
 from std.platform.process import Environment
 from std.os.windows.environment import compose
@@ -145,6 +147,40 @@ func stream(file string, input bool) Result<uint64> {
 	}
 }
 
+@stack_limit(service_stack)
+@private @thread_safe @no_heap @extern(kernel32)
+func DuplicateHandle(source_process, original, target_process uint64, @borrow_mut copy uint64,
+		access uint32, inherit int32, options uint32) int32
+
+// Make an inheritable duplicate without changing a shared process handle.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/syscall/exec_windows.go#L443-L453
+@private @thread_safe
+func parent_output(which int32) Result<uint64> {
+	unsafe {
+		handle := GetStdHandle(which)
+		if handle == 0 {
+			return stream("NUL", false)
+		}
+		process := GetCurrentProcess()
+		var copy uint64
+		if DuplicateHandle(process, handle, process, copy, 0, 1, 2) == 0 {
+			return_err CommonError.IO
+		}
+		return copy
+	}
+}
+
+@thread_safe
+func start_from(command, input string, variables Environment) Result<uint64> {
+	reader := stream(input, true)?
+	defer close(reader)
+	writer := parent_output(-11)?
+	defer close(writer)
+	diagnostic := parent_output(-12)?
+	defer close(diagnostic)
+	return with_streams(command, reader, writer, diagnostic, variables)
+}
+
 // Limit inheritance to the three intended handles even if several workers
 // create processes at the same time.
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/syscall/exec_windows.go#L463-L501
@@ -162,6 +198,11 @@ func redirected(command string, reader uint64, output, errors string, variables 
 	merge := output == errors
 	diagnostic := merge ? writer : stream(errors, false)?
 	defer close_extra(diagnostic, merge)
+	return with_streams(command, reader, writer, diagnostic, variables)
+}
+
+@private @thread_safe
+func with_streams(command string, reader, writer, diagnostic uint64, variables Environment) Result<uint64> {
 	startup := Startup{
 		size: uint32(size_of<Startup>()), flags: 0x100,
 		handles: uint64[3]{reader, writer, diagnostic},
@@ -178,7 +219,7 @@ func redirected(command string, reader uint64, output, errors string, variables 
 			return_err CommonError.IO
 		}
 		defer DeleteProcThreadAttributeList(attributes.ptr())
-		size := merge ? uint64(16) : uint64(24)
+		size := writer == diagnostic ? uint64(16) : uint64(24)
 		if UpdateProcThreadAttribute(attributes.ptr(), 0, 0x20002, raw.address(startup.handles), size, 0, 0) == 0 {
 			return_err CommonError.IO
 		}

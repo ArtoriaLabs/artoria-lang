@@ -1,37 +1,28 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from std.archive.zip import Writer, Method
+from std.archive.zip import Archive, Writer, Method
 from std.compress import Level
 from std.fs.path import Path
 from std.fs.walk import DirectoryWalk
-from std.os.buffered import flush
+from vm.seed import Inputs
 from std.os.process import Command
 from vm.plan import Plan
+import suite.toolchain.delta
 
 @private
-func compile(compiler, root, binary Path, platform string, driver bool) Result<void, Error> {
+func compile(compiler, binary Path) Result<void, Error> {
 	scoped command := Command.new(compiler)?
-	if driver {
-		command.args("build", "-target", "linux-amd64", "-O2", "-o")?
-		command.path(binary)?
-		command.arg("scripts/test-vm/guest")?
-	} else {
-		println("Building", platform, "seed")
-		flush()
-		command.args("bootstrap", "-target")?
-		command.arg(f"{platform}-amd64"?)?
-		command.arg("-o")?
-		command.path(binary)?
-		command.path(root)?
-	}
+	command.args("build", "-target", "linux-amd64", "-O2", "-o")?
+	command.path(binary)?
+	command.arg("scripts/test-vm/guest")?
 	scoped child := command.start()?
 	if child.wait(timeout_ms: 60000)? != 0 {
 		return_err Error.literal("VM toolchain build failed")
 	}
 }
 
-// Store the inner members without compression so each outer stream
+// Store the inner members without compression so the transfer stream
 // can share the vocabulary of adjacent ATL source files.
 @private @pure
 func included(suffix string) bool => switch suffix {
@@ -40,7 +31,7 @@ func included(suffix string) bool => switch suffix {
 }
 
 @private
-func folder(@borrow_mut out Writer, root Path, name string) Result {
+func folder(@borrow_mut out Writer, root Path, name string, @borrow_mut inputs Inputs) Result {
 	scoped start := root.join(name)?
 	scoped tree := DirectoryWalk.new(start, skip_dot_dirs: true)?
 	scoped buffer := bytes.new()?
@@ -57,41 +48,41 @@ func folder(@borrow_mut out Writer, root Path, name string) Result {
 			scoped relative := source.relative_to(root, portable: true)?
 			buffer.clear()
 			source.read_into(buffer)?
+			if name == "src" {
+				inputs.add(string(relative), buffer.view())?
+			}
 			out.add(string(relative), buffer.view(), Method.store)?
 		}
 	}
 }
 
-@private
-func seed(@borrow_mut out Writer, compiler, root, scratch Path, platform string) Result<void, Error> {
-	scoped sdk := scratch.join(platform)?
-	compile(compiler, root, sdk, platform, false)?
-	scoped file := sdk.join("atl")?
-	scoped data := file.read_bytes()?
-	out.add(f"{platform}/atl"?, data.view(), Method.store)?
-	scoped catalog := sdk.join("stdlib/.inspect-v1")?
-	scoped index := catalog.read_bytes()?
-	out.add(f"{platform}/stdlib/.inspect-v1"?, index.view(), Method.store)?
-}
-
 // The guest reconstructs each seed's library from the single checked-out
 // source tree. Never send a second copy or the host's local SDK cache.
-@private
-func workspace(compiler, root, scratch Path, plan Plan) Result<@owned bytes, Error> {
+func package(compiler, root, scratch Path, plan Plan, previous byte[]) Result<@owned bytes, Error> {
+	scoped driver := scratch.join("runner")?
+	compile(compiler, driver)?
+	scoped program := driver.read_bytes()?
 	pending data := bytes.new()?
 	{
 		scoped archive := Writer.new(data)?
+		archive.add("runner", program.view(), Method.store)?
 		if !plan.clean {
+			inputs := Inputs{cache: plan.cache_bundle}
+			if plan.cache_bundle {
+				scoped producer := compiler.read_bytes()?
+				inputs.add("compiler", producer.view())?
+			}
 			scoped license := (checked(root / "LICENSE")?).read_bytes()?
 			archive.add("LICENSE", license.view(), Method.store)?
-			folder(archive, root, "licenses")?
-			folder(archive, root, "src")?
-			folder(archive, root, "examples")?
+			folder(archive, root, "licenses", inputs)?
+			folder(archive, root, "src", inputs)?
+			folder(archive, root, "examples", inputs)?
+			folder(archive, root, "tests", inputs)?
 			if plan.linux {
-				seed(archive, compiler, root, scratch, "linux")?
+				inputs.seed(archive, compiler, root, scratch, "linux", previous)?
 			}
 			if plan.macos {
-				seed(archive, compiler, root, scratch, "macos")?
+				inputs.seed(archive, compiler, root, scratch, "macos", previous)?
 			}
 		}
 		archive.finish()?
@@ -99,26 +90,57 @@ func workspace(compiler, root, scratch Path, plan Plan) Result<@owned bytes, Err
 	return move(data)
 }
 
-func package(compiler, root, scratch Path, plan Plan) Result<@owned bytes, Error> {
-	scoped driver := scratch.join("runner")?
-	compile(compiler, root, driver, "linux", true)?
-	scoped program := driver.read_bytes()?
-	scoped payload := workspace(compiler, root, scratch, plan)?
+// The first entry in each snapshot is the guest executable. A changed
+// runner must be available before the guest can interpret a new patch.
+@private
+func same_runner(previous, program byte[]) Result<bool> {
+	scoped archive := Archive.new(previous)?
+	entry := archive.get("runner")?
+	return (entry.raw()?).equal(program)
+}
+
+enum Mode {
+	full
+	reuse
+	delta_only
+	delta_with_runner
+}
+
+func choose(previous, target byte[]) Result<Mode> {
+	if previous.len == 0 {
+		return Mode.full
+	}
+	if previous.equal(target) {
+		return Mode.reuse
+	}
+	scoped archive := Archive.new(target)?
+	entry := archive.get("runner")?
+	// A damaged local cache is disposable.
+	same := same_runner(previous, entry.raw()?)
+	if same is Result.Success(matches) {
+		return matches ? Mode.delta_only : Mode.delta_with_runner
+	}
+	same.ignore_error()
+	return Mode.full
+}
+
+func pack(previous, target byte[], mode Mode) Result<@owned bytes> {
 	pending data := bytes.new()?
+	if mode == Mode.reuse {
+		return move(data)
+	}
 	{
 		scoped archive := Writer.new(data)?
-		archive.add("runner", program.view(), Method.deflate, Level.fast)?
-		archive.add("workspace.zip", payload.view(), Method.deflate, Level.fast)?
-		// Keep test edits outside the compressed compiler and SDK. The
-		// guest can resume at this member after an exact prefix check.
-		if !plan.clean {
-			scoped suite := bytes.new()?
-			{
-				scoped tests := Writer.new(suite)?
-				folder(tests, root, "tests")?
-				tests.finish()?
+		if mode == Mode.full {
+			archive.add("workspace.zip", target, Method.deflate, Level.fast)?
+		} else {
+			scoped changes := delta.encode(previous, target)?
+			if mode == Mode.delta_with_runner {
+				scoped snapshot := Archive.new(target)?
+				entry := snapshot.get("runner")?
+				archive.add("runner", entry.raw()?, Method.deflate, Level.fast)?
 			}
-			archive.add("tests.zip", suite.view(), Method.deflate, Level.fast)?
+			archive.add("changes.bin", changes.view(), Method.deflate, Level.fast)?
 		}
 		archive.finish()?
 	}

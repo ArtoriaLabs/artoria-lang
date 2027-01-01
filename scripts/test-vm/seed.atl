@@ -1,0 +1,105 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.archive.zip import Archive, Writer, Method
+from std.fs.path import Path
+from std.hash.sha256 import Sha256
+from std.memory.layout import bit_cast
+from std.os.buffered import flush
+from std.os.process import Command
+
+// A workspace test may reuse a previously verified cross compiler. Bind
+// that result to its producer, target, source names and contents, including
+// atl.mod. Changes to the tests or guest runner alone need no bootstrap.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/go/internal/cache/cache.go#L1334-L1350
+struct Inputs {
+	@private var hash Sha256
+	var cache bool
+
+	@no_heap
+	func add(path string, data byte[]) Result {
+		if this.cache {
+			this.hash.update(path.view())?
+			this.hash.update(b"\x00")?
+			this.hash.update(bit_cast<byte[8]>(uint64(data.len)))?
+			this.hash.update(data)?
+		}
+	}
+
+	@private @readonly @no_heap
+	func signature(target string, binary, index byte[]) Result<byte[32]> {
+		state := this.hash
+		state.update(target.view())?
+		state.update(bit_cast<byte[8]>(uint64(binary.len)))?
+		state.update(binary)?
+		state.update(index)?
+		return state.digest()
+	}
+
+	@private @readonly
+	func matches(archive Archive, target string) Result<bool> {
+		key := archive.get(f"{target}/.build"?)?
+		program := archive.get(f"{target}/atl"?)?
+		catalog := archive.get(f"{target}/stdlib/.inspect-v1"?)?
+		expected := this.signature(target, program.raw()?, catalog.raw()?)?
+		return (key.raw()?).equal(expected)
+	}
+
+	@private @readonly
+	func restore(@borrow_mut out Writer, previous byte[], target string) Result<bool> {
+		if previous.len == 0 {
+			return false
+		}
+		switch Archive.new(previous) {
+			case .Err(_):
+				return false
+			case .Success(archive):
+				defer archive.destroy()
+				match := this.matches(archive, target)
+				if match is Result.Success(ok) {
+					if !ok {
+						return false
+					}
+					for suffix in "atl stdlib/.inspect-v1 .build".fields() {
+						scoped name := f"{target}/{suffix}"?
+						entry := archive.get(name)?
+						out.add(name, entry.raw()?, Method.store)?
+					}
+					return true
+				}
+				match.ignore_error()
+				return false
+		}
+	}
+
+	@readonly
+	func seed(@borrow_mut out Writer, compiler, root, scratch Path, target string, previous byte[]) Result<void, Error> {
+		if this.cache && this.restore(out, previous, target)? {
+			println("Reusing verified", target, "seed")
+			flush()
+			return
+		}
+		println("Building", target, "seed")
+		flush()
+		scoped sdk := scratch.join(target)?
+		scoped command := Command.new(compiler)?
+		command.args("bootstrap", "-target")?
+		command.arg(f"{target}-amd64"?)?
+		command.arg("-o")?
+		command.path(sdk)?
+		command.path(root)?
+		scoped child := command.start()?
+		if child.wait(timeout_ms: 60000)? != 0 {
+			return_err Error.literal("VM toolchain build failed")
+		}
+		scoped file := sdk.join("atl")?
+		scoped program := file.read_bytes()?
+		scoped catalog := sdk.join("stdlib/.inspect-v1")?
+		scoped index := catalog.read_bytes()?
+		out.add(f"{target}/atl"?, program.view(), Method.store)?
+		out.add(f"{target}/stdlib/.inspect-v1"?, index.view(), Method.store)?
+		if this.cache {
+			out.add(f"{target}/.build"?, this.signature(target, program.view(), index.view())?, Method.store)?
+		}
+	}
+}

@@ -1,0 +1,286 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from vm.bundle import Mode, choose, pack
+from suite.toolchain.delta import max_snapshot
+from std.fs.path import Path
+from std.os.buffered import flush
+from std.os.process import Command, Captured
+from std.hash.sha256 import sha256
+from std.encoding.json import encode
+from vm.plan import Plan
+
+// The only remote shell is the bootstrap for a VM without ATL. Drop
+// privileges before taking the lock or writing a byte. The only dynamic
+// command words are generated here (operation, hexadecimal hash, counts).
+@private const bootstrap = `if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi
+exec "$@" sh -eu -c '
+umask 077
+uid=$(id -u)
+root=/var/tmp/atl-test-vm-$uid
+if mkdir -m 700 "$root" 2>/dev/null; then
+    : >"$root/.atl-test-vm"
+fi
+test ! -L "$root" && test "$(stat -c %u "$root")" = "$uid" && test -f "$root/.atl-test-vm" || exit 74
+cd "$root"
+exec 9<.atl-test-vm
+flock -n 9 || exit 76
+file="upload-$2.partial"
+plan="plan-$4.partial"
+kind=$5
+base=$6
+target=$7
+check_base() {
+    if [ "$kind" != full ]; then
+        echo "$base  snapshot.zip" | sha256sum -c --status - 2>/dev/null || exit 77
+    fi
+}
+case "$1" in
+    receive)
+        if [ "$3" = 0 ]; then
+            : >"$file"
+        fi
+        test "$(stat -c %s "$file")" = "$3" || exit 74
+        timeout 40 cat >>"$file" || test "$?" = 124
+        stat -c %s "$file"
+        ;;
+    offset)
+        timeout 15 head -c 1048577 >"$plan"
+        echo "$4  $plan" | sha256sum -c --status -
+        check_base
+        count=0
+        if [ "$kind" != reuse ] && [ -f "$file" ]; then
+            count=$(stat -c %s "$file")
+            if [ "$count" = "$3" ] && ! echo "$2  $file" | sha256sum -c --status -; then
+                count=0
+            fi
+        fi
+        echo "$count"
+        ;;
+    run|direct)
+        if [ "$1" = direct ]; then
+            timeout 15 head -c "$3" >"$plan"
+            if [ "$kind" != reuse ]; then
+                timeout 30 cat >"$file"
+            fi
+        fi
+        echo "$4  $plan" | sha256sum -c --status -
+        check_base
+        if [ "$kind" != reuse ] && ! echo "$2  $file" | sha256sum -c - >/dev/null; then
+            : >"$file"
+            exit 74
+        fi
+        source=snapshot.zip
+        case "$kind" in
+            full)
+                source="snapshot-$target.partial"
+                unzip -p "$file" workspace.zip >"$source"
+                echo "$target  $source" | sha256sum -c --status -
+                rm -- "$file"
+                file="$source"
+                ;;
+            refresh) source="$file" ;;
+            reuse) file="$source" ;;
+        esac
+        runner=$(mktemp ./runner.XXXXXXXX)
+        unzip -p "$source" runner >"$runner"
+        chmod 700 "$runner"
+        "$runner" "$file" "$plan" "$target" 9<&-
+        ;;
+esac
+' atl-vm`
+
+// Hash the execution plan separately from the compiler and sources.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/go/internal/cache/cache.go#L1334-L1350
+@private
+struct Upload {
+	@required @readonly @borrow var host string[]
+	@required @readonly @borrow var digest, config, baseline, target string
+	@required @readonly @borrow var settings Path
+	var size usize
+	var mode Mode
+
+	@readonly
+	func remote(action string, count usize = 0) Result<Command, Error> {
+		pending cmd := Command.locate("ssh")?
+		cmd.args("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+			"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")?
+		if action == "run" {
+			cmd.arg("-n")?
+		}
+		cmd.args(values: this.host)?
+		kind := switch this.mode {
+			.full => "full",
+			.reuse => "reuse",
+			.delta_only => "delta",
+			.delta_with_runner => "refresh",
+		}
+		cmd.arg(f"{bootstrap} {action} {this.digest} {count} {this.config} {kind} {this.baseline} {this.target}"?)?
+		return move(cmd)
+	}
+
+	@readonly
+	func offset() Result<usize?, Error> {
+		scoped cmd := this.remote("offset", this.size)?
+		scoped result := cmd.capture_from(this.settings, timeout_ms: 30000)?
+		return transferred(result)
+	}
+
+	@readonly
+	func send(file Path, start usize) Result<usize?, Error> {
+		scoped cmd := this.remote("receive", start)?
+		scoped result := cmd.capture_from(file, timeout_ms: 60000)?
+		if result.exit_code == 255 {
+			return this.offset()
+		}
+		return transferred(result)
+	}
+}
+
+@private
+func transferred(result Captured) Result<usize?, Error> {
+	if result.exit_code == 77 {
+		return null
+	}
+	if result.exit_code == 76 {
+		return_err Error.literal("another test run owns the VM workspace")
+	}
+	result.require_exit()?
+	return usize.parse(result.stdout.trim_ascii())?
+}
+
+// Cold starts can resume a large upload after a connection loss.
+// A cache hit or small edit sends the plan and changes in a single SSH
+// request, with output still streaming to the caller.
+@private
+func resumable(request Upload, file Path, payload byte[]) Result<bool, Error> {
+	var offset usize
+	if start := request.offset()? {
+		if start <= payload.len {
+			offset = start
+		}
+	} else {
+		return false
+	}
+	for _ in 0..4 {
+		if offset == payload.len {
+			return true
+		}
+		println("Uploading VM tests from byte", offset, "of", payload.len)
+		flush()
+		file.write_bytes(payload.slice(offset, payload.len)?)?
+		if count := request.send(file, offset)? {
+			if count < offset || count > payload.len {
+				return_err Error.literal("unexpected VM upload offset")
+			}
+			offset = count
+		} else {
+			return false
+		}
+	}
+	if offset != payload.len {
+		return_err Error.box(f"VM upload stopped at {offset} of {payload.len} bytes"?)?
+	}
+	return true
+}
+
+@private
+func direct(request Upload, file Path, plan, payload byte[]) Result<int32, Error> {
+	{
+		scoped packet := bytes.new()?
+		packet.extend(plan)?
+		packet.extend(payload)?
+		file.write_bytes(packet.view())?
+	}
+	scoped cmd := request.remote("direct", plan.len)?
+	scoped child := cmd.start_from(file)?
+	return child.wait(timeout_ms: 60000)?
+}
+
+// A different run or an eviction can replace the base between requests.
+// Retry only a verified base miss before the guest has started any tests.
+@private
+struct Transfer {
+	@required @readonly @borrow var host string[]
+	@required @readonly @borrow var scratch, snapshot Path
+	@required @readonly @borrow var target, instructions byte[]
+	@required @readonly @borrow var config, fingerprint string
+	var cache bool
+
+	@readonly
+	func attempt(previous byte[], mode Mode) Result<bool, Error> {
+		scoped file := this.scratch.join("upload.zip")?
+		scoped settings := this.scratch.join("plan.json")?
+		scoped data := pack(previous, this.target, mode)?
+		payload := data.view()
+		scoped digest := sha256(payload)?
+		scoped base_hash := sha256(previous)?
+		request := Upload{
+			host: this.host, digest: digest, config: this.config, settings: settings,
+			baseline: base_hash, target: this.fingerprint, size: payload.len, mode: mode,
+		}
+		if mode == Mode.reuse {
+			println("Reusing VM snapshot", this.target.len, "bytes")
+		} else if mode != Mode.full {
+			println("VM delta", payload.len, "bytes for", this.target.len, "bytes")
+		}
+		flush()
+		var status int32
+		if payload.len <= 512 * 1024 {
+			status = direct(request, file, this.instructions, payload)?
+		} else {
+			settings.write_bytes(this.instructions)?
+			if !resumable(request, file, payload)? {
+				return false
+			}
+			scoped cmd := request.remote("run")?
+			scoped child := cmd.start()?
+			status = child.wait(timeout_ms: 60000)?
+		}
+		if status == 77 {
+			return false
+		}
+		if status == 76 {
+			return_err Error.literal("another test run owns the VM workspace")
+		}
+		if this.cache && mode != Mode.reuse && (status == 0 || status == 1) {
+			this.snapshot.write_atomic(this.target)?
+		}
+		if status != 0 {
+			return_err Error.box(f"VM tests exited with status {status}"?)?
+		}
+		return true
+	}
+}
+
+func transfer(host string[], scratch, snapshot Path, previous, target byte[], plan Plan) Result<void, Error> {
+	if target.len > max_snapshot {
+		return_err Error.literal("VM snapshot exceeds 256 MiB")
+	}
+	scoped data := encode(plan)?
+	if data.len > 1024 * 1024 {
+		return_err Error.literal("VM test plan exceeds 1 MiB")
+	}
+	scoped config := sha256(data.view())?
+	scoped fingerprint := sha256(target)?
+	session := Transfer{
+		host: host, scratch: scratch, snapshot: snapshot,
+		target: target, instructions: data.view(), config: config,
+		fingerprint: fingerprint, cache: plan.cache_bundle,
+	}
+	if previous.len != 0 {
+		mode := choose(previous, target)?
+		if mode != Mode.full {
+			if session.attempt(previous, mode)? {
+				return
+			}
+			println("VM snapshot unavailable or changed, sending a full copy")
+		}
+	}
+	if !session.attempt(b"", Mode.full)? {
+		return_err Error.literal("VM could not accept a complete snapshot")
+	}
+	if plan.clean && snapshot.is_file()? {
+		snapshot.remove()?
+	}
+}
