@@ -7,7 +7,7 @@
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Form
 from compiler.ir.code import Code
-from compiler.ir.frame import Action, Transfer
+from compiler.ir.frame import Action, Transfer, Frame
 from compiler.ir.optimize.constants.domain import width_mask
 from compiler.ir.steps import Operation, Step, Cond
 
@@ -69,19 +69,105 @@ struct Run {
 	}
 }
 
+// A failed first comparison now also reads the limit. A pointer computed
+// under the guard or a value initialized only on the right is unsafe.
+@pure
+func safe_limit(frame Frame, @borrow bound Transfer, index int64) Result<bool> {
+	if bound.reference || bound.action != Action.operand || bound.width < 1 || bound.width > 8 {
+		return false
+	}
+	if bound.literal() {
+		return bound.offset >= 0 && uint64(bound.offset) <= width_mask(byte(bound.width)) >> 1
+	}
+	if !bound.signed_limit || bound.slot <= 0 || bound.slot == index || bound.offset < 0 {
+		return false
+	}
+	slot := frame.slots.at(bound.slot - 1)?
+	if !slot.parameter {
+		return false
+	}
+	if bound.indirect {
+		return slot.address_parameter() && bound.width <= slot.readable &&
+			bound.offset <= int64(slot.readable) - bound.width
+	}
+	return bound.width <= slot.width && bound.offset <= slot.width - bound.width
+}
+
+// (x >= 0 && x < n) and (x < 0 || x >= n) have the same failure
+// edge. Invert the second branch when the first skips over it. The
+// expanded path keeps the first input's facts and drops the second
+// limit's path-dependent facts, even if both are about the same field.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/InstCombine/InstCombineAndOrXor.cpp#L730-L802
+@private
+func join_bounds(@borrow_mut c Code, first usize, a, b Step) Result<bool> {
+	uses := c.frame.moves.slice(first, c.frame.moves.len)?
+	if uses.len != 6 {
+		return false
+	}
+	at := uses[0].at
+	if at < 0 || at != isize(c.frame.body.len) - 2 || uses[2].action != Action.predicate || uses[5].action != Action.predicate {
+		return false
+	}
+	reversed := uses[0].literal()
+	x := uses[reversed ? 1 : 0]
+	zero := uses[reversed ? 0 : 1]
+	if !zero.literal() || x.form != Form.signed_number || !x.signed || x.action != Action.operand ||
+		x.literal() || x.reference || x.width < 1 || x.width > 8 {
+		return false
+	}
+	if !((zero.offset == 0 && a.cc == (reversed ? Cond.greater : Cond.less)) ||
+			(zero.offset == -1 && a.cc == (reversed ? Cond.greater_equal : Cond.less_equal))) {
+		return false
+	}
+	for i, (@borrow use) in uses {
+		if use.width != x.width || use.at != (i < 3 ? at : at + 1) {
+			return false
+		}
+	}
+
+	swap := !same_input(x, uses[3])
+	input := uses[swap ? 4 : 3]
+	limit := uses[swap ? 3 : 4]
+	if input.action != Action.operand || input.reference || !same_input(x, input) || !safe_limit(c.frame, limit, x.slot)? {
+		return false
+	}
+	reject := a.value == b.value ? b.cc : b.cc.inverse()
+	inclusive := reject == (swap ? Cond.less : Cond.greater)
+	if !inclusive && reject != (swap ? Cond.less_equal : Cond.greater_equal) {
+		return false
+	}
+	outside := inclusive ? Cond.above : Cond.above_equal
+	cc := a.value == b.value ? outside : outside.inverse()
+	limit.at = at
+	limit.fact = 0
+	test := Transfer{
+		at: at, action: Action.predicate, form: Form.unsigned_number, width: x.width,
+		op: inclusive ? Operator.less_equal : Operator.less,
+	}
+	c.frame.moves.truncate(first)?
+	c.frame.transfer(x)?
+	c.frame.transfer(limit)?
+	c.frame.transfer(test)?
+	c.frame.body.truncate(usize(at + 1))?
+	c.frame.body.set(at, Step{op: Operation.branch, cc: cc, value: b.value})?
+	return true
+}
+
 // Only the two branches and their typed comparisons may have been emitted.
 // The left comparison can itself be an offset test from the preceding pair.
 // This keeps a whole chain linear without speculating any right-hand work.
-func join_equalities(@borrow_mut c Code, at int64, first usize, slot, skip, target int64) Result<bool> {
+func join_comparisons(@borrow_mut c Code, at int64, first usize, slot, skip, target int64) Result<bool> {
 	count := unchecked(c.frame.moves.len - first)
 	if count != 6 && count != 9 {
 		return false
 	}
 	a := c.frame.body.at(at)?
 	b := c.frame.body.at(unchecked(at + 1))?
-	if a.op != Operation.branch || a.value != skip || b.op != Operation.branch || b.value != target ||
-		b.cc != (skip == target ? Cond.equal : Cond.unequal) {
+	if a.op != Operation.branch || a.value != skip || b.op != Operation.branch || b.value != target {
 		return false
+	}
+	if b.cc != (skip == target ? Cond.equal : Cond.unequal) {
+		return count == 6 && join_bounds(c, first, a, b)?
 	}
 	right := unchecked(c.frame.moves.len - 3)
 	@borrow x := c.frame.moves.at(first)?

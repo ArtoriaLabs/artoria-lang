@@ -75,7 +75,7 @@ struct Registers {
 					items[i] = item
 				}
 			}
-			pending_shifts &= ~(bit(item.left) | bit(item.right) | target)
+			pending_shifts &= ~(bit(item.left) | bit(item.right) | bit(item.index) | target)
 			if item.op == Operation.copy && item.shift != 0 {
 				pending_shifts |= target
 				this.origins[item.dst] = i
@@ -118,6 +118,9 @@ struct Registers {
 			address := item.op == Operation.read || item.op == Operation.read_signed || item.op == Operation.write
 			item.left = this.resolve(defined, item.left, address ? byte(8) : item.width)
 			item.right = this.resolve(defined, item.right, item.width)
+			if item.index != zr {
+				item.index = byte(this.resolve(defined, item.index, 8))
+			}
 			if item.is_move() && item.width == 8 && item.left == item.dst && item.past == 0 {
 				item.op = Operation.omit
 				continue
@@ -156,7 +159,8 @@ struct Registers {
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L1029-L1038
 @private @pure
 func addend(@borrow product, sum Word) byte? {
-	if sum.width != product.width || sum.left == sum.right {
+	if !sum.flags_dead || (sum.op != Operation.add && sum.op != Operation.sub) ||
+			sum.width != product.width || sum.left == sum.right {
 		return null
 	}
 	if sum.right == product.dst {
@@ -168,12 +172,36 @@ func addend(@borrow product, sum Word) byte? {
 	return null
 }
 
+// For a shifted register the consumer still sets its usual flags.
+// SUB and CMP only admit a shift of their right operand.
+@private @no_heap
+func fold_shift(@borrow producer Word, @borrow_mut consumer Word) bool {
+	if producer.width != consumer.width || consumer.left == consumer.right {
+		return false
+	}
+	if consumer.left == producer.dst && (consumer.commutes() || consumer.op == Operation.test) {
+		consumer.left = consumer.right
+	} else if consumer.right != producer.dst {
+		return false
+	}
+	consumer.right = producer.left
+	consumer.shift = producer.shift
+	return true
+}
+
+@private @pure @inline
+func can_fold(@borrow item Word) bool =>
+	!item.immediate && item.shift == 0 && switch item.op {
+		(.add, .sub, .bit_and, .bit_xor, .bit_or, .test, .compare, .compare_values) => true,
+		_ => false,
+	}
+
 // Walk backwards from the union of live expression lanes and locals.
 // Only a pure result can disappear, never a live flag or operand.
 @no_heap
 func prune(@borrow_mut items Word[], live uint32, flags_live bool) {
 	next := items.len
-	sum := items.len
+	consumer := items.len
 	var surviving uint32
 	for offset in 0..items.len {
 		i := items.len - 1 - offset
@@ -195,24 +223,25 @@ func prune(@borrow_mut items Word[], live uint32, flags_live bool) {
 		}
 		// Coalesce an adjacent, full-width final move if the value
 		// in the old destination has no other remaining consumers.
-		before := (live & ~target) | bit(item.left) | bit(item.right)
+		before := (live & ~target) | bit(item.left) | bit(item.right) | bit(item.index)
 		if next < items.len && items[next].left == item.dst {
 			items[i].dst = items[next].dst
 			items[next].op = Operation.omit
 		}
-		if item.op == Operation.multiply && sum < items.len && (surviving & target) == 0 {
-			if term := addend(item, items[sum]) {
-				items[i].addend = term
-				items[i].subtract_product = items[sum].op == Operation.sub
-				items[i].dst = items[sum].dst
-				items[sum].op = Operation.omit
+		if consumer < items.len && (surviving & target) == 0 {
+			if item.op == Operation.multiply {
+				if term := addend(item, items[consumer]) {
+					items[i].addend = term
+					items[i].subtract_product = items[consumer].op == Operation.sub
+					items[i].dst = items[consumer].dst
+					items[consumer].op = Operation.omit
+				}
+			} else if item.op == Operation.copy && item.shift != 0 && fold_shift(item, items[consumer]) {
+				items[i].op = Operation.omit
 			}
 		}
-		sum = items.len
-		if !publish && !item.immediate && item.shift == 0 && (item.op == Operation.add || item.op == Operation.sub) {
-			sum = i
-			surviving = live & ~target
-		}
+		consumer = can_fold(item) ? i : items.len
+		surviving = live & ~target
 		if item.is_move() && item.width == 8 && (live & bit(item.left)) == 0 {
 			next = i
 		} else {
