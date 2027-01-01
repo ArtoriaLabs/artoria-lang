@@ -11,45 +11,10 @@ from compiler.backend.arm64.select.word import Word, bit
 from std.codegen.steps import Operation
 from std.contracts import always, requires, ensures
 
-// Register numbers are physical. A write to Wn also defines the upper
-// half of Xn as zero. It is redundant only when those bits are known.
-@no_heap
-func shifts(@borrow_mut items Word[]) Result {
-	var pending_shifts uint32
-	var origins usize[32]
-	for i in 0..items.len {
-		item := items[i]
-		target := bit(item.dst)
-		if item.is_move() && item.left == item.dst && item.width == 8 {
-			items[i].op = Operation.omit
-			continue
-		}
-		// A pending shift is in-place and has no intervening reader.
-		// The second operand of a commutative ALU instruction can
-		// consume the original register directly.
-		if (pending_shifts & target) != 0 && !item.immediate && item.commutes() && item.left != item.right {
-			at := origins[item.dst]
-			shift := items.at(at)?
-			if shift.width == item.width {
-				item.left = item.right
-				item.right = item.dst
-				item.shift = shift.shift
-				items.set(at, Word{})?
-				items[i] = item
-			}
-		}
-		pending_shifts &= ~(bit(item.left) | bit(item.right) | target)
-		if item.op == Operation.copy && item.shift != 0 {
-			pending_shifts |= target
-			origins[item.dst] = i
-		}
-	}
-}
-
 @private @always(source < 32)
 struct Definition {
-	var source uint32
 	var stamp usize
+	var source uint32
 	var width byte
 	var extended byte
 	var signed bool
@@ -61,64 +26,113 @@ struct Definition {
 		this.extended != 0 && (this.signed == sign ? this.extended <= size : sign && this.extended < size)
 }
 
-@private @pure @requires(reg < 32) @ensures(return < 32)
-func resolve(@borrow definitions Definition[32], reg uint32, width byte) uint32 {
-	saved := definitions[reg]
-	if saved.width >= width && definitions[saved.source].stamp < saved.stamp {
-		return saved.source
-	}
-	return reg
-}
+// Regions are short. Keep scratch storage for the encoder, but start each
+// pass with an empty set of valid entries. The physical registers fit
+// in one bit mask, so clearing either set is a single operation.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/sparseset.go
+@no_copy
+struct Registers {
+	@private var origins usize[32]
+	@private var definitions Definition[32]
 
-// The original and copied values agree at the copy's width. Forward
-// the oldest still available source once, never chase a chain.
-@no_heap
-func forward(@borrow_mut items Word[], end int64) uint32 {
-	var live uint32 = 0xffffffff
-	var definitions Definition[32]
-	for i, (@borrow_mut item) in items {
-		if item.op == Operation.omit {
-			continue
-		}
-		// Eliminate repeated extensions using the bits actually defined,
-		// even if a previous copy's original source was later clobbered.
-		// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L2083-L2097
-		if (item.op == Operation.sign_extend || item.op == Operation.zero_extend ||
-				(item.is_move() && item.width == 4)) &&
-				definitions[item.left].redundant(item.width, item.op == Operation.sign_extend) {
-			item.op = Operation.copy
-			item.width = 8
-		}
-		address := item.op == Operation.read || item.op == Operation.read_signed || item.op == Operation.write
-		item.left = resolve(definitions, item.left, address ? byte(8) : item.width)
-		item.right = resolve(definitions, item.right, item.width)
-		if item.is_move() && item.width == 8 && item.left == item.dst && item.past == 0 {
-			item.op = Operation.omit
-			continue
-		}
-		if item.dst != zr {
-			// Expiration applies at the end of the region. A forwarded
-			// use between this definition and the end still needs it.
-			if item.past != 0 && item.past <= end {
-				live &= ~bit(item.dst)
-			} else {
-				live |= bit(item.dst)
+	// Register numbers are physical. A write to Wn also defines the upper
+	// half of Xn as zero. It is redundant only when those bits are known.
+	@no_heap
+	func shifts(@borrow_mut items Word[]) Result {
+		var pending_shifts uint32
+		for i in 0..items.len {
+			item := items[i]
+			target := bit(item.dst)
+			if item.is_move() && item.left == item.dst && item.width == 8 {
+				items[i].op = Operation.omit
+				continue
 			}
-			current := Definition{source: item.left, stamp: i + 1}
-			if item.is_move() {
-				current.width = item.width
+			// A pending shift is in-place and has no intervening reader.
+			// The second operand of a commutative ALU instruction can
+			// consume the original register directly.
+			if (pending_shifts & target) != 0 && !item.immediate && item.commutes() && item.left != item.right {
+				at := this.origins[item.dst]
+				shift := items.at(at)?
+				if shift.width == item.width {
+					item.left = item.right
+					item.right = item.dst
+					item.shift = shift.shift
+					items.set(at, Word{})?
+					items[i] = item
+				}
 			}
-			if current.width == 8 {
-				current.extended = definitions[item.left].extended
-				current.signed = definitions[item.left].signed
-			} else if item.width < 8 {
-				current.extended = item.width
-				current.signed = item.op == Operation.sign_extend || item.op == Operation.read_signed
+			pending_shifts &= ~(bit(item.left) | bit(item.right) | target)
+			if item.op == Operation.copy && item.shift != 0 {
+				pending_shifts |= target
+				this.origins[item.dst] = i
 			}
-			definitions[item.dst] = current
 		}
 	}
-	return live
+
+	@private @pure @requires(reg < 32) @ensures(return < 32)
+	func resolve(defined, reg uint32, width byte) uint32 {
+		if (defined & bit(reg)) == 0 {
+			return reg
+		}
+		saved := this.definitions[reg]
+		if saved.width >= width && ((defined & bit(saved.source)) == 0 ||
+				this.definitions[saved.source].stamp < saved.stamp) {
+			return saved.source
+		}
+		return reg
+	}
+
+	// The original and copied values agree at the copy's width. Forward
+	// the oldest still available source once, never chase a chain.
+	@no_heap
+	func forward(@borrow_mut items Word[], end int64) uint32 {
+		var live uint32 = 0xffffffff
+		var defined uint32
+		for i, (@borrow_mut item) in items {
+			if item.op == Operation.omit {
+				continue
+			}
+			// Eliminate repeated extensions using the bits actually defined,
+			// even if a previous copy's original source was later clobbered.
+			// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L2083-L2097
+			if (item.op == Operation.sign_extend || item.op == Operation.zero_extend ||
+					(item.is_move() && item.width == 4)) &&
+					(defined & bit(item.left)) != 0 && this.definitions[item.left].redundant(item.width, item.op == Operation.sign_extend) {
+				item.op = Operation.copy
+				item.width = 8
+			}
+			address := item.op == Operation.read || item.op == Operation.read_signed || item.op == Operation.write
+			item.left = this.resolve(defined, item.left, address ? byte(8) : item.width)
+			item.right = this.resolve(defined, item.right, item.width)
+			if item.is_move() && item.width == 8 && item.left == item.dst && item.past == 0 {
+				item.op = Operation.omit
+				continue
+			}
+			if item.dst != zr {
+				// Expiration applies at the end of the region. A forwarded
+				// use between this definition and the end still needs it.
+				if item.past != 0 && item.past <= end {
+					live &= ~bit(item.dst)
+				} else {
+					live |= bit(item.dst)
+				}
+				current := Definition{source: item.left, stamp: i + 1}
+				if item.is_move() {
+					current.width = item.width
+				}
+				if current.width == 8 && (defined & bit(item.left)) != 0 {
+					current.extended = this.definitions[item.left].extended
+					current.signed = this.definitions[item.left].signed
+				} else if item.width < 8 {
+					current.extended = item.width
+					current.signed = item.op == Operation.sign_extend || item.op == Operation.read_signed
+				}
+				this.definitions[item.dst] = current
+				defined |= bit(item.dst)
+			}
+		}
+		return live
+	}
 }
 
 // MADD and MSUB consume both factors before writing the result.
