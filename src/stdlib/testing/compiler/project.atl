@@ -5,13 +5,20 @@ from std.errors import CommonError
 from std.fs.path import Path
 from std.codegen.target import Cpu
 from std.fs.walk import DirectoryWalk
-from std.os.process import Command, Captured
+from std.os.process import Command, Captured, look_path
+from std.memory.ownership import swap_storage
 from std.testing.compiler.invocation import validate, configure, compile, launch
 from std.testing.compiler.configuration import Inspect
 from std.testing.compiler.fixture import Fixture
 from std.testing.compiler.report import Build
+from std.testing.compiler.peer import Peer
 from std.testing.configuration import Profile, Optimization
 import std.os.arguments as os
+
+@private
+enum Selection: byte {
+	@default compiler, external, missing
+}
 
 // Each project gets a private cache. The runner owns its directory tree
 // until the entire controller exits, including on failure or timeout.
@@ -19,6 +26,8 @@ struct Project {
 	// A null override keeps the target profile selected by the runner.
 	var cpu Cpu?
 	@owned @private_set var root, cache, compiler, standard Path
+	@private @owned var executable Path
+	@private var selection Selection
 
 	@static
 	func temporary() Result<Project> {
@@ -33,10 +42,12 @@ struct Project {
 		pending this.cache = this.root.join(".cache")?
 		pending this.compiler = Path.argument(2)?
 		pending this.standard = Path.argument(4)?
+		pending this.executable = Path("").clone()?
 	}
 
 	@no_heap
 	func destroy() {
+		this.executable.destroy()
 		this.standard.destroy()
 		this.compiler.destroy()
 		this.cache.destroy()
@@ -96,12 +107,50 @@ struct Project {
 		}
 	}
 
+	// Select an executable for command() and cli() only. A failed
+	// lookup must never send the next command to a previous program.
+	func set_cli(name string) Result<bool> {
+		this.selection = Selection.missing
+		candidate := look_path(name)
+		if candidate is Result.Err(CommonError.NotFound) {
+			candidate.ignore_error()
+			return false
+		}
+		scoped found := candidate?
+		swap_storage(this.executable, found)
+		this.selection = Selection.external
+		return true
+	}
+
+	@no_heap
+	func reset_cli() {
+		this.selection = Selection.compiler
+	}
+
 	@readonly
 	func command(@vararg arguments string[]) Result<Command> {
+		if this.selection == Selection.missing {
+			return_err CommonError.NotFound
+		}
+		if this.selection == Selection.compiler {
+			return this.compiler_command(arguments: arguments)
+		}
+		pending cmd := Command.new(this.executable)?
+		cmd.set_dir(this.root)?
+		cmd.args(values: arguments)?
+		return move(cmd)
+	}
+
+	@private @readonly
+	func compiler_command(@vararg arguments string[]) Result<Command> {
 		pending cmd := Command.new(this.compiler)?
 		cmd.args(values: arguments)?
 		return cmd
 	}
+
+	// The command can be an external tool or a compiled ATL program.
+	@readonly
+	func start(command_line Command) Result<Peer> => Peer.new(this.root, command_line)
 
 	@readonly
 	func cli(@vararg arguments string[]) Result<Captured> {
@@ -114,7 +163,7 @@ struct Project {
 	// for raw CLI invocations which deliberately override those choices.
 	@readonly
 	func tool(action string, @vararg arguments string[]) Result<Command> {
-		pending cmd := this.command(action)?
+		pending cmd := this.compiler_command(action)?
 		configure(cmd, this.cache, Optimization.none, Profile.none, this.cpu)?
 		cmd.args(values: arguments)?
 		return cmd
@@ -157,7 +206,7 @@ struct Project {
 		scoped report := checked(work / "report")?
 		windows := (os.arg(6)?).starts_with("windows-")
 		scoped file := checked(work / (windows ? "program.exe" : "program"))?
-		scoped cmd := this.command("build", "-build-report", string(report), "-o", string(file))?
+		scoped cmd := this.compiler_command("build", "-build-report", string(report), "-o", string(file))?
 		if cache_dir.len != 0 {
 			scoped folder := this.path(cache_dir)?
 			configure(cmd, folder, optimization, profile, this.cpu)?

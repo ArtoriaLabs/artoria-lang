@@ -2,9 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 from std.testing.compiler import Fixture, Project, Profile, Optimization, build
-from suite.toolchain.tools import locate
 from suite.toolchain.fixtures.database.bulk import copy_tables, vacuum
-from suite.toolchain.fixtures.database.replay import edits
+from suite.toolchain.fixtures.database.replay import edits, jsonb
 from suite.toolchain.fixtures.database.locking import locks
 from suite.toolchain.fixtures.database.exchange import exchange_files
 from suite.toolchain.fixtures.database.shell import Shell, run
@@ -12,27 +11,98 @@ from suite.toolchain.fixtures.database.shell import Shell, run
 @test
 @build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
 func exchange(@borrow_mut fixture Fixture) Result<void, Error> {
-	scoped candidate := locate("sqlite3")?
-	if tool := candidate {
-		scoped project := Project.temporary()?
-		scoped db := Shell.new(tool, project)?
-		scoped version := db.query("SELECT sqlite_version();")?
-		scoped file := project.path("created.db")?
-		run(fixture, file, "create")?
-		db.open(file)?
-		db.check()?
-		db.expect("SELECT id,label,hex(payload) FROM packets;", "-8|東京|00FF")?
-		copy_tables(fixture, project, db)?
-		vacuum(fixture, project, db, "delete")?
-		vacuum(fixture, project, db, "wal")?
-		locks(fixture, project, db)?
-		edits(fixture, project, db)?
-		exchange_files(fixture, project, db)?
-		db.close()?
-		println("SQLite", version.trim_ascii(), "file exchange, locks, recovery, indexes and vacuum passed")
-	} else {
-		println("sqlite3 unavailable, skipping external database comparison")
+	scoped project := Project.temporary()?
+	if !project.set_cli("sqlite3")? {
+		fixture.skip("sqlite3 was not found on PATH")
+		return
 	}
+	scoped db := Shell.new(project)?
+	scoped version := db.query("SELECT sqlite_version();")?
+	parts := version.trim_ascii().split(".")
+	major := uint32.parse(parts.at(0)?)?
+	minor := uint32.parse(parts.at(1)?)?
+	if major < 3 || (major == 3 && minor < 31) {
+		db.close()?
+		fixture.skip("the SQLite comparison needs generated columns (3.31 or later)")
+		return
+	}
+	scoped file := project.path("created.db")?
+	run(fixture, file, "create")?
+	db.open(file)?
+	db.check()?
+	db.expect("SELECT id,label,hex(payload) FROM packets;", "-8|東京|00FF")?
+	copy_tables(fixture, project, db)?
+	vacuum(fixture, project, db, "delete")?
+	vacuum(fixture, project, db, "wal")?
+	locks(fixture, project, db)?
+	edits(fixture, project, db, major > 3 || minor >= 35)?
+	exchange_files(fixture, project, db)?
+	db.close()?
+	println("SQLite", version.trim_ascii(), "file exchange, locks, recovery, indexes and vacuum passed")
+}
+
+@test
+@build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func exchange_jsonb(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	if !project.set_cli("sqlite3")? {
+		fixture.skip("sqlite3 was not found on PATH")
+		return
+	}
+	scoped db := Shell.new(project)?
+	jsonb(fixture, project, db)?
+	db.close()?
+}
+
+// Python is a second SQLite application. ATL supplies the expectations
+// and checks both directions, independently of the SQLite CLI test.
+@private const python_application = `import sqlite3
+import sys
+
+db = sqlite3.connect("python.db")
+try:
+    if sys.argv[1] == "append":
+        with db:
+            db.executemany("INSERT INTO packets VALUES(?, ?, ?)", [
+                (1, "café", b"\x00\xfe" * 4096 + b"\xff"),
+                (2, "二", b"drop"),
+                (3, "empty", b""),
+            ])
+    check = db.execute("PRAGMA integrity_check").fetchone()
+    rows = db.execute("SELECT id, label, hex(payload) FROM packets ORDER BY id")
+    output = [check[0], *(f"{key}|{label}|{data}" for key, label, data in rows)]
+    sys.stdout.buffer.write(("\n".join(output) + "\n").encode("utf-8"))
+finally:
+    db.close()
+`
+
+@private
+func compare_python(project Project, action, expected string) Result<void, Error> {
+	scoped result := project.cli("-I", "-B", "-X", "utf8", "peer.py", action)?
+	result.require_exit()?
+	assert(result.stdout == expected)?
+}
+
+@test
+@build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func python_sqlite(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+#ifdef OS_WINDOWS
+	found := project.set_cli("python")? || project.set_cli("python3")?
+#else
+	found := project.set_cli("python3")? || project.set_cli("python")?
+#endif
+	if !found {
+		fixture.skip("Python 3 was not found on PATH")
+		return
+	}
+	project.write("peer.py", python_application)?
+	scoped file := project.path("python.db")?
+	run(fixture, file, "create")?
+	scoped payload := "00FE".repeat(4096)?
+	compare_python(project, "append", f"ok\n-8|東京|00FF\n1|café|{payload}FF\n2|二|64726F70\n3|empty|\n"?)?
+	run(fixture, file, "write", expected: "4 -8 3 8199")?
+	compare_python(project, "read", f"ok\n1|café-new|{payload}FF\n3|empty-new|\n9000|🚀|00FF\n"?)?
 }
 
 #fixture
