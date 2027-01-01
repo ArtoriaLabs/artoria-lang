@@ -8,7 +8,10 @@
 from compiler.backend.arm64.encoding import binary, unary, zr
 from compiler.backend.risc.text import Text
 from compiler.backend.unit import Unit
+from compiler.backend.blocks import snapshot_bytes
+from compiler.backend.arm64.memory import memory
 from std.contracts import requires
+from std.errors import CommonError
 
 // X0 points to the destination. Moves use X1 as the source and X2 as
 // the count. Clears take the count in X1. Only volatile registers are used.
@@ -111,8 +114,61 @@ func helper(@borrow_mut t Text, zero, strict bool) Result {
 	t.emit(0xd65f03c0)
 }
 
+// The sizes come from the native call resolver. Snapshot all loads,
+// including the tail, so even a one-byte overlap needs no direction test.
+// Q0..Q7 and Q16..Q31 are volatile. Leave Q8..Q15 untouched.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Target/AArch64/AArch64ISelLowering.cpp#L1146-L1156
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L427-L448
+@private @pure
+func lane(index uint32, clear bool) Result<uint32> {
+	if index >= 24 {
+		return_err CommonError.Bounds
+	}
+	if clear {
+		return 0
+	}
+	return index < 8 ? index : index + 8
+}
+
+@private
+@requires(width <= snapshot_bytes)
+func fixed(@borrow_mut t Text, width uint32, clear, store bool) Result<void, Error> {
+	address := store ? uint32(0) : 1
+	op := store ? uint32(0xad000000) : 0xad400000
+	pairs := width >> 5
+	for i in uint32(0)..pairs {
+		low := lane(i << 1, clear)?
+		high := lane((i << 1) | 1, clear)?
+		t.emit(unary(op | (i << 16) | (high << 10), low, address))
+	}
+	// Finish with an exact D or S access where possible. For an odd
+	// length, position the last Q access at the end of the block.
+	if (width & 16) != 0 {
+		memory(t, lane(pairs << 1, clear)?, address, int64(pairs) << 5, 16, store, false, true)?
+	}
+	last := width & 15
+	if last != 0 {
+		size := last == 8 || last == 4 ? byte(last) : byte(16)
+		memory(t, lane(width >> 4, clear)?, address, int64(width) - size, size, store, false, true)?
+	}
+}
+
 func memory_helpers(@borrow_mut t Text, @borrow_mut u Unit) Result<void, Error> {
 	strict := u.settings.target.strict_alignment()
+	for block in u.blocks {
+		@readonly width := block.width
+		if strict || width <= 32 || width > snapshot_bytes {
+			return_err Error.literal("invalid ARM64 fixed memory operation")
+		}
+		t.primitive(u.obj, block.symbol)?
+		if block.clear {
+			t.emit(0x4f00e400) // MOVI V0.16B,#0
+		} else {
+			fixed(t, width, false, false)?
+		}
+		fixed(t, width, block.clear, true)?
+		t.emit(0xd65f03c0)
+	}
 	if u.helpers.zero_bytes != 0 {
 		t.primitive(u.obj, u.helpers.zero_bytes)?
 		helper(t, true, strict)?

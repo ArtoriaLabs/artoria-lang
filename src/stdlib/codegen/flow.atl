@@ -1,5 +1,7 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
+// Function-local index biased by the lowest label, as in Go's SSA maps.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/biasedsparsemap.go#L9-L24
 
 from std.codegen.program import Function, Program
 from std.codegen.steps import Operation
@@ -26,7 +28,7 @@ struct FlowGraph {
 	var edges List<int64>
 	var order List<int64>
 	var backward bool
-	@private var dense bool
+	@private var base_label int64
 	@private var indices List<int64>
 	@private var labels Map<int64, int64>
 
@@ -49,31 +51,63 @@ struct FlowGraph {
 
 	@pure @inline
 	func target(label int64) Result<int64> {
-		if !this.dense {
+		if this.base_label <= 0 {
 			return this.labels.get(label)?
 		}
 		// An entry from a previous build can only match when the
 		// current block has the same label and therefore the same ID.
-		index := this.indices.at(label)?
-		if label <= 0 || index >= this.blocks.len || (this.blocks.at(index)?).label != label {
+		if label <= 0 || label < this.base_label {
+			return_err CommonError.InvalidValue
+		}
+		index := this.indices.at(label - this.base_label)?
+		if index >= this.blocks.len || (this.blocks.at(index)?).label != label {
 			return_err CommonError.InvalidValue
 		}
 		return index
 	}
 
 	@private
-	func define(label int64) Result {
-		if this.dense {
-			previous := this.indices.at(label)?
-			if previous < this.blocks.len && (this.blocks.at(previous)?).label == label {
-				return_err CommonError.InvalidValue
+	func sparse_labels() Result {
+		for i in int64(0)..this.blocks.len {
+			label := this.blocks[i].label
+			if label > 0 {
+				before := this.labels.len
+				this.labels.set(label, i)?
+				if this.labels.len == before {
+					return_err CommonError.InvalidValue
+				}
 			}
-			this.indices.set(label, this.blocks.len)?
-		} else {
-			before := this.labels.len
-			this.labels.set(label, this.blocks.len)?
-			if this.labels.len == before {
-				return_err CommonError.InvalidValue
+		}
+	}
+
+	// Compiler labels are consecutive across a compilation unit, even
+	// when only one function's steps are present. A small span fits in
+	// a local table. Sparse user input never allocates by label ID.
+	@private
+	func index_labels(first, last, steps int64) Result {
+		this.base_label = 0
+		if first <= 0 || last <= 0 {
+			this.labels.clear()
+			return
+		}
+		if last - first >= steps {
+			this.labels.clear()
+			return this.sparse_labels()
+		}
+		this.base_label = first
+		width := checked(usize(last - first) + 1)?
+		if this.indices.len < width {
+			this.indices.resize(width)?
+		}
+		for i in int64(0)..this.blocks.len {
+			label := this.blocks[i].label
+			if label > 0 {
+				@borrow_mut entry := this.indices.at_mut(label - first)?
+				// A forward entry can only come from an earlier build.
+				if entry < i && (this.blocks.at(entry)?).label == label {
+					return_err CommonError.InvalidValue
+				}
+				entry = i
 			}
 		}
 	}
@@ -81,7 +115,7 @@ struct FlowGraph {
 	@private
 	func partition(program Program, fn Function) Result {
 		first := fn.first
-		var label int64
+		var label, low, high int64
 		for i in first..fn.end {
 			@borrow step := program.steps.at(i)?
 			if step.op == Operation.label {
@@ -93,7 +127,12 @@ struct FlowGraph {
 					first = i
 				}
 				label = step.value
-				this.define(label)?
+				if low == 0 || label < low {
+					low = label
+				}
+				if label > high {
+					high = label
+				}
 			} else if terminator(step.op) {
 				this.blocks.append(Block{first: first, end: i + 1, label: label})?
 				label = 0
@@ -103,26 +142,26 @@ struct FlowGraph {
 		if first != fn.end {
 			return_err CommonError.InvalidValue
 		}
+		this.index_labels(low, high, checked(fn.end - fn.first)?)?
 	}
 
 	@private
 	func connect(program Program) Result {
 		for i in int64(0)..this.blocks.len {
-			block := this.blocks[i]
-			block.edges = this.edges.len
-			if block.first == block.end {
+			end := this.blocks[i].end
+			this.blocks[i].edges = this.edges.len
+			if this.blocks[i].first == end {
 				this.edges.append(i + 1)?
-				block.limit = this.edges.len
-				this.blocks[i] = block
+				this.blocks[i].limit = this.edges.len
 				continue
 			}
-			@borrow step := program.steps.at(unchecked(block.end - 1))?
+			@borrow step := program.steps.at(checked(end - 1)?)?
 			if step.op == Operation.jump_table {
 				if step.target <= 0 || step.target > this.blocks.len {
 					return_err CommonError.InvalidValue
 				}
 				for j in int64(0)..step.target {
-					target := this.target(unchecked(step.value + j))?
+					target := this.target(checked(step.value + j)?)?
 					this.backward = this.backward || target <= i
 					this.edges.append(target)?
 				}
@@ -139,8 +178,7 @@ struct FlowGraph {
 					this.edges.append(i + 1)?
 				}
 			}
-			block.limit = this.edges.len
-			this.blocks[i] = block
+			this.blocks[i].limit = this.edges.len
 		}
 	}
 
@@ -158,14 +196,6 @@ struct FlowGraph {
 		this.backward = false
 		this.edges.clear()
 		this.order.clear()
-		this.dense = program.labels >= 0 && program.labels <= program.steps.len
-		if this.dense {
-			if this.indices.len <= program.labels {
-				this.indices.resize(checked(usize(program.labels) + 1)?)?
-			}
-		} else {
-			this.labels.clear()
-		}
 		if fn.first < 0 || fn.first >= fn.end || fn.end > program.steps.len {
 			return_err CommonError.InvalidValue
 		}
@@ -180,11 +210,13 @@ struct FlowGraph {
 		this.visit(0)?
 		var cursor int64
 		for cursor < this.order.len {
-			block := this.blocks.at(this.order.at(cursor)?)?
-			for i in block.edges..block.limit {
+			index := this.order[cursor]
+			start := (this.blocks.at(index)?).edges
+			limit := (this.blocks.at(index)?).limit
+			for i in start..limit {
 				this.visit(this.edges.at(i)?)?
 			}
-			unchecked(cursor++)
+			cursor++
 		}
 	}
 }
