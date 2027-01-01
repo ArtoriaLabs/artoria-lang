@@ -3,6 +3,9 @@
 
 // Related algorithms in Go's SSA builder
 // https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/phi.go
+// Block-local reuse of incoming values in Go
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/ssa.go#L6765-L6784
+from std.errors import CommonError
 from compiler.ir.ssa.model import Graph, Edge, Value, Role, Kind, all_memory
 from compiler.ir.ssa.reaching import Definition
 from compiler.ir.ssa.representation import describe_joins
@@ -31,27 +34,36 @@ func write(@borrow_mut g Graph, name, value int64) Result {
 		return
 	}
 	@borrow_mut version := g.versions.at_mut(name)?
-	if version.block != unchecked(g.block + 1) {
+	stamp := checked(g.block + 1)?
+	if version.block != stamp {
 		g.bindings.defs.append(Definition{block: g.block, previous: version.last})?
 		version.last = g.bindings.defs.len
-		version.block = unchecked(g.block + 1)
+		version.block = stamp
 	}
 	version.value = value
-	(g.bindings.defs.at_mut(unchecked(version.last - 1))?).value = value
+	last := version.last
+	if unlikely(last <= 0 || last > g.bindings.defs.len) {
+		return_err CommonError.Bounds
+	}
+	g.bindings.defs[last - 1].value = value
 }
 
 func read(@borrow_mut g Graph, user, name int64, role Role) Result {
 	if name == 0 {
 		return
 	}
-	version := g.versions.at(name)?
-	if version.block == unchecked(g.block + 1) {
-		return g.link(user, version.value, role)
+	if unlikely(name < 0 || name >= g.versions.len) {
+		return_err CommonError.Bounds
 	}
+	if g.versions[name].block == checked(g.block + 1)? {
+		value := g.versions[name].value
+		return g.link(user, value, role)
+	}
+	@borrow_mut node := g.values.at_mut(user)?
 	id := g.edges.len
-	g.edges.append(Edge{user: user, role: role, next_input: (g.values.at(user)?).inputs, next_use: version.reads})?
-	(g.values.at_mut(user)?).inputs = id
-	(g.versions.at_mut(name)?).reads = id
+	g.edges.append(Edge{user: user, role: role, next_input: node.inputs, next_use: g.versions[name].reads})?
+	node.inputs = id
+	g.versions[name].reads = id
 }
 
 // The nearest join dominates the whole single-predecessor path. A write
@@ -67,7 +79,7 @@ func reaching(@borrow_mut g Graph, name, block int64, exit bool) Result<int64> {
 	var def Definition
 	if exit || block != 0 {
 		def = g.bindings.lookup(g.dom, source)?
-		if def.value != 0 && (g.dom.dominates(head, def.block)? || g.bindings.unique) {
+		if def.value != 0 && (g.bindings.unique || g.dom.dominates(head, def.block)?) {
 			return def.value
 		}
 	}
@@ -102,15 +114,28 @@ func resolve(@borrow_mut g Graph, slots List<Slot>, name int64) Result {
 	}
 	first := g.joins.len
 	i := first
+	// Reads are linked in reverse block order. A local write resolves
+	// subsequent reads immediately, so all pending uses in this block
+	// need the same entry value. Phi operands below use predecessor exits.
 	next := version.reads
+	var last_block int64 = -1
+	resolved := entry
 	for next != 0 {
-		use := g.edges.at(next)?
-		block := (g.values.at(use.user)?).block
-		id := entry != 0 ? entry : reaching(g, name, block, false)?
-		(g.edges.at_mut(next)?).value = id
-		(g.edges.at_mut(next)?).next_use = (g.values.at(id)?).uses
-		(g.values.at_mut(id)?).uses = next
-		next = use.next_use
+		if entry == 0 {
+			user := (g.edges.at(next)?).user
+			block := (g.values.at(user)?).block
+			if block != last_block {
+				resolved = reaching(g, name, block, false)?
+				last_block = block
+			}
+		}
+		@borrow_mut use := g.edges.at_mut(next)?
+		@borrow_mut producer := g.values.at_mut(resolved)?
+		previous := use.next_use
+		use.value = resolved
+		use.next_use = producer.uses
+		producer.uses = next
+		next = previous
 	}
 	// Publish each join before following predecessors. A back edge can
 	// reference it immediately without a recursive graph walk.
@@ -148,7 +173,7 @@ func trivial(g Graph, id int64) Result<int64> {
 	var same int64
 	i := (g.values.at(id)?).inputs
 	for i != 0 {
-		edge := g.edges.at(i)?
+		@borrow edge := g.edges.at(i)?
 		if edge.value != id {
 			if same != 0 && edge.value != same {
 				return 0
@@ -178,7 +203,7 @@ func simplify_joins(@borrow_mut g Graph) Result {
 			continue
 		}
 		for next != 0 {
-			edge := g.edges.at(next)?
+			@borrow edge := g.edges.at(next)?
 			if edge.user != id && (g.values.at(edge.user)?).kind == Kind.phi {
 				g.work.append(edge.user)?
 			}
