@@ -1,0 +1,189 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Unit
+from compiler.backend.wasm.encoding import Code, Op, result, reg, sp, temp, fp0
+from compiler.backend.wasm.frame import Frame
+from compiler.backend.wasm.floating import bits, real
+from compiler.backend.wasm.memory import transfer
+from compiler.ir.lanes import input_bit, float_arg
+from compiler.link.object import Part
+from std.codegen.program import Binding, Scalar, Output
+from std.codegen.steps import Step, Args, Operation
+
+@pure
+func value_type(kind Scalar, wide bool) byte => switch kind {
+	.f32 => 0x7d,
+	.f64 => 0x7c,
+	(.i64, .u64) => 0x7e,
+	.address => wide ? byte(0x7e) : byte(0x7f),
+	_ => 0x7f,
+}
+
+@pure
+func provider(u Unit, binding Binding) Result<@borrow(u) string> =>
+	string.from_utf8(u.obj.names.slice(binding.start, binding.end)?)
+
+@no_copy
+struct Imports {
+	var count int64
+	var indices List<int64>
+
+	@no_heap
+	func new() {
+		pending this.indices = List<int64>.new()?
+	}
+
+	@no_heap
+	func destroy() => this.indices.destroy()
+
+	func collect(u Unit, wide bool) Result<void, Error> {
+		for binding in u.program.bindings {
+			if provider(u, binding)? == "wasm" {
+				word := wide ? Scalar.u64 : Scalar.u32
+				if u.name(binding.symbol)? != "memory_grow" || binding.output != word ||
+					checked(binding.limit - binding.first)? != 1 || u.program.parameters.at(binding.first)? != word {
+					return_err Error.literal("expected WebAssembly memory_grow(usize) usize")
+				}
+				this.indices.append(-1)?
+			} else {
+				this.indices.append(this.count)?
+				checked(this.count++)?
+			}
+		}
+	}
+
+	@readonly
+	func function(u Unit, symbol int64) Result<int64, Error> {
+		item := u.obj.symbols.at(symbol)?
+		if item.part != Part.code {
+			return_err Error.box(f"undefined WebAssembly function {u.name(symbol)?}"?)?
+		}
+		return checked(this.count + item.value)?
+	}
+}
+
+func argument(@borrow_mut c Code, frame Frame, step Step) Result<void, Error> {
+	offset := checked((step.value - 4) * 8)?
+	input := step.op == Operation.parameter
+	if input {
+		offset = checked(offset + frame.size)?
+	}
+	c.get(sp)?
+	transfer(c, reg(step.dst), 8, !input, false, offset)?
+}
+
+@private
+func foreign(@borrow_mut c Code, u Unit, imports Imports, id int64) Result<void, Error> {
+	binding := u.program.bindings.at(id)?
+	for i, kind in u.program.parameters.slice(binding.first, binding.limit)? {
+		local := int64(i)
+		if i >= 4 {
+			c.get(sp)?
+			transfer(c, temp, 8, false, false, checked((local - 4) * 8)?)?
+			local = temp
+		}
+		if kind == Scalar.f32 || kind == Scalar.f64 {
+			real(c, i >= 4 ? local : checked(fp0 + local)?, kind == Scalar.f64)?
+		} else {
+			c.get(local)?
+			if value_type(kind, c.wide) == 0x7f {
+				c.op(Op.wrap)?
+			}
+		}
+	}
+	index := imports.indices.at(id)?
+	if index < 0 {
+		c.immediate(Op.grow, 0)?
+	} else {
+		c.immediate(Op.call, index)?
+	}
+	kind := binding.output
+	if kind == Scalar.none {
+		return
+	}
+	if kind == Scalar.f32 || kind == Scalar.f64 {
+		bits(c, kind == Scalar.f64)?
+		c.set(fp0)?
+	} else {
+		if value_type(kind, c.wide) == 0x7f {
+			c.op(Op.extend_u)?
+		}
+		c.set(result)?
+	}
+}
+
+func invoke(@borrow_mut c Code, u Unit, imports Imports, step Step) Result<void, Error> {
+	if step.op == Operation.import_call {
+		return foreign(c, u, imports, step.value)
+	}
+	if step.op == Operation.call && (step.value == u.helpers.zero_bytes || step.value == u.helpers.move_bytes) {
+		clear := step.value == u.helpers.zero_bytes
+		c.get(0)?
+		c.address()?
+		if clear {
+			c.word(0)?
+		} else {
+			c.get(1)?
+			c.address()?
+		}
+		c.get(clear ? int64(1) : int64(2))?
+		c.address()?
+		c.immediate(Op.bulk, clear ? int64(11) : int64(10))?
+		c.body.append(0)?
+		if !clear {
+			c.body.append(0)?
+		}
+		return
+	}
+	for i in int64(0)..4 {
+		c.get((step.target & input_bit(float_arg(i))) != 0 ? fp0 + i : i)?
+	}
+	if step.op == Operation.dispatch {
+		c.get(step.args == Args.load ? temp : reg(step.src))?
+		c.op(Op.wrap)?
+		c.immediate(Op.indirect, 0)?
+		c.body.append(0)?
+	} else {
+		c.immediate(Op.call, imports.function(u, step.value)?)?
+	}
+	c.set(1)?
+	c.set(result)?
+	c.get(result)?
+	c.set(fp0)?
+}
+
+func enter(@borrow_mut c Code, frame Frame, inputs int64) Result {
+	for i in int64(0)..4 {
+		if i < inputs {
+			c.get(i)?
+			c.set(fp0 + i)?
+		}
+	}
+	if frame.size != 0 || inputs > 4 {
+		c.immediate(Op.global_get, 0)?
+		c.offset(checked(-frame.size)?)?
+		c.set(sp)?
+		c.get(sp)?
+		c.immediate(Op.global_set, 0)?
+	}
+}
+
+func leave(@borrow_mut c Code, frame Frame, output Output) Result {
+	if frame.size != 0 {
+		c.get(sp)?
+		c.offset(frame.size)?
+		c.immediate(Op.global_set, 0)?
+	}
+	if output == Output.none {
+		c.constant(0)?
+	} else {
+		c.get(output == Output.floating ? fp0 : result)?
+	}
+	if output == Output.pair {
+		c.get(1)?
+	} else {
+		c.constant(0)?
+	}
+	c.op(Op.ret)?
+}

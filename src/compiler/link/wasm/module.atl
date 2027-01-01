@@ -1,0 +1,160 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Unit
+from compiler.backend.wasm.calls import Imports, provider, value_type
+from compiler.backend.wasm.encoding import Code, Op
+from compiler.backend.wasm.layout import Layout
+from compiler.target.platform import Arch
+from compiler.target.abi.layout import aligned
+from std.codegen.program import Scalar
+from std.encoding.leb128 import uleb, sleb
+
+@private
+enum Section: byte {
+	@default custom, types, imports, functions, tables, memories, globals, exports, start, elements, code, data
+}
+
+@private
+func write(@borrow_mut image, body bytes, section Section) Result {
+	image.append(byte(section))?
+	uleb(image, body.len)?
+	image.extend(body)?
+	body.clear()
+}
+
+@private
+func name(@borrow_mut out bytes, text string) Result {
+	uleb(out, text.len)?
+	out.extend(text)?
+}
+
+@private
+func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool) Result {
+	uleb(out, checked(imports.count + 2)?)?
+	// A table call has the same signature as a direct ATL call. Scalar
+	// floating point values cross this boundary as their exact bits.
+	out.extend(b"\x60\x04\x7e\x7e\x7e\x7e\x02\x7e\x7e")?
+	out.extend(b"\x60\x00\x01\x7f")?
+	for i, binding in u.program.bindings {
+		if imports.indices.at(i)? < 0 {
+			continue
+		}
+		out.append(0x60)?
+		uleb(out, checked(binding.limit - binding.first)?)?
+		for kind in u.program.parameters.slice(binding.first, binding.limit)? {
+			out.append(value_type(kind, wide))?
+		}
+		if binding.output == Scalar.none {
+			out.append(0)?
+		} else {
+			out.append(1)?
+			out.append(value_type(binding.output, wide))?
+		}
+	}
+	write(image, out, Section.types)?
+	if imports.count == 0 {
+		return
+	}
+	uleb(out, imports.count)?
+	for i, binding in u.program.bindings {
+		index := imports.indices.at(i)?
+		if index >= 0 {
+			name(out, provider(u, binding)?)?
+			name(out, u.name(binding.symbol)?)?
+			out.append(0)?
+			uleb(out, checked(index + 2)?)?
+		}
+	}
+	write(image, out, Section.imports)?
+}
+
+@private
+func segment(@borrow_mut out bytes, data byte[], position int64, wide bool) Result {
+	out.append(0)?
+	out.append(wide ? byte(Op.i64) : byte(Op.i32))?
+	sleb(out, position)?
+	out.append(byte(Op.end))?
+	uleb(out, data.len)?
+	out.extend(data)?
+}
+
+@private
+func invoke(@borrow_mut c Code, index int64) Result {
+	for i in 0..4 {
+		c.constant(0)?
+	}
+	c.immediate(Op.call, index)?
+	c.op(Op.drop)?
+}
+
+@private
+func entry(@borrow_mut out bytes, u Unit, imports Imports) Result<void, Error> {
+	scoped c := Code.new()?
+	c.body.append(0)?
+	if u.program.startup != 0 {
+		invoke(c, imports.function(u, u.program.startup)?)?
+		c.op(Op.drop)?
+	}
+	invoke(c, imports.function(u, u.program.main)?)?
+	c.op(Op.wrap)?
+	c.op(Op.end)?
+	uleb(out, c.body.len)?
+	out.extend(c.body)?
+}
+
+func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
+	wide := u.settings.target.arch == Arch.wasm64
+	layout := Layout.plan(u)?
+	layout.relocate(u)?
+	top := aligned(checked(layout.stack + u.obj.stack_reserve)?, 65536)?
+	if !wide && top > 0xffff0000 {
+		return_err Error.literal("WebAssembly data and stack exceed the wasm32 address space")
+	}
+	scoped imports := Imports.new()?
+	imports.collect(u, wide)?
+	pending image := bytes.new()?
+	scoped out := bytes.new()?
+	image.extend(b"\x00asm\x01\x00\x00\x00")?
+	signatures(image, out, u, imports, wide)?
+	count := int64(u.program.functions.len)
+	uleb(out, checked(count + 1)?)?
+	out.resize(checked(out.len + usize(count))?)?
+	out.append(1)?
+	write(image, out, Section.functions)?
+
+	out.extend(b"\x01\x70\x00")?
+	uleb(out, checked(count + 1)?)?
+	write(image, out, Section.tables)?
+	out.append(1)?
+	out.append(wide ? byte(4) : byte(0))?
+	uleb(out, top >> 16)?
+	write(image, out, Section.memories)?
+	out.extend(b"\x01\x7e\x01\x42")?
+	sleb(out, top)?
+	out.append(byte(Op.end))?
+	write(image, out, Section.globals)?
+
+	out.append(2)?
+	name(out, "memory")?
+	out.extend(b"\x02\x00")?
+	name(out, "main")?
+	out.append(0)?
+	uleb(out, checked(imports.count + count)?)?
+	write(image, out, Section.exports)?
+	out.extend(b"\x01\x00\x41\x01\x0b")?
+	uleb(out, count)?
+	for i in int64(0)..count {
+		uleb(out, checked(imports.count + i)?)?
+	}
+	write(image, out, Section.elements)?
+	uleb(out, checked(count + 1)?)?
+	out.extend(u.obj.code)?
+	entry(out, u, imports)?
+	write(image, out, Section.code)?
+	out.append(2)?
+	segment(out, u.obj.constants, layout.constants, wide)?
+	segment(out, u.obj.variables, layout.variables, wide)?
+	write(image, out, Section.data)?
+	return image
+}

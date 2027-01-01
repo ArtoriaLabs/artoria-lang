@@ -1,0 +1,113 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Unit
+from compiler.backend.verify import Verifier
+from compiler.backend.wasm.calls import Imports, invoke, enter, leave, argument
+from compiler.backend.wasm.control import Control
+from compiler.backend.wasm.encoding import Code, Op, reg
+from compiler.backend.wasm.floating import floating, condition
+from compiler.backend.wasm.frame import Frame
+from compiler.backend.wasm.integer import integer
+from compiler.backend.wasm.layout import Layout
+from compiler.backend.wasm.memory import slot, indirect, transfer, atomic
+from compiler.target.platform import Arch
+from compiler.ir.policy import Level
+from std.codegen.program import Output
+from std.codegen.steps import Step, Operation, Args
+from std.encoding.leb128 import uleb
+
+@private
+func instruction(@borrow_mut c Code, @borrow_mut flow Control, u Unit, layout Layout, imports Imports,
+		frame Frame, step Step, output Output) Result<void, Error> {
+	if step.args == Args.load || step.args == Args.store || step.args == Args.memory_immediate {
+		indirect(c, u, layout, step)?
+		if step.op == Operation.dispatch {
+			invoke(c, u, imports, step)?
+		}
+		return
+	}
+	switch step.op {
+		case .omit, .location, .pause:
+			return
+		case .label:
+			flow.mark(c)?
+		case .jump, .branch:
+			if step.op == Operation.branch {
+				condition(c, step.cc)?
+			}
+			flow.branch(c, step.value, step.op == Operation.branch)?
+		case .jump_table:
+			flow.table(c, step.value, step.target)?
+		case .set_if, .move_if:
+			if step.op == Operation.move_if {
+				c.get(reg(step.src))?
+				c.get(reg(step.dst))?
+			}
+			condition(c, step.cc)?
+			c.op(step.op == Operation.move_if ? Op.select : Op.extend_u)?
+			c.set(reg(step.dst))?
+		case .call, .dispatch, .import_call:
+			invoke(c, u, imports, step)?
+		case .ret:
+			leave(c, frame, output)?
+		case .read, .read_signed, .write, .reference, .call_buffer:
+			slot(c, frame, u, layout, step)?
+		case .parameter, .argument:
+			argument(c, frame, step)?
+		case .volatile_load, .volatile_store:
+			c.get(reg(step.src))?
+			transfer(c, reg(step.dst), step.width, step.op == Operation.volatile_store, false, 0)?
+		case .atomic_load, .atomic_store, .atomic_add, .atomic_swap, .atomic_compare_exchange:
+			atomic(c, step)?
+		case .zero_fp, .fadd, .fsub, .fmul, .fdiv, .fsqrt, .compare_float, .int_to_float, .float_to_int, .convert_float:
+			floating(c, step)?
+		default:
+			integer(c, step)?
+	}
+}
+
+func encode(@borrow_mut u Unit) Result<void, Error> {
+	scoped frame := Frame.new()?
+	scoped flow := Control.new()?
+	scoped verifier := Verifier.new()?
+	scoped c := Code.new()?
+	c.wide = u.settings.target.arch == Arch.wasm64
+	c.optimize = u.settings.level != Level.off
+	scoped imports := Imports.new()?
+	imports.collect(u, c.wide)?
+	layout := Layout.plan(u)?
+	scoped header := bytes.new()?
+	for index in int64(0)..u.program.functions.len {
+		fn := frame.live.rewrite.function(u.program, index, u.settings.level)?
+		if u.settings.verify_ir {
+			verifier.check(u, fn)?
+		}
+		frame.layout(u.program, fn)?
+		u.stack.record(index, frame.size)?
+		c.reset()
+		c.vectors = frame.locals
+		enter(c, frame, fn.inputs)?
+		steps := u.program.steps.slice(fn.first, fn.end)?
+		flow.open(c, steps)?
+		var vectors bool
+		for @borrow step in steps {
+			if step.width == 16 || step.op.vector_operation() {
+				vectors = true
+			}
+			instruction(c, flow, u, layout, imports, frame, step, fn.output)?
+		}
+		flow.close(c)?
+		header.clear()
+		header.append(vectors ? byte(2) : byte(1))?
+		uleb(header, checked(frame.locals - 4)?)?
+		header.append(0x7e)?
+		if vectors {
+			header.append(8)?
+			header.append(0x7b)?
+		}
+		uleb(u.obj.code, checked(int64(header.len + c.body.len))?)?
+		u.obj.code.extend(header)?
+		u.obj.code.extend(c.body)?
+	}
+}

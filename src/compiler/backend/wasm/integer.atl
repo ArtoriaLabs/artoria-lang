@@ -1,0 +1,285 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.wasm.encoding import Code, Op, Predicate, left, right, temp, reg, result
+from compiler.backend.wasm.wide import product_high, divide
+from std.codegen.steps import Operation, Step, Args, Cond
+
+@private
+func operand(@borrow_mut c Code, step Step) Result {
+	if step.args == Args.immediate {
+		c.constant(step.value)?
+	} else {
+		c.get(reg(step.src))?
+	}
+}
+
+@private
+func zero_test(@borrow_mut c Code, id int64, width byte) Result {
+	c.get(id)?
+	c.narrow(width, true)?
+	c.set(left)?
+	c.constant(0)?
+	c.set(right)?
+	c.mode = Predicate.compare
+}
+
+@private
+func arithmetic(@borrow_mut c Code, step Step) Result {
+	wide := step.args == Args.single
+	dst := wide ? result : reg(step.dst)
+	product := step.op == Operation.multiply || step.op == Operation.wide_product
+	subtract := step.op == Operation.sub
+	op := product ? Op.mul : (subtract ? Op.sub : Op.add)
+	test := step.cc == Cond.overflow || step.cc == Cond.below
+	if !wide && !test {
+		c.get(step.args == Args.immediate && product ? reg(step.src) : dst)?
+		operand(c, step)?
+		c.op(op)?
+		c.narrow(step.width)?
+		c.set(dst)?
+		return
+	}
+	signed := product ? step.op == Operation.multiply : step.cc == Cond.overflow
+	c.get(dst)?
+	c.narrow(step.width, signed)?
+	c.set(left)?
+	if wide {
+		c.get(reg(step.dst))?
+	} else {
+		operand(c, step)?
+	}
+	c.narrow(step.width, signed)?
+	c.set(right)?
+	c.get(left)?
+	c.get(right)?
+	c.op(op)?
+	c.mode = Predicate.bit
+	if step.width < 8 {
+		c.set(temp)?
+		c.get(temp)?
+		c.narrow(step.width, signed)?
+		c.set(dst)?
+		c.get(dst)?
+		c.get(temp)?
+		c.op(Op.ne)?
+	} else {
+		c.set(dst)?
+		if product {
+			product_high(c, signed)?
+			if wide {
+				c.set(1)?
+				if !test {
+					return
+				}
+				c.get(1)?
+			}
+			if signed {
+				c.get(dst)?
+				c.constant(63)?
+				c.op(Op.shr_s)?
+			} else {
+				c.constant(0)?
+			}
+			c.op(Op.ne)?
+		} else if signed {
+			c.get(left)?
+			c.get(dst)?
+			c.op(Op.bxor)?
+			c.get(right)?
+			c.get(subtract ? left : dst)?
+			c.op(Op.bxor)?
+			c.op(Op.band)?
+			c.constant(0)?
+			c.op(Op.lt_s)?
+		} else {
+			c.get(subtract ? left : dst)?
+			c.get(subtract ? right : left)?
+			c.op(Op.lt_u)?
+		}
+	}
+	c.op(Op.extend_u)?
+	c.set(left)?
+}
+
+@private
+func rotate(@borrow_mut c Code, step Step) Result {
+	dst := reg(step.dst)
+	c.get(dst)?
+	if step.width == 8 {
+		operand(c, step)?
+		c.op(step.op == Operation.rol ? Op.rol : Op.ror)?
+	} else if step.width == 4 {
+		c.op(Op.wrap)?
+		operand(c, step)?
+		c.op(Op.wrap)?
+		c.body.append(step.op == Operation.rol ? byte(0x77) : byte(0x78))?
+		c.op(Op.extend_u)?
+	} else {
+		bits := int64(step.width) * 8
+		c.narrow(step.width)?
+		c.set(temp)?
+		c.get(temp)?
+		c.get(temp)?
+		c.constant(bits)?
+		c.op(Op.shl)?
+		c.op(Op.bor)?
+		if step.op == Operation.rol {
+			c.constant(0)?
+			operand(c, step)?
+			c.op(Op.sub)?
+		} else {
+			operand(c, step)?
+		}
+		c.constant(bits - 1)?
+		c.op(Op.band)?
+		c.op(Op.shr_u)?
+		c.narrow(step.width)?
+	}
+	c.set(dst)?
+}
+
+@private
+func swap_bytes(@borrow_mut c Code, dst int64, width byte) Result {
+	c.get(dst)?
+	c.narrow(width)?
+	for i in int64(0)..3 {
+		shift := int64(8) << i
+		if shift >= int64(width) * 8 {
+			break
+		}
+		mask := switch i {
+			0 => int64(0x00ff00ff00ff00ff),
+			1 => int64(0x0000ffff0000ffff),
+			_ => int64(0xffffffff),
+		}
+		c.set(temp)?
+		c.get(temp)?
+		c.constant(mask)?
+		c.op(Op.band)?
+		c.constant(shift)?
+		c.op(Op.shl)?
+		c.get(temp)?
+		c.constant(shift)?
+		c.op(Op.shr_u)?
+		c.constant(mask)?
+		c.op(Op.band)?
+		c.op(Op.bor)?
+	}
+	c.set(dst)?
+}
+
+func integer(@borrow_mut c Code, step Step) Result<void, Error> {
+	dst := reg(step.dst)
+	switch step.op {
+		case .copy, .sign_extend, .zero_extend, .bit_cast:
+			operand(c, step)?
+			c.narrow(step.width, step.op == Operation.sign_extend)?
+			c.set(dst)?
+		case .compare, .compare_values:
+			c.get(dst)?
+			c.narrow(step.width, true)?
+			c.set(left)?
+			operand(c, step)?
+			c.narrow(step.width, true)?
+			c.set(right)?
+			c.mode = Predicate.compare
+		case .test:
+			c.get(dst)?
+			if step.dst != step.src || step.args == Args.immediate {
+				operand(c, step)?
+				c.op(Op.band)?
+			}
+			c.narrow(step.width, true)?
+			c.set(left)?
+			c.constant(0)?
+			c.set(right)?
+			c.mode = Predicate.compare
+		case .test_bit, .toggle_bit:
+			c.get(dst)?
+			operand(c, step)?
+			c.op(Op.shr_u)?
+			c.constant(1)?
+			c.op(Op.band)?
+			c.set(left)?
+			c.mode = Predicate.bit
+			if step.op == Operation.toggle_bit {
+				c.get(dst)?
+				c.constant(1)?
+				operand(c, step)?
+				c.op(Op.shl)?
+				c.op(Op.bxor)?
+				c.set(dst)?
+			}
+		case .add, .sub, .multiply, .wide_product:
+			arithmetic(c, step)?
+		case .inc, .dec, .neg, .invert:
+			if step.op == Operation.neg {
+				c.constant(0)?
+				c.get(dst)?
+				c.op(Op.sub)?
+			} else {
+				c.get(dst)?
+				c.constant(step.op == Operation.inc ? int64(1) : int64(-1))?
+				c.op(step.op == Operation.invert ? Op.bxor : Op.add)?
+			}
+			c.narrow(step.width)?
+			c.set(dst)?
+		case .sign_mask:
+			operand(c, step)?
+			c.constant(63)?
+			c.op(Op.shr_s)?
+			c.set(dst)?
+		case .wide_divide:
+			divide(c, dst)?
+		case .bit_and, .bit_or, .bit_xor, .shl, .shr, .sar,
+				.signed_divide, .unsigned_divide, .signed_remainder, .unsigned_remainder:
+			op := switch step.op {
+				.bit_and => Op.band,
+				.bit_or => Op.bor,
+				.bit_xor => Op.bxor,
+				.shl => Op.shl,
+				.shr => Op.shr_u,
+				.sar => Op.shr_s,
+				.signed_divide => Op.div_s,
+				.unsigned_divide => Op.div_u,
+				.signed_remainder => Op.rem_s,
+				_ => Op.rem_u,
+			}
+			if op == Op.bxor && step.src == step.dst && step.args != Args.immediate {
+				c.constant(0)?
+			} else {
+				c.get(dst)?
+				if op == Op.shr_u || op == Op.shr_s {
+					c.narrow(step.width, op == Op.shr_s)?
+				}
+				operand(c, step)?
+				c.op(op)?
+				if op == Op.shl {
+					c.narrow(step.width)?
+				}
+			}
+			c.set(dst)?
+		case .rol, .ror:
+			rotate(c, step)?
+		case .swap_bytes:
+			swap_bytes(c, dst, step.width)?
+		case .scan_reverse, .scan_forward:
+			zero_test(c, reg(step.src), step.width)?
+			if step.op == Operation.scan_reverse {
+				c.constant(63)?
+			}
+			c.get(left)?
+			c.narrow(step.width)?
+			c.op(step.op == Operation.scan_reverse ? Op.clz : Op.ctz)?
+			if step.op == Operation.scan_reverse {
+				c.op(Op.sub)?
+			}
+			c.set(dst)?
+		default:
+			return_err Error.box(f"unsupported WebAssembly operation {byte(step.op)}"?)?
+	}
+	if step.cc == Cond.equal || step.cc == Cond.unequal {
+		zero_test(c, dst, step.width)?
+	}
+}

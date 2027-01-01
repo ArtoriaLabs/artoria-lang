@@ -1,0 +1,180 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.unit import Unit
+from compiler.backend.risc.access import shift_count
+from compiler.backend.wasm.encoding import Code, Op, Predicate, reg, sp, left, right, temp, fp0
+from compiler.backend.wasm.frame import Frame
+from compiler.backend.wasm.layout import Layout
+from std.codegen.steps import Step, Args, Operation
+from std.encoding.leb128 import uleb
+
+@private
+func access(@borrow_mut c Code, width byte, write, signed bool, delta int64) Result<void, Error> {
+	if width == 16 {
+		c.immediate(Op.simd, write ? int64(11) : int64(0))?
+		c.body.append(4)?
+	} else {
+		op := switch width {
+			1 => write ? Op.store8 : (signed ? Op.load8s : Op.load8u),
+			2 => write ? Op.store16 : (signed ? Op.load16s : Op.load16u),
+			4 => write ? Op.store32 : (signed ? Op.load32s : Op.load32u),
+			_ => write ? Op.store : Op.load,
+		}
+		c.immediate(op, shift_count(width)?)?
+	}
+	uleb(c.body, delta)?
+}
+
+func transfer(@borrow_mut c Code, dst int64, width byte, write, signed bool, delta int64) Result<void, Error> {
+	local := width == 16 ? checked(c.vectors + dst - fp0)? : dst
+	c.address()?
+	if write {
+		c.get(local)?
+	}
+	access(c, width, write, signed, delta)?
+	if !write {
+		c.set(local)?
+	}
+}
+
+func slot(@borrow_mut c Code, frame Frame, u Unit, layout Layout, step Step) Result<void, Error> {
+	delta := step.value
+	dst := reg(step.dst)
+	write := step.op == Operation.write
+	signed := step.op == Operation.read_signed
+	if step.args == Args.symbol {
+		ptr := layout.address(u, step.target)?
+		c.constant(checked(ptr + delta)?)?
+		delta = 0
+	} else {
+		home := frame.home(step.target)?
+		if step.args == Args.indirect {
+			if home.local != 0 {
+				c.get(home.local)?
+			} else {
+				c.get(sp)?
+				c.address()?
+				access(c, 8, false, false, checked(frame.outgoing + home.offset)?)?
+			}
+		} else if home.local != 0 {
+			if write {
+				c.get(dst)?
+				c.set(home.local)?
+			} else {
+				c.get(home.local)?
+				c.narrow(step.width, signed)?
+				c.set(dst)?
+			}
+			return
+		} else {
+			c.get(sp)?
+			delta = checked(delta + frame.outgoing + home.offset)?
+		}
+	}
+	if step.op.takes_address() {
+		c.offset(delta)?
+		c.set(dst)?
+		return
+	}
+	if delta < 0 {
+		c.offset(delta)?
+		delta = 0
+	}
+	transfer(c, dst, step.width, write, signed, delta)?
+}
+
+func indirect(@borrow_mut c Code, u Unit, layout Layout, step Step) Result<void, Error> {
+	dst := reg(step.dst)
+	if step.target != 0 && step.args != Args.memory_immediate && step.op != Operation.dispatch {
+		c.constant(layout.address(u, step.target)?)?
+	} else {
+		c.get(reg(step.src))?
+	}
+	if step.scale != 0 {
+		c.get(reg(step.index))?
+		if step.scale != 1 {
+			c.constant(shift_count(step.scale)?)?
+			c.op(Op.shl)?
+		}
+		c.op(Op.add)?
+	}
+	delta := step.value
+	if step.op == Operation.address {
+		c.offset(delta)?
+		c.set(dst)?
+		return
+	}
+	if delta < 0 {
+		c.offset(delta)?
+		delta = 0
+	}
+	switch step.op {
+		case .dispatch:
+			transfer(c, temp, 8, false, false, delta)?
+		case .compare, .compare_values:
+			c.address()?
+			access(c, step.width, false, true, delta)?
+			if step.args == Args.memory_immediate {
+				c.set(left)?
+				c.constant(step.target)?
+				c.narrow(step.width, true)?
+				c.set(right)?
+			} else {
+				c.set(right)?
+				c.get(dst)?
+				c.narrow(step.width, true)?
+				c.set(left)?
+			}
+			c.mode = Predicate.compare
+		case .bit_xor:
+			c.address()?
+			access(c, step.width, false, false, delta)?
+			c.get(dst)?
+			c.op(Op.bxor)?
+			c.set(dst)?
+		default:
+			transfer(c, dst, step.width, step.args == Args.store, step.op == Operation.sign_extend, delta)?
+	}
+}
+
+func atomic(@borrow_mut c Code, step Step) Result<void, Error> {
+	op := switch step.op {
+		.atomic_load => int64(0x10),
+		.atomic_store => int64(0x17),
+		.atomic_add => int64(0x1e),
+		.atomic_swap => int64(0x41),
+		.atomic_compare_exchange => int64(0x48),
+		_ => int64(0),
+	}
+	if op == 0 {
+		return_err Error.literal("invalid atomic operation")
+	}
+	dst := reg(step.dst)
+	c.get(reg(step.src))?
+	c.address()?
+	if step.op != Operation.atomic_load {
+		c.get(dst)?
+		if step.width == 4 {
+			c.op(Op.wrap)?
+		}
+	}
+	if step.op == Operation.atomic_compare_exchange {
+		c.get(reg(step.index))?
+		if step.width == 4 {
+			c.op(Op.wrap)?
+		}
+	}
+	if step.width == 8 {
+		op++
+	}
+	c.immediate(Op.atomic, op)?
+	uleb(c.body, shift_count(step.width)?)?
+	c.body.append(0)?
+	if step.op != Operation.atomic_store {
+		if step.width == 4 {
+			c.op(Op.extend_u)?
+		}
+		c.set(dst)?
+	}
+}

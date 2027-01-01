@@ -37,3 +37,10 @@ provide std.platform.clock from std.os.posix.clock
 provide std.platform.console from std.os.buffered
 provide std.platform.sync from std.os.locks
 #endif
+#ifdef OS_WEB
+provide std.platform.heap from std.os.web.heap
+provide std.platform.files from std.os.web.files
+provide std.platform.paths from std.os.web.paths
+provide std.platform.console from std.os.web.console
+provide std.platform.clock from std.os.web.clock
+#endif
