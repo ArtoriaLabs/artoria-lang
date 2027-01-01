@@ -1,0 +1,141 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from compiler.backend.wasm.encoding import Code, Op, reg
+from compiler.backend.risc.access import shift_count
+from std.codegen.steps import Step, Operation
+
+// Wasm SIMD orders the four integer lane widths in groups of 32.
+// Comparisons and floating arithmetic use separate opcode ranges.
+@private @pure
+func binary(op Operation, width byte, order uint32) int64 {
+	fp := width == 4 ? int64(0xe4) : int64(0xf0)
+	return switch op {
+		.vector_and => 0x4e,
+		.vector_and_not => 0x4f,
+		.vector_or => 0x50,
+		.vector_xor => 0x51,
+		.equal_bytes => 0x23,
+		.equal_halves => 0x2d,
+		.equal_words => 0x37,
+		.vector_add => 0x6e + (int64(order) << 5),
+		.vector_sub => 0x71 + (int64(order) << 5),
+		.vector_mul => 0x75 + (int64(order) << 5),
+		.vector_fadd => fp,
+		.vector_fsub => fp + 1,
+		.vector_fmul => fp + 2,
+		.vector_fdiv => fp + 3,
+		.vector_flt => width == 4 ? int64(0x43) : int64(0x49),
+		.vector_fle => width == 4 ? int64(0x45) : int64(0x4b),
+		.vector_greater => 0x27 + int64(order) * 10,
+		.vector_above => 0x28 + int64(order) * 10,
+		_ => 0,
+	}
+}
+
+@private
+func fold(@borrow_mut c Code, dst, width, add int64) Result {
+	distance := int64(8)
+	for distance >= width && distance != 0 {
+		c.get_vector(dst)?
+		c.get_vector(dst)?
+		c.get_vector(dst)?
+		c.immediate(Op.simd, 0x0d)?
+		for i in int64(0)..16 {
+			c.body.append(byte.wrap(i ^ distance))?
+		}
+		c.immediate(Op.simd, add)?
+		c.set_vector(dst)?
+		distance = distance >> 1
+	}
+}
+
+@private
+func multiply_bytes(@borrow_mut c Code, dst, src int64) Result {
+	// Widen each half, then take the low byte of each product.
+	for part in int64(0)..2 {
+		c.get_vector(dst)?
+		c.get_vector(src)?
+		c.immediate(Op.simd, 0x9e + part)?
+	}
+	c.immediate(Op.simd, 0x0d)?
+	for i in byte(0)..16 {
+		c.body.append(i * 2)?
+	}
+}
+
+func vector(@borrow_mut c Code, step Step) Result<void, Error> {
+	dst := reg(step.dst)
+	src := reg(step.src)
+	order := step.width == 16 ? uint32(0) : shift_count(step.width)?
+	switch step.op {
+		case .copy_vector:
+			c.get_vector(src)?
+		case .high_bits:
+			c.get_vector(src)?
+			c.immediate(Op.simd, 0x64)?
+			c.op(Op.extend_u)?
+			c.set(dst)?
+			return
+		case .splat:
+			c.get(src)?
+			if step.width != 8 {
+				c.op(Op.wrap)?
+			}
+			c.immediate(Op.simd, 0x0f + int64(order))?
+		case .shuffle:
+			c.get_vector(dst)?
+			c.get_vector(src)?
+			c.immediate(Op.simd, 0x0d)?
+			for i in byte(0)..16 {
+				lane := (byte.wrap(step.value) >> ((i >> 2) * 2)) & 3
+				c.body.append((i & 8) * 2 + lane * 4 + (i & 3))?
+			}
+		case .shift_vector, .shift_vector_left, .rotate_vector_right:
+			c.get_vector(dst)?
+			c.word(step.value)?
+			shift := int64(0x6b) + (int64(order) << 5)
+			c.immediate(Op.simd, step.op == Operation.shift_vector_left ? shift : checked(shift + 2)?)?
+			if step.op == Operation.rotate_vector_right {
+				c.get_vector(dst)?
+				c.word(checked(int64(step.width) * 8 - step.value)?)?
+				c.immediate(Op.simd, shift)?
+				c.immediate(Op.simd, 0x50)?
+			}
+		case .vector_sum:
+			fold(c, dst, step.width, binary(Operation.vector_add, step.width, order))?
+			return
+		case .vector_byte_sums:
+			c.get_vector(dst)?
+			c.immediate(Op.simd, 0x7d)?
+			c.immediate(Op.simd, 0x7f)?
+			c.set_vector(dst)?
+			c.get_vector(dst)?
+			c.get_vector(dst)?
+			c.immediate(Op.simd, 0x0d)?
+			for i in byte(0)..16 {
+				c.body.append(i ^ 4)?
+			}
+			c.immediate(Op.simd, 0xae)?
+			c.word(0)?
+			c.immediate(Op.simd, 0x11)?
+			c.immediate(Op.simd, 0x0d)?
+			for i in byte(0)..16 {
+				c.body.append((i & 4) == 0 ? i : byte(16))?
+			}
+		default:
+			op := binary(step.op, step.width, order)
+			if op == 0 {
+				return_err Error.literal("unsupported WebAssembly vector operation")
+			}
+			if step.op == Operation.vector_mul && step.width == 1 {
+				multiply_bytes(c, dst, src)?
+			} else {
+				invert := step.op == Operation.vector_and_not
+				c.get_vector(invert ? src : dst)?
+				c.get_vector(invert ? dst : src)?
+				c.immediate(Op.simd, op)?
+			}
+	}
+	c.set_vector(dst)?
+}

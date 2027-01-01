@@ -4,7 +4,7 @@
 // Immutable dictionary specialization inspired by
 // https://github.com/dotnet/runtime/blob/ae989d4dc9599943d80ff5ba833ec07eead71a11/src/libraries/System.Collections.Immutable/src/System/Collections/Frozen/FrozenDictionary.cs
 
-from compiler.target.abi.layout import aligned, view_size
+from compiler.target.abi.layout import aligned
 from std.collections.maps.sizing import groups_for
 from std.errors import CommonError
 from std.memory.layout import max_elements
@@ -14,7 +14,7 @@ from std.hash.table import mix
 // Keys and values are dense, in declaration order. The optional hash index
 // holds one-based row numbers. A zero-length index selects a short scan.
 struct Layout {
-	var keys, values, slots, size, count int64
+	var keys, values, slots, size, count, stride int64
 
 	@static @pure
 	func index_size(entry_count int64) Result<int64> {
@@ -31,14 +31,14 @@ struct Layout {
 	}
 
 	@static @pure
-	func of(key_size, value_size, entry_count int64) Result<Layout> {
+	func of(key_size, value_size, entry_count, view_size int64) Result<Layout> {
 		// The descriptor order is fixed by the ABI. Store the values
 		// first so resolved lookups can omit all key and index storage.
-		values := view_size * 3
+		values := checked(view_size * 3)?
 		size := Layout.index_size(entry_count)?
 		keys := aligned(checked(values + value_size * entry_count)?, 8)?
 		slots := aligned(checked(keys + key_size * entry_count)?, 8)?
-		return Layout{keys: keys, values: values, slots: slots, size: size, count: entry_count}
+		return Layout{stride: view_size, keys: keys, values: values, slots: slots, size: size, count: entry_count}
 	}
 
 	@private @readonly @no_heap
@@ -49,11 +49,11 @@ struct Layout {
 		buffer.reserve(this.byte_size()?)?
 		buffer.resize(usize.try_from(this.keys)?)?
 		if this.count != 0 {
-			descriptor(buffer, pointers, 0, this.keys, this.count)?
-			descriptor(buffer, pointers, view_size, this.values, this.count)?
+			descriptor(buffer, pointers, 0, this.keys, this.count, this.stride)?
+			descriptor(buffer, pointers, this.stride, this.values, this.count, this.stride)?
 		}
 		if this.size != 0 {
-			descriptor(buffer, pointers, view_size * 2, this.slots, this.size)?
+			descriptor(buffer, pointers, checked(this.stride * 2)?, this.slots, this.size, this.stride)?
 		}
 	}
 
@@ -64,9 +64,9 @@ struct Layout {
 			at := aligned(buffer.len, 8)?
 			this.slots = unchecked(this.slots + (at - this.keys))
 			this.keys = at
-			buffer.write_le(0, this.keys)?
+			word(buffer, 0, this.keys, this.stride)?
 			if this.size != 0 {
-				buffer.write_le(view_size * 2, this.slots)?
+				word(buffer, checked(this.stride * 2)?, this.slots, this.stride)?
 			}
 		}
 		buffer.resize(this.byte_size()?)?
@@ -75,17 +75,17 @@ struct Layout {
 	// Mirror the lookup in std.collections.frozen. Comparing the
 	// encoded keys catches aliases such as two spellings of one integer.
 	@readonly @no_heap
-	func insert(@borrow_mut buffer bytes, row, width int64) Result<bool> {
-		key := encoded(buffer, unchecked(this.keys + row * width), width)?
+	func insert(@borrow_mut buffer bytes, row, width int64, text bool) Result<bool> {
+		key := encoded(buffer, unchecked(this.keys + row * width), width, text)?
 		if this.size == 0 {
 			for i in int64(0)..row {
-				if key == encoded(buffer, unchecked(this.keys + i * width), width)? {
+				if key == encoded(buffer, unchecked(this.keys + i * width), width, text)? {
 					return false
 				}
 			}
 			return true
 		}
-		hash := width == view_size ? fnv1a32(key) : mix(unsigned(key)?)
+		hash := text ? fnv1a32(key) : mix(unsigned(key)?)
 		mask := unchecked(this.size - 1)
 		pos := int64(hash) & mask
 		var slot int64
@@ -96,7 +96,7 @@ struct Layout {
 				break
 			}
 			at := unchecked(this.keys + (id - 1) * width)
-			if key == encoded(buffer, at, width)? {
+			if key == encoded(buffer, at, width, text)? {
 				return false
 			}
 			pos = unchecked(pos + 1) & mask
@@ -106,15 +106,29 @@ struct Layout {
 	}
 }
 
-func descriptor(@borrow_mut buffer bytes, @borrow_mut pointers List<int64>, offset, start, count int64) Result {
+@private @no_heap
+func word(@borrow_mut buffer bytes, offset, value, stride int64) Result {
+	if stride == 8 {
+		buffer.write_le(offset, uint32.try_from(value)?)?
+	} else {
+		buffer.write_le(offset, value)?
+	}
+}
+
+func descriptor(@borrow_mut buffer bytes, @borrow_mut pointers List<int64>, offset, start, count, stride int64) Result {
 	pointers.append(offset)?
-	buffer.write_le(offset, start)?
-	buffer.write_le(unchecked(offset + 8), count)?
+	word(buffer, offset, start, stride)?
+	word(buffer, checked(offset + stride / 2)?, count, stride)?
 }
 
 @private @pure
-func encoded(buffer bytes, at, width int64) Result<@borrow(buffer) byte[]> {
-	if width == view_size {
+func encoded(buffer bytes, at, width int64, text bool) Result<@borrow(buffer) byte[]> {
+	if text && width == 8 {
+		start := int64(buffer.read_le<uint32>(at)?)
+		size := int64(buffer.read_le<uint32>(checked(at + 4)?)?)
+		return buffer.slice(start, start + size)
+	}
+	if text {
 		start := buffer.read_le<int64>(at)?
 		size := buffer.read_le<int64>(unchecked(at + 8))?
 		return buffer.slice(start, checked(start + size)?)
