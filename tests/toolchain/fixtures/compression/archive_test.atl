@@ -3,6 +3,8 @@
 
 from std.testing.compiler import Fixture, Project, Profile, Optimization, build
 import std.archive.zip
+import std.encoding.json
+from suite.toolchain.tools import python
 from suite.toolchain.fixtures.compression.corpus import vector, noise
 
 @private
@@ -41,10 +43,8 @@ func verify(source, random byte[], streamed bool) Result {
 	}
 }
 
-@test
-@build(inputs: "vectors/zip.txt\ncorpus.atl", profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
-func archive_exchange(@borrow_mut fixture Fixture) Result<void, Error> {
-	scoped project := Project.temporary()?
+@private
+func rewrite(fixture Fixture, project Project) Result<void, Error> {
 	scoped file := project.input("vectors/zip.txt")?
 	scoped vectors := file.read_text()?
 	scoped random := noise(539, 75001)?
@@ -63,6 +63,88 @@ func archive_exchange(@borrow_mut fixture Fixture) Result<void, Error> {
 		result.require_exit()?
 		scoped packed := output.read_bytes()?
 		verify(packed.view(), random.view(), i >= 2)?
+	}
+}
+
+@test
+@build(inputs: "vectors/zip.txt\ncorpus.atl", profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func archive_exchange(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	rewrite(fixture, project)?
+}
+
+// Use numbered files even when a member's name contains a directory or
+// non-ASCII text. Never give the extracted data a path from the archive.
+@private const reader = `import json
+from pathlib import Path
+from zipfile import ZipFile
+import zipfile
+import sys
+
+for filename in sys.argv[1:]:
+    with ZipFile(filename) as archive:
+        entries = []
+        for i, item in enumerate(archive.infolist()):
+            supported = item.compress_type != 93 or hasattr(zipfile, "ZIP_ZSTANDARD")
+            if supported:
+                Path(f"{filename}.{i}").write_bytes(archive.read(item))
+            entries.append(dict(name=item.filename, method=item.compress_type,
+                                stamp=list(item.date_time), comment=item.comment.decode(),
+                                decoded=supported))
+        Path(filename + ".json").write_text(
+            json.dumps(dict(comment=archive.comment.decode(), entries=entries)), encoding="utf-8")
+`
+
+@private @json.json_serializable
+struct ZipEntry {
+	@json.json_field @owned var name, comment string
+	@json.json_field var method uint16
+	@json.json_field var stamp List<int32>
+	@json.json_field var decoded bool
+}
+
+@private @json.json_serializable
+struct Directory {
+	@json.json_field @owned var comment string
+	@json.json_field var entries List<@owned ZipEntry>
+}
+
+@test
+@build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func python_zip(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	if !python(project, 8, "zipfile", "zlib")? {
+		fixture.skip("Python 3.8 or later with zipfile and zlib is unavailable")
+		return
+	}
+	rewrite(fixture, project)?
+	project.write("reader.py", reader)?
+	scoped result := project.cli("-I", "-S", "-B", "reader.py", "0.zip", "1.zip", "2.zip", "3.zip")?
+	result.require_exit()?
+
+	stamp := int32[6]{2022, 4, 7, 17, 18, 22}
+	for i in usize(0)..4 {
+		scoped path := project.path(f"{i}.zip"?)?
+		scoped wire := path.read_bytes()?
+		scoped archive := zip.Archive.new(wire.view())?
+		scoped report := path.add_suffix(".json")?
+		scoped manifest := report.read_text()?
+		scoped directory := json.decode<Directory>(manifest)?
+		assert(directory.comment.view() == archive.comment && directory.entries.len == archive.len)?
+		for j, (@borrow row) in directory.entries {
+			file := archive.at(j)?
+			assert(row.name == file.name && row.method == file.info.method)?
+			assert(row.comment.view() == file.comment() && row.stamp.view() == stamp.view())?
+			if !row.decoded {
+				// Python before 3.14 can read the directory but lacks ZIP method 93.
+				assert(row.method == uint16(zip.Method.zstd))?
+				continue
+			}
+			scoped extracted := path.add_suffix(f".{j}"?)?
+			scoped payload := extracted.read_bytes()?
+			scoped expected := file.read(payload.len)?
+			assert(payload.view() == expected.view())?
+		}
 	}
 }
 

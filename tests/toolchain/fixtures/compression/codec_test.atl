@@ -2,99 +2,103 @@
 // SPDX-License-Identifier: MIT
 
 from std.testing.compiler import Fixture, Project, Profile, Optimization, build
-import std.compress.deflate
-import std.compress.zlib
-import std.compress.gzip
-import std.compress.zstd
-from suite.toolchain.fixtures.compression.corpus import corpus, vector
+from suite.toolchain.fixtures.compression.corpus import corpus
+from suite.toolchain.tools import python
 
-@private const chunks = usize[11]{1, 2, 1, 17, 8192, 4096, 257, 65536, 131, 131, 4096}
-
-@private @pure
-func quality(index usize) string => switch index {
-	(1, 7) => "fast",
-	(2, 10) => "best",
-	3 => "literals",
-	4 => "store",
-	6 => "dense",
-	_ => "balanced",
-}
-
+// Run the complete corpus in one target process. One process per stream
+// would measure startup (and under QEMU, emulator startup) 35 times.
 @private
-func check_stream(fixture Fixture, project Project, index usize, codec string,
-		plain, reference byte[], history byte[]? = null) Result<void, Error> {
-	scoped input := project.path("plain")?
-	scoped encoded := project.path("encoded")?
-	scoped dictionary := project.path("dictionary")?
-	scoped output := project.path(f"{index}.{codec}"?)?
-	input.write_bytes(plain)?
-	encoded.write_bytes(reference)?
-	dictionary.write_bytes(history ?? "".view())?
-	size := chunks.at(index)?
+func produce(fixture Fixture, project Project, family string) Result<void, Error> {
+	scoped vectors := project.input("vectors")?
 	scoped program := fixture.command()?
-	scoped chunk := f"{size}"?
-	program.args(codec, chunk, quality(index), string(input), string(encoded), string(dictionary), string(output))?
-	scoped result := program.capture(timeout_ms: 30000)?
+	program.args(string(vectors), family == "all" ? "" : string(project.root), family)?
+	scoped result := program.capture(timeout_ms: 60000)?
 	result.require_exit()?
-
-	scoped wire := output.read_bytes()?
-	scoped restored := switch codec {
-		"deflate" => deflate.decompress(wire.view(), plain.len, history)?,
-		"zlib" => zlib.decompress(wire.view(), plain.len, history)?,
-		"gzip" => gzip.decompress(wire.view(), plain.len)?,
-		_ => zstd.decompress(wire.view(), plain.len, history)?,
-	}
-	assert(restored.view() == plain)?
-	if index >= 8 || ((index == 2 || index == 6 || index == 7) && codec != "gzip" && codec != "zstd") {
-		assert(wire.len < plain.len / 2)?
-	}
-}
-
-@private
-func data(project Project, filename string) Result<@owned string> {
-	scoped path := project.input(filename)?
-	return path.read_text()
 }
 
 @test
 @build(inputs: "vectors\ncorpus.atl", profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
 func streaming_interchange(@borrow_mut fixture Fixture) Result<void, Error> {
 	scoped project := Project.temporary()?
-	scoped wrapped := data(project, "vectors/zlib.txt")?
-	scoped members := data(project, "vectors/gzip.txt")?
-	scoped frames := data(project, "vectors/zstd.txt")?
-	scoped dictionaries := data(project, "vectors/dictionary.txt")?
-	scoped trained := vector(dictionaries, 0, b"")?
-	for i in usize(0)..11 {
-		scoped plain := corpus(i)?
-		if i < 8 {
-			scoped frame := vector(wrapped, i, plain.view())?
-			// A zlib frame has a two-byte header, optional dictionary
-			// ID, the raw DEFLATE stream and four checksum bytes.
-			start := i == 6 ? usize(6) : 2
-			end := checked(frame.len - 4)?
-			body := frame.slice(start, end)?
-			if i == 6 {
-				dict := plain.slice(checked(plain.len - 40000)?, plain.len)?
-				check_stream(fixture, project, i, "deflate", plain.view(), body, dict)?
-				check_stream(fixture, project, i, "zlib", plain.view(), frame.view(), dict)?
-			} else {
-				check_stream(fixture, project, i, "deflate", plain.view(), body)?
-				check_stream(fixture, project, i, "zlib", plain.view(), frame.view())?
-			}
-			scoped joined := vector(members, i, plain.view())?
-			check_stream(fixture, project, i, "gzip", plain.view(), joined.view())?
-		}
-		scoped compressed := vector(frames, i, plain.view())?
-		switch i {
-			case 8:
-				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view(), plain.prefix(16384))?
-			case 9:
-				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view(), trained.view())?
-			default:
-				check_stream(fixture, project, i, "zstd", plain.view(), compressed.view())?
+	produce(fixture, project, "all")?
+}
+
+// Independent readers for the reverse direction. ATL supplies the corpus,
+// encoder, dictionaries, matrix and expected bytes, even on hosts without Python.
+@private const decoder = `import gzip
+import sys
+import zlib
+from pathlib import Path
+
+for name in sys.argv[1:]:
+    wire = Path(name).read_bytes()
+    history = Path(name + ".dict")
+    prefix = history.read_bytes() if history.exists() else b""
+    kind = Path(name).suffix
+    if kind == ".zstd":
+        from compression import zstd
+        raw = not prefix.startswith(b"\x37\xa4\x30\xec")
+        dictionary = zstd.ZstdDict(prefix, is_raw=raw) if prefix else None
+        plain = zstd.decompress(wire, zstd_dict=dictionary)
+    elif kind == ".gzip":
+        plain = gzip.decompress(wire)
+        Path(name + ".zlib").write_bytes(zlib.decompress(wire, wbits=31))
+    else:
+        window = -15 if kind == ".deflate" else 15
+        stream = zlib.decompressobj(wbits=window, zdict=prefix)
+        plain = stream.decompress(wire)
+        if not stream.eof or stream.unused_data:
+            raise ValueError("incomplete or trailing data in " + name)
+    Path(name + ".raw").write_bytes(plain)
+`
+
+@private
+func compare(project Project, fixture Fixture, family, codecs string, count usize) Result<void, Error> {
+	produce(fixture, project, family)?
+	project.write("decode.py", decoder)?
+	scoped cmd := project.command("-I", "-S", "-B", "decode.py")?
+	for i in usize(0)..count {
+		for name in codecs.fields() {
+			cmd.arg(f"{i}.{name}"?)?
 		}
 	}
+	scoped result := cmd.capture(timeout_ms: 30000)?
+	result.require_exit()?
+	for i in usize(0)..count {
+		scoped expected := corpus(i)?
+		for name in codecs.fields() {
+			scoped file := project.path(f"{i}.{name}.raw"?)?
+			scoped actual := file.read_bytes()?
+			assert(actual.view() == expected.view())?
+			if name == "gzip" {
+				scoped zlib_file := project.path(f"{i}.{name}.zlib"?)?
+				scoped single := zlib_file.read_bytes()?
+				assert(single.view() == expected.view())?
+			}
+		}
+	}
+}
+
+@test
+@build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func python_zlib(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	if !python(project, 8, "zlib", "gzip")? {
+		fixture.skip("Python 3.8 or later with zlib and gzip is unavailable")
+		return
+	}
+	compare(project, fixture, "deflate", "deflate zlib gzip", 8)?
+}
+
+@test
+@build(profiles: Profile.release, optimization: Optimization.O2, verify_ir: true)
+func python_zstd(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	if !python(project, 14, "compression.zstd", "_zstd")? {
+		fixture.skip("Python 3.14 or later with compression.zstd is unavailable")
+		return
+	}
+	compare(project, fixture, "zstd", "zstd", 11)?
 }
 
 #fixture
@@ -108,6 +112,19 @@ from std.errors import CommonError
 from std.fs.path import Path
 from std.io import SliceReader
 import std.os.arguments as os
+from suite.toolchain.fixtures.compression.corpus import corpus, vector
+
+@private const chunks = usize[11]{1, 2, 1, 17, 8192, 4096, 257, 65536, 131, 131, 4096}
+
+@private @pure
+func quality(index usize) Level => switch index {
+	(1, 7) => Level.fast,
+	(2, 10) => Level.best,
+	3 => Level.literals,
+	4 => Level.store,
+	6 => Level.dense,
+	_ => Level.balanced,
+}
 
 func stream(@borrow_mut codec Transform, data byte[], @borrow_mut out bytes, chunk usize) Result {
 	reader := SliceReader{data: data}
@@ -156,28 +173,78 @@ func exchange(name string, plain, encoded, dictionary byte[], level Level, chunk
 	assert(decoded.view() == plain)?
 }
 
-func run() Result {
-	name := os.arg(0)?
-	chunk := usize.parse(os.arg(1)?)?
-	quality := os.arg(2)?
-	level := switch quality {
-		"fast" => Level.fast,
-		"store" => Level.store,
-		"literals" => Level.literals,
-		"dense" => Level.dense,
-		"best" => Level.best,
-		_ => Level.balanced,
+func check_stream(folder Path, index usize, codec string,
+		plain, reference byte[], history byte[]? = null) Result {
+	scoped wire := bytes.new()?
+	prefix := history ?? "".view()
+	exchange(codec, plain, reference, prefix, quality(index), chunks.at(index)?, wire)?
+	if folder.len != 0 {
+		scoped file := folder.join(f"{index}.{codec}"?)?
+		file.write_bytes(wire.view())?
+		if prefix.len != 0 {
+			scoped dictionary := file.add_suffix(".dict")?
+			dictionary.write_bytes(prefix)?
+		}
 	}
-	scoped plain := Path.argument(3)?
-	scoped encoded := Path.argument(4)?
-	scoped dictionary := Path.argument(5)?
-	scoped output := Path.argument(6)?
-	scoped original := plain.read_bytes()?
-	scoped compressed := encoded.read_bytes()?
-	scoped prefix := dictionary.read_bytes()?
-	scoped result := bytes.new()?
-	exchange(name, original.view(), compressed.view(), prefix.view(), level, chunk, result)?
-	output.write_bytes(result)?
+	scoped restored := switch codec {
+		"deflate" => deflate.decompress(wire.view(), plain.len, history)?,
+		"zlib" => zlib.decompress(wire.view(), plain.len, history)?,
+		"gzip" => gzip.decompress(wire.view(), plain.len)?,
+		_ => zstd.decompress(wire.view(), plain.len, history)?,
+	}
+	assert(restored.view() == plain)?
+	if index >= 8 || ((index == 2 || index == 6 || index == 7) && codec != "gzip" && codec != "zstd") {
+		assert(wire.len < plain.len / 2)?
+	}
+}
+
+func read_vectors(directory Path, filename string) Result<@owned string> {
+	scoped file := directory.join(filename)?
+	return file.read_text()
+}
+
+func run() Result {
+	scoped vectors := Path.argument(0)?
+	output := Path(os.arg(1)?)
+	family := os.arg(2)?
+	scoped wrapped := read_vectors(vectors, "zlib.txt")?
+	scoped members := read_vectors(vectors, "gzip.txt")?
+	scoped frames := read_vectors(vectors, "zstd.txt")?
+	scoped dictionaries := read_vectors(vectors, "dictionary.txt")?
+	scoped trained := vector(dictionaries, 0, b"")?
+	for i in usize(0)..11 {
+		scoped plain := corpus(i)?
+		if i < 8 && family != "zstd" {
+			scoped frame := vector(wrapped, i, plain.view())?
+			// A zlib frame has a two-byte header, optional dictionary
+			// ID, the raw DEFLATE stream and four checksum bytes.
+			start := i == 6 ? usize(6) : 2
+			end := checked(frame.len - 4)?
+			body := frame.slice(start, end)?
+			if i == 6 {
+				dict := plain.slice(checked(plain.len - 40000)?, plain.len)?
+				check_stream(output, i, "deflate", plain.view(), body, dict)?
+				check_stream(output, i, "zlib", plain.view(), frame.view(), dict)?
+			} else {
+				check_stream(output, i, "deflate", plain.view(), body)?
+				check_stream(output, i, "zlib", plain.view(), frame.view())?
+			}
+			scoped joined := vector(members, i, plain.view())?
+			check_stream(output, i, "gzip", plain.view(), joined.view())?
+		}
+		if family == "deflate" {
+			continue
+		}
+		scoped compressed := vector(frames, i, plain.view())?
+		switch i {
+			case 8:
+				check_stream(output, i, "zstd", plain.view(), compressed.view(), plain.prefix(16384))?
+			case 9:
+				check_stream(output, i, "zstd", plain.view(), compressed.view(), trained.view())?
+			default:
+				check_stream(output, i, "zstd", plain.view(), compressed.view())?
+		}
+	}
 }
 
 func main() int32 {
