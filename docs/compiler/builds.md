@@ -14,8 +14,11 @@
 - `atl check -all src/stdlib` checks every source in a directory tree for
   the selected target. It skips nested modules, hidden directories, tests
   and benchmarks. It does not link an application.
-- `build -timings` reports code and constant sizes before linking, compilation
-  phases and cache reuse. Static descriptors count toward constants.
+- `-timings` prints completed compiler phases as they finish. The slowest
+  function bodies include source locations. Optimization passes report
+  elapsed time and invocation count. Times marked included overlap their
+  parent. Cache hits skip work, so compare like builds. Static descriptors
+  count toward constants.
 - Debug builds include class-qualified DWARF method names and source lines.
   A class hierarchy uses one table pointer per instance. The shared table
   identifies its active layer and supplies live dispatch slots. Release

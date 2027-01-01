@@ -1,0 +1,93 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+//
+// Entry and exit hooks follow GCC's native instrumentation approach.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/gimplify.cc#L22090-L22165
+
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.edges import Usage
+from compiler.frontend.analysis.feedback import Feedback
+from compiler.frontend.syntax.tree import Syntax
+from compiler.frontend.types.model import Model
+from compiler.ir.code import Code
+from compiler.ir.lanes import Lane, input_words
+from compiler.ir.steps import Operation, Step
+from compiler.ir.values.machine import address, load, store
+from compiler.lower.feedback import hit
+
+struct Measurement {
+	var slot int64
+	var started int64
+}
+
+// Aggregate by source declaration, even if several concrete specializations
+// are emitted. A filtered run may also request a standard library module.
+@private
+func counters(@borrow_mut profile Feedback, tree Syntax, token, owner int64) Result<int64> {
+	file := tree.file_of(token)
+	if token == 0 || tree.unit(file).root == profile.storage {
+		return 0
+	}
+	if profile.filter.len == 0 && tree.unit(file).owner == profile.sdk_owner {
+		return 0
+	}
+	existing := profile.measurements.at(token)?
+	if existing != 0 {
+		return int64(existing)
+	}
+	scoped label := bytes.new()?
+	module := tree.module_path(file)
+	if module.len != 0 {
+		label.write(module, ".")?
+	}
+	if owner != 0 {
+		label.write(tree.text(owner), ".")?
+	}
+	label.extend(tree.text(token))?
+	if profile.filter.len != 0 && !(string.from_utf8(label)?).contains(profile.filter.text()) &&
+		!tree.path(file).contains(profile.filter.text()) {
+		return 0
+	}
+	profile.header.extend(label)?
+	profile.header.append(9)?
+	// Paths on Unix can contain control characters. Never split a row.
+	for ch in tree.path(file).view() {
+		if ch == 9 || ch == 10 || ch == 13 {
+			profile.header.append(32)?
+		} else {
+			profile.header.append(ch)?
+		}
+	}
+	profile.header.write(":", tree.token(token).line, "\n")?
+	first := checked(profile.count + 1)?
+	profile.count = checked(profile.count + 2)?
+	profile.measurements.set(token, uint32.try_from(first)?)?
+	return first
+}
+
+func enter(@borrow_mut m Model, @borrow_mut c Code, token, receiver int64) Result<Measurement> {
+	var owner int64
+	if receiver != 0 {
+		owner = m.node(m.typ(receiver).decl).token
+	}
+	slot := counters(m.feedback, m.tree, token, owner)?
+	if slot == 0 {
+		return Measurement{}
+	}
+	started := c.temp(m, m.i64)
+	c.direct(m.feedback.timestamp, input_words(0), Usage.instrumentation)
+	store(c, started)
+	return Measurement{slot: slot, started: started.slot}
+}
+
+// Keep the start time in this activation's frame. Recursion and concurrent
+// callers need no global call stack. Only completed calls update the totals.
+func leave(m Model, @borrow_mut c Code, sample Measurement) {
+	c.direct(m.feedback.timestamp, input_words(0), Usage.instrumentation)
+	load(c, Value{slot: sample.started, size: 8}, Lane.arg1)
+	c.pair(Operation.sub, Lane.result, Lane.arg1, 8)
+	cell := Value{global_id: m.feedback.storage, size: 8, offset: sample.slot << 3}
+	address(c, cell, Lane.arg0)
+	c.emit(Step{op: Operation.atomic_add, src: Lane.arg0, dst: Lane.result, width: 8})
+	hit(c, m.feedback.storage, sample.slot)
+}

@@ -69,6 +69,32 @@ on the same graph. If enough control flow disappears, it can emit one
 additional body within a compilation-wide budget. Only direct calls
 with the matching value use it. Both versions keep the original ABI.
 
+## Measure native calls
+
+```sh
+atl run -profile time.tsv app.atl -- training-scene
+atl build -profile time.tsv -profile-filter world.update -o game app.atl
+```
+
+Run the built program to write the report. Each normal return from main
+publishes a TSV sorted by inclusive nanoseconds, with completed calls,
+mean nanoseconds, qualified declaration and source location. A nonzero
+exit status survives a failed write. Relative paths use the program's
+working directory.
+
+Ordinary builds have no hooks. Measured calls read the monotonic clock
+twice and add to shared counters. Time includes callees and waiting.
+Recursive calls and workers overlap, so do not sum rows for wall time.
+Specializations share a row. Inlined code runs inside its caller and
+an optimized tail loop counts as one activation. The default scope
+excludes the SDK. Use a case-sensitive substring of a qualified name
+or source path to limit overhead or include an SDK module. The clock's
+own dependencies stay uninstrumented.
+
+Use `-timings` for compiler phases. Use `-profile` when building the
+compiler to measure the compiler's own native functions. Performance
+measurements and optimization feedback have different formats.
+
 ## Profile-guided builds
 
 ```text

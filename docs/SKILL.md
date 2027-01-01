@@ -16,6 +16,9 @@ atl inspect -json -exact string.split    # no fallback for automation
 atl check main.atl
 atl run main.atl -- args
 atl build -release -O2 -o app main.atl
+atl build -timings main.atl               # compiler phases, slow bodies, pass counts, cache hits
+atl run -profile time.tsv main.atl        # native calls and inclusive ns by source declaration
+atl run -profile time.tsv -profile-filter world.update main.atl
 atl test -jobs 4 tests
 ```
 Match build flags on lookup (`-target linux-amd64`, `-debug`, `-D FEATURE`). `inspect` reads declarations. Use `check` to validate calls.
