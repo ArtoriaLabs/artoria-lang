@@ -1,0 +1,220 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// A call can move a counter to another argument position. Follow the
+// common assignment across calls until it returns to the original slot.
+// Work is linear in argument occurrences, independent of the trip count.
+// Cycle discovery uses a traversal number as in the graph pass.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/include/llvm/ADT/SCCIterator.h#L130-L193
+
+from compiler.stack.axes import entry_value
+from compiler.stack.frames import Argument, Layout
+from compiler.stack.graph import Axis, Component, Graph, Kind
+
+// Indexed by destination. Each link bounds the value of its source
+// immediately before the call. Positions start at one. Zero ends a path.
+@private
+struct Link {
+	var source, visit, next usize
+	var typ int64
+	var low, high, stride uint64
+
+	@no_heap
+	func include(@borrow fact Argument, rising, first bool) {
+		if fact.conditional || fact.typ == 0 || fact.parameter == 0 ||
+			!(rising ? fact.nondecreasing : fact.nonincreasing) ||
+			(!first && (this.source != fact.parameter || this.typ != fact.typ)) {
+			this.source = 0
+			return
+		}
+		// Complementing the ordered endpoints gives a decreasing rank
+		// for increasing counters, including across the signed zero.
+		floor := rising ? ~fact.input_high : fact.input_low
+		ceiling := rising ? ~fact.input_low : fact.input_high
+		this.typ = fact.typ
+		this.source = fact.parameter
+		if first || floor < this.low {
+			this.low = floor
+		}
+		if first || ceiling > this.high {
+			this.high = ceiling
+		}
+		if first || fact.stride < this.stride {
+			this.stride = fact.stride
+		}
+	}
+
+	@pure
+	func initial(g Graph, component Component, layout Layout, rising bool) Result<uint64> {
+		entry := component.incoming
+		if entry == 0 || component.unrestricted {
+			return this.high
+		}
+		var bound uint64
+		for entry != 0 {
+			edge := g.edges.at(entry - 1)?
+			fact := entry_value(g, layout, edge, Axis{first: this.source})?
+			if fact.typ != this.typ {
+				return this.high
+			}
+			end := rising ? ~fact.low : fact.high
+			if end >= this.high {
+				return this.high
+			}
+			if end > bound {
+				bound = end
+			}
+			entry = edge.previous
+		}
+		return bound
+	}
+}
+
+// Consume one lap of the permutation. If the next step crosses the
+// common lower guard, that call can run but there is no successor.
+@private @pure
+func laps(links Link[], start usize, distance uint64) Result<uint64?> {
+	cursor := start
+	remaining := distance
+	var length uint64
+	for {
+		item := links.at(checked(cursor - 1)?)?
+		length = checked(length + 1)?
+		if item.stride > remaining {
+			return length
+		}
+		remaining -= item.stride
+		cursor = item.next
+		if cursor == start {
+			break
+		}
+	}
+	if remaining >= distance {
+		return null
+	}
+	// Each complete lap consumes at least this distance. Pay the
+	// residual steps in order, without adding the parameter values.
+	stride := distance - remaining
+	tail := distance % stride
+	var partial uint64
+	for {
+		item := links.at(checked(cursor - 1)?)?
+		partial = checked(partial + 1)?
+		if item.stride > tail {
+			switch checked((distance / stride) * length + partial) {
+				case .Success(count):
+					return count
+				case .Err:
+					return null
+			}
+		}
+		tail -= item.stride
+		cursor = item.next
+		if cursor == start {
+			return null
+		}
+	}
+}
+
+@private @no_heap
+func cycle(g Graph, component Component, layout Layout, @borrow_mut links Link[],
+		start usize, rising bool) Result<uint64?> {
+	var first usize
+	minimum := ~uint64(0)
+	smallest := ~uint64(0)
+	cursor := start
+	var moving bool
+	for {
+		link := links.at(checked(cursor - 1)?)?
+		previous := checked(link.source - 1)?
+		if link.typ != (links.at(previous)?).typ {
+			return null
+		}
+		(links.at_mut(previous)?).next = cursor
+		moving = moving || link.stride != 0
+		if link.low < minimum {
+			minimum = link.low
+		}
+		value := link.initial(g, component, layout, rising)?
+		if first == 0 || value < smallest {
+			first = cursor
+			smallest = value
+		}
+		cursor = link.source
+		if cursor == start {
+			break
+		}
+	}
+	if !moving {
+		return null
+	}
+	if smallest < minimum {
+		return uint64(0)
+	}
+	return laps(links, first, smallest - minimum)
+}
+
+@private @no_heap
+func directional_bound(g Graph, group usize, layout Layout, @borrow_mut links Link[], rising bool) Result<uint64?> {
+	component := g.components.at(group)?
+	var started bool
+	for pos in component.first..component.limit {
+		node := g.nodes.at(g.members.at(pos)?)?
+		if node.kind == Kind.dispatch {
+			return null
+		}
+		for i in node.first..node.limit {
+			edge := g.edges.at(i)?
+			if edge.cut != 0 || (g.nodes.at(edge.target)?).component != group {
+				continue
+			}
+			if edge.transfer <= 0 {
+				return null
+			}
+			transfer := layout.transfers.at(edge.transfer - 1)?
+			args := layout.arguments.slice(transfer.first, transfer.limit)?
+			if args.len < links.len {
+				return null
+			}
+			for (@borrow_mut link), (@borrow arg) in zip_equal(links, args[..links.len])? {
+				link.include(arg, rising, !started)
+				link.visit = 0
+			}
+			started = true
+		}
+	}
+
+	var best uint64?
+	for i in usize(0)..links.len {
+		root := i + 1
+		cursor := root
+		for cursor != 0 && cursor <= links.len {
+			seen := links[cursor - 1].visit
+			if seen != 0 {
+				if seen == root && links[cursor - 1].source != cursor {
+					if steps := cycle(g, component, layout, links, cursor, rising)? {
+						if best == null || steps < best {
+							best = steps
+						}
+					}
+				}
+				break
+			}
+			links[cursor - 1].visit = root
+			cursor = links[cursor - 1].source
+		}
+	}
+	return best
+}
+
+// Only tried when no fixed position or endpoint pair can rank the cycle.
+func rotating_steps(g Graph, group usize, layout Layout, count usize) Result<uint64?> {
+	if count < 2 {
+		return null
+	}
+	scoped links := List<Link>.new()?
+	links.resize(count)?
+	down := directional_bound(g, group, layout, links.view_mut(), false)?
+	up := directional_bound(g, group, layout, links.view_mut(), true)?
+	return down == null || (up != null && up < down) ? up : down
+}

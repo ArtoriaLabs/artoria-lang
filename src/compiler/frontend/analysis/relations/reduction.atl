@@ -1,16 +1,21 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Division and its complement refer to the same SSA value. Preserve
-// the divisor so a caller can bound both sides of a partition.
+// Reconstruct the operation on a particular input from its live SSA
+// definition. A matching type alone does not establish an operand.
 from compiler.frontend.analysis.relations.facts import Comparison, Place
 from compiler.frontend.analysis.relations.index import Index
 from compiler.frontend.analysis.relations.inverse import Definition, definition
 from compiler.frontend.syntax.operators import Operator
 
-struct Division {
-	var divisor uint64
-	var complement, extra bool
+enum Scale: byte {
+	@default none, quotient, complement, product, subset
+}
+
+struct Reduction {
+	var kind Scale
+	var factor, offset uint64
+	var shift, extra bool
 }
 
 @pure
@@ -32,12 +37,12 @@ func divisor_of(pair Definition, width int64) uint64 {
 // progress even if the quotient is zero (e.g. skipping a tested pivot).
 @private @no_heap
 func removed(entries List<Comparison>, index Index, head int64,
-		before, drop Place, typ, width int64) Result<Division> {
+		before, drop Place, typ, width int64) Result<Reduction> {
 	if part := definition(entries, index, head, typ, drop)? {
 		if part.left.same(before) {
 			divisor := divisor_of(part, width)
 			if divisor != 0 {
-				return Division{divisor: divisor, complement: true}
+				return Reduction{kind: Scale.complement, factor: divisor}
 			}
 		}
 	}
@@ -51,47 +56,77 @@ func removed(entries List<Comparison>, index Index, head int64,
 		}
 		if part := definition(entries, index, head, typ, edge.a)? {
 			if part.left.same(before) {
-				return Division{divisor: divisor_of(part, width), complement: true, extra: true}
+				return Reduction{kind: Scale.complement, factor: divisor_of(part, width), extra: true}
 			}
 		}
 	}
-	return Division{}
+	return Reduction{}
 }
 
 @private @no_heap
-func reduction(entries List<Comparison>, index Index, head int64,
-		before, after Place, typ, width int64) Result<Division> {
+func operation(entries List<Comparison>, index Index, head int64,
+		before, after Place, typ, width int64) Result<Reduction> {
 	if pair := definition(entries, index, head, typ, after)? {
-		if pair.source_type != 0 || !pair.left.same(before) {
-			return Division{}
+		if pair.source_type != 0 {
+			return Reduction{}
+		}
+		if pair.op == Operator.bit_and && (pair.left.same(before) || pair.right.same(before)) {
+			// Every result is a subset. Strictness is a separate proof.
+			return Reduction{kind: Scale.subset}
+		}
+		if !pair.left.same(before) {
+			return Reduction{}
 		}
 		if pair.op == Operator.sub {
 			return removed(entries, index, head, before, pair.right, typ, width)
 		}
-		return Division{divisor: divisor_of(pair, width)}
+		if pair.op == Operator.add && pair.right.same(before) {
+			return Reduction{kind: Scale.product, factor: 2}
+		}
+		if pair.op == Operator.mul && pair.right.slot == 0 && pair.right.offset > 1 {
+			return Reduction{kind: Scale.product, factor: uint64(pair.right.offset)}
+		}
+		factor := divisor_of(pair, width)
+		if factor != 0 {
+			return Reduction{kind: Scale.quotient, factor: factor, shift: pair.op == Operator.shr}
+		}
 	}
-	return Division{}
+	return Reduction{}
 }
 
 @no_heap
-func division(entries List<Comparison>, index Index, head int64,
-		before, after Place, typ, width int64) Result<Division> {
-	direct := reduction(entries, index, head, before, after, typ, width)?
-	if direct.divisor != 0 {
+func reduction(entries List<Comparison>, index Index, head int64,
+		before, after Place, typ, width int64) Result<Reduction> {
+	direct := operation(entries, index, head, before, after, typ, width)?
+	if direct.kind != Scale.none {
 		return direct
 	}
-	links := index.incident(head, after, equal_only: true)
+	// Follow a live copy or one exact, non-wrapping offset. A mere
+	// inequality cannot give an upper bound on the added amount.
+	links := index.incident(head, after)
 	for links.at > 0 {
 		@borrow edge := entries.at(links.at - 1)?
 		links.advance(edge)
-		if edge.typ == typ && edge.source_type == 0 && edge.ordered() && edge.op == Operator.equal {
+		if edge.typ != typ || edge.source_type != 0 || !edge.ordered() {
+			continue
+		}
+		if edge.op == Operator.equal {
 			if other := edge.peer(after) {
-				step := reduction(entries, index, head, before, other, typ, width)?
-				if step.divisor != 0 {
+				step := operation(entries, index, head, before, other, typ, width)?
+				if step.kind != Scale.none {
 					return step
+				}
+			}
+		} else if edge.op == Operator.less && edge.exact && edge.distance != 0 && edge.b.same(after) {
+			if pair := definition(entries, index, head, typ, edge.a)? {
+				if pair.left.same(before) {
+					factor := divisor_of(pair, width)
+					if factor != 0 {
+						return Reduction{kind: Scale.quotient, factor: factor, offset: edge.distance, shift: pair.op == Operator.shr}
+					}
 				}
 			}
 		}
 	}
-	return Division{}
+	return Reduction{}
 }

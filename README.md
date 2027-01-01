@@ -1,6 +1,17 @@
 # Artoria (ATL)
 
-Artoria is a native, cross-platform language with readable and non-bloated syntax and boringly strict safety features such as [mandatory error handling](docs/language-design/errors.md), borrow-checker and arithmetic safety (e.g. overflow/underflow checkers).
+Artoria is a native, cross-platform language with readable and non-bloated syntax and boringly strict safety features such as:
+
+- arithmetic safety/proves
+- ranges proves
+- `@always`, `@ensures`, `@requires` contract proves
+- explicit allocation failure handling
+- compile-time stack storage exhaustion prevention
+- borrow-check and ownership rules
+- compile-time strict null-safety
+- flow-sensitive static reasoning in the compiler
+- [mandatory error handling](docs/language-design/errors.md)
+
 
 The overall philosophy of the language is:
 > If an operation can fail, expose the failure. If an operation must not fail, require proof that it cannot fail.

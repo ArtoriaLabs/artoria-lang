@@ -4,7 +4,7 @@
 from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.analysis.bindings import Value, shape, Trend
 from compiler.frontend.analysis.projections import Tracked, original
-from compiler.frontend.analysis.ranges import range_of
+from compiler.frontend.analysis.ranges import range_of, limits
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.analysis.relations import Relations
 from compiler.frontend.analysis.relations.facts import place
@@ -12,7 +12,7 @@ from compiler.frontend.types.model import Form, Model, Mode
 from compiler.frontend.types.invariants import FieldRange
 from compiler.ir.code import Code
 from compiler.ir.values.values import object_slot
-from compiler.stack.frames import Argument, FieldInput, Projection, LoopField
+from compiler.stack.frames import Argument, FieldInput, Layout, Projection, LoopField
 
 // A class binding holds the address of its instance. A nested or
 // temporary handle needs a load and has no stable field identity here.
@@ -39,8 +39,40 @@ func project(m Model, @borrow owner Value, member int64) Value {
 	return field
 }
 
-// The layout already indexes the fields participating in a type's
-// contracts. A record with many unrelated fields needs no extra scans.
+// Direct integer fields have independent facts even without a type
+// invariant. Never treat padding, a handle or a borrowed field as data.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/SCCPSolver.cpp#L707-L740
+@private
+struct IntegerFields {
+	var cursor, shift, remaining int64
+
+	@no_heap
+	func next(m Model) Result<int64?> {
+		for this.cursor != 0 && this.remaining > 0 {
+			node := m.tree.node(this.cursor)
+			member := checked(this.cursor + this.shift)?
+			this.cursor = node.next
+			if node.op != Op.field || m.tree.has(node.attrs, Modifier.static_decl) {
+				continue
+			}
+			this.remaining--
+			info := m.info(member)
+			if info.mode == Mode.plain && m.typ(info.typ).numeric() {
+				return member
+			}
+		}
+		return null
+	}
+}
+
+@private @pure
+func integer_fields(m Model, typ int64) Result<IntegerFields> {
+	@borrow t := m.typ(typ)
+	return IntegerFields{
+		cursor: m.node(t.decl).left, shift: checked(t.decl - m.original(t.decl))?, remaining: t.field_count,
+	}
+}
+
 @private
 func remember(m Model, @borrow_mut c Code, @borrow owner Value, position usize) Result {
 	if !owner.form.record_like() || owner.slot == 0 {
@@ -48,19 +80,9 @@ func remember(m Model, @borrow_mut c Code, @borrow owner Value, position usize) 
 	}
 	t := m.typ(owner.typ)
 	if t.form == Form.record && owner.mode == Mode.plain {
-		// A private by-value parameter also admits measures without a
-		// type invariant. Snapshot the integer fields, never padding.
-		shift := checked(t.decl - m.original(t.decl))?
-		current := m.node(t.decl).left
-		for current != 0 {
-			node := m.tree.node(current)
-			member := checked(current + shift)?
-			current = node.next
-			if node.op != Op.field || m.tree.has(node.attrs, Modifier.static_decl) {
-				continue
-			}
-			info := m.info(member)
-			if info.mode != Mode.plain || info.field_range != 0 || !m.typ(info.typ).numeric() {
+		fields := integer_fields(m, owner.typ)?
+		for member := fields.next(m)? {
+			if m.info(member).field_range != 0 {
 				continue
 			}
 			field := project(m, owner, member)
@@ -86,14 +108,15 @@ func remember(m Model, @borrow_mut c Code, @borrow owner Value, position usize) 
 	}
 }
 
-func snapshot_fields(m Model, @borrow_mut relations Relations, @borrow value, saved Value) Result {
-	id := m.typ(value.typ).invariants
-	for id > 0 {
-		@borrow head := m.invariants.at(id - 1)?
-		for @borrow domain in m.field_ranges.slice(head.fields_start, head.fields_end)? {
-			relations.save(project(m, value, domain.field), project(m, saved, domain.field))?
-		}
-		id = head.inherited
+func snapshot_fields(m Model, @borrow_mut relations Relations, @borrow value, saved Value, in_loop bool) Result {
+	// Loop headers drop mutable fields until all backedges are known.
+	// Keep the source identity for confirm_fields even without live bounds.
+	if !in_loop && !relations.mentions(value.slot)? {
+		return
+	}
+	fields := integer_fields(m, value.typ)?
+	for member := fields.next(m)? {
+		relations.save(project(m, value, member), project(m, saved, member), only_known: !in_loop)?
 	}
 }
 
@@ -208,15 +231,21 @@ func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
 			(owner.form == Form.object && !object_slot(owner)) {
 		return
 	}
+	if owner.by_value && owner.form == Form.record && m.typ(owner.typ).invariants == 0 &&
+			!c.flow.relations.mentions(owner.slot)? {
+		return
+	}
+	var tracked_type bool
 	for i in usize(0)..c.flow.tracked.len {
 		watch := c.flow.tracked[i]
 		input := FieldInput{member: watch.location.field, position: watch.position}
 		if !m.derives(owner.typ, m.info(input.member).receiver) {
 			continue
 		}
+		tracked_type = tracked_type || watch.effect == 0
 		value := project(m, owner, input.member)
 		field := FieldInput{member: input.member, position: position}
-		projection := Projection{target: field, previous: c.unit.stack.prepared_fields}
+		projection := Projection{target: field}
 		if fact := relation(m, c, input, value)? {
 			projection.fact = fact
 		} else {
@@ -233,12 +262,51 @@ func capture(m Model, @borrow_mut c Code, owner Value, position usize) Result {
 					slot: location.slot, offset: location.offset, indirect: location.indirect,
 				})?
 			} else if projection.obligation == 0 {
-				continue
+				if !owner.by_value {
+					continue
+				}
+				if bound := field_value(m, c.flow.relations, value) {
+					projection.fact = bound
+				} else {
+					continue
+				}
 			}
 		}
-		c.unit.stack.projections.append(projection)?
-		c.unit.stack.prepared_fields = uint32.try_from(c.unit.stack.projections.len)?
+		publish(c.unit.stack, projection)?
 	}
+	// An entry edge can originate in a function with no record parameters.
+	// Keep only refined bounds on the private copy, never a borrow's live
+	// contents. A relation to an input already carries these bounds.
+	if !tracked_type && owner.by_value && owner.form == Form.record && c.flow.relations.head != 0 {
+		fields := integer_fields(m, owner.typ)?
+		for member := fields.next(m)? {
+			value := project(m, owner, member)
+			if fact := field_value(m, c.flow.relations, value) {
+				publish(c.unit.stack, Projection{target: FieldInput{member: member, position: position}, fact: fact})?
+			}
+		}
+	}
+}
+
+@private @pure
+func field_value(m Model, relations Relations, @borrow value Value) Argument? {
+	bounds := relations.refined(m, value)
+	if !bounds.known {
+		return null
+	}
+	domain := limits(m.typ(value.typ))
+	if bounds.lo == domain.lo && bounds.hi == domain.hi {
+		return null
+	}
+	mask := value.form == Form.signed_number ? uint64(1) << 63 : uint64(0)
+	return Argument{typ: value.typ, signed: mask != 0, low: bounds.lo ^ mask, high: bounds.hi ^ mask}
+}
+
+@private
+func publish(@borrow_mut layout Layout, projection Projection) Result {
+	projection.previous = layout.prepared_fields
+	layout.projections.append(projection)?
+	layout.prepared_fields = uint32.try_from(layout.projections.len)?
 }
 
 // Read every projection at the same instant. Earlier arguments have

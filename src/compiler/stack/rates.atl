@@ -1,0 +1,164 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Bounds on repeated operations. A weak transition preserves an
+// ordered rank, but it can add set bits or increase absolute value.
+// Use those two measures only when every weak transfer is an identity.
+from compiler.frontend.analysis.relations.reduction import Scale
+from compiler.stack.frames import Argument
+from compiler.stack.axes import unchanged
+
+@private const sign = uint64(1) << 63
+
+// Signed endpoints are stored in sortable order, with zero at sign.
+// Subtract in this space so int64.min is representable as a magnitude.
+@private @pure
+func radius(low, high uint64) uint64 {
+	negative := low < sign ? sign - low : 0
+	positive := high > sign ? high - sign : 0
+	return negative > positive ? negative : positive
+}
+
+struct Rates {
+	var magnitude bool = true
+	@private var subset bool = true
+	@private var grows bool = true
+	@private var shrinks bool = true
+	@private var factor uint64 = ~uint64(0)
+	@private var complement, offset, largest uint64
+	@private var bits uint64 = 64
+
+	@no_heap
+	func include(@borrow fact Argument) {
+		if fact.stride == 0 {
+			if !unchanged(fact) {
+				this.magnitude = false
+				this.subset = false
+			}
+			return
+		}
+		this.magnitude = this.magnitude && fact.signed && fact.scale == Scale.quotient && fact.offset == 0
+		this.subset = this.subset && fact.scale == Scale.subset
+		this.grows = this.grows && fact.scale == Scale.product
+		this.shrinks = this.shrinks && (fact.scale == Scale.quotient || fact.scale == Scale.complement)
+		if this.magnitude {
+			value := radius(fact.input_low, fact.input_high)
+			if value > this.largest {
+				this.largest = value
+			}
+		}
+		if fact.factor < this.factor {
+			this.factor = fact.factor
+		}
+		if fact.offset > this.offset {
+			this.offset = fact.offset
+		}
+		if fact.scale == Scale.complement && fact.factor > this.complement {
+			this.complement = fact.factor
+		}
+	}
+
+	@no_heap
+	func restrict(low, high uint64, signed bool) {
+		if this.magnitude {
+			bound := radius(low, high)
+			if bound < this.largest {
+				this.largest = bound
+			}
+		}
+		if this.subset && low == high {
+			this.bits = (signed ? low ^ sign : low).count_ones()
+		}
+	}
+
+	@pure
+	func absolute_steps() uint64 => digits(this.largest, this.factor, 1, 0, 64)
+
+	@pure
+	func bound(low, high, minimum uint64, signed bool, linear uint64) uint64 {
+		limit := signed ? high ^ sign : high
+		if this.subset {
+			// Intersecting with any mask cannot introduce a bit. A strict
+			// decrease therefore consumes at least one set bit per step.
+			// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Scalar/LoopIdiomRecognize.cpp#L2541-L2605
+			width := 64 - limit.leading_zeros()
+			count := this.bits < width ? this.bits : width
+			return count < linear ? count : linear
+		}
+		if this.factor < 2 {
+			return linear
+		}
+		if this.grows {
+			first := signed ? low ^ sign : low
+			// Work backwards from the maximum result. This avoids
+			// multiplying the last term by a possibly huge factor.
+			return digits(limit / this.factor, this.factor, first, 0, linear)
+		}
+		if !this.shrinks {
+			return linear
+		}
+		if this.complement == 0 {
+			return digits(limit, this.factor, minimum, this.offset, linear)
+		}
+		if this.offset != 0 {
+			return linear
+		}
+		return partition_steps(limit, minimum, this.complement, linear)
+	}
+}
+
+// Each next value is bounded by floor(x / d) + k. Combining the
+// smallest divisor and greatest offset is conservative across branches.
+// If the envelope has a fixed point in the live domain, use the ordinary
+// stride bound. Work is bounded by the integer width, never the input.
+@private @pure
+func digits(value, divisor, minimum, offset, linear uint64) uint64 {
+	if divisor < 2 {
+		return linear
+	}
+	var count uint64
+	for value != 0 && value >= minimum {
+		if count >= 64 || count >= linear {
+			return linear
+		}
+		part := value / divisor
+		if part >= value || offset >= value - part {
+			return linear
+		}
+		switch checked(part + offset) {
+			case .Success(next):
+				value = next
+			case .Err:
+				return linear
+		}
+		count++
+	}
+	return count
+}
+
+@private @pure
+func partition_steps(value, minimum, divisor, linear uint64) uint64 {
+	if divisor < 2 {
+		return linear
+	}
+	// For the slowest complement d, let x = n - (d - 1).
+	// n - floor(n/d) reduces x to at most floor(x*(d-1)/d).
+	// After d-1 steps x has at least halved by the binomial
+	// inequality (1 + 1/(d-1))^(d-1) >= 2.
+	steps := divisor - 1
+	bottom := value < steps ? value : steps
+	var tail uint64
+	if bottom >= minimum && minimum > 0 {
+		tail = bottom - (minimum - 1)
+	} else if minimum == 0 {
+		tail = bottom
+	}
+	remainder := value > steps ? value - steps : 0
+	bits := 64 - remainder.leading_zeros()
+	switch checked(bits * steps + tail) {
+		case .Success(bound):
+			return bound < linear ? bound : linear
+		case .Err:
+			return linear
+	}
+}
