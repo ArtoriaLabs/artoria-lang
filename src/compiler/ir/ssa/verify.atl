@@ -9,7 +9,7 @@ from compiler.ir.ssa.representation import compatible
 
 @private
 func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Error> {
-	source := g.values.at(predicate)?
+	@borrow source := g.values.at(predicate)?
 	cc := (s.control.steps.at(at)?).cc
 	if source.kind == Kind.entry || cc == Cond.none {
 		return_err Error.box(f"SSA instruction {at} has no defined condition"?)?
@@ -21,14 +21,14 @@ func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Erro
 		}
 	}
 	if source.kind == Kind.projection {
-		producer := g.values.at(g.input(predicate, Role.operand)?)?
+		@borrow producer := g.values.at(g.input(predicate, Role.operand)?)?
 		if producer.kind == Kind.guarded {
 			required := producer.signed || producer.op == Operator.mul ? Cond.overflow : Cond.below
 			if cc != required && cc != required.inverse() {
 				return_err Error.box(f"checked arithmetic at {source.at} has the wrong comparison at {at}"?)?
 			}
 		}
-		step := s.control.steps.at(source.at)?
+		@borrow step := s.control.steps.at(source.at)?
 		switch step.op {
 			case .add, .sub, .multiply, .wide_product, .inc, .dec:
 				if step.cc != cc && step.cc != cc.inverse() {
@@ -38,27 +38,48 @@ func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Erro
 	}
 }
 
+@private
+struct Incoming {
+	var source, seen int64
+}
+
+// One workspace per compiler worker. Retain capacity between functions,
+// but never evidence about edges or versions from an earlier graph.
+@no_copy
+struct Verifier {
+	@private var links bytes
+	@private var incoming List<Incoming>
+	@private var latest List<int64>
+
+	func check(g Graph, s Schedule) Result<void, Error> {
+		this.links.clear()
+		this.incoming.clear()
+		this.latest.clear()
+		this.links.resize(g.edges.len)?
+		this.incoming.resize(g.cfg.graph.edges.len)?
+		this.latest.resize(g.storage.homes.len)?
+		verify(g, s, this.links.view_mut(), this.incoming.view_mut(), this.latest.view_mut())?
+	}
+}
+
 // Check both directions independently. Checking each use by walking
 // the producer's list would cost quadratic time for a popular value.
-func verify(g Graph, s Schedule) Result<void, Error> {
+@private
+func verify(g Graph, s Schedule, @borrow_mut marks byte[], @borrow_mut incoming Incoming[],
+		@borrow_mut latest int64[]) Result<void, Error> {
 	if g.cfg.offsets.at(1)? != 0 {
 		return_err Error.literal("SSA entry block has an incoming edge")
 	}
-	scoped marks := bytes.new()?
-	marks.resize(g.edges.len)?
-	scoped sources := List<int64>.new()?
-	sources.resize(g.cfg.graph.edges.len)?
-	scoped seen := List<int64>.new()?
-	seen.resize(g.cfg.graph.edges.len)?
 	for block in int64(0)..g.cfg.graph.blocks.len {
-		b := g.cfg.graph.blocks[block]
+		@borrow b := g.cfg.graph.blocks[block]
 		for i in b.edges..b.limit {
-			sources.set(i, block)?
+			(incoming.at_mut(i)?).source = block
 		}
 		if b.reachable {
 			for at in b.first..b.end {
 				id := (g.sites.at(at)?).value
-				if id == 0 || (g.values.at(id)?).at != at || (g.values.at(id)?).block != block {
+				@borrow instruction := g.values.at(id)?
+				if id == 0 || instruction.at != at || instruction.block != block {
 					return_err Error.box(f"SSA instruction {at} has no definition in block {block}"?)?
 				}
 			}
@@ -67,23 +88,21 @@ func verify(g Graph, s Schedule) Result<void, Error> {
 	// Replay local writes and incoming reads independently of the
 	// optimizer. An alias is usable only while its SSA version remains
 	// current in the block that witnessed it.
-	scoped latest := List<int64>.new()?
-	latest.resize(g.storage.homes.len)?
 	for id in int64(1)..g.values.len {
-		node := g.values[id]
+		@borrow node := g.values[id]
 		if node.replacement != 0 {
-			def := g.values.at(node.replacement)?
+			@borrow def := g.values.at(node.replacement)?
 			if node.kind != Kind.load || node.origin <= 0 || def.name <= all_memory || def.width != node.width ||
 				g.input(id, Role.home)? != node.replacement ||
 				!g.dom.dominates(def.block, node.block)? || (def.block == node.block && def.at >= node.at) {
 				return_err Error.box(f"invalid SSA replacement v{node.replacement} for v{id}"?)?
 			}
 			slot := def.name - all_memory
-			home := g.storage.homes.at(slot)?
-			use := s.transfers.at(node.origin - 1)?
+			@borrow home := g.storage.homes.at(slot)?
+			@borrow use := s.transfers.at(node.origin - 1)?
 			if home.writes != 1 {
 				last := latest.at(slot)?
-				site := g.values.at(last)?
+				@borrow site := g.values.at(last)?
 				// On a chain of single-predecessor blocks the last access
 				// must lie between the nearest join and this use.
 				head := (g.dom.tree.at(node.block)?).head
@@ -108,27 +127,29 @@ func verify(g Graph, s Schedule) Result<void, Error> {
 		next := node.inputs
 		var count int64
 		for next != 0 {
-			arg := g.edges.at(next)?
-			if arg.user != id || arg.value == 0 || (marks.at(next)? & 1) != 0 {
+			@borrow arg := g.edges.at(next)?
+			@borrow_mut mark := marks.at_mut(next)?
+			if arg.user != id || arg.value == 0 || (mark & 1) != 0 {
 				return_err Error.box(f"broken SSA operand list at v{id}"?)?
 			}
-			marks.set(next, marks.at(next)? | 1)?
+			mark |= 1
+			@borrow definition := g.values.at(arg.value)?
 			block := node.block
 			if node.kind == Kind.phi {
-				if arg.role != Role.incoming || g.cfg.graph.edges.at(arg.edge)? != block || seen.at(arg.edge)? == id {
+				@borrow_mut pred := incoming.at_mut(arg.edge)?
+				if arg.role != Role.incoming || g.cfg.graph.edges.at(arg.edge)? != block || pred.seen == id {
 					return_err Error.box(f"invalid incoming edge for phi v{id}"?)?
 				}
-				if !compatible(node, g.values.at(arg.value)?) {
+				if !compatible(node, definition) {
 					return_err Error.box(f"SSA phi v{id} has incompatible input v{arg.value}"?)?
 				}
-				seen.set(arg.edge, id)?
-				block = sources.at(arg.edge)?
-				unchecked(count++)
+				pred.seen = id
+				block = pred.source
+				checked(count++)?
 			}
 			if arg.role == Role.condition {
 				check_condition(g, s, arg.value, node.at)?
 			}
-			definition := g.values.at(arg.value)?
 			if definition.kind == Kind.entry && definition.name > all_memory && definition.name < g.memory_base &&
 				node.kind != Kind.phi && arg.role != Role.memory && arg.role != Role.region {
 				slot := definition.name - all_memory
@@ -149,7 +170,7 @@ func verify(g Graph, s Schedule) Result<void, Error> {
 			var expected int64
 			for pred in g.cfg.predecessors(node.block)? {
 				if (g.cfg.graph.blocks.at(pred.block)?).reachable {
-					unchecked(expected++)
+					checked(expected++)?
 				}
 			}
 			if count != expected {
@@ -158,11 +179,12 @@ func verify(g Graph, s Schedule) Result<void, Error> {
 		}
 		next = node.uses
 		for next != 0 {
-			edge := g.edges.at(next)?
-			if edge.value != id || (marks.at(next)? & 2) != 0 {
+			@borrow edge := g.edges.at(next)?
+			@borrow_mut mark := marks.at_mut(next)?
+			if edge.value != id || (mark & 2) != 0 {
 				return_err Error.box(f"broken SSA use list at v{id}"?)?
 			}
-			marks.set(next, marks.at(next)? | 2)?
+			mark |= 2
 			next = edge.next_use
 		}
 	}
