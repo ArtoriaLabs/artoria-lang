@@ -2,14 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.syntax.operators import Operator
-from compiler.ir.ssa.model import Graph, Kind, Role, all_memory
+from compiler.ir.ssa.model import Graph, Kind, Role, Value, all_memory
 from compiler.ir.steps import Cond
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.representation import compatible
 
 @private
-func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Error> {
-	@borrow source := g.values.at(predicate)?
+func check_condition(g Graph, s Schedule, @borrow source Value, at int64) Result<void, Error> {
 	cc := (s.control.steps.at(at)?).cc
 	if source.kind == Kind.entry || cc == Cond.none {
 		return_err Error.box(f"SSA instruction {at} has no defined condition"?)?
@@ -21,7 +20,13 @@ func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Erro
 		}
 	}
 	if source.kind == Kind.projection {
-		@borrow producer := g.values.at(g.input(predicate, Role.operand)?)?
+		// The projection may come from a block not yet visited. Its
+		// single producer can be checked without chasing unverified links.
+		@borrow input := g.edges.at(source.inputs)?
+		if source.inputs == 0 || input.role != Role.operand || input.next_input != 0 || input.value == 0 {
+			return_err Error.box(f"invalid condition projection at {source.at}"?)?
+		}
+		@borrow producer := g.values.at(input.value)?
 		if producer.kind == Kind.guarded {
 			required := producer.signed || producer.op == Operator.mul ? Cond.overflow : Cond.below
 			if cc != required && cc != required.inverse() {
@@ -35,6 +40,35 @@ func check_condition(g Graph, s Schedule, predicate, at int64) Result<void, Erro
 					return_err Error.box(f"SSA arithmetic at {source.at} does not produce condition {byte(cc)} for {at}"?)?
 				}
 		}
+	}
+}
+
+// An alias is usable only while the witnessing SSA version is current.
+// Input chains of this value and every earlier value are validated first.
+@private
+func verify_replacement(g Graph, s Schedule, @borrow node Value, id int64, latest int64[]) Result<void, Error> {
+	@borrow def := g.values.at(node.replacement)?
+	if node.kind != Kind.load || node.origin <= 0 || def.name <= all_memory || def.width != node.width ||
+		g.input(id, Role.home)? != node.replacement ||
+		!g.dom.dominates(def.block, node.block)? || (def.block == node.block && def.at >= node.at) {
+		return_err Error.box(f"invalid SSA replacement v{node.replacement} for v{id}"?)?
+	}
+	slot := def.name - all_memory
+	@borrow home := g.storage.homes.at(slot)?
+	@borrow use := s.transfers.at(node.origin - 1)?
+	if home.writes != 1 {
+		last := latest.at(slot)?
+		@borrow site := g.values.at(last)?
+		// On a chain of single-predecessor blocks the last access
+		// must lie between the nearest join and this use.
+		head := (g.dom.tree.at(node.block)?).head
+		if last == 0 || !g.dom.dominates(head, site.block)? || !g.dom.dominates(site.block, node.block)? ||
+			(last != node.replacement && (site.kind != Kind.load || g.input(last, Role.operand)? != node.replacement)) {
+			return_err Error.box(f"stale local version v{node.replacement} used by v{id}"?)?
+		}
+	}
+	if home.exposed || home.indirect || use.indirect || use.slot != slot || use.offset != 0 {
+		return_err Error.box(f"unstable SSA replacement storage for v{id}"?)?
 	}
 }
 
@@ -85,44 +119,23 @@ func verify(g Graph, s Schedule, @borrow_mut marks byte[], @borrow_mut incoming 
 			}
 		}
 	}
-	// Replay local writes and incoming reads independently of the
-	// optimizer. An alias is usable only while its SSA version remains
-	// current in the block that witnessed it.
+	// Values in construction order cluster by block. Validate the
+	// block once per run. A non-phi operand in that block only needs
+	// the site-order checks below, just as in LLVM's verifier.
+	// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/IR/Verifier.cpp#L5747-L5758
+	var active int64 = -1
 	for id in int64(1)..g.values.len {
 		@borrow node := g.values[id]
-		if node.replacement != 0 {
-			@borrow def := g.values.at(node.replacement)?
-			if node.kind != Kind.load || node.origin <= 0 || def.name <= all_memory || def.width != node.width ||
-				g.input(id, Role.home)? != node.replacement ||
-				!g.dom.dominates(def.block, node.block)? || (def.block == node.block && def.at >= node.at) {
-				return_err Error.box(f"invalid SSA replacement v{node.replacement} for v{id}"?)?
+		if node.block < 0 || node.block != active {
+			if !g.dom.dominates(node.block, node.block)? {
+				return_err Error.box(f"SSA value v{id} has invalid block {node.block}"?)?
 			}
-			slot := def.name - all_memory
-			@borrow home := g.storage.homes.at(slot)?
-			@borrow use := s.transfers.at(node.origin - 1)?
-			if home.writes != 1 {
-				last := latest.at(slot)?
-				@borrow site := g.values.at(last)?
-				// On a chain of single-predecessor blocks the last access
-				// must lie between the nearest join and this use.
-				head := (g.dom.tree.at(node.block)?).head
-				if last == 0 || !g.dom.dominates(head, site.block)? || !g.dom.dominates(site.block, node.block)? ||
-					(last != node.replacement && (site.kind != Kind.load || g.input(last, Role.operand)? != node.replacement)) {
-					return_err Error.box(f"stale local version v{node.replacement} used by v{id}"?)?
-				}
-			}
-			if home.exposed || home.indirect || use.indirect || use.slot != slot || use.offset != 0 {
-				return_err Error.box(f"unstable SSA replacement storage for v{id}"?)?
-			}
+			active = node.block
 		}
-		if node.at >= 0 {
-			name := node.name
-			if node.kind == Kind.load && !node.indirect {
-				name = (g.values.at(g.input(id, Role.operand)?)?).name
-			}
-			if name > all_memory && name < g.memory_base {
-				latest.set(name - all_memory, id)?
-			}
+		name := node.name
+		local_load := node.kind == Kind.load && !node.indirect
+		if local_load {
+			name = 0
 		}
 		next := node.inputs
 		var count int64
@@ -148,7 +161,10 @@ func verify(g Graph, s Schedule, @borrow_mut marks byte[], @borrow_mut incoming 
 				checked(count++)?
 			}
 			if arg.role == Role.condition {
-				check_condition(g, s, arg.value, node.at)?
+				check_condition(g, s, definition, node.at)?
+			} else if local_load && arg.role == Role.operand {
+				name = definition.name
+				local_load = false
 			}
 			if definition.kind == Kind.entry && definition.name > all_memory && definition.name < g.memory_base &&
 				node.kind != Kind.phi && arg.role != Role.memory && arg.role != Role.region {
@@ -160,11 +176,17 @@ func verify(g Graph, s Schedule, @borrow_mut marks byte[], @borrow_mut incoming 
 			if node.at >= 0 && definition.at == node.at && arg.value >= id {
 				return_err Error.box(f"forward SSA dependency v{arg.value} at the same site as v{id}"?)?
 			}
-			if !g.dom.dominates(definition.block, block)? ||
-				(node.kind != Kind.phi && definition.block == block && definition.at > node.at) {
+			local := node.kind != Kind.phi && definition.block == block
+			if (local && definition.at > node.at) || (!local && !g.dom.dominates(definition.block, block)?) {
 				return_err Error.box(f"v{arg.value} in block {definition.block} does not dominate v{id} in block {block}"?)?
 			}
 			next = arg.next_input
+		}
+		if node.replacement != 0 {
+			verify_replacement(g, s, node, id, latest)?
+		}
+		if node.at >= 0 && name > all_memory && name < g.memory_base {
+			latest.set(name - all_memory, id)?
 		}
 		if node.kind == Kind.phi {
 			var expected int64

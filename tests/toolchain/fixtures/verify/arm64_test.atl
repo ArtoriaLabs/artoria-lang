@@ -1,0 +1,103 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Check flag consumers on both edges and the final patched destination.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L615-L619
+
+from compiler.backend.arm64.conditions import Condition, patch
+from compiler.backend.arm64.encoding import result
+from compiler.backend.arm64.select.liveness import Uses
+from compiler.backend.arm64.select.region import finish_branch
+from compiler.backend.arm64.select.word import Word, select
+from compiler.backend.risc.text import Text
+from compiler.backend.unit import Unit
+from compiler.ir.graph import Control
+from std.codegen.lanes import Lane
+from std.codegen.program import Function, Output
+from std.codegen.steps import Args, Cond, Operation, Step
+from std.testing import Optimization, UnitTests
+
+@test
+const units = UnitTests{inputs: "", optimization: Optimization.O2, verify_ir: true}
+
+enum Successor {
+	@default no_use, use, redefine, call
+}
+
+@private
+func successor(@borrow_mut steps List<Step>, path Successor) Result {
+	if path == Successor.redefine {
+		steps.append(Step{op: Operation.compare, args: Args.immediate, dst: Lane.result, width: 8, value: 3})?
+	}
+	if path == Successor.use || path == Successor.redefine {
+		steps.append(Step{op: Operation.set_if, cc: Cond.less, dst: Lane.result})?
+	} else if path == Successor.call {
+		steps.append(Step{op: Operation.argument, dst: Lane.result, width: 8})?
+		steps.append(Step{op: Operation.call, value: 1})?
+	}
+	steps.append(Step{op: Operation.ret})?
+}
+
+@private
+func verify_branch(test Step, cc Cond, fallthrough, taken Successor, fused bool) Result<void, Error> {
+	scoped unit := Unit.new()?
+	scoped cfg := Control.new()?
+	scoped uses := Uses.new()?
+	scoped words := List<Word>.new()?
+	unit.program.labels = 1
+	branch := Step{op: Operation.branch, cc: cc, value: 1}
+	unit.program.steps.append(test)?
+	unit.program.steps.append(branch)?
+	successor(unit.program.steps, fallthrough)?
+	unit.program.steps.append(Step{op: Operation.label, value: 1})?
+	successor(unit.program.steps, taken)?
+	fn := Function{end: unit.program.steps.len, output: Output.integer}
+	cfg.build(unit.program, fn)?
+	uses.analyze(cfg, unit.program.steps, fn)?
+
+	scoped code := Text.new(unit)?
+	if item := select(code.frame, test)? {
+		words.append(item)?
+	} else {
+		return_err Error.literal("expected a register comparison")
+	}
+	var mode Condition
+	finish_branch(code, words, 1, uses, mode, branch)?
+	assert(code.branches.len == 1 && words.len == 0)?
+	fix := code.branches.at(0)?
+	code.emit(0xd65f03c0) // RET on the fallthrough edge
+	code.mark(1)?
+	patch(code)?
+	op := code.code.read_le<uint32>(fix.at)?
+	assert(((op >> 5) & 0x7ffff) == 2)?
+	if fused {
+		assert(fix.at == 0 && (op & 0x7e000000) == 0x34000000)?
+		assert((op & 31) == result && (op >> 31 != 0) == (test.width == 8))?
+		assert(((op >> 24) & 1 != 0) == (cc == Cond.unequal || cc == Cond.above))?
+	} else {
+		assert(fix.at == 4 && (op & 0xff000010) == 0x54000000)?
+	}
+}
+
+@test
+func branch_predicate_lifetime() Result<void, Error> {
+	widths := byte[2]{4, 8}
+	for width in widths {
+		masked := Step{op: Operation.test, args: Args.pair, dst: Lane.result, src: Lane.result, width: width}
+		compare := Step{op: Operation.compare, args: Args.immediate, dst: Lane.result, width: width}
+		inputs := Step[2]{masked, compare}
+		for input in inputs {
+			verify_branch(input, Cond.equal, Successor.no_use, Successor.call, true)?
+			verify_branch(input, Cond.unequal, Successor.redefine, Successor.no_use, true)?
+			verify_branch(input, Cond.equal, Successor.no_use, Successor.use, false)?
+			verify_branch(input, Cond.unequal, Successor.use, Successor.redefine, false)?
+			verify_branch(input, Cond.greater, Successor.no_use, Successor.no_use, false)?
+		}
+		verify_branch(compare, Cond.above, Successor.call, Successor.no_use, true)?
+		verify_branch(masked, Cond.above, Successor.call, Successor.no_use, false)?
+		masked.src = Lane.arg1
+		compare.value = 1
+		verify_branch(masked, Cond.equal, Successor.no_use, Successor.no_use, false)?
+		verify_branch(compare, Cond.equal, Successor.no_use, Successor.no_use, false)?
+	}
+}

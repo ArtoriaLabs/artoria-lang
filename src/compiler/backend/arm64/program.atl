@@ -13,7 +13,7 @@ from compiler.backend.arm64.linux import kernel_calls
 from compiler.backend.arm64.vector import floating
 from compiler.backend.arm64.select.diamond import diamond
 from compiler.backend.arm64.select.word import Word, select
-from compiler.backend.arm64.select.region import flush
+from compiler.backend.arm64.select.region import flush, finish_branch
 from compiler.backend.arm64.select.liveness import Uses, lanes
 from compiler.ir.policy import Level
 from compiler.backend.arm64.windows import Unwind, probe
@@ -44,8 +44,48 @@ func parameter(@borrow_mut t Text, step Step, dst uint32) Result<void, Error> {
 	}
 }
 
+// Only a leaf that keeps LR, SP and all nonvolatile registers intact
+// can omit the frame. The same decision drives stack accounting and
+// Windows unwind metadata. Debuggers retain the frame chain.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/internal/obj/arm64/obj7.go#L552-L576
+// https://learn.microsoft.com/en-us/cpp/build/arm64-exception-handling#pdata-records
 @private
-func instruction(@borrow_mut t Text, @borrow step Step, output Output, @borrow_mut mode Condition) Result<void, Error> {
+func save_frame(@borrow_mut t Text, windows, required bool) Result<int64> {
+	if !required && t.frame.size == 0 && t.frame.saved == 0 && !t.frame.live.needs_frame {
+		return 0
+	}
+	t.emit(0xa9bf7bfd)
+	offset(t, fp, sp, 0)
+	@readonly pairs := (t.frame.saved + 1) >> 1
+	for i in int64(0)..pairs {
+		reg := uint32(19) + (uint32(pairs - 1 - i) << 1)
+		// STP Xn, Xn+1, [SP, #-16]!
+		t.emit(0xa9bf03e0 | ((reg + 1) << 10) | reg)
+	}
+	if windows && t.frame.size >= 4096 {
+		probe(t, t.frame.size)
+	} else {
+		offset(t, sp, sp, -t.frame.size)
+	}
+	return checked(t.frame.size + (pairs + 1) * 16)
+}
+
+@private
+func restore_frame(@borrow_mut t Text) {
+	pairs := (t.frame.saved + 1) >> 1
+	if t.frame.size != 0 {
+		offset(t, sp, fp, pairs * -16)
+	}
+	for i in int64(0)..pairs {
+		reg := uint32(19) + (uint32(i) << 1)
+		// LDP Xn, Xn+1, [SP], #16
+		t.emit(0xa8c103e0 | ((reg + 1) << 10) | reg)
+	}
+	t.emit(0xa8c17bfd)
+}
+
+@private
+func instruction(@borrow_mut t Text, @borrow step Step, output Output, framed bool, @borrow_mut mode Condition) Result<void, Error> {
 	dst := register(step.dst)
 	src := register(step.src)
 	if step.args == Args.load || step.args == Args.store || step.args == Args.memory_immediate {
@@ -86,16 +126,9 @@ func instruction(@borrow_mut t Text, @borrow step Step, output Output, @borrow_m
 			if output == Output.integer || output == Output.pair {
 				copy(t, 0, result)
 			}
-			pairs := (t.frame.saved + 1) >> 1
-			if t.frame.size != 0 {
-				offset(t, sp, fp, pairs * -16)
+			if framed {
+				restore_frame(t)
 			}
-			for i in int64(0)..pairs {
-				reg := uint32(19) + (uint32(i) << 1)
-				// LDP Xn, Xn+1, [SP], #16
-				t.emit(0xa8c103e0 | ((reg + 1) << 10) | reg)
-			}
-			t.emit(0xa8c17bfd)
 			t.emit(0xd65f03c0)
 		case .volatile_load, .volatile_store:
 			memory(t, dst, src, 0, step.width, step.op == Operation.volatile_store, false, false)?
@@ -138,20 +171,9 @@ func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, index int64,
 		bank.saved = 8
 	}
 	t.allocate(u, fn, bank)?
-	t.emit(0xa9bf7bfd)
-	offset(t, fp, sp, 0)
-	@readonly pairs := (t.frame.saved + 1) >> 1
-	u.stack.record(index, checked(t.frame.size + (pairs + 1) * 16)?)?
-	for i in int64(0)..pairs {
-		reg := uint32(19) + (uint32(pairs - 1 - i) << 1)
-		// STP Xn, Xn+1, [SP, #-16]!
-		t.emit(0xa9bf03e0 | ((reg + 1) << 10) | reg)
-	}
-	if unwind.section != 0 && t.frame.size >= 4096 {
-		probe(t, t.frame.size)
-	} else {
-		offset(t, sp, sp, -t.frame.size)
-	}
+	frame_bytes := save_frame(t, unwind.section != 0, u.settings.debug || u.settings.level == Level.off)?
+	framed := frame_bytes != 0
+	u.stack.record(index, frame_bytes)?
 	var mode Condition
 	if u.settings.debug {
 		t.writer.prologue_end(u.obj)?
@@ -172,30 +194,34 @@ func procedure(@borrow_mut t Text, @borrow_mut u Unit, fn Function, index int64,
 				words.append(word)?
 				continue
 			}
+			if precise && step.op == Operation.branch {
+				if join := diamond(t, uses, u.program.steps, at, step, mode, indexed, words)? {
+					at = join
+				} else {
+					finish_branch(t, words, position, uses, mode, step)?
+				}
+				continue
+			}
 			if words.len != 0 {
 				needed := precise ? uses.before(position)? : lanes
 				flush(t, words, position, needed, mode)?
-			}
-			if precise && step.op == Operation.branch {
-				if join := diamond(t, uses, u.program.steps, at, step, mode, indexed)? {
-					at = join
-					continue
-				}
 			}
 		}
 		if step.op == Operation.location {
 			t.location(u.cache, u.obj, step.target, step.value)?
 			continue
 		}
-		instruction(t, step, fn.output, mode)?
-		if step.op == Operation.ret && unwind.section != 0 {
+		instruction(t, step, fn.output, framed, mode)?
+		if framed && step.op == Operation.ret && unwind.section != 0 {
 			unwind.exits.append(int64(t.code.len) - 8)?
 		}
 	}
 	if words.len != 0 {
 		flush(t, words, fn.end, lanes, mode)?
 	}
-	unwind.record(u.obj, t, start)?
+	if framed {
+		unwind.record(u.obj, t, start)?
+	}
 }
 
 func encode(@borrow_mut u Unit) Result<void, Error> {
