@@ -1,72 +1,163 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Join adjacent regions only when there is no other entry to the
-// successor. As in LLVM, a jump table target is an explicit edge.
-// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/BasicBlockUtils.cpp#L255-L278
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssacompile/fuse.go#L193-L228
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/BranchFolding.cpp#L1443-L1467
 
 from compiler.ir.steps import Cond, Operation, Step
-from std.codegen.program import Program
+from compiler.ir.schedule import Schedule
 
-// Scheduling has put cold paths and typed transfers in execution order.
-// No instruction (including a transfer) may separate a jump and its label.
-// Leave the positions intact so all transfer origins stay valid.
-func merge_fallthrough(@borrow_mut code Program, @borrow_mut targets List<bool>) Result {
-	if code.labels == 0 {
-		return
-	}
-	// Labels are compiler-issued, consecutive across the compilation unit.
-	// Grow once per new range and clear only the current function's labels.
-	if targets.len <= code.labels {
-		targets.resize(checked(usize(code.labels) + 1)?)?
-	}
-	for i in 0..code.steps.len {
-		switch code.steps[i].op {
-			case Operation.jump, Operation.branch:
-				label := code.steps[i].value
-				next := i + 1
-				if next < code.steps.len {
-					@readonly following := code.steps[next]
-					if following.op == Operation.label && following.value == label {
-						code.steps[i] = Step{}
-						continue
-					}
-					// A conditional followed immediately by a jump cannot
-					// have another entry into that jump. Let the taken path
-					// fall through by reversing the test before indexing edges.
-					// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/BranchFolding.cpp#L1557-L1571
-					if following.op == Operation.jump && code.steps[i].op == Operation.branch &&
-							code.steps[i].cc != Cond.none {
-						if following.value == label {
-							code.steps[i] = Step{}
-							continue
-						}
-						after := next + 1
-						if after < code.steps.len && code.steps[after].op == Operation.label &&
-								code.steps[after].value == label {
-							label = following.value
-							code.steps[i].cc = code.steps[i].cc.inverse()
-							code.steps[i].value = label
-							code.steps[next] = Step{}
-						}
-					}
+@private
+enum Visit: byte {
+	@default unseen, active, done
+}
+
+struct Target {
+	var next int64
+	var visit Visit
+	var live bool
+}
+
+// A hole in the control stream can still execute a typed transfer.
+// Neither transfers nor debug locations are transparent to this pass.
+@private @no_heap
+func index_targets(s Schedule, @borrow_mut targets List<Target>) Result {
+	var next int64
+	for i in 0..s.control.steps.len {
+		at := s.control.steps.len - 1 - i
+		@borrow step := s.control.steps[at]
+		switch step.op {
+			case .label:
+				targets.set(step.value, Target{next: next})?
+				next = step.value
+			case .jump:
+				next = step.value
+			case .omit:
+				if s.origins.at(at)? != 0 {
+					next = 0
 				}
-				targets.set(label, true)?
-			case Operation.jump_table:
-				@borrow step := code.steps[i]
+			default:
+				next = 0
+		}
+	}
+}
+
+// An empty block has at most one successor. Stop at a real operation,
+// a resolved suffix or the first repeated label. Compress the path on
+// the second walk. A cycle keeps one representative and its back edge.
+// Each forwarding label is visited at most twice over the whole function.
+@private @no_heap
+func destination(@borrow_mut targets List<Target>, start int64) Result<int64> {
+	var current int64 = start
+	for {
+		@borrow_mut item := targets.at_mut(current)?
+		if item.visit == Visit.done {
+			current = item.next
+			break
+		}
+		if item.next == 0 || item.visit == Visit.active {
+			break
+		}
+		item.visit = Visit.active
+		current = item.next
+	}
+	end := current
+	current = start
+	for {
+		@borrow_mut item := targets.at_mut(current)?
+		if item.visit != Visit.active {
+			break
+		}
+		current = item.next
+		item.visit = Visit.done
+		item.next = end
+	}
+	(targets.at_mut(end)?).live = true
+	return end
+}
+
+@private @no_heap
+func redirect(@borrow_mut steps List<Step>, @borrow_mut targets List<Target>) Result {
+	for @borrow_mut step in steps {
+		switch step.op {
+			case .jump, .branch:
+				step.value = destination(targets, step.value)?
+			case .jump_table:
+				// Tables address a consecutive range of label IDs.
 				for offset in 0..step.target {
-					targets.set(unchecked(step.value + offset), true)?
+					(targets.at_mut(checked(step.value + offset)?)?).live = true
 				}
 		}
 	}
-	for @borrow_mut step in code.steps {
-		if step.op == Operation.label {
-			@borrow_mut live := targets.at_mut(step.value)?
-			if live {
-				live = false
-			} else {
-				step = Step{}
+}
+
+// Retain instruction indices so all typed transfer origins stay valid.
+// Only an immediately preceding test can own the following jump.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/CodeGen/BranchFolding.cpp#L1557-L1571
+@private @no_heap
+func fold(@borrow_mut steps Step[], origins int64[], targets Target[]) Result<usize> {
+	var previous Operation
+	var last, test_at, limit usize
+	var paired bool
+	for i in 0..steps.len {
+		op := steps[i].op
+		if op == Operation.omit && origins.at(i)? == 0 {
+			continue
+		}
+		if op == Operation.label {
+			label := steps[i].value
+			if !(targets.at(label)?).live {
+				steps[i] = Step{}
+				continue
+			}
+			if previous == Operation.jump || previous == Operation.branch {
+				target := (steps.at(last)?).value
+				if target == label {
+					steps.set(last, Step{})?
+				} else if previous == Operation.jump && paired {
+					@borrow_mut branch := steps.at_mut(test_at)?
+					if branch.value == label && branch.cc != Cond.none {
+						branch.cc = branch.cc.inverse()
+						branch.value = target
+						steps.set(last, Step{})?
+					}
+				}
+			}
+		} else if op == Operation.jump {
+			if previous == Operation.jump || previous == Operation.ret || previous == Operation.jump_table {
+				steps[i] = Step{}
+				continue
+			}
+			paired = previous == Operation.branch
+			if paired {
+				test_at = last
+				if (steps.at(last)?).value == steps[i].value {
+					steps.set(last, Step{})?
+					paired = false
+				}
 			}
 		}
+		previous = op
+		last = i
+		limit = i + 1
 	}
+	return limit
+}
+
+func merge_fallthrough(@borrow_mut s Schedule, @borrow_mut targets List<Target>) Result {
+	if s.control.labels == 0 {
+		return
+	}
+	// Labels are compiler-issued, consecutive across the compilation
+	// unit. Reset only entries defined by this function.
+	if targets.len <= s.control.labels {
+		targets.resize(checked(usize(s.control.labels) + 1)?)?
+	}
+	index_targets(s, targets)?
+	redirect(s.control.steps, targets)?
+	// Redirecting the last outlined block can leave only empty
+	// placeholders after a terminator. A graph must end at a terminator.
+	limit := fold(s.control.steps.view_mut(), s.origins.view(), targets.view())?
+	s.control.steps.truncate(limit)?
+	s.origins.truncate(limit)?
 }
