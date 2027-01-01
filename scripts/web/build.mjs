@@ -26,7 +26,7 @@ for (const path of paths.sort()) {
 	}
 }
 await writeFile(join(destination, "stdlib.json"), JSON.stringify(sources))
-for (const path of ["runtime.mjs", "files.mjs", "compiler.mjs", "worker.mjs", "playground.mjs", "editor.mjs", "index.html"]) {
+for (const path of ["runtime.mjs", "files.mjs", "handles.mjs", "compiler.mjs", "worker.mjs", "playground.mjs", "editor.mjs", "index.html"]) {
 	await copyFile(join(here, path), join(destination, path))
 }
 console.log(`Built ATL playground at ${destination}`)
