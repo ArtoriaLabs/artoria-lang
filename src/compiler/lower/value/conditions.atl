@@ -2,19 +2,19 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.lower.context import Lowering
-from compiler.ir.code import Code
+from compiler.ir.code import Code, Junction
 from compiler.ir.values.branches import Branch, materialize, plan, branch_on_test
 from compiler.ir.values.machine import branch_zero, branch_nonzero
 from compiler.ir.values.ranges import join_equalities
 from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.analysis.constants import boolean
-from compiler.frontend.analysis.paths import save
+from compiler.frontend.analysis.paths import Checkpoint, save
 from compiler.frontend.analysis.state import refine
 from compiler.lower.ownership import release
 from compiler.lower.value.expressions import eval
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.operators import Operator
-from compiler.frontend.syntax.tree import Hint, Op, Node
+from compiler.frontend.syntax.tree import Hint, Op
 from compiler.frontend.types.model import Info, Model, Form
 
 func predicate(m Model, id int64, @borrow value Value) Result<Value, Error> {
@@ -47,7 +47,7 @@ func emit_condition(@borrow_mut m Lowering, @borrow_mut c Code, id int64, branch
 	if n.op == Op.binary {
 		op := m.tree.token(n.token).operator
 		if op == Operator.logical_and || op == Operator.logical_or {
-			return short_circuit(m, c, id, n, op == Operator.logical_or, branch_on_true, target)?
+			return short_circuit(m, c, id, op, branch_on_true, target)?
 		}
 	}
 	start := c.temps.len
@@ -69,43 +69,105 @@ func emit_condition(@borrow_mut m Lowering, @borrow_mut c Code, id int64, branch
 	return null
 }
 
+// Both sides of a homogeneous tree can use the same fall-through state.
+// Like Go's condBranch, send each short-circuit edge to the caller's
+// destination, even when the expression has explicit parentheses.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssagen/ssa.go#L4474-L4504
 @private
-func short_circuit(@borrow_mut m Lowering, @borrow_mut c Code, id int64, @borrow n Node,
-					stop, branch_on_true bool, target int64) Result<bool?, Error> {
-	// && stops on false, || on true. If that is the caller's fall-through,
-	// skip the right operand with a local jump.
-	skip := stop == branch_on_true ? target : c.label()
-	at := isize(c.frame.body.len)
-	first := c.frame.moves.len
-	slot := c.next_slot
-	if known := condition(m, c, n.left, stop, skip)? {
-		if known == stop {
-			return stop
+func short_circuit(@borrow_mut m Lowering, @borrow_mut c Code, id int64, op Operator,
+					direction bool, target int64) Result<bool?, Error> {
+	stop := op == Operator.logical_or
+	base_depth := c.junctions.len
+	var exits Checkpoint
+	var split_seen, changed bool
+	for {
+		n := m.tree.node(id)
+		if n.op == Op.binary && m.tree.token(n.token).operator == op {
+			skip := stop == direction ? target : c.label()
+			c.junctions.append(Junction{
+				id: id, skip: skip, target: target, direction: direction,
+				at: isize(c.frame.body.len), first: c.frame.moves.len, slot: c.next_slot,
+			})?
+			id = n.left
+			direction = stop
+			target = skip
+			continue
 		}
-		return condition(m, c, n.right, branch_on_true, target)
-	}
-	before := save(c.flow)?
-	refine(m, c.flow, n.left, !stop)?
-	mutations := c.flow.mutations
-	shared := c.flow.shared_writes
-	if known := condition(m, c, n.right, branch_on_true, target)? {
-		if known == branch_on_true {
-			c.jump(target)
+
+		// A further test can only narrow the continuing path. Its exit
+		// is covered by the previous one unless evaluation had effects.
+		writes := c.flow.locals.writes
+		facts := c.flow.relations.head
+		mutations := c.flow.mutations
+		shared := c.flow.shared_writes
+		known := condition(m, c, id, direction, target)?
+		if split_seen && (writes != c.flow.locals.writes || facts != c.flow.relations.head ||
+				mutations != c.flow.mutations || shared != c.flow.shared_writes || c.flow.release.root != 0) {
+			changed = true
+		}
+
+		for {
+			if c.junctions.len == base_depth {
+				if split_seen {
+					exits.join(m, c.flow)?
+					exits.discard(c.flow)?
+				}
+				return known
+			}
+			parent := c.junctions.pop()?
+			if parent.right {
+				finish_pair(m, c, parent, known)?
+				known = null
+				continue
+			}
+			if value := known {
+				if value == stop {
+					// The whole pair is constant. Its right operand is dead.
+					continue
+				}
+			} else {
+				if !split_seen {
+					exits = save(c.flow)?
+					split_seen = true
+				} else if changed {
+					exits.include(m, c.flow, keep_fallthrough: true)?
+					changed = false
+				}
+				// Earlier leaves already hold on this path. Only the leaf
+				// just evaluated needs a new assumption.
+				refine(m, c.flow, id, !stop)?
+				parent.right = true
+				parent.mutations = c.flow.mutations
+				parent.shared = c.flow.shared_writes
+				c.junctions.append(parent)?
+			}
+			id = m.tree.node(parent.id).right
+			target = parent.target
+			direction = parent.direction
+			break
 		}
 	}
-	if c.flow.mutations != mutations || c.flow.shared_writes != shared {
-		m.details.set(unchecked(id + m.shift), Info{
-			stale: c.flow.mutations != mutations, shared_stale: c.flow.shared_writes != shared,
-		})?
+}
+
+@private
+func finish_pair(@borrow_mut m Lowering, @borrow_mut c Code, @borrow parent Junction, known bool?) Result {
+	if value := known {
+		if value == parent.direction {
+			c.jump(parent.target)
+		}
 	}
-	joined := c.optimizing && !c.checking && !c.failed() && isize(c.frame.body.len) == at + 2 &&
-		join_equalities(c, at, first, slot, skip, target)?
-	if !joined && skip != target {
-		c.mark(skip)
+	stale := c.flow.mutations != parent.mutations
+	shared := c.flow.shared_writes != parent.shared
+	if stale || shared {
+		m.details.set(checked(parent.id + m.shift)?, Info{stale: stale, shared_stale: shared})?
 	}
-	before.join(m, c.flow)?
-	before.discard(c.flow)?
-	return null
+	if c.optimizing && !c.checking && !c.failed() && isize(c.frame.body.len) == checked(parent.at + 2)? &&
+			join_equalities(c, parent.at, parent.first, parent.slot, parent.skip, parent.target)? {
+		return
+	}
+	if parent.skip != parent.target {
+		c.mark(parent.skip)
+	}
 }
 
 func split(@borrow_mut m Lowering, @borrow_mut c Code, id int64, has_else bool, measured Hint = Hint.neutral, fold_literal bool = false) Result<Branch, Error> {

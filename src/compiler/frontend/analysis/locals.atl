@@ -1,0 +1,245 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// First-write logging follows the checkpoint principle in Go's SSA poset.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/poset.go#L1052-L1074
+from std.generics import Integer
+from std.errors import CommonError
+from std.contracts import ensures
+from std.memory.layout import max_elements
+from compiler.frontend.analysis.bindings import Local
+from compiler.frontend.analysis.dependencies import Dependencies
+from compiler.frontend.analysis.metrics import FlowMetrics
+from compiler.frontend.analysis.merge import merge
+from compiler.frontend.types.model import Model
+
+// A fork tracks only the bindings visible at entry. New declarations
+// leave with their lexical scope, including pattern and switch bindings.
+struct Mark {
+	var start, limit, arms usize
+}
+
+enum Arm {
+	@default entry, exit
+}
+
+// previous links to a containing fork's change for the same slot. The
+// original value never changes. A switch with dynamic labels may grow
+// its entry state independently of the union of its continuing arms.
+@private
+struct Change {
+	var slot, previous, entry, exit usize
+
+	@pure @inline
+	func saved(side Arm) usize => side == Arm.entry ? this.entry : this.exit
+}
+
+@no_copy
+struct Locals {
+	@private var values List<Local>
+	@private var heads List<usize>
+	@private var changes List<Change>
+	@private var originals, arms List<Local>
+	@private var active Mark
+	@private_set var writes usize
+	var metrics FlowMetrics
+
+	@no_heap
+	func new() {
+		pending this.values = List<Local>.new()?
+		pending this.heads = List<usize>.new()?
+		pending this.changes = List<Change>.new()?
+		pending this.originals = List<Local>.new()?
+		pending this.arms = List<Local>.new()?
+	}
+
+	@no_heap
+	func destroy() {
+		this.arms.destroy()
+		this.originals.destroy()
+		this.changes.destroy()
+		this.heads.destroy()
+		this.values.destroy()
+	}
+
+	@no_heap
+	func clear() {
+		this.writes = 0
+		this.active = Mark{}
+		this.values.clear()
+		this.heads.clear()
+		this.changes.clear()
+		this.originals.clear()
+		this.arms.clear()
+	}
+
+	@ensures(return <= max_elements<Local>())
+	@operator(len) @pure @inline
+	func len() usize => this.values.len
+
+	@operator(view) @pure @inline
+	func view() @borrow(this) Local[] => this.values.view()
+
+	@pure @inline
+	func at<I Integer>(index I) Result<@borrow(this) Local> => this.values.at(index)
+
+	@pure @inline
+	func get<I Integer>(index I) @borrow(this) Local? => this.values.get(index)
+
+	func append(@borrow value Local) Result => this.values.append(value)
+
+	@no_heap
+	func truncate(keep usize) Result {
+		if unlikely(keep < this.active.limit) {
+			return_err CommonError.Bounds
+		}
+		return this.values.truncate(keep)
+	}
+
+	// Reserve one record per possible first write at the fork. This
+	// keeps writes allocation-free. The capacity is reused across bodies.
+	func begin() Result<Mark> {
+		if this.heads.len < this.values.len {
+			this.heads.resize(this.values.len)?
+		}
+		required := checked(this.changes.len + this.values.len)?
+		this.changes.reserve(required)?
+		this.originals.reserve(required)?
+		parent := this.active
+		this.active = Mark{start: this.changes.len, limit: this.values.len, arms: this.arms.len}
+		return parent
+	}
+
+	@private @no_heap
+	func remember(index usize) Result {
+		checked(this.writes++)?
+		previous := this.heads.at(index)?
+		if previous > this.active.start {
+			return
+		}
+		this.originals.append_reserved(this.values.at(index)?)?
+		this.changes.append_reserved(Change{slot: index, previous: previous})?
+		this.heads.set(index, this.changes.len)?
+		if this.metrics.enabled {
+			checked(this.metrics.copied++)?
+		}
+	}
+
+	@no_heap @inline
+	func at_mut<I Integer>(index I) Result<@borrow_mut(this) Local> {
+		if unlikely(index < 0) {
+			return_err CommonError.Bounds
+		}
+		pos := usize(index)
+		if pos < this.active.limit {
+			this.remember(pos)?
+		}
+		return this.values.at_mut(pos)
+	}
+
+	@no_heap @inline
+	func set<I Integer>(index I, @borrow value Local) Result {
+		@borrow_mut slot := this.at_mut(index)?
+		slot = value
+	}
+
+	// Unchanged bindings inherit their original value, even if the
+	// first write occurs later while checking an alternative.
+	func capture() Result {
+		for i in this.active.start..this.changes.len {
+			@borrow_mut item := this.changes[i]
+			this.arms.append(this.values.at(item.slot)?)?
+			item.exit = this.arms.len
+		}
+		if this.metrics.enabled {
+			this.metrics.copied = checked(this.metrics.copied + (this.changes.len - this.active.start))?
+		}
+	}
+
+	@private @pure @inline
+	func saved(index, extra usize) Result<@borrow(this) Local> {
+		if extra == 0 {
+			return this.originals.at(index)
+		}
+		return this.arms.at(extra - 1)
+	}
+
+	@no_heap
+	func restore(side Arm) Result {
+		if unlikely(this.values.len != this.active.limit) {
+			return_err CommonError.Bounds
+		}
+		for i in this.active.start..this.changes.len {
+			item := this.changes[i]
+			this.values.set(item.slot, this.saved(i, item.saved(side))?)?
+		}
+		if this.metrics.enabled {
+			this.metrics.restored = checked(this.metrics.restored + (this.changes.len - this.active.start))?
+		}
+	}
+
+	func join(m Model, @borrow_mut sets Dependencies, side Arm) Result<void, Error> {
+		for i in this.active.start..this.changes.len {
+			item := this.changes[i]
+			@borrow_mut local := this.values.at_mut(item.slot)?
+			extra := item.saved(side)
+			if extra == 0 {
+				merge(m, sets, local, this.originals.at(i)?)?
+			} else {
+				merge(m, sets, local, this.arms.at(extra - 1)?)?
+			}
+		}
+		if this.metrics.enabled {
+			this.metrics.merged = checked(this.metrics.merged + (this.changes.len - this.active.start))?
+		}
+	}
+
+	func include(m Model, @borrow_mut sets Dependencies, side Arm) Result<void, Error> {
+		for i in this.active.start..this.changes.len {
+			item := this.changes[i]
+			extra := item.saved(side)
+			current := this.values.at(item.slot)?
+			merge(m, sets, current, this.saved(i, extra)?)?
+			if extra != 0 {
+				this.arms.set(extra - 1, current)?
+			} else {
+				this.arms.append(current)?
+				if side == Arm.entry {
+					this.changes[i].entry = this.arms.len
+				} else {
+					this.changes[i].exit = this.arms.len
+				}
+				if this.metrics.enabled {
+					checked(this.metrics.copied++)?
+				}
+			}
+		}
+		if this.metrics.enabled {
+			this.metrics.merged = checked(this.metrics.merged + (this.changes.len - this.active.start))?
+		}
+	}
+
+	// Commit a nested fork in place. Pass the first value of each slot
+	// up exactly once. Older parent snapshots must remain intact.
+	@no_heap
+	func finish(parent Mark) Result {
+		next := this.active.start
+		for i in this.active.start..this.changes.len {
+			item := this.changes.at(i)?
+			if item.slot < parent.limit && item.previous <= parent.start {
+				if i != next {
+					this.originals.set(next, this.originals.at(i)?)?
+				}
+				this.changes.set(next, Change{slot: item.slot, previous: item.previous})?
+				checked(next++)?
+				this.heads.set(item.slot, next)?
+			} else {
+				this.heads.set(item.slot, item.previous)?
+			}
+		}
+		this.changes.truncate(next)?
+		this.originals.truncate(next)?
+		this.arms.truncate(this.active.arms)?
+		this.active = parent
+	}
+}

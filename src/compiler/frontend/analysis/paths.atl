@@ -1,28 +1,33 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-from compiler.frontend.syntax.diagnostics import Reason
-from compiler.frontend.analysis.bindings import Local, Storage
+from compiler.frontend.analysis.bindings import Storage
 from compiler.frontend.analysis.flow import Flow
-from compiler.frontend.analysis.dependencies import Dependencies
-from compiler.frontend.types.model import Model, Form, Mode
+from compiler.frontend.analysis.locals import Arm, Mark
+from compiler.frontend.types.model import Model
 
-// Branches and loop edges share a stack. Offsets survive growth while
-// evaluating nested expressions. Only locals live at the fork can rejoin.
+// One journal per fork. The entry and the union of continuing arms
+// share a slot index but carry independent proof and ownership state.
 struct Checkpoint {
-	var start, count usize
+	var parent Mark
+	var count usize
+	var side Arm
 	var relations int64
 	var cpu uint32
 	var outstanding Storage
 
 	@readonly
+	func capture(@borrow_mut flow Flow) Result<Checkpoint> {
+		flow.locals.capture()?
+		return snapshot(flow, this.parent, Arm.exit)
+	}
+
+	@readonly
 	func restore(@borrow_mut flow Flow) Result {
-		state := flow.paths.slice(this.start, unchecked(this.start + this.count))?
 		flow.relations.restore(this.relations)?
 		flow.cpu = this.cpu
 		flow.release.outstanding = this.outstanding
-		flow.locals.clear()
-		flow.locals.extend(state)?
+		flow.locals.restore(this.side)?
 		flow.restore_guards()?
 	}
 
@@ -33,74 +38,43 @@ struct Checkpoint {
 		if flow.release.root != 0 {
 			flow.release.outstanding = flow.sets.combine(flow.release.outstanding, this.outstanding)?
 		}
-		return combine(m, flow.sets, flow.locals, flow.paths, this.start)
+		return flow.locals.join(m, flow.sets, this.side)
+	}
+
+	// Add another path to the saved union. Switch labels continue with
+	// the joined facts. A short-circuit exit leaves the other operand's
+	// fall-through facts in place.
+	func include(m Model, @borrow_mut flow Flow, keep_fallthrough bool = false) Result<void, Error> {
+		current := flow.relations.head
+		flow.relations.join(m, this.relations)?
+		this.relations = flow.relations.head
+		if keep_fallthrough {
+			flow.relations.restore(current)?
+		}
+		this.cpu &= flow.cpu
+		if flow.release.root != 0 {
+			this.outstanding = flow.sets.combine(this.outstanding, flow.release.outstanding)?
+		}
+		flow.locals.include(m, flow.sets, this.side)?
 	}
 
 	@readonly @no_heap
-	func discard(@borrow_mut flow Flow) Result => flow.paths.truncate(this.start)
+	func discard(@borrow_mut flow Flow) Result => flow.locals.finish(this.parent)
 }
 
-@private
-func combine(m Model, @borrow_mut sets Dependencies, @borrow_mut locals List<Local>, paths List<Local>, start usize) Result<void, Error> {
-	i := start
-	for @borrow_mut local in locals {
-		merge(m, sets, local, paths.at(i)?)?
-		unchecked(i++)
+@private @no_heap
+func snapshot(@borrow_mut flow Flow, parent Mark, side Arm) Result<Checkpoint> {
+	if flow.locals.metrics.enabled {
+		checked(flow.locals.metrics.checkpoints++)?
+		flow.locals.metrics.live = checked(flow.locals.metrics.live + flow.locals.len)?
+	}
+	return Checkpoint{
+		parent: parent, count: flow.locals.len, side: side, relations: flow.relations.head,
+		cpu: flow.cpu, outstanding: flow.release.outstanding,
 	}
 }
 
 func save(@borrow_mut flow Flow) Result<Checkpoint> {
-	state := Checkpoint{
-		start: flow.paths.len, count: flow.locals.len, relations: flow.relations.head,
-		cpu: flow.cpu, outstanding: flow.release.outstanding,
-	}
-	flow.paths.extend(flow.locals)?
-	return state
-}
-
-func merge(m Model, @borrow_mut sets Dependencies, @borrow_mut local Local, @borrow other Local) Result<void, Error> {
-	if local.guard_rank != other.guard_rank {
-		return_err m.tree.issue(local.token, Reason.unbalanced, "outstanding ownership and initialization order must agree on paths that rejoin")
-	}
-	if local.field != 0 && local.dead != other.dead {
-		if local.value.mode != Mode.plain {
-			return_err m.tree.issue(local.token, Reason.unbalanced, "field ownership differs between branches")
-		}
-		local.dead = true
-	}
-	if local.value.form == Form.result && local.dead != other.dead {
-		if (local.dead && other.handled) || (other.dead && local.handled) {
-			local.dead = true
-		} else {
-			return_err m.tree.error_at(local.token, "unhandled Result on one branch")
-		}
-	} else if (local.value.mode == Mode.owner || local.value.no_copy) &&
-		(local.dead != other.dead || local.deferred != other.deferred || local.on_error != other.on_error) {
-		return_err m.tree.issue(local.token, Reason.unbalanced, "incompatible ownership between branches")
-	}
-	if !local.dead && local.value.form == Form.result && (local.value.source.id != 0 || other.value.source.id != 0) {
-		local.value.source = sets.combine(local.value.source, other.value.source)?
-	}
-	if !local.dead && (local.value.depends.id != 0 || other.value.depends.id != 0) {
-		sets.include(local.value, other.value)?
-	}
-	local.value.empty_owner = local.value.empty_owner && other.value.empty_owner
-	local.value.known_failure = local.value.known_failure && other.value.known_failure
-	if local.value.promise != other.value.promise {
-		local.value.promise = 0
-	}
-	local.handled = local.handled && other.handled
-	local.written = local.written || other.written
-	if local.progress.loop != 0 {
-		local.progress.join(other.progress, local.value.form == Form.signed_number)
-	}
-	// Every carried interval must hold on both paths. Enums and flags
-	// can expose their bounds later through a backing-integer conversion.
-	if local.value.bounds.known {
-		signed := local.value.form == Form.signed_number || local.value.signed_enum
-		local.value.bounds = local.value.bounds.union(other.value.bounds, signed)
-	}
-	if local.tag != other.tag {
-		local.tag = 0
-	}
+	parent := flow.locals.begin()?
+	return snapshot(flow, parent, Arm.entry)
 }
