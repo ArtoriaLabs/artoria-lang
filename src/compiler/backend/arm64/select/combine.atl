@@ -15,12 +15,12 @@ from std.contracts import always, requires, ensures
 // half of Xn as zero. It is redundant only when those bits are known.
 @no_heap
 func shifts(@borrow_mut items Word[]) Result {
-	var zero, pending_shifts uint32
+	var pending_shifts uint32
 	var origins usize[32]
 	for i in 0..items.len {
 		item := items[i]
 		target := bit(item.dst)
-		if item.is_move() && item.left == item.dst && (item.width == 8 || (zero & target) != 0) {
+		if item.is_move() && item.left == item.dst && item.width == 8 {
 			items[i].op = Operation.omit
 			continue
 		}
@@ -43,11 +43,6 @@ func shifts(@borrow_mut items Word[]) Result {
 			pending_shifts |= target
 			origins[item.dst] = i
 		}
-		if item.width == 4 || (item.is_move() && (zero & bit(item.left)) != 0) {
-			zero |= target
-		} else {
-			zero &= ~target
-		}
 	}
 }
 
@@ -56,6 +51,14 @@ struct Definition {
 	var source uint32
 	var stamp usize
 	var width byte
+	var extended byte
+	var signed bool
+
+	// A signed narrow value is already sign-extended at any wider
+	// width. A zero-extended value can also supply a wider signed use.
+	@pure @inline
+	func redundant(size byte, sign bool) bool =>
+		this.extended != 0 && (this.signed == sign ? this.extended <= size : sign && this.extended < size)
 }
 
 @private @pure @requires(reg < 32) @ensures(return < 32)
@@ -77,8 +80,22 @@ func forward(@borrow_mut items Word[], end int64) uint32 {
 		if item.op == Operation.omit {
 			continue
 		}
-		item.left = resolve(definitions, item.left, item.width)
+		// Eliminate repeated extensions using the bits actually defined,
+		// even if a previous copy's original source was later clobbered.
+		// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L2083-L2097
+		if (item.op == Operation.sign_extend || item.op == Operation.zero_extend ||
+				(item.is_move() && item.width == 4)) &&
+				definitions[item.left].redundant(item.width, item.op == Operation.sign_extend) {
+			item.op = Operation.copy
+			item.width = 8
+		}
+		address := item.op == Operation.read || item.op == Operation.read_signed || item.op == Operation.write
+		item.left = resolve(definitions, item.left, address ? byte(8) : item.width)
 		item.right = resolve(definitions, item.right, item.width)
+		if item.is_move() && item.width == 8 && item.left == item.dst && item.past == 0 {
+			item.op = Operation.omit
+			continue
+		}
 		if item.dst != zr {
 			// Expiration applies at the end of the region. A forwarded
 			// use between this definition and the end still needs it.
@@ -87,19 +104,47 @@ func forward(@borrow_mut items Word[], end int64) uint32 {
 			} else {
 				live |= bit(item.dst)
 			}
-			definitions[item.dst] = Definition{
-				source: item.left, stamp: i + 1, width: item.is_move() ? item.width : byte(0),
+			current := Definition{source: item.left, stamp: i + 1}
+			if item.is_move() {
+				current.width = item.width
 			}
+			if current.width == 8 {
+				current.extended = definitions[item.left].extended
+				current.signed = definitions[item.left].signed
+			} else if item.width < 8 {
+				current.extended = item.width
+				current.signed = item.op == Operation.sign_extend || item.op == Operation.read_signed
+			}
+			definitions[item.dst] = current
 		}
 	}
 	return live
 }
 
+// MADD and MSUB consume both factors before writing the result.
+// The product must have one remaining use. MSUB computes c - a*b.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/compile/internal/ssa/_gen/ARM64.rules#L1029-L1038
+@private @pure
+func addend(@borrow product, sum Word) byte? {
+	if sum.width != product.width || sum.left == sum.right {
+		return null
+	}
+	if sum.right == product.dst {
+		return byte(sum.left)
+	}
+	if sum.op == Operation.add && sum.left == product.dst {
+		return byte(sum.right)
+	}
+	return null
+}
+
 // Walk backwards from the union of live expression lanes and locals.
 // Only a pure result can disappear, never a live flag or operand.
 @no_heap
-func prune(@borrow_mut items Word[], live uint32) {
-	var next usize = items.len
+func prune(@borrow_mut items Word[], live uint32, flags_live bool) {
+	next := items.len
+	sum := items.len
+	var surviving uint32
 	for offset in 0..items.len {
 		i := items.len - 1 - offset
 		item := items[i]
@@ -107,7 +152,14 @@ func prune(@borrow_mut items Word[], live uint32) {
 			continue
 		}
 		target := bit(item.dst)
-		if !item.sets_flags() && (live & target) == 0 {
+		publish := item.sets_flags() && flags_live
+		if item.sets_flags() {
+			items[i].flags_dead = !flags_live
+			flags_live = false
+		}
+		// Preserve every memory access in order, even an unused load.
+		if item.op != Operation.write && item.op != Operation.read && item.op != Operation.read_signed &&
+				!publish && (item.dst == zr || (live & target) == 0) {
 			items[i].op = Operation.omit
 			continue
 		}
@@ -117,6 +169,19 @@ func prune(@borrow_mut items Word[], live uint32) {
 		if next < items.len && items[next].left == item.dst {
 			items[i].dst = items[next].dst
 			items[next].op = Operation.omit
+		}
+		if item.op == Operation.multiply && sum < items.len && (surviving & target) == 0 {
+			if term := addend(item, items[sum]) {
+				items[i].addend = term
+				items[i].subtract_product = items[sum].op == Operation.sub
+				items[i].dst = items[sum].dst
+				items[sum].op = Operation.omit
+			}
+		}
+		sum = items.len
+		if !publish && !item.immediate && item.shift == 0 && (item.op == Operation.add || item.op == Operation.sub) {
+			sum = i
+			surviving = live & ~target
 		}
 		if item.is_move() && item.width == 8 && (live & bit(item.left)) == 0 {
 			next = i

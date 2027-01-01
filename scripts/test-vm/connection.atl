@@ -1,11 +1,14 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.archive.zip import Archive
 from std.cli import split_words
 from std.fs.path import Path
 from std.os.buffered import flush
-from std.os.process import Command
+from std.os.process import Command, Captured
 from std.hash.sha256 import sha256
+from std.encoding.json import encode
+from vm.plan import Plan
 import std.os
 
 @private
@@ -87,6 +90,10 @@ cd "$root"
 exec 9<.atl-test-vm
 flock -n 9 || exit 76
 file="upload-$2.partial"
+plan="plan-$4.partial"
+if [ "$5" = 1 ] && [ "$1" != receive ] && [ -f bundle.zip ] && echo "$2  bundle.zip" | sha256sum -c --status -; then
+    file=bundle.zip
+fi
 case "$1" in
     receive)
         if [ "$3" = 0 ]; then
@@ -97,13 +104,26 @@ case "$1" in
         stat -c %s "$file"
         ;;
     offset)
+        timeout 15 head -c 1048577 >"$plan"
+        echo "$4  $plan" | sha256sum -c --status -
+        count=0
         if [ -f "$file" ]; then
-            stat -c %s "$file"
-        else
-            echo 0
+            count=$(stat -c %s "$file")
+            if [ "$count" = "$3" ] && ! echo "$2  $file" | sha256sum -c --status -; then
+                count=0
+            fi
         fi
+        if [ "$5" = 1 ] && [ "$count" -lt "$6" ] && [ -f bundle.zip ]; then
+            actual=$(head -c "$6" bundle.zip | sha256sum)
+            if [ "${actual%% *}" = "$7" ]; then
+                head -c "$6" bundle.zip >"$file"
+                count=$6
+            fi
+        fi
+        echo "$count"
         ;;
     run)
+        echo "$4  $plan" | sha256sum -c --status -
         if ! echo "$2  $file" | sha256sum -c - >/dev/null; then
             : >"$file"
             exit 74
@@ -111,28 +131,56 @@ case "$1" in
         runner=$(mktemp ./runner.XXXXXXXX)
         unzip -p "$file" runner >"$runner"
         chmod 700 "$runner"
-        "$runner" "$file" 9<&-
+        "$runner" "$file" "$plan" 9<&-
         ;;
 esac
 ' atl-vm`
 
+// The plan changes with each test selection. Send it during the offset
+// query, independently of the content-addressed compiler and sources.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/cmd/go/internal/cache/cache.go#L1334-L1350
 @private
-func remote(host string[], action, digest string, offset usize = 0) Result<Command, Error> {
-	pending cmd := Command.locate("ssh")?
-	cmd.args("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
-		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")?
-	if action != "receive" {
-		cmd.arg("-n")?
+struct Upload {
+	@required @readonly @borrow var host string[]
+	@required @readonly @borrow var digest, config, prefix_hash string
+	@required @readonly @borrow var settings Path
+	var size, prefix_size usize
+	var reuse bool
+
+	@readonly
+	func remote(action string, count usize = 0) Result<Command, Error> {
+		pending cmd := Command.locate("ssh")?
+		cmd.args("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+			"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3")?
+		if action == "run" {
+			cmd.arg("-n")?
+		}
+		cmd.args(values: this.host)?
+		cache := this.reuse ? 1 : 0
+		cmd.arg(f"{bootstrap} {action} {this.digest} {count} {this.config} {cache} {this.prefix_size} {this.prefix_hash}"?)?
+		return move(cmd)
 	}
-	cmd.args(values: host)?
-	cmd.arg(f"{bootstrap} {action} {digest} {offset}"?)?
-	return move(cmd)
+
+	@readonly
+	func offset() Result<usize, Error> {
+		scoped cmd := this.remote("offset", this.size)?
+		scoped result := cmd.capture_from(this.settings, timeout_ms: 30000)?
+		return transferred(result)
+	}
+
+	@readonly
+	func send(file Path, start usize) Result<usize, Error> {
+		scoped cmd := this.remote("receive", start)?
+		scoped result := cmd.capture_from(file, timeout_ms: 60000)?
+		if result.exit_code == 255 {
+			return this.offset()
+		}
+		return transferred(result)
+	}
 }
 
 @private
-func offset_of(host string[], digest string) Result<usize, Error> {
-	scoped cmd := remote(host, "offset", digest)?
-	scoped result := cmd.capture(timeout_ms: 30000)?
+func transferred(result Captured) Result<usize, Error> {
 	if result.exit_code == 76 {
 		return_err Error.literal("another test run owns the VM workspace")
 	}
@@ -140,27 +188,33 @@ func offset_of(host string[], digest string) Result<usize, Error> {
 	return usize.parse(result.stdout.trim_ascii())?
 }
 
-@private
-func send(host string[], digest string, file Path, offset usize) Result<usize, Error> {
-	scoped cmd := remote(host, "receive", digest, offset)?
-	scoped result := cmd.capture_from(file, timeout_ms: 60000)?
-	if result.exit_code == 255 {
-		return offset_of(host, digest)
-	}
-	if result.exit_code == 76 {
-		return_err Error.literal("another test run owns the VM workspace")
-	}
-	result.require_exit()?
-	return usize.parse(result.stdout.trim_ascii())?
-}
-
-func transfer(host string[], scratch Path, payload byte[]) Result<void, Error> {
+func transfer(host string[], scratch Path, payload byte[], plan Plan) Result<void, Error> {
 	scoped file := scratch.join("upload.zip")?
+	scoped settings := scratch.join("plan.json")?
+	scoped data := encode(plan)?
+	if data.len > 1024 * 1024 {
+		return_err Error.literal("VM test plan exceeds 1 MiB")
+	}
+	settings.write_bytes(data.view())?
 	scoped digest := sha256(payload)?
+	scoped config := sha256(data.view())?
+	var prefix usize
+	if plan.cache_bundle {
+		scoped outer := Archive.new(payload)?
+		prefix = (outer.get("tests.zip")?).info.offset
+	}
+	scoped prefix_hash := sha256(payload.slice(0, prefix)?)?
+	request := Upload{
+		host: host, digest: digest, config: config, settings: settings,
+		size: payload.len, reuse: plan.cache_bundle, prefix_size: prefix, prefix_hash: prefix_hash,
+	}
 	// A previous invocation may have lost SSH after sending some or
 	// all of this exact bundle. The guest verifies the digest before use.
-	offset := offset_of(host, digest)?
-	if offset > payload.len {
+	offset := request.offset()?
+	if offset == payload.len {
+		println("Reusing verified VM test bundle", offset, "bytes")
+		flush()
+	} else if offset > payload.len {
 		offset = 0
 	}
 	for _ in 0..4 {
@@ -170,7 +224,7 @@ func transfer(host string[], scratch Path, payload byte[]) Result<void, Error> {
 		println("Uploading VM tests from byte", offset, "of", payload.len)
 		flush()
 		file.write_bytes(payload.slice(offset, payload.len)?)?
-		count := send(host, digest, file, offset)?
+		count := request.send(file, offset)?
 		if count < offset || count > payload.len {
 			return_err Error.literal("unexpected VM upload offset")
 		}
@@ -179,7 +233,7 @@ func transfer(host string[], scratch Path, payload byte[]) Result<void, Error> {
 	if offset != payload.len {
 		return_err Error.box(f"VM upload stopped at {offset} of {payload.len} bytes"?)?
 	}
-	scoped cmd := remote(host, "run", digest)?
+	scoped cmd := request.remote("run")?
 	status := cmd.run()?
 	if status != 0 {
 		return_err Error.box(f"VM tests exited with status {status}"?)?

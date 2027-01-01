@@ -1,13 +1,13 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
-// Select after register allocation. Only pure general-register operations
-// can enter this region. A memory operand, control transfer, call, debug
-// location or unmodelled instruction ends it.
-from compiler.backend.arm64.encoding import register, zr
+// Keep register and simple memory operands in program order. Control
+// transfers, calls, debug locations and unmodelled instructions end a region.
+from compiler.backend.arm64.encoding import register, zr, sp, pointer
+from compiler.backend.risc.access import resolve, Storage
 from compiler.backend.risc.frame import Frame
 from compiler.ir.lanes import Lane, vector
-from std.codegen.steps import Step, Args, Operation
+from std.codegen.steps import Step, Args, Cond, Operation
 from std.contracts import always, requires
 
 @pure @inline @requires(reg < 32)
@@ -19,7 +19,8 @@ struct Word {
 	var width byte
 	var dst, left, right uint32
 	var shift uint32
-	var immediate bool
+	var immediate, flags_dead, subtract_product bool
+	var addend byte = 31
 	var value int64
 	var past int64
 
@@ -49,9 +50,61 @@ func register_copy(dst, src uint32) Word =>
 func small_immediate(value int64) bool =>
 	value >= 0 && (value < 4096 || (value <= 0xfff000 && (value & 4095) == 0))
 
+// A pointer always uses the entire X register, even for a byte access.
+// Stores have two inputs and no register destination.
+@private @pure @requires(address < 32 && reg < 32)
+func access(address, reg uint32, delta int64, width byte, store, signed bool) Word {
+	if store {
+		return Word{op: Operation.write, width: width, left: address, right: reg, dst: zr, value: delta}
+	}
+	return Word{
+		op: signed ? Operation.read_signed : Operation.read, width: width,
+		left: address, right: zr, dst: reg, value: delta,
+	}
+}
+
+@private @pure @requires(dst < 32 && src < 32)
+func extend(dst, src uint32, width byte, signed bool) Word {
+	if width == 8 {
+		return register_copy(dst, src)
+	}
+	if width == 4 && !signed {
+		return Word{op: Operation.copy, width: 4, left: src, right: zr, dst: dst}
+	}
+	return Word{
+		op: signed ? Operation.sign_extend : Operation.zero_extend,
+		width: width, left: src, right: zr, dst: dst,
+	}
+}
+
+@private @pure @requires(dst < 32)
+func local(frame Frame, @borrow step Step, dst uint32) Result<Word?> {
+	if step.op != Operation.read && step.op != Operation.read_signed && step.op != Operation.write {
+		return null
+	}
+	place := resolve(frame, step, sp, pointer)?
+	reg := place.reg
+	if reg >= 32 {
+		return null
+	}
+	if place.kind == Storage.memory {
+		return access(reg, dst, place.delta, step.width, step.op == Operation.write, step.op == Operation.read_signed)
+	}
+	if place.kind != Storage.register || reg == zr || step.value != 0 {
+		return null
+	}
+	if step.op == Operation.write {
+		past := (frame.live.slots.at(checked(step.target - 1)?)?).past
+		item := register_copy(reg, dst)
+		item.past = past
+		return item
+	}
+	return extend(dst, reg, step.width, step.op == Operation.read_signed)
+}
+
 @pure
 func select(frame Frame, @borrow step Step) Result<Word?> {
-	if (step.width != 4 && step.width != 8) || step.dst == Lane.none || vector(step.dst) {
+	if step.dst == Lane.none || vector(step.dst) {
 		return null
 	}
 	dst := register(step.dst)
@@ -59,22 +112,40 @@ func select(frame Frame, @borrow step Step) Result<Word?> {
 		reg := uint32(step.value)
 		return step.op == Operation.argument ? register_copy(reg, dst) : register_copy(dst, reg)
 	}
-	if step.args == Args.local {
-		if (step.op != Operation.read && step.op != Operation.write) || step.value != 0 {
-			return null
-		}
-		home := frame.home(step.target)?
-		if home.reg == 0 || home.reg >= 31 {
-			return null
-		}
-		if step.op == Operation.write {
-			span := frame.live.slots.at(unchecked(step.target - 1))?
-			return Word{op: Operation.copy, width: 8, dst: home.reg, left: dst, right: zr, past: span.past}
-		}
-		return Word{op: Operation.copy, width: step.width, dst: dst, left: home.reg, right: zr}
+	if step.width != 8 && step.width != 4 && step.width != 2 && step.width != 1 {
+		return null
+	}
+	if step.args == Args.local || step.args == Args.indirect {
+		return local(frame, step, dst)
+	}
+	if (step.args == Args.load || step.args == Args.store) && step.src != Lane.none && !vector(step.src) &&
+			step.target == 0 && step.scale == 0 &&
+			(step.op == Operation.copy || step.op == Operation.sign_extend || step.op == Operation.zero_extend) {
+		return access(register(step.src), dst, step.value, step.width, step.args == Args.store, step.op == Operation.sign_extend)
+	}
+	if step.width < 4 && step.op != Operation.copy && step.op != Operation.sign_extend && step.op != Operation.zero_extend {
+		return null
 	}
 	if step.args == Args.immediate {
+		if step.width < 4 {
+			return null
+		}
 		switch step.op {
+			case .multiply, .wide_product:
+				if step.cc != Cond.none {
+					return null
+				}
+				factor := step.width == 4 ? uint64(uint32.wrap(step.value)) : uint64.wrap(step.value)
+				if factor != 0 && (factor & (factor - 1)) == 0 {
+					return Word{
+						op: Operation.copy, dst: dst, left: dst, right: zr,
+						width: step.width, shift: uint32(factor.trailing_zeros()) << 10,
+					}
+				}
+				return Word{
+					op: Operation.multiply, dst: dst, left: dst, right: zr,
+					width: step.width, immediate: true, value: step.value,
+				}
 			case .copy:
 				return Word{op: step.op, dst: dst, left: zr, right: zr, width: step.width, immediate: true, value: step.value}
 			case .add, .sub, .compare, .compare_values:
@@ -101,8 +172,13 @@ func select(frame Frame, @borrow step Step) Result<Word?> {
 	}
 	src := register(step.src)
 	switch step.op {
-		case .copy, .zero_extend:
-			return Word{op: Operation.copy, dst: dst, left: src, right: zr, width: step.width}
+		case .multiply, .wide_product:
+			if step.cc != Cond.none {
+				return null
+			}
+			return Word{op: Operation.multiply, dst: dst, left: dst, right: src, width: step.width}
+		case .copy, .sign_extend, .zero_extend:
+			return extend(dst, src, step.width, step.op == Operation.sign_extend)
 		case .compare, .compare_values, .test:
 			return Word{op: step.op, dst: zr, left: dst, right: src, width: step.width}
 		case .add, .sub, .bit_and, .bit_or, .bit_xor:
