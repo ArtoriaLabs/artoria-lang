@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.errors import CommonError
+from std.fs.file import File
+from std.fs.path import Path
+from std.os.process import Command, Child
+from std.testing.compiler import Fixture, Project, Profile, Targets, build
+from std.time import Duration, Deadline, sleep, second, millisecond
+from std.text import StringBuilder
+from suite.toolchain.cross.link import compare
+from suite.toolchain.cross.elf import Header
+from suite.toolchain.tools import locate, inspect
+
+@private @pure
+func machine(target string) Result<string> {
+	switch target {
+		case "freestanding-amd64":
+			return "x86_64"
+		case "freestanding-arm64":
+			return "aarch64"
+		case "freestanding-riscv64":
+			return "riscv64"
+	}
+	return_err CommonError.Unsupported
+}
+
+// The PC reset ROM uses GNU binutils. The entry and all code after it
+// come from the same independent ATL object link as the other boards.
+@private
+func reset_rom(project Project, source, image, rom Path) Result<bool, Error> {
+#ifdef ARCH_AMD64
+	scoped assembler := locate("as")?
+	scoped copier := locate("objcopy")?
+	if tool := assembler {
+		if extract := copier {
+			scoped code := image.read_bytes()?
+			header := Header.parse(code)?
+			scoped reset := source.join("pc.s")?
+			scoped object := project.path("pc.o")?
+			scoped definition := f"ENTRY={header.entry}"?
+			scoped assembled := inspect(tool, "--64", "--defsym", definition,
+				"-o", string(object), string(reset))?
+			scoped copied := inspect(extract, "-j", ".text", "-O", "binary", string(object), string(rom))?
+			return true
+		}
+	}
+#endif
+	return false
+}
+
+@private
+func load(image Path, primary bool) Result<@owned string> {
+	pending arg := StringBuilder.new()?
+	arg.write("loader,file=")?
+	// Commas separate device properties in QEMU. Double literal commas.
+	for i, part in string(image).split(",") {
+		if i > 0 {
+			arg.write(",,")?
+		}
+		arg.write(part)?
+	}
+	if primary {
+		arg.write(",cpu-num=0")?
+	}
+	return move(arg).take_string()
+}
+
+@private
+func booted(@borrow_mut emulator Child, log Path) Result<bool> {
+	const message = b"ATL boot OK\n"
+	scoped output := File.open(log)?
+	until := Deadline.after(Duration{ns: 10 * second})
+	for !until.expired() {
+		if output.size()? >= int64(message.len) {
+			var contents byte[12]
+			output.read_exact_at(0, contents[..])?
+			return contents.view().equal(message)
+		}
+		if emulator.try_wait()? != null {
+			return false
+		}
+		sleep(Duration{ns: 5 * millisecond})?
+	}
+	return false
+}
+
+@private
+func boot(project Project, executable, source, image Path, board string) Result<void, Error> {
+	scoped cmd := Command.new(executable)?
+	cmd.args("-nodefaults", "-display", "none", "-monitor", "none", "-m", "128M", "-no-reboot", "-no-shutdown")?
+	scoped loader := load(image, board != "x86_64")?
+	if board == "x86_64" {
+		scoped rom := project.path("pc.rom")?
+		if !reset_rom(project, source, image, rom)? {
+			println("PC reset ROM tools unavailable, verified link only")
+			return
+		}
+		cmd.args("-machine", "pc", "-bios", string(rom), "-debugcon", "stdio")?
+	} else {
+		cmd.args("-machine", "virt", "-serial", "stdio")?
+		if board == "aarch64" {
+			cmd.args("-cpu", "cortex-a53")?
+		} else {
+			cmd.args("-bios", "none")?
+		}
+	}
+	cmd.args("-device", loader)?
+	scoped output := project.path("uart.txt")?
+	scoped errors := project.path("emulator.err")?
+	scoped emulator := cmd.start_to(output, errors)?
+	// After main returns the board idles. Reap just this QEMU instance.
+	ok := booted(emulator, output)?
+	_ = emulator.stop()?
+	if !ok {
+		scoped log := errors.read_text()?
+		scoped serial := output.read_text()?
+		return_err Error.box(f"boot failed on {board}\n{serial}\n{log}"?)?
+	}
+	println(board, "booted")
+}
+
+@test
+@build(profiles: Profile.all, targets: Targets.freestanding)
+func hardware_entry(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	scoped source := project.input("../../fixtures/firmware")?
+	scoped image := project.path("board.elf")?
+	compare(project, source, image)?
+	board := machine(fixture.target)?
+	scoped candidate := locate(f"qemu-system-{board}"?)?
+	if emulator := candidate {
+		boot(project, emulator, source, image, board)?
+	} else {
+		println(board, "QEMU unavailable, verified link only")
+	}
+}

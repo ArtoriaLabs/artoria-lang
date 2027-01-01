@@ -1,0 +1,101 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.time import Duration, sleep, millisecond
+from std.testing.compiler import Fixture, Project
+from suite.toolchain.fixtures.database.shell import Shell, command, run, wait_for
+from suite.toolchain.fixtures.database.packets import Packets
+
+@private
+func contend(fixture Fixture, project Project, @borrow_mut db Shell, mode, action string) Result<void, Error> {
+	scoped file := project.path(f"{mode}-{action}.db"?)?
+	scoped ready := file.add_suffix(".ready")?
+	scoped output := project.path("contender.log")?
+	scoped errors := project.path("contender.err")?
+	db.open(file)?
+	db.expect(f"PRAGMA journal_mode={mode}; CREATE TABLE counter(n); INSERT INTO counter VALUES(1); BEGIN;"?, mode)?
+	if action == "wait_write" {
+		db.expect("UPDATE counter SET n=10;")?
+	} else {
+		db.expect("SELECT n FROM counter;", "1")?
+	}
+	scoped cmd := command(fixture, file, action, string(ready))?
+	scoped rival := cmd.start_to(output, errors)?
+	wait_for(rival, ready, errors)?
+	// The subject already demonstrated a failed nonblocking attempt.
+	// Keep the lock across several timed retries before releasing it.
+	sleep(Duration{ns: 60 * millisecond})?
+	assert(rival.try_wait()? == null)?
+	db.expect("COMMIT;")?
+	if rival.wait(timeout_ms: 20000)? != 0 {
+		return_err Error.box(errors.read_text()?)?
+	}
+	db.expect("SELECT n FROM counter;", action == "wait_write" ? "11" : "2")?
+	db.check()?
+}
+
+@private
+func check_coordinator(file Path, present bool) Result<void, Error> {
+	scoped journal := file.add_suffix("-journal")?
+	scoped trailer := journal.read_bytes()?
+	if trailer.len < 16 {
+		return_err Error.literal("missing journal trailer")
+	}
+	end := trailer.len - 16
+	length := usize(trailer.view().read_be<uint32>(end)?)
+	if length > end {
+		return_err Error.literal("invalid super-journal name length")
+	}
+	name := string.from_utf8(trailer.view()[end - length..end])?
+	assert(Path(name).is_file()? == present)?
+}
+
+@private
+func attached(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	scoped source := project.path("source-á.db")?
+	scoped destination := project.path("移動.db")?
+	rows := Packets{count: 49, prefix: "record-", step: 51}
+	empty := Packets{}
+	db.open(source)?
+	db.expect("PRAGMA page_size=512; PRAGMA user_version=9;")?
+	rows.create(db, index: false)?
+	db.open(destination)?
+	db.expect("PRAGMA page_size=4096; PRAGMA user_version=9;")?
+	empty.create(db, index: false)?
+	db.expect("BEGIN;")?
+	empty.verify(db)?
+	run(fixture, source, "blocked", string(destination))?
+	empty.verify(db)?
+	db.open(source)?
+	rows.verify(db)?
+
+	run(fixture, source, "transfer", string(destination))?
+	empty.verify(db)?
+	db.open(destination)?
+	rows.verify(db)?
+	phases := bool[2]{false, true}
+	for committed in phases {
+		// Losing the coordinator is the commit point. Let opposite
+		// engines independently recover one member each.
+		db.open(Path(":memory:"))?
+		action := committed ? "after" : "before"
+		version := committed ? "81" : "9"
+		run(fixture, source, action, string(destination))?
+		check_coordinator(source, !committed)?
+		run(fixture, destination, "version", expected: version)?
+		db.open(source)?
+		db.expect("PRAGMA user_version;", version)?
+		empty.verify(db)?
+		db.open(destination)?
+		rows.verify(db)?
+	}
+}
+
+func locks(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	contend(fixture, project, db, "delete", "wait_write")?
+	contend(fixture, project, db, "delete", "wait_commit")?
+	contend(fixture, project, db, "wal", "wait_write")?
+	contend(fixture, project, db, "wal", "wait_checkpoint")?
+	attached(fixture, project, db)?
+}

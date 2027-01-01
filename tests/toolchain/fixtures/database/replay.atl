@@ -1,0 +1,110 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.testing.compiler import Fixture, Project
+from std.text import StringBuilder
+from std.testing.random import Generator
+from suite.toolchain.fixtures.database.shell import Shell, run
+
+// Start both engines from identical SQL. SQLite then reads both results,
+// including generated columns, expression indexes and JSON types.
+@private
+func replay(fixture Fixture, project Project, @borrow_mut db Shell, name, setup, sql, scan string) Result<void, Error> {
+	scoped file := project.path(name)?
+	scoped script := file.add_suffix(".sql")?
+	db.open(file)?
+	db.expect(setup)?
+	script.write_text(sql)?
+	db.open(Path(":memory:"))?
+	db.expect(setup)?
+	db.expect(sql)?
+	scoped expected := db.query(scan)?
+	run(fixture, file, "script", string(script))?
+	db.open(file)?
+	db.check()?
+	scoped observed := db.query(scan)?
+	if expected != observed {
+		return_err Error.box(f"ATL and SQLite produced different rows for {name}"?)?
+	}
+}
+
+@private
+func mixed_edits(fixture Fixture, project Project, @borrow_mut db Shell, primary bool) Result<void, Error> {
+	scoped sql := StringBuilder.new()?
+	sql.write(`BEGIN;
+CREATE TABLE edits(id INTEGER PRIMARY KEY, name TEXT COLLATE NOCASE UNIQUE,
+	v INTEGER, body BLOB, doubled INTEGER AS (v*2) STORED)`)?
+	if primary {
+		sql.write(" WITHOUT ROWID")?
+	}
+	sql.write(`;
+CREATE INDEX ordered ON edits(v DESC,name);
+CREATE INDEX filtered ON edits(lower(name),v) WHERE v>4;
+CREATE UNIQUE INDEX negative ON edits(doubled) WHERE v<0;
+`)?
+	for i in usize(0)..260 {
+		key := i * 113 % 263
+		sql.write("INSERT INTO edits VALUES(", key, ",'A", key, "',", key % 49, ",zeroblob(", key * 32 % 1340, "));\n")?
+	}
+	rng := Generator.seeded(521)
+	for i in usize(0)..650 {
+		key := rng.below(340)?
+		target := rng.below(340)?
+		size := rng.below(340)?
+		value := int32(size % 64) - 7
+		scoped name := f"B{target % 113}"?
+		switch rng.below(5)? {
+			case 0:
+				sql.write("REPLACE INTO edits VALUES(", key, ",'", name, "',", value, ",zeroblob(", size, "));\n")?
+			case 1:
+				sql.write("DELETE FROM edits WHERE name=lower('", name, "');\n")?
+			case 2:
+				sql.write("UPDATE OR REPLACE edits SET name='", name, "',v=", value, " WHERE id=", key, ";\n")?
+			case 3:
+				sql.write("UPDATE OR IGNORE edits SET id=", key, ",body=zeroblob(", size, ") WHERE id=", target, ";\n")?
+			default:
+				sql.write("INSERT INTO edits VALUES(", key, ",'", name, "',", value, ",zeroblob(1)) ",
+					"ON CONFLICT DO UPDATE SET body=excluded.body;\n")?
+		}
+	}
+	sql.write("COMMIT;")?
+	const setup = "PRAGMA page_size=512; PRAGMA user_version=1;"
+	const scan = "SELECT id,name,v,hex(body),doubled FROM edits ORDER BY id; PRAGMA index_list(edits);"
+	replay(fixture, project, db, primary ? "primary.db" : "edits.db", setup, sql.text(), scan)?
+}
+
+@private
+func jsonb(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	// Probe the feature as distributions can omit JSON support.
+	scoped availability := db.query("SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='jsonb');")?
+	if availability.trim_ascii() == "0" {
+		println("SQLite CLI has no JSONB, skipping the JSONB comparison")
+		return
+	}
+	scoped setup := StringBuilder.new()?
+	setup.write("BEGIN; CREATE TABLE docs(id INTEGER PRIMARY KEY, body BLOB);\n")?
+	lengths := usize[7]{0, 11, 12, 255, 256, 65535, 65536}
+	for i, size in lengths {
+		scoped text := "x".repeat(size)?
+		setup.write("INSERT INTO docs VALUES(", i, `,jsonb('{"id":`, i,
+			`,"data":["\u6d77",null,"`, text, `"],"opts":{"keep":true}}'));`, "\n")?
+	}
+	setup.write("COMMIT;")?
+	const sql = `BEGIN;
+UPDATE docs SET body=jsonb_set(body,'$.data[#]',id,'$.opts.extra',json('[1,2]'));
+UPDATE docs SET body=jsonb_patch(body,'{"opts":{"keep":null,"ready":true}}');
+CREATE TABLE leaves(doc INTEGER, path TEXT, item);
+INSERT INTO leaves SELECT d.id, j.fullkey, j.atom FROM docs d, json_tree(d.body) j
+	WHERE j.atom IS NOT NULL;
+COMMIT;`
+	const scan = `SELECT id,json_valid(body,8),json(body) FROM docs ORDER BY id;
+SELECT doc,path,typeof(item),quote(item) FROM leaves ORDER BY doc,path;`
+	replay(fixture, project, db, "documents.db", setup.text(), sql, scan)?
+}
+
+func edits(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	jsonb(fixture, project, db)?
+	mixed_edits(fixture, project, db, false)?
+	mixed_edits(fixture, project, db, true)?
+}

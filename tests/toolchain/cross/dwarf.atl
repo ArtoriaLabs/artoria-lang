@@ -1,0 +1,142 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Use the independent GNU decoder. Join the ranges and the line program
+// by program counter, including multiple source rows for one instruction.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/debug/dwarf/line.go#L756-L811
+
+from std.encoding.hex import decode_digit
+from std.collections.order import sort_by
+from std.fs.path import Path
+from suite.toolchain.tools import locate, inspect
+
+@private @pure
+func number(token string) Result<uint64> {
+	if digits := token.cut_prefix("0x") {
+		var value uint64
+		for c in digits.view() {
+			part := uint64(decode_digit(c)?)
+			value = checked(value * 16 + part)?
+		}
+		return value
+	}
+	return uint64.parse(token)
+}
+
+@private
+struct Procedure {
+	var start, size, declaration, file uint64
+	var entry, update, seen, body bool
+
+	@no_heap
+	func field(key, value string) Result {
+		switch key {
+			case "name":
+				this.entry = value == "main"
+				this.update = value == "update"
+			case "low_pc":
+				this.start = number(value)?
+			case "high_pc":
+				this.size = number(value)?
+			case "decl_line":
+				this.declaration = number(value)?
+			case "decl_file":
+				this.file = number(value)?
+		}
+	}
+}
+
+@private @pure
+func earlier(@borrow left, right Procedure) bool => left.start < right.start
+
+@private
+func procedures(listing string) Result<@owned List<Procedure>> {
+	pending result := List<Procedure>.new()?
+	for i, block in listing.split("(DW_TAG_subprogram)") {
+		if i == 0 {
+			continue
+		}
+		var routine Procedure
+		for line in block.lines() {
+			if line.contains("Abbrev Number:") {
+				break
+			}
+			if attr := line.cut("DW_AT_") {
+				if pair := attr.after.cut(":") {
+					routine.field(pair.before.trim_ascii(), pair.after.trim_ascii())?
+				}
+			}
+		}
+		assert(routine.file > 0 && routine.size > 0 && routine.declaration > 0)?
+		result.append(routine)?
+	}
+	sort_by(result.view_mut(), earlier)
+	return move(result)
+}
+
+@private
+func positions(raw, listing string) Result {
+	scoped files := List<@owned string>.new()?
+	for line in raw.lines() {
+		if line.ends_with(".atl") {
+			index := line.fields().at(0)?
+			if index.is_ascii_digit() {
+				assert(usize.parse(index)? == checked(files.len + 1)?)?
+				files.append(Path(line).name().clone()?)?
+			}
+		}
+	}
+	scoped ranges := procedures(listing)?
+	var current usize
+	for line in listing.lines() {
+		if pair := line.cut(".atl") {
+			fields := pair.after.fields()
+			if location := fields[0] {
+				if !location.is_ascii_digit() {
+					continue
+				}
+				pc := number(fields.at(1)?)?
+				for current < ranges.len {
+					item := ranges[current]
+					if pc < item.start || pc - item.start < item.size {
+						break
+					}
+					current++
+				}
+				if current >= ranges.len {
+					continue
+				}
+				@borrow_mut routine := ranges[current]
+				path := files.at(checked(routine.file - 1)?)?
+				if pc < routine.start || !line.trim_start().contains(path) {
+					continue
+				}
+				row := number(location)?
+				if !routine.seen {
+					assert(row == routine.declaration && pc == routine.start)?
+					routine.seen = true
+				}
+				routine.body = routine.body || row > routine.declaration
+			}
+		}
+	}
+	var entry, update bool
+	for routine in ranges {
+		assert(routine.seen)?
+		if routine.entry || routine.update {
+			assert(routine.body && files.at(checked(routine.file - 1)?)? == "main.atl")?
+			entry = entry || routine.entry
+			update = update || routine.update
+		}
+	}
+	assert(entry && update)?
+}
+
+func check_positions(binary Path) Result<void, Error> {
+	scoped candidate := locate("readelf")?
+	if reader := candidate {
+		scoped listing := inspect(reader, "--debug-dump=info", "--debug-dump=decodedline", string(binary))?
+		scoped raw := inspect(reader, "--debug-dump=rawline", string(binary))?
+		positions(raw.stdout, listing.stdout)?
+	}
+}

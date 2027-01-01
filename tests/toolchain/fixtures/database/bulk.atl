@@ -1,0 +1,100 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.testing.compiler import Fixture, Project
+from std.text import StringBuilder
+from suite.toolchain.fixtures.database.shell import Shell, run, blob
+
+@private const folders = `CREATE TABLE folders(
+	name TEXT COLLATE NOCASE, revision INT, body BLOB,
+	PRIMARY KEY(name,revision DESC)) WITHOUT ROWID;`
+
+// Interior cells and overflow payloads copied across 512 and 4096 byte
+// pages and then again between tables within the destination pager.
+func copy_tables(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	scoped source := project.path("original.db")?
+	scoped target := project.path("copies.db")?
+	db.open(source)?
+	{
+		scoped sql := StringBuilder.new()?
+		sql.write(`PRAGMA page_size=512;
+			BEGIN;
+			CREATE TABLE original(k INTEGER PRIMARY KEY,label TEXT,body BLOB,
+				n INT AS (length(body)) STORED CHECK(n>=0));
+			CREATE INDEX by_name ON original(lower(label) DESC, length(body)) WHERE k%3=0;
+			`, folders, "\n")?
+		for i in usize(1)..901 {
+			scoped data := blob(i, i * 67 % 6200)?
+			sql.write("INSERT INTO original VALUES(", i * 7, ",'備忘-", i % 40, "',X'", data, "');\n")?
+		}
+		sql.write("INSERT INTO folders SELECT label,k,body FROM original; COMMIT;")?
+		db.expect(sql.text())?
+	}
+
+	db.open(target)?
+	db.expect("PRAGMA page_size=4096; PRAGMA auto_vacuum=FULL;")?
+	names := string[2]{"messages", "mirror"}
+	for name in names {
+		scoped create := StringBuilder.new()?
+		create.write("CREATE TABLE ", name, "(id INTEGER PRIMARY KEY AUTOINCREMENT,title TEXT,data BLOB,",
+			"size INT AS (length(data)) STORED CHECK(size>=0));\n",
+			"CREATE INDEX by_", name, " ON ", name, "(lower(title) DESC, length(data)) WHERE id%3=0;")?
+		db.expect(create.text())?
+	}
+	db.expect(folders)?
+	run(fixture, target, "copy", string(source))?
+	db.check()?
+	db.expect("ATTACH 'original.db' AS origin;")?
+	// Compare the two sets by primary key, including the computed column.
+	for name in names {
+		scoped scan := StringBuilder.new()?
+		scan.write("SELECT count(*) FROM ", name, ";\n",
+			"SELECT count(*) FROM ", name, " JOIN origin.original ON id=k AND title=label AND data=body AND size=n;\n",
+			"SELECT seq FROM sqlite_sequence WHERE name='", name, "';")?
+		db.expect(scan.text(), "900\n900\n6300")?
+	}
+	db.expect(`SELECT count(*) FROM main.folders;
+		SELECT count(*) FROM main.folders AS t JOIN origin.folders AS s
+		ON t.name=s.name COLLATE BINARY AND t.revision=s.revision AND t.body=s.body;`, "900\n900")?
+	db.expect("DETACH origin;")?
+}
+
+func vacuum(fixture Fixture, project Project, @borrow_mut db Shell, journal string) Result<void, Error> {
+	scoped file := project.path(f"compact-{journal}.db"?)?
+	scoped copy := file.add_suffix(".copy")?
+	db.open(file)?
+	scoped sql := StringBuilder.new()?
+	sql.write(`PRAGMA page_size=512;
+		PRAGMA encoding='UTF-16be';
+		PRAGMA auto_vacuum=INCREMENTAL;
+		PRAGMA journal_mode=`, journal, `;
+		BEGIN;
+		CREATE TABLE sample(id INTEGER, label TEXT, body BLOB, PRIMARY KEY(id,label)) WITHOUT ROWID;
+		CREATE INDEX bodies ON sample(body);
+`)?
+	for i in usize(0)..230 {
+		scoped data := blob(i, 310 * (i % 7))?
+		sql.write("INSERT INTO sample VALUES(", i, ",'海-", i, "',X'", data, "');\n")?
+	}
+	sql.write("COMMIT;")?
+	db.expect(sql.text(), journal)?
+	db.open(Path(":memory:"))?
+	run(fixture, file, "rebuild", string(copy))?
+	for i in usize(0)..2 {
+		if i == 0 {
+			db.open(file)?
+		} else {
+			db.open(copy)?
+		}
+		// VACUUM cannot change the page size of an existing WAL database.
+		db.expect("PRAGMA page_size;", i == 0 && journal == "wal" ? "512" : "4096")?
+		db.expect("PRAGMA auto_vacuum; PRAGMA freelist_count;", "1\n0")?
+		db.expect(`SELECT count(*),count(DISTINCT id) FROM sample;
+			SELECT count(*) FROM sample WHERE id BETWEEN 0 AND 229 AND id%3!=0
+			AND label='海-'||id AND typeof(body)='blob'
+			AND hex(body)=replace(hex(zeroblob(310*(id%7))),'00',printf('%02X',id));`, "153|153\n153")?
+		db.expect("DELETE FROM sample WHERE id>90;")?
+		db.check()?
+	}
+}

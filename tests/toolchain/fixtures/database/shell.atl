@@ -1,0 +1,131 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.os.process import Command, InputChild
+from std.testing.compiler import Fixture, Project
+from std.fs.path import Path
+from std.time import Deadline, Duration, sleep, second, millisecond
+from std.text import StringBuilder
+from std.encoding.json.wire import append_string
+
+interface Running {
+	@no_heap
+	func try_wait() Result<int32?>
+}
+
+// The child writes the marker only after it holds the expected lock or
+// has closed its response file. Never synchronize by guessing startup time.
+func wait_for<P Running>(@borrow_mut process P, marker, errors Path) Result<void, Error> {
+	until := Deadline.after(Duration{ns: 30 * second})
+	for !marker.is_file()? {
+		if status := process.try_wait()? {
+			scoped log := errors.read_text()?
+			return_err Error.box(f"process exited {status} before {marker.name()}\n{log}"?)?
+		}
+		if until.expired() {
+			return_err Error.box(f"timed out waiting for {marker.name()}"?)?
+		}
+		sleep(Duration{ns: millisecond})?
+	}
+}
+
+// Keep one independent SQLite connection open across ATL invocations.
+// .open changes databases. .output redirects only the selected query,
+// so comparisons are independent of terminal buffering and pipe size.
+struct Shell {
+	@private var process InputChild
+	@private @owned var root, output, errors Path
+	@private var sequence usize
+
+	func new(tool Path, project Project) {
+		pending this.root = project.root.clone()?
+		pending this.output = project.path("reply.txt")?
+		pending this.errors = project.path("sqlite-errors.txt")?
+		scoped messages := project.path("sqlite-log.txt")?
+		scoped init := project.path("empty.txt")?
+		init.write_bytes(b"")?
+		scoped cmd := Command.new(tool)?
+		cmd.args("-batch", "-bail", "-list", "-noheader", "-init", string(init), ":memory:")?
+		pending this.process = cmd.start_with_stdin(messages, this.errors)?
+		// Double-quoted dot command arguments use C escapes.
+		scoped directory := bytes.new()?
+		directory.extend(b".cd ")?
+		append_string(directory, string(this.root))?
+		directory.append('\n')?
+		this.process.write_bytes(directory.view())?
+	}
+
+	@no_heap
+	func destroy() {
+		this.process.destroy()
+		this.errors.destroy()
+		this.output.destroy()
+		this.root.destroy()
+	}
+
+	func close() Result<void, Error> {
+		if this.process.wait(timeout_ms: 30000)? != 0 {
+			return_err Error.box(this.errors.read_text()?)?
+		}
+	}
+
+	func query(sql string) Result<@owned string, Error> {
+		this.sequence = checked(this.sequence + 1)?
+		scoped done := f"done-{this.sequence}"?
+		scoped marker := this.root.join(done)?
+		this.process.write_bytes(b".output reply.txt\n")?
+		this.process.write_bytes(sql.view())?
+		scoped finish := f"\n.output stdout\n.once {done}\nSELECT 1;\n"?
+		this.process.write_bytes(finish.view())?
+		wait_for(this.process, marker, this.errors)?
+		return this.output.read_text()?
+	}
+
+	func expect(sql string, expected string = "") Result<void, Error> {
+		scoped reply := this.query(sql)?
+		scoped lines := StringBuilder.new()?
+		for i, line in reply.trim_ascii().lines() {
+			if i != 0 {
+				lines.write("\n")?
+			}
+			lines.write(line)?
+		}
+		if lines.text() != expected {
+			return_err Error.box(f"SQLite {sql.prefix(220)}\nexpected {expected.prefix(220)}\nreceived {lines.text().prefix(220)}"?)?
+		}
+	}
+
+	func open(file Path) Result<void, Error> => this.expect(f".open '{file.name()}'"?)
+
+	func check() Result<void, Error> => this.expect("PRAGMA integrity_check;", "ok")
+}
+
+// Run the compiled subject against a database the CLI may still be using.
+func command(fixture Fixture, file Path, action string, other string = "") Result<Command> {
+	pending cmd := fixture.command()?
+	cmd.path(file)?
+	cmd.arg(action)?
+	if other.len != 0 {
+		cmd.arg(other)?
+	}
+	return move(cmd)
+}
+
+func run(fixture Fixture, file Path, action string, other string = "", expected string = "") Result<void, Error> {
+	scoped cmd := command(fixture, file, action, other)?
+	scoped response := cmd.capture(timeout_ms: 30000)?
+	response.require_exit()?
+	if response.stdout.trim_ascii() != expected {
+		return_err Error.box(f"ATL {action} {file.name()} expected {expected}, received {response.stdout}"?)?
+	}
+}
+
+// Every byte in these test payloads is significant, including zeroes,
+// non-UTF-8 bytes and data held on overflow pages.
+func blob(key, length usize) Result<@owned string> {
+	const digits = "0123456789abcdef"
+	scoped octet := bytes.new(2)?
+	octet.push(digits.view()[(key >> 4) & 15])
+	octet.push(digits.view()[key & 15])
+	return (string.from_utf8(octet.view())?).repeat(length)
+}

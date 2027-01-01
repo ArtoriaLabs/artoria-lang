@@ -1,0 +1,87 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Decode the load commands independently of ATL's Mach-O emitter.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/debug/macho/file.go#L424-L463
+
+from std.errors import CommonError
+from std.encoding.binary.reader import input_at, input
+from std.hash.sha256 import sha256_bytes
+from suite.toolchain.cross.arm64.image import Region, Entry, terminated
+
+// A valid ad hoc signature covers the image through the final partial
+// page. Recompute the directory from the published bytes.
+@private @no_heap
+func signature(image byte[], start, size usize, code_size uint64) Result {
+	reader := input_at(image, start)?
+	assert(reader.remaining() == size)?
+	assert(reader.read_be<uint32>()? == 0xfade0cc0 && usize(reader.read_be<uint32>()?) == size)?
+	assert(reader.read_be<uint32>()? == 1 && reader.read_be<uint32>()? == 0)?
+	offset := usize(reader.read_be<uint32>()?)
+	directory := image.drop(checked(start + offset)?)
+	assert(directory.read_be<uint32>(0)? == 0xfade0c02 && usize(directory.read_be<uint32>(4)?) == directory.len)?
+	assert(directory.read_be<uint32>(8)? == 0x20400 && (directory.read_be<uint32>(12)? & 2) != 0)?
+	assert(directory.read_be<uint64>(64)? == 0 && directory.read_be<uint64>(72)? == code_size)?
+	assert(directory.read_be<uint64>(80)? == 1)?
+	hashes := usize(directory.read_be<uint32>(16)?)
+	count := usize(directory.read_be<uint32>(28)?)
+	assert(usize(directory.read_be<uint32>(32)?) == start)?
+	assert(directory.at(36)? == 32 && directory.at(37)? == 2)?
+	exponent := directory.at(39)?
+	if exponent >= 32 {
+		return_err CommonError.InvalidValue
+	}
+	chunk := usize(1) << exponent
+	table := input_at(directory, hashes)?
+	payload := input(image.prefix(start))
+	for i in usize(0)..count {
+		remaining := payload.remaining()
+		assert(remaining > 0)?
+		digest := sha256_bytes(payload.take(remaining < chunk ? remaining : chunk)?)?
+		assert((table.take(digest.len)?).equal(digest))?
+	}
+	payload.finish()?
+	table.finish()?
+}
+
+func inspect(image byte[], hosted bool, @borrow_mut regions List<Region>) Result<Entry> {
+	assert(image.read_le<uint32>(0)? == 0xfeedfacf && image.read_le<uint32>(4)? == 0x0100000c)?
+	assert(image.read_le<uint32>(12)? == 2)?
+	count := image.read_le<uint32>(16)?
+	length := usize(image.read_le<uint32>(20)?)
+	commands := input_at(image, 32)?
+	var text Region
+	var entry uint64
+	var bindings, start, size usize
+	for i in uint32(0)..count {
+		op := commands.read_le<uint32>()?
+		width := usize(commands.read_le<uint32>()?)
+		data := commands.take(checked(width - 8)?)?
+		switch op {
+			case 0x19: // LC_SEGMENT_64
+				segment := Region{
+					address: data.read_le<uint64>(16)?, memory: data.read_le<uint64>(24)?,
+					offset: data.read_le<uint64>(32)?, stored: data.read_le<uint64>(40)?,
+				}
+				assert((segment.address | segment.memory | segment.offset) % 16384 == 0)?
+				assert(segment.memory >= segment.stored)?
+				if segment.address != 0 && segment.memory != 0 {
+					regions.append(segment)?
+					if terminated(data.prefix(16))? == "__TEXT" {
+						text = segment
+					}
+				}
+			case 0x80000028: // LC_MAIN
+				entry = data.read_le<uint64>(0)?
+			case 0x80000022: // LC_DYLD_INFO_ONLY
+				bindings = usize(data.read_le<uint32>(12)?)
+			case 0x1d: // LC_CODE_SIGNATURE
+				start = usize(data.read_le<uint32>(0)?)
+				size = usize(data.read_le<uint32>(4)?)
+		}
+	}
+	assert(commands.pos == checked(32 + length)? && (bindings != 0) == hosted)?
+	assert(entry != 0 && entry < text.stored && size != 0)?
+	signature(image, start, size, text.memory)?
+	return Entry{pc: checked(text.address + entry)?}
+}

@@ -1,0 +1,110 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Project, Profile, Targets, build
+from suite.toolchain.cross.elf import Header, Kind
+from suite.toolchain.cross.link import compare
+
+@private
+func configure(project Project, base_address uint64) Result =>
+	project.write("atl.mod", f"module high\nimage_base {base_address}\nstack_size 65536\n"?)
+
+struct Layout {
+	var start, size, relative_entry, extent uint64
+
+	@no_heap
+	static func inspect(image byte[], origin uint64) Result<Layout> {
+		header := Header.parse(image)?
+		var layout Layout
+		for i in uint16(0)..header.count {
+			part := header.segment(image, i)?
+			if part.kind != Kind.load {
+				continue
+			}
+			assert(part.address == checked(origin + part.file)? && part.physical == part.address)?
+			assert(part.stored <= part.memory)?
+			if part.memory != 0 {
+				// The last occupied byte must fit, even when the exclusive
+				// endpoint would be exactly 2^64.
+				_ = checked(part.address + (part.memory - 1))?
+			}
+			end := checked(part.file + part.memory)?
+			if end > layout.extent {
+				layout.extent = end
+			}
+			if (part.flags & 1) != 0 && header.entry >= part.address && header.entry - part.address < part.stored {
+				layout.start = part.file
+				layout.size = part.stored
+				layout.relative_entry = checked(header.entry - origin)?
+			}
+		}
+		assert(layout.size > 0)?
+		return layout
+	}
+
+	@pure
+	func code(image byte[]) Result<@borrow(image) byte[]> =>
+		image.slice(this.start, checked(this.start + this.size)?)
+}
+
+@test
+@build(inputs: "", profiles: Profile.release, targets: Targets.freestanding_arm64)
+func full_address_space() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("main.atl", "@pure func main() int32 => 0\n")?
+	scoped entry := project.path("main.atl")?
+	scoped file := project.path("program")?
+	configure(project, 0)?
+	compare(project, entry, file)?
+	scoped first := file.read_bytes()?
+	reference := Layout.inspect(first, 0)?
+	if reference.extent <= 4096 {
+		return_err Error.literal("no stack storage in firmware image")
+	}
+	const page_mask uint64 = 0xfffffffffffff000
+	top := (uint64(0xffffffffffffffff) - (reference.extent - 1)) & page_mask
+	origins := uint64[2]{0x7fffffffffffe000, top}
+	for origin in origins {
+		configure(project, origin)?
+		compare(project, entry, file)?
+		scoped image := file.read_bytes()?
+		layout := Layout.inspect(image, origin)?
+		assert(layout.relative_entry == reference.relative_entry && layout.extent == reference.extent)?
+		assert((layout.code(image)?).equal(reference.code(first)?))?
+	}
+	outside := uint64[2]{checked(top + 4096)?, page_mask}
+	for origin in outside {
+		configure(project, origin)?
+		scoped build_cmd := project.tool("build", "-o", string(file), string(entry))?
+		scoped output := build_cmd.capture(timeout_ms: 30000)?
+		output.require_exit(1)?
+	}
+}
+
+@test
+@build(inputs: "", profiles: Profile.release, targets: Targets.freestanding_riscv64)
+func board_configuration() Result<void, Error> {
+	scoped project := Project.temporary()?
+	project.write("main.atl", "@pure func main() int32 => 0\n")?
+	scoped entry := project.path("main.atl")?
+	illegal := string[7]{
+		"image_base 0x80200000",
+		"stack_size 65536",
+		"stack_size 65536\nimage_base 0x80200001",
+		"image_base 0x80200000\nstack_size 23",
+		"image_base 0x80200000\nstack_size 65536\nimage_base 0x80200000",
+		"image_base 0x80200000\nstack_size 65536\nstack_size 65536",
+		"image_base 0x80200000\nstack_size 0x10000000000000000",
+	}
+	for config in illegal {
+		project.write("atl.mod", f"module invalid\n{config}\n"?)?
+		scoped cmd := project.tool("check", string(entry))?
+		scoped result := cmd.capture(timeout_ms: 30000)?
+		result.require_exit(1)?
+	}
+	configure(project, 0)?
+	scoped binary := project.path("zero")?
+	project.expect("build", "-o", string(binary), string(entry))?
+	scoped hosted := project.cli("check", "-target", "linux-riscv64", string(entry))?
+	hosted.require_exit(1)?
+}

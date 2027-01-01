@@ -466,9 +466,11 @@ struct Counter<T Integer> {
 ```
 
 For `c Counter<uint16>`, both `c.plus<byte>(1)` and `c.plus(byte(1))`
-return `uint16`. Each body is checked using the declared bounds. Generic
-methods require a direct call on a value or type. They cannot supply
-interface slots, virtual methods, operators or lifecycle hooks.
+return `uint16`. Each body is checked using the declared bounds.
+Classes can declare generic virtual and abstract methods. The call selects
+the type arguments and the receiver selects the implementation.
+Generic interface methods require static dispatch. Operators and lifecycle
+hooks cannot introduce their own type parameters.
 
 An `@immutable` type argument stays immutable through nested generic types.
 Import `Immutable` from `std.generics` to test `if T is Immutable`.

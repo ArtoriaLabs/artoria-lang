@@ -1,0 +1,137 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.fs.file import File
+from std.testing.compiler import Fixture, Project
+from suite.toolchain.fixtures.database.shell import Shell, run
+from suite.toolchain.fixtures.database.packets import Packets, Snapshot
+
+// File.open shares writes on Windows. Path.read_bytes intentionally
+// excludes writers and cannot inspect a paused SQLite connection.
+@private
+func image_of(file Path) Result<@owned bytes> {
+	scoped reader := File.open(file)?
+	length := usize.try_from(reader.size()?)?
+	pending data := bytes.new(length)?
+	data.resize(length)?
+	reader.read_exact_at(0, data.view_mut())?
+	return move(data)
+}
+
+@private
+func save_image(file, destination Path) Result {
+	scoped contents := image_of(file)?
+	destination.write_bytes(contents.view())?
+}
+
+// Copy the live image after dirty pages have spilled. This is the on-disk
+// state of a crashed process, without leaving an orphaned CLI or killing
+// a wrapper instead of the actual database process.
+@private
+func hot_journal(fixture Fixture, @borrow_mut db Shell, file Path, rows Packets) Result<void, Error> {
+	db.expect("PRAGMA cache_size=6; BEGIN IMMEDIATE; UPDATE packets SET payload=zeroblob(3000);")?
+	scoped image := file.add_suffix(".crash")?
+	scoped source := file.add_suffix("-journal")?
+	scoped journal := image.add_suffix("-journal")?
+	save_image(file, image)?
+	save_image(source, journal)?
+	db.expect("ROLLBACK;")?
+	scoped pages := journal.read_bytes()?
+	assert(pages.view().prefix(8).equal(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7"))?
+	rows.observe(fixture, image, "read")?
+	db.open(image)?
+	rows.verify(db)?
+}
+
+@private
+func rollback(fixture Fixture, project Project, @borrow_mut db Shell, width usize, encoding string) Result<void, Error> {
+	scoped file := project.path(f"ページ-{width}.db"?)?
+	db.open(file)?
+	db.expect(f"PRAGMA page_size={width}; PRAGMA encoding='{encoding}';"?)?
+	rows := Packets{count: 179, prefix: "π東京", step: 13}
+	rows.create(db)?
+	db.expect("BEGIN IMMEDIATE; UPDATE packets SET label='not visible' WHERE id=1;")?
+	rows.observe(fixture, file, "busy")?
+	db.expect("ROLLBACK; BEGIN;")?
+	rows.verify(db)?
+	rows.observe(fixture, file, "busy")?
+	db.expect("ROLLBACK;")?
+	rows.verify(db)?
+	if width == 512 {
+		hot_journal(fixture, db, file, rows)?
+	}
+	db.open(Path(":memory:"))?
+	run(fixture, file, "interrupt")?
+	db.open(file)?
+	rows.verify(db)?
+	rows.observe(fixture, file, "write")?
+	rows.verify(db, Snapshot.updated)?
+}
+
+@private
+func wal(fixture Fixture, project Project, @borrow_mut db Shell, width usize) Result<void, Error> {
+	scoped file := project.path(f"wal-{width}.db"?)?
+	db.open(file)?
+	db.expect(f"PRAGMA page_size={width}; PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;"?, "wal\n0")?
+	// Cross a shared-index block boundary on the smallest page size.
+	rows := Packets{count: 100, first_size: width == 512 ? 22000 : 33, prefix: "row-"}
+	rows.create(db)?
+	db.expect("BEGIN IMMEDIATE; UPDATE packets SET label='invisible' WHERE id=1;")?
+	rows.observe(fixture, file, "busy")?
+	db.expect("ROLLBACK; BEGIN;")?
+	rows.verify(db)?
+	rows.observe(fixture, file, "write")?
+	rows.observe(fixture, file, "partial", Snapshot.updated)?
+	rows.verify(db)? // The old reader still has its original snapshot.
+	db.expect("ROLLBACK;")?
+	rows.verify(db, Snapshot.updated)?
+	db.expect("INSERT INTO packets VALUES(9999,'followup',X'01');")?
+	rows.observe(fixture, file, "read", Snapshot.followup)?
+	rows.observe(fixture, file, "truncate", Snapshot.followup)?
+	scoped journal := file.add_suffix("-wal")?
+	{
+		scoped reader := File.open(journal)?
+		assert(reader.size()? == 0)?
+	}
+	rows.verify(db, Snapshot.followup)?
+	db.expect("PRAGMA wal_checkpoint(TRUNCATE);", "0|0|0")?
+	rows.observe(fixture, file, "read", Snapshot.followup)?
+	db.open(file)?
+	rows.verify(db, Snapshot.followup)?
+}
+
+func exchange_files(fixture Fixture, project Project, @borrow_mut db Shell) Result<void, Error> {
+	rollback(fixture, project, db, 512, "UTF-8")?
+	rollback(fixture, project, db, 4096, "UTF-16le")?
+	rollback(fixture, project, db, 65536, "UTF-16be")?
+	widths := usize[3]{512, 4096, 65536}
+	for width in widths {
+		wal(fixture, project, db, width)?
+	}
+
+	// A torn WAL frame must not hide the last complete commit.
+	scoped original := project.path("source-wal.db")?
+	db.open(original)?
+	db.expect(`PRAGMA page_size=512;
+		PRAGMA journal_mode=WAL;
+		PRAGMA wal_autocheckpoint=0;
+		PRAGMA cache_size=6;
+		CREATE TABLE packets(id INTEGER PRIMARY KEY, label TEXT, payload BLOB);
+		INSERT INTO packets VALUES(1,'committed',zeroblob(10));
+		UPDATE packets SET payload=zeroblob(65536);`, "wal\n0")?
+	scoped image := project.path("unfinished.db")?
+	save_image(original, image)?
+	scoped source := original.add_suffix("-wal")?
+	scoped journal := image.add_suffix("-wal")?
+	scoped frames := image_of(source)?
+	if frames.len <= 32768 {
+		return_err Error.literal("reference WAL has too few frames")
+	}
+	journal.write_bytes(frames.view()[..frames.len - 83])?
+	run(fixture, image, "read", expected: "1 1 1 10")?
+	run(fixture, image, "write", expected: "1 1 1 10")?
+	db.open(image)?
+	db.check()?
+	db.expect("SELECT id,label,hex(payload) FROM packets ORDER BY id;", "1|committed-new|00000000000000000000\n9000|🚀|00FF")?
+}

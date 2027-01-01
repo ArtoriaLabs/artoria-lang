@@ -1,0 +1,98 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project
+from std.errors import CommonError
+from suite.toolchain.cross.run import execute
+from suite.toolchain.cross.arm64.image import Entry, Region
+
+// Run our self-contained ARM64 fixtures under qemu-user. Preserve every
+// linked instruction and virtual address. Only the entry and process exit
+// conventions differ from a Linux executable.
+@private const page usize = 4096
+@private const header_size usize = 64
+@private const segment_size usize = 56
+
+@private @pure
+func aligned(size usize) Result<usize> {
+	extra := size % page
+	if extra == 0 {
+		return size
+	}
+	return checked(size + (page - extra))
+}
+
+@private @no_heap
+func segment(@borrow_mut output bytes, index usize, part Region, executable bool) Result {
+	start := checked(header_size + segment_size * index)?
+	output.write_le(start, uint32(1))? // PT_LOAD
+	output.write_le(checked(start + 4)?, executable ? uint32(5) : uint32(6))?
+	output.write_le(checked(start + 8)?, part.offset)?
+	output.write_le(checked(start + 16)?, part.address)?
+	output.write_le(checked(start + 24)?, part.address)?
+	output.write_le(checked(start + 32)?, part.stored)?
+	output.write_le(checked(start + 40)?, part.memory)?
+	output.write_le(checked(start + 48)?, uint64(page))?
+}
+
+@private
+func launcher(@borrow_mut output bytes, entry Entry, regions Region[]) Result<uint64> {
+	var first uint64 = 0xffffffffffffffff
+	for item in regions {
+		if item.address < first {
+			first = item.address
+		}
+	}
+	count := checked(regions.len + 1)?
+	start := checked(header_size + count * segment_size)?
+	size := aligned(checked(start + 12)?)?
+	origin := checked(first - uint64(size))?
+	pc := checked(origin + uint64(start))?
+	output.extend(b"\x7fELF\x02\x01\x01")?
+	output.resize(size)?
+	output.write_le(16, uint16(2))?
+	output.write_le(18, uint16(183))?
+	output.write_le(20, uint32(1))?
+	output.write_le(24, pc)?
+	output.write_le(32, uint64(header_size))?
+	output.write_le(52, uint16(header_size))?
+	output.write_le(54, uint16(segment_size))?
+	output.write_le(56, uint16.try_from(count)?)?
+	segment(output, 0, Region{address: origin, stored: uint64(size), memory: uint64(size)}, true)?
+
+	// Mach-O returns to the caller. Windows calls the imported ExitProcess.
+	// Both paths deliver the fixture result in w0 to Linux exit_group.
+	distance := checked(entry.pc - pc)?
+	if distance % 4 != 0 || distance >= 0x8000000 {
+		return_err CommonError.Bounds
+	}
+	branch := entry.exit_slot == null ? uint32(0x94000000) : uint32(0x14000000)
+	output.write_le(start, branch | uint32(distance >> 2))?
+	output.write_le(checked(start + 4)?, uint32(0xd2800bc8))?
+	output.write_le(checked(start + 8)?, uint32(0xd4000001))?
+	return checked(pc + 4)
+}
+
+func exercise(fixture Fixture, project Project, image byte[], entry Entry, regions Region[], status int32) Result<bool, Error> {
+	scoped output := bytes.new()?
+	exit_address := launcher(output, entry, regions)?
+	var bound bool
+	for i, part in regions {
+		output.resize(aligned(output.len)?)?
+		loaded := part
+		loaded.offset = uint64(output.len)
+		segment(output, i + 1, loaded, loaded.contains(entry.pc))?
+		output.extend(part.data(image)?)?
+		if slot := entry.exit_slot {
+			if loaded.contains(slot) {
+				position := checked(loaded.offset + (slot - loaded.address))?
+				output.write_le(position, exit_address)?
+				bound = true
+			}
+		}
+	}
+	assert(bound == (entry.exit_slot != null))?
+	scoped binary := project.path("fixture.elf")?
+	binary.write_executable(output.view())?
+	return execute(fixture, project, binary, status, wrapper: true)
+}

@@ -1,0 +1,97 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Decode the ARM64 PE independently of the emitting backend.
+// https://github.com/golang/go/blob/8b66a5f5102d116d51deb9fcf0619e908ec192ac/src/debug/pe/file.go#L331-L411
+
+from std.encoding.binary.reader import input_at, input
+from suite.toolchain.cross.arm64.image import Region, Entry, terminated
+
+// Standalone Windows images import one process termination service.
+// Verify the name and address tables agree before binding it.
+@private @no_heap
+func exit_rva(image byte[], section Region, imports uint64) Result<uint64> {
+	table := section.data(image)?
+	first := checked(imports - section.address)?
+	row := input_at(table, usize.try_from(first)?)?
+	lookup := uint64(row.read_le<uint32>()?)
+	row.advance(8)?
+	name := uint64(row.read_le<uint32>()?)
+	address := uint64(row.read_le<uint32>()?)
+	var zero byte[20]
+	assert((row.take(20)?).equal(zero))?
+	values := input_at(table, usize.try_from(checked(lookup - section.address)?)?)?
+	hint := values.read_le<uint64>()?
+	assert(values.read_le<uint64>()? == 0)?
+	library := terminated(table, checked(name - section.address)?)?
+	function := terminated(table, checked(hint - section.address + 2)?)?
+	assert(library.equal_fold_ascii("kernel32.dll") && function == "ExitProcess")?
+	iat := input_at(table, usize.try_from(checked(address - section.address)?)?)?
+	assert(iat.read_le<uint64>()? == hint && iat.read_le<uint64>()? == 0)?
+	return address
+}
+
+@private @no_heap
+func unwind(image byte[], code, procedures, records Region) Result {
+	items := input(procedures.data(image)?)
+	data := records.data(image)?
+	last := code.address
+	assert(items.remaining() != 0)?
+	for items.remaining() > 0 {
+		first := uint64(items.read_le<uint32>()?)
+		info := uint64(items.read_le<uint32>()?)
+		assert(first >= last && code.contains(first) && (info & 3) == 0)?
+		flags := data.read_le<uint32>(checked(info - records.address)?)?
+		words := uint64(flags & 0x3ffff)
+		last = checked(first + words * 4)?
+		assert(words > 0 && last <= checked(code.address + code.memory)?)?
+	}
+}
+
+func inspect(image byte[], hosted bool, @borrow_mut regions List<Region>) Result<Entry> {
+	header := usize(image.read_le<uint32>(60)?)
+	coff := input_at(image, header)?
+	assert(coff.read_le<uint32>()? == 0x4550 && coff.read_le<uint16>()? == 0xaa64)?
+	count := coff.read_le<uint16>()?
+	coff.advance(12)?
+	size := coff.read_le<uint16>()?
+	coff.advance(2)?
+	optional := coff.take(usize(size))?
+	assert(optional.read_le<uint16>(0)? == 0x20b)?
+	entry := uint64(optional.read_le<uint32>(16)?)
+	base_address := optional.read_le<uint64>(24)?
+	imports := uint64(optional.read_le<uint32>(120)?)
+	assert(imports != 0)?
+	var code, procedures, records, directory Region
+	for i in uint16(0)..count {
+		record := coff.take(40)?
+		name := terminated(record.prefix(8))?
+		length := uint64(record.read_le<uint32>(8)?)
+		stored := uint64(record.read_le<uint32>(16)?)
+		section := Region{
+			address: uint64(record.read_le<uint32>(12)?), memory: length,
+			offset: uint64(record.read_le<uint32>(20)?), stored: stored < length ? stored : length,
+		}
+		switch name {
+			case ".text":
+				code = section
+			case ".pdata":
+				procedures = section
+			case ".xdata":
+				records = section
+			case ".idata":
+				directory = section
+		}
+		section.address = checked(base_address + section.address)?
+		regions.append(section)?
+	}
+	assert(code.contains(entry) && procedures.address == uint64(optional.read_le<uint32>(136)?))?
+	assert(procedures.memory == uint64(optional.read_le<uint32>(140)?))?
+	unwind(image, code, procedures, records)?
+	result := Entry{pc: checked(base_address + entry)?}
+	if !hosted {
+		slot := exit_rva(image, directory, imports)?
+		result.exit_slot = checked(base_address + slot)?
+	}
+	return result
+}
