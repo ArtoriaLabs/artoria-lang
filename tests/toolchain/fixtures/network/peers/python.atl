@@ -1,0 +1,118 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.testing.compiler import Fixture, Project
+from suite.toolchain.tools import python
+from suite.toolchain.fixtures.network.peers.certificates import Chains, prepare
+from suite.toolchain.fixtures.network.peers.loopback import exchange
+
+// The peer knows its protocol and ephemeral ports. ATL owns the fixture,
+// process lifetime, test matrix, capability decisions and assertions.
+@private const support = `import contextlib
+import os
+import socket
+import socketserver
+import sys
+import threading
+from pathlib import Path
+
+
+def publish(*arguments):
+    Path("pending").write_text("\n".join(map(str, arguments)), encoding="utf-8")
+    os.replace("pending", "ready")
+    sys.stdin.buffer.read()
+
+
+@contextlib.contextmanager
+def serve(address, handler, tls=None, clean_shutdown=None, *, datagram=False):
+    base = socketserver.UDPServer if datagram else socketserver.ThreadingTCPServer
+
+    class Server(base):
+        address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+
+        def finish_request(self, request, client_address):
+            if tls is None:
+                return super().finish_request(request, client_address)
+            request.settimeout(5)
+            # Handshakes run on the request thread, so rejected chains
+            # and slow peers never hold the listening socket.
+            with contextlib.suppress(OSError):
+                with tls.wrap_socket(request, server_side=True) as secured:
+                    if secured.selected_alpn_protocol() != "http/1.1":
+                        raise ValueError("HTTP/1.1 was not negotiated")
+                    super().finish_request(secured, client_address)
+                    if not getattr(secured, "truncated", False):
+                        secured.unwrap().close()
+                        clean_shutdown.set()
+
+    with Server((address, 0), handler) as server:
+        if tls is not None:
+            server.batch = threading.Barrier(3)
+        thread = threading.Thread(target=server.serve_forever, args=(0.03,))
+        thread.start()
+        try:
+            yield server.server_address[1]
+        finally:
+            server.shutdown()
+            thread.join()
+`
+
+@private const ipv6 = `import socket
+import sys
+
+if not socket.has_ipv6:
+    sys.exit(77)
+try:
+    with socket.socket(socket.AF_INET6) as test:
+        test.bind(("::1", 0))
+except OSError:
+    sys.exit(77)
+`
+
+func setup(@borrow_mut fixture Fixture, @borrow_mut project Project, code string,
+		tls bool = false, chains Chains = Chains.server) Result<void, Error> {
+	if !fixture.runnable {
+		fixture.skip("a target runner is required to exercise the client")
+		return
+	}
+	if tls {
+		prepare(project, fixture, chains)?
+		if fixture.skipped() {
+			return
+		}
+	}
+	supported := tls ? python(project, 9, "socketserver", "http", "ssl", "zlib")? : python(project, 9, "socketserver")?
+	if !supported {
+		fixture.skip(tls ? "peer requires Python 3.9+ with SSL and zlib" : "peer requires Python 3.9+ with networking")
+		return
+	}
+	project.write("peer.py", f"{support}\n{code}"?)?
+}
+
+func cleartext(@borrow_mut fixture Fixture, code, address string) Result<void, Error> {
+	scoped project := Project.temporary()?
+	setup(fixture, project, code)?
+	if fixture.skipped() {
+		return
+	}
+	if address == "::1" {
+		scoped probe := project.cli("-I", "-S", "-c", ipv6)?
+		if probe.exit_code == 77 {
+			fixture.skip("IPv6 loopback is unavailable")
+			return
+		}
+		probe.require_exit()?
+	}
+	scoped server := project.command("-I", "-S", "-B", "-X", "utf8", "peer.py", address)?
+	exchange(fixture, project, server, false)?
+}
+
+func secured(@borrow_mut fixture Fixture, code string) Result<void, Error> {
+	scoped project := Project.temporary()?
+	setup(fixture, project, code, tls: true)?
+	if fixture.skipped() {
+		return
+	}
+	scoped server := project.command("-I", "-S", "-B", "-X", "utf8", "peer.py")?
+	exchange(fixture, project, server, true)?
+}
