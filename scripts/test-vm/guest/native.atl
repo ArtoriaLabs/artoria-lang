@@ -1,0 +1,166 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.os.process import Command
+from std.text import StringBuilder
+import std.os
+from vm.plan import Plan
+import vm.guest.cache
+import vm.guest.workspace
+from vm.guest.cross import hosted
+
+@private
+func environment(@borrow_mut cmd Command, root Path, plan Plan) Result {
+	scoped go_cache := root.join("go-cache")?
+	cmd.env("GOCACHE", string(go_cache))?
+	if plan.tool_dirs.len == 0 {
+		return
+	}
+	scoped paths := StringBuilder.new()?
+	for directory in plan.tool_dirs {
+		paths.append_text(directory)?
+		paths.append_ascii(':')?
+	}
+	scoped original := os.env("PATH")?
+	paths.append_text(original)?
+	cmd.env("PATH", paths.text())?
+}
+
+// Only arguments that name host files need Darling's mount prefix.
+// Pass every argument to the command separately, including paths with spaces.
+@private
+struct Host {
+	@required @readonly @borrow var root, work, home, prefix Path
+	@required @readonly @borrow var plan Plan
+	var macos bool
+
+	@readonly
+	func path(@borrow_mut cmd Command, value Path) Result {
+		if this.macos {
+			return cmd.arg(f"/Volumes/SystemRoot{value}"?)
+		}
+		cmd.path(value)?
+	}
+
+	@readonly
+	func command(program Path) Result<Command> {
+		pending cmd := this.macos ? Command.locate("darling")? : Command.new(program)?
+		cmd.set_dir(this.work)?
+		cmd.env("HOME", string(this.home))?
+		if this.macos {
+			cmd.env("DPREFIX", string(this.prefix))?
+			cmd.arg("shell")?
+			this.path(cmd, program)?
+		} else {
+			environment(cmd, this.root, this.plan)?
+		}
+		return move(cmd)
+	}
+
+	@readonly
+	func execute(cmd Command, timeout_ms uint32 = 240000) Result<void, Error> {
+		if this.macos {
+			// Never give Darling's background services a descriptor for
+			// the SSH stream. Capture to regular files for the whole run.
+			scoped output := cmd.capture(timeout_ms)?
+			output.require_exit()?
+			print(output.stdout)
+			if output.stderr.len != 0 {
+				eprintln(output.stderr)
+			}
+		} else {
+			scoped job := cmd.start()?
+			status := job.wait(timeout_ms)?
+			if status != 0 {
+				return_err Error.box(f"ATL exited with status {status}"?)?
+			}
+		}
+	}
+
+	@readonly
+	func bootstrap(seed, sdk Path) Result<void, Error> {
+		if !this.plan.full() {
+			seed.rename_to(sdk)?
+			return
+		}
+		scoped original := seed.join("atl")?
+		scoped cmd := this.command(original)?
+		cmd.args("bootstrap", "-o")?
+		this.path(cmd, sdk)?
+		this.path(cmd, this.work)?
+		this.execute(cmd)?
+		scoped binary := sdk.join("atl")?
+		scoped cross := original.read_bytes()?
+		scoped native := binary.read_bytes()?
+		if cross.view() != native.view() {
+			return_err Error.literal("native compiler differs from the uploaded seed")
+		}
+		scoped source := this.work.join("src/compiler")?
+		scoped check := this.command(binary)?
+		check.arg("check")?
+		this.path(check, source)?
+		this.execute(check)?
+	}
+
+	@readonly
+	func tests(binary, folder Path, target, name, mode string) Result<void, Error> {
+		println(target, mode, name)
+		scoped source := this.work.join(name)?
+		scoped cmd := this.command(binary)?
+		cmd.args("test", mode)?
+		if this.macos && !this.plan.explicit_jobs {
+			cmd.args("-jobs", "1")?
+		}
+		cmd.args(values: this.plan.flags.view())?
+		cmd.args(values: this.plan.test_flags.view())?
+		cmd.arg("-cache")?
+		this.path(cmd, folder)?
+		this.path(cmd, source)?
+		this.execute(cmd, 900000)?
+	}
+
+	@readonly
+	func run(binary, folder Path, target, name string) Result<void, Error> {
+		if this.plan.release {
+			this.tests(binary, folder, target, name, "-release")?
+		}
+		if this.plan.debug {
+			this.tests(binary, folder, target, name, "-debug")?
+		}
+	}
+}
+
+func verify(root, work, prefix Path, plan Plan, target string) Result<void, Error> {
+	println("Testing", target)
+	scoped home := work.temporary_directory()?
+	is_macos := target == "macos"
+	defer cleanup_prefix(prefix, is_macos)
+	host := Host{root: root, work: work, home: home, prefix: prefix, macos: is_macos, plan: plan}
+	scoped seed := work.join(target)?
+	scoped sdk := work.join(f"{target}-native"?)?
+	host.bootstrap(seed, sdk)?
+	scoped compiler := sdk.join("atl")?
+	scoped cache_root := root.join("cache")?
+	scoped folder := cache.select(cache_root, compiler, target)?
+	if plan.guests.len != 0 {
+		for guest in plan.guests {
+			hosted(root, work, compiler, folder, guest, plan)?
+		}
+	} else if plan.full() {
+		// atl test discovers unit, compiler and rejection fixtures together.
+		host.run(compiler, folder, target, "tests")?
+	} else {
+		for name in plan.paths {
+			host.run(compiler, folder, target, name)?
+		}
+	}
+	println(target, "passed")
+}
+
+@private
+func cleanup_prefix(prefix Path, macos bool) {
+	if macos {
+		workspace.cleanup(prefix, true)
+	}
+}

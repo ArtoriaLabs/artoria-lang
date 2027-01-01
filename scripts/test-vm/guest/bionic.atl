@@ -1,0 +1,102 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Pinned Android runtime APEX images from the Android Open Source Project.
+// https://android.googlesource.com/platform/prebuilts/runtime/+/070571b455076f77a01c7b07154a15e545d2b428/mainline/runtime/apex/
+
+from std.fs.path import Path
+from std.net.http import Client
+from std.time import Duration, second
+from std.archive.zip import Archive
+from std.hash.sha256 import sha256
+from std.encoding.base64 import decode
+from std.os.process import Command
+
+@private const revision = "070571b455076f77a01c7b07154a15e545d2b428"
+@private const upstream = "https://android.googlesource.com/platform/prebuilts/runtime/+"
+@private const config = `dir.test = /var/tmp
+
+[test]
+namespace.default.isolated = true
+namespace.default.search.paths = /apex/com.android.runtime/${LIB}/bionic
+namespace.default.permitted.paths = /apex/com.android.runtime/${LIB}/bionic
+`
+
+@private
+func download(arch, digest string, image Path) Result<void, Error> {
+	scoped url := f"{upstream}/{revision}/mainline/runtime/apex/com.android.runtime-{arch}.apex?format=TEXT"?
+	client := Client{timeout: Duration{ns: 120 * second}, max_body: 128 * 1024 * 1024}
+	scoped response := client.get(url)?
+	if response.status != 200 {
+		return_err Error.box(f"Android repository returned HTTP {response.status}"?)?
+	}
+	scoped data := decode(response.body())?
+	scoped actual := sha256(data.view())?
+	if actual != digest {
+		return_err Error.literal("Android runtime checksum mismatch")
+	}
+	scoped archive := Archive.new(data.view())?
+	member := archive.get("apex_payload.img")?
+	scoped content := member.read(256 * 1024 * 1024)?
+	image.write_bytes(content)?
+}
+
+// Read selected files only, unprivileged, without mounting the image.
+@private
+func extract(work, image, folder Path, name string, executable bool) Result<void, Error> {
+	scoped cmd := Command.locate("debugfs")?
+	cmd.set_dir(work)?
+	cmd.arg("-R")?
+	cmd.arg(f"dump /{name} extracted"?)?
+	cmd.path(image)?
+	scoped result := cmd.capture(timeout_ms: 20000)?
+	result.require_exit()?
+	scoped file := work.join("extracted")?
+	defer file.discard()
+	scoped data := file.read_bytes()?
+	if !data.view().starts_with(b"\x7fELF") {
+		return_err Error.box(f"invalid Android runtime file {name}"?)?
+	}
+	scoped target := folder.join(f"apex/com.android.runtime/{name}"?)?
+	target.parent().make_dirs()?
+	if executable {
+		target.write_executable(data.view())?
+	} else {
+		target.write_bytes(data.view())?
+	}
+	directory := executable ? "bin" : "lib64"
+	scoped link := folder.join(f"system/{directory}/{target.name()}"?)?
+	link.parent().make_dirs()?
+	scoped alias := Command.locate("ln")?
+	alias.args("-sr", string(target), string(link))?
+	scoped output := alias.capture(timeout_ms: 10000)?
+	output.require_exit()?
+}
+
+func runtime(root, work Path, machine string, fetch bool) Result<@owned Path, Error> {
+	arch := machine == "aarch64" ? "arm64" : "x86_64"
+	pending destination := root.join(f"android/{revision}/{arch}"?)?
+	if destination.is_dir()? {
+		return move(destination)
+	}
+	if !fetch {
+		return_err Error.box(f"missing Android runtime for {arch}, supply --fetch-android"?)?
+	}
+	const arm = "83bf0dce249728dae48149b80d28b48115c54adad95a352120d58a6ac669d1fc"
+	const x86 = "11c91be1e1f1fe19af790a0c3a6f9db6e8e36d0ab74e403aabb3b81bbe31bdd9"
+	digest := machine == "aarch64" ? arm : x86
+	scoped image := work.join("apex.img")?
+	defer image.discard()
+	download(arch, digest, image)?
+	scoped folder := work.join("sysroot")?
+	extract(work, image, folder, "bin/linker64", true)?
+	for lib in "libc.so libdl.so libdl_android.so libm.so".fields() {
+		extract(work, image, folder, f"lib64/bionic/{lib}"?, false)?
+	}
+	scoped linker := folder.join("linkerconfig/ld.config.txt")?
+	linker.parent().make_dirs()?
+	linker.write_text(config)?
+	destination.parent().make_dirs()?
+	folder.rename_to(destination)?
+	return move(destination)
+}

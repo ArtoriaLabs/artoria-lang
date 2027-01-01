@@ -1,0 +1,139 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.fs.path import Path
+from std.os.process import Command, look_path
+from suite.toolchain.cross.run import abi
+from suite.toolchain.cross.elf import android
+from suite.toolchain.tools import identical
+from vm.plan import Plan
+from vm.guest.bionic import runtime
+
+// The host compiler and its test controllers run natively. Only the
+// compiled subject crosses the emulator boundary, including for -exec.
+@private
+struct Emulator {
+	@readonly @required @borrow var executable, sysroot, temporary Path
+	var bionic bool
+
+	@readonly
+	func argument(@borrow_mut cmd Command, value string, launcher bool) Result {
+		if launcher {
+			cmd.arg("-exec-arg")?
+		}
+		cmd.arg(value)?
+	}
+
+	@readonly
+	func configure(@borrow_mut cmd Command, launcher bool) Result {
+		if launcher {
+			cmd.arg("-exec")?
+			cmd.path(this.executable)?
+		}
+		if this.sysroot.is_dir()? {
+			this.argument(cmd, "-L", launcher)?
+			this.argument(cmd, string(this.sysroot), launcher)?
+		}
+		if this.bionic {
+			this.argument(cmd, "-E", launcher)?
+			this.argument(cmd, f"TMPDIR={this.temporary}"?, launcher)?
+		}
+	}
+
+	@readonly
+	func command(binary Path) Result<Command> {
+		pending cmd := Command.new(this.executable)?
+		this.configure(cmd, false)?
+		cmd.path(binary)?
+		return move(cmd)
+	}
+}
+
+@private
+func run(@borrow_mut cmd Command, work Path, timeout_ms uint32 = 300000) Result<void, Error> {
+	cmd.set_dir(work)?
+	cmd.env("HOME", string(work))?
+	scoped job := cmd.start()?
+	status := job.wait(timeout_ms)?
+	if status != 0 {
+		return_err Error.box(f"cross test command exited with status {status}"?)?
+	}
+}
+
+@private
+func rebuild(work, compiler Path, machine Emulator, target string, flags string[]) Result<void, Error> {
+	scoped source := work.join("src/compiler")?
+	scoped standard := work.join("src/stdlib")?
+	scoped object := machine.temporary.join("compiler.o")?
+	scoped native := machine.temporary.join("compiler.native")?
+	scoped first := machine.temporary.join("atl")?
+	scoped next := machine.temporary.join("rebuilt")?
+
+	scoped compile := Command.new(compiler)?
+	compile.args("obj", "-target", target)?
+	compile.args(values: flags)?
+	compile.args(string(source), string(object), string(standard))?
+	run(compile, work)?
+	scoped link := Command.new(compiler)?
+	link.args("link", string(object), string(first))?
+	run(link, work)?
+	if machine.bionic {
+		scoped image := first.read_bytes()?
+		android(image.view())?
+	}
+
+	scoped recompile := machine.command(first)?
+	recompile.arg("obj")?
+	recompile.args(values: flags)?
+	recompile.args(string(source), string(native), string(standard))?
+	run(recompile, work)?
+	identical(object, native)?
+	scoped relink := machine.command(first)?
+	relink.args("link", string(native), string(next))?
+	run(relink, work)?
+	identical(first, next)?
+	println("Verified", target, "compiler object and executable")
+}
+
+@private
+func tests(work, compiler, cache Path, machine Emulator, target, name, mode string, plan Plan) Result<void, Error> {
+	println(target, mode, name)
+	scoped source := work.join(name)?
+	scoped cmd := Command.new(compiler)?
+	cmd.args("test", mode, "-target", target, "-cache", string(cache))?
+	cmd.args(values: plan.flags.view())?
+	cmd.args(values: plan.test_flags.view())?
+	machine.configure(cmd, true)?
+	cmd.path(source)?
+	run(cmd, work, 1800000)?
+}
+
+@private
+func suite(work, compiler, cache Path, machine Emulator, target, name string, plan Plan) Result<void, Error> {
+	if plan.release {
+		tests(work, compiler, cache, machine, target, name, "-release", plan)?
+	}
+	if plan.debug {
+		tests(work, compiler, cache, machine, target, name, "-debug", plan)?
+	}
+}
+
+func hosted(root, work, compiler, cache Path, target string, plan Plan) Result<void, Error> {
+	scoped directory := work.join(target)?
+	directory.make_dirs()?
+	system := abi(target)?
+	scoped qemu := look_path(f"qemu-{system}"?)?
+	is_android := target.starts_with("android-")
+	scoped libraries := is_android ? runtime(root, directory, system, plan.fetch_android)? :
+		Path(f"/usr/{system}-linux-gnu"?)
+	machine := Emulator{executable: qemu, sysroot: libraries, temporary: directory, bionic: is_android}
+	if plan.full() {
+		rebuild(work, compiler, machine, target, plan.flags.view())?
+		suite(work, compiler, cache, machine, target, "tests", plan)?
+	} else {
+		for name in plan.paths {
+			suite(work, compiler, cache, machine, target, name, plan)?
+		}
+	}
+	println(target, "passed")
+}

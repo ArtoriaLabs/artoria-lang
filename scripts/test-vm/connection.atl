@@ -1,0 +1,169 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.cli import split_words
+from std.fs.path import Path
+from std.os.process import Command
+from std.hash.sha256 import sha256
+import std.os
+
+@private
+func destination(@borrow_mut words List<@owned string>, host string) Result<void, Error> {
+	if host.len == 0 || host.starts_with("-") {
+		return_err Error.literal("expected an SSH destination")
+	}
+	words.append(host.clone()?)?
+}
+
+// Treat the existing connection note strictly as data. No evaluation,
+// shell expansion, or private connection arguments in runner output.
+@private
+func connection(host string) Result<List<@owned string>, Error> {
+	pending args := List<@owned string>.new()?
+	if host.len != 0 {
+		destination(args, host)?
+		return move(args)
+	}
+	file := Path(".local-private/linux-vm/nl-vm.md")
+	if !file.is_file()? {
+		return_err Error.literal("supply --host SSH_ALIAS or configure .local-private/linux-vm/nl-vm.md")
+	}
+	scoped text := file.read_text()?
+	for line in text.lines() {
+		if !line.starts_with("ssh ") {
+			continue
+		}
+		scoped words := split_words(line)?
+		var address usize?
+		var i usize = 1
+		for i < words.len {
+			word := words[i]
+			i++
+			if word != "-i" && word != "-p" && word != "-o" {
+				if address != null || word.starts_with("-") {
+					return_err Error.literal("unexpected SSH connection argument")
+				}
+				address = i - 1
+				continue
+			}
+			if i == words.len {
+				return_err Error.literal("SSH option requires a value")
+			}
+			args.append(word.clone()?)?
+			if suffix := words[i].cut_prefix("$env:USERPROFILE") {
+#ifdef OS_WINDOWS
+				scoped home := os.env("USERPROFILE")?
+#else
+				scoped home := os.env("HOME")?
+#endif
+				args.append(f"{home}{suffix}"?)?
+			} else {
+				args.append(words[i].clone()?)?
+			}
+			i++
+		}
+		if index := address {
+			destination(args, words.at(index)?)?
+			return move(args)
+		}
+		break
+	}
+	return_err Error.literal("expected an ssh command with a destination in the VM configuration")
+}
+
+// The only remote shell is the bootstrap for a VM without ATL. Drop
+// privileges before taking the lock or writing a byte. The only dynamic
+// command words are generated here (operation, hexadecimal hash, counts).
+@private const bootstrap = `if [ "$(id -u)" = 0 ]; then set -- runuser -u nobody --; else set --; fi
+exec "$@" sh -eu -c '
+umask 077
+uid=$(id -u)
+root=/var/tmp/atl-test-vm-$uid
+if mkdir -m 700 "$root" 2>/dev/null; then
+    : >"$root/.atl-test-vm"
+fi
+test ! -L "$root" && test "$(stat -c %u "$root")" = "$uid" && test -f "$root/.atl-test-vm" || exit 74
+cd "$root"
+exec 9<.atl-test-vm
+flock -n 9 || exit 76
+file="upload-$2.partial"
+case "$1" in
+    receive)
+        if [ "$3" = 0 ]; then
+            : >"$file"
+        fi
+        test "$(stat -c %s "$file")" = "$3" || exit 74
+        timeout 120 cat >>"$file" || test "$?" = 124
+        stat -c %s "$file"
+        ;;
+    offset)
+        stat -c %s "$file"
+        ;;
+    run)
+        echo "$2  $file" | sha256sum -c - >/dev/null
+        runner=$(mktemp ./runner.XXXXXXXX)
+        unzip -p "$file" runner >"$runner"
+        chmod 700 "$runner"
+        "$runner" "$file" 9<&-
+        ;;
+esac
+' atl-vm`
+
+@private
+func remote(host string[], action, digest string, offset usize = 0) Result<Command, Error> {
+	pending cmd := Command.locate("ssh")?
+	cmd.args("-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15",
+		"-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=5")?
+	if action != "receive" {
+		cmd.arg("-n")?
+	}
+	cmd.args(values: host)?
+	cmd.arg(f"{bootstrap} {action} {digest} {offset}"?)?
+	return move(cmd)
+}
+
+@private
+func offset_of(host string[], digest string) Result<usize, Error> {
+	scoped cmd := remote(host, "offset", digest)?
+	scoped result := cmd.capture(timeout_ms: 30000)?
+	result.require_exit()?
+	return usize.parse(result.stdout.trim_ascii())?
+}
+
+@private
+func send(host string[], digest string, file Path, offset usize) Result<usize, Error> {
+	scoped cmd := remote(host, "receive", digest, offset)?
+	scoped result := cmd.capture_from(file, timeout_ms: 160000)?
+	if result.exit_code == 255 {
+		return offset_of(host, digest)
+	}
+	if result.exit_code == 76 {
+		return_err Error.literal("another test run owns the VM workspace")
+	}
+	result.require_exit()?
+	return usize.parse(result.stdout.trim_ascii())?
+}
+
+func transfer(host string[], scratch Path, payload byte[]) Result<void, Error> {
+	scoped file := scratch.join("upload.zip")?
+	scoped digest := sha256(payload)?
+	var offset usize
+	for _ in 0..4 {
+		println("Uploading VM tests from byte", offset, "of", payload.len)
+		file.write_bytes(payload.slice(offset, payload.len)?)?
+		count := send(host, digest, file, offset)?
+		if count < offset || count > payload.len {
+			return_err Error.literal("unexpected VM upload offset")
+		}
+		if count == payload.len {
+			scoped cmd := remote(host, "run", digest)?
+			status := cmd.run()?
+			if status != 0 {
+				return_err Error.box(f"VM tests exited with status {status}"?)?
+			}
+			return
+		}
+		offset = count
+	}
+	return_err Error.box(f"VM upload stopped at {offset} of {payload.len} bytes"?)?
+}
