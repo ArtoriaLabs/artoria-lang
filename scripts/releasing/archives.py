@@ -12,6 +12,8 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 from .version import SOURCE
@@ -126,7 +128,10 @@ def build(compiler, root, output, version):
             if library.read_bytes() != stamp:
                 raise RuntimeError(f"{target} contains a mismatched standard library version")
         verify_version(work / HOST, version)
-        archives = [archive_target(work, target) for target in TARGETS]
+        # Each target owns its directory and output. map keeps the checksums
+        # in TARGETS order regardless of which archive finishes first.
+        with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
+            archives = list(pool.map(partial(archive_target, work), TARGETS))
         checksums = work / "SHA256SUMS"
         with checksums.open("w", encoding="ascii", newline="\n") as manifest:
             for path in archives:
