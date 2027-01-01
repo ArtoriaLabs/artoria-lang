@@ -8,12 +8,12 @@ function output(bytes, stderr) {
 }
 
 async function execute(thread) {
-	const { module, memory, args, entry, context, signal } = thread
+	const { module, memory, args, env, programPath, entry, context, signal } = thread
 	const pending = []
 	let status = 2
 	try {
 		const { instantiate } = await import("./runtime.mjs")
-		const program = await instantiate(module, { args, thread, output, pending })
+		const program = await instantiate(module, { args, env, programPath, thread, output, pending })
 		program.__atl_workers.get(entry)(context, 0n, 0n, 0n)
 		status = 1
 	} catch (error) {

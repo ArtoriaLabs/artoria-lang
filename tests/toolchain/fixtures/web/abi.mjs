@@ -16,6 +16,8 @@ for (const [name, expected] of [["controller", 37], ["numeric", 0], ["motion", 0
 
 const services = await instantiate(await readFile(join(root, "services.wasm")), {
 	args: ["ATL 🚀", "", "a b"],
+	programPath: "/game/main.wasm",
+	env: { GAME: "world 🪐", EMPTY: "" },
 })
 assert.equal(services.main(), 0)
 

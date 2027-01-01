@@ -32,7 +32,7 @@ async function workerFactory(thread) {
 // Every worker imports the same memory but gets a private mutable stack
 // pointer. The ATL join word is synchronous. JS output is drained after
 // the caller returns to the event loop, including output from nested jobs.
-export async function threadImports(module, { thread, args, output, pending }) {
+export async function threadImports(module, { thread, args, env, programPath, output, pending }) {
 	const imports = WebAssembly.Module.imports(module)
 	const shared = imports.find(item => item.kind === "memory" && item.module === "atl")
 	if (!shared) {
@@ -93,7 +93,7 @@ export async function threadImports(module, { thread, args, output, pending }) {
 		slot.jobs++
 		active.set(signal, slot)
 		slot.worker.postMessage({
-			module, memory, args, entry: Number(pointer(entry)), context: pointer(context),
+			module, memory, args, env, programPath, entry: Number(pointer(entry)), context: pointer(context),
 			stack: pointer(stack), signal: Number(pointer(signal)),
 		})
 		return true

@@ -67,9 +67,14 @@ export async function run(source, options) {
 	}
 }
 
-export async function instantiate(source, { output = print, imports = {}, files = new Map(), args = [], thread, pending } = {}) {
+export async function instantiate(source, options = {}) {
+	const {
+		output = print, imports = {}, files = new Map(), args = [],
+		env = {}, programPath, thread, pending,
+	} = options
 	let timer
 	let argv
+	let values
 	function view(address, length) {
 		return new Uint8Array(instance.exports.memory.buffer, position(address), position(length))
 	}
@@ -87,6 +92,29 @@ export async function instantiate(source, { output = print, imports = {}, files 
 				view(address, capacity).set(argv)
 			}
 			return argv.length
+		},
+		value_bytes(key, length, address, capacity) {
+			if (!values) {
+				const encoder = new TextEncoder()
+				values = new Map()
+				for (const [name, value] of Object.entries(env)) {
+					if (name) {
+						values.set(name, encoder.encode(value))
+					}
+				}
+				if (programPath) {
+					values.set("", encoder.encode(programPath))
+				}
+			}
+			const name = new TextDecoder().decode(textBytes(key, length))
+			const bytes = values.get(name)
+			if (!bytes || bytes.length > 0x7fffffff) {
+				return -1
+			}
+			if (bytes.length && position(capacity) === bytes.length) {
+				view(address, capacity).set(bytes)
+			}
+			return bytes.length
 		},
 		output(address, length, stderr) {
 			output(textBytes(address, length), Boolean(stderr))
@@ -110,7 +138,7 @@ export async function instantiate(source, { output = print, imports = {}, files 
 		},
 	}
 	const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source)
-	const threads = await threadImports(module, { thread, args, output, pending })
+	const threads = await threadImports(module, { thread, args, env, programPath, output, pending })
 	const instance = await WebAssembly.instantiate(module, {
 		__proto__: null,
 		...imports,
