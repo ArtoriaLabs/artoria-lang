@@ -39,6 +39,10 @@ provide std.platform.sync from std.os.locks
 #endif
 #ifdef OS_WEB
 provide std.platform.heap from std.os.web.heap
+provide std.platform.arguments from std.os.web.arguments
+provide std.platform.random from std.os.web.random
+provide std.platform.cpu from std.os.web.cpu
+provide std.platform.sync from std.os.locks
 provide std.platform.files from std.os.web.files
 provide std.platform.random_access from std.os.web.random_access
 provide std.platform.paths from std.os.web.paths

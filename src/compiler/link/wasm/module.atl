@@ -4,7 +4,9 @@
 from compiler.backend.unit import Unit
 from compiler.backend.wasm.calls import Imports, provider, value_type
 from compiler.backend.wasm.encoding import Op
+from compiler.backend.wasm.intrinsics import Intrinsic
 from compiler.link.wasm.exports import wrappers
+import compiler.link.wasm.shared
 from compiler.backend.wasm.layout import Layout
 from compiler.target.platform import Arch
 from compiler.target.abi.layout import aligned
@@ -13,7 +15,7 @@ from std.encoding.leb128 import uleb, sleb
 
 @private
 enum Section: byte {
-	@default custom, types, imports, functions, tables, memories, globals, exports, start, elements, code, data
+	@default custom, types, imports, functions, tables, memories, globals, exports, start, elements, code, data, data_count
 }
 
 @private
@@ -47,13 +49,13 @@ func signature(@borrow_mut out bytes, u Unit, binding Binding, wide bool) Result
 
 @private
 func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool) Result {
-	uleb(out, checked(imports.count + u.exports.len + 2)?)?
+	uleb(out, checked(imports.count + u.exports.len + (imports.shared ? int64(3) : int64(2)))?)?
 	// A table call has the same signature as a direct ATL call. Scalar
 	// floating point values cross this boundary as their exact bits.
 	out.extend(b"\x60\x04\x7e\x7e\x7e\x7e\x02\x7e\x7e")?
 	out.extend(b"\x60\x00\x01\x7f")?
 	for i, binding in u.program.bindings {
-		if imports.indices.at(i)? < 0 {
+		if (imports.entries.at(i)?).op != Intrinsic.host {
 			continue
 		}
 		signature(out, u, binding, wide)?
@@ -61,29 +63,39 @@ func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool
 	for binding in u.exports {
 		signature(out, u, binding, wide)?
 	}
+	if imports.shared {
+		out.extend(b"\x60\x00\x00")?
+	}
 	write(image, out, Section.types)?
-	if imports.count == 0 {
+	if imports.count == 0 && !imports.shared {
 		return
 	}
-	uleb(out, imports.count)?
+	uleb(out, checked(imports.count + (imports.shared ? int64(2) : int64(0)))?)?
 	for i, binding in u.program.bindings {
-		index := imports.indices.at(i)?
-		if index >= 0 {
+		entry := imports.entries.at(i)?
+		if entry.op == Intrinsic.host {
 			name(out, provider(u, binding)?)?
 			name(out, u.name(binding.symbol)?)?
 			out.append(0)?
-			uleb(out, checked(index + 2)?)?
+			uleb(out, checked(entry.index + 2)?)?
 		}
+	}
+	if imports.shared {
+		shared.shared_imports(out, wide)?
 	}
 	write(image, out, Section.imports)?
 }
 
 @private
-func segment(@borrow_mut out bytes, data byte[], position int64, wide bool) Result {
-	out.append(0)?
-	out.append(wide ? byte(Op.i64) : byte(Op.i32))?
-	sleb(out, wide ? position : int64(int32.wrap(position)))?
-	out.append(byte(Op.end))?
+func segment(@borrow_mut out bytes, data byte[], position int64, wide, passive bool) Result {
+	if passive {
+		out.append(1)?
+	} else {
+		out.append(0)?
+		out.append(wide ? byte(Op.i64) : byte(Op.i32))?
+		sleb(out, wide ? position : int64(int32.wrap(position)))?
+		out.append(byte(Op.end))?
+	}
 	uleb(out, data.len)?
 	out.extend(data)?
 }
@@ -123,6 +135,9 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 		checked(exposed++)?
 	}
 	total := checked(count + exposed)?
+	if imports.shared {
+		checked(total++)?
+	}
 	uleb(out, total)?
 	out.resize(checked(out.len + usize(count))?)?
 	if u.program.main != 0 {
@@ -131,23 +146,32 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 	for i in usize(0)..u.exports.len {
 		uleb(out, checked(imports.count + 2 + i)?)?
 	}
+	if imports.shared {
+		uleb(out, checked(imports.count + 2 + u.exports.len)?)?
+	}
 	write(image, out, Section.functions)?
 
 	out.extend(b"\x01\x70\x00")?
 	uleb(out, checked(count + 1)?)?
 	write(image, out, Section.tables)?
-	out.append(1)?
-	out.append(wide ? byte(4) : byte(0))?
-	uleb(out, top >> 16)?
-	write(image, out, Section.memories)?
-	out.extend(b"\x01\x7e\x01\x42")?
-	sleb(out, top)?
-	out.append(byte(Op.end))?
-	write(image, out, Section.globals)?
+	if !imports.shared {
+		out.append(1)?
+		out.append(wide ? byte(4) : byte(0))?
+		uleb(out, top >> 16)?
+		write(image, out, Section.memories)?
+		out.extend(b"\x01\x7e\x01\x42")?
+		sleb(out, top)?
+		out.append(byte(Op.end))?
+		write(image, out, Section.globals)?
+	}
 
-	uleb(out, checked(exposed + 1)?)?
+	uleb(out, checked(exposed + (imports.shared ? int64(2) : int64(1)))?)?
 	name(out, "memory")?
 	out.extend(b"\x02\x00")?
+	if imports.shared {
+		name(out, "__atl_workers")?
+		out.extend(b"\x01\x00")?
+	}
 	first := checked(imports.count + count)?
 	if u.program.main != 0 {
 		name(out, "main")?
@@ -161,19 +185,30 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 		uleb(out, checked(first + i)?)?
 	}
 	write(image, out, Section.exports)?
+	if imports.shared {
+		uleb(out, checked(imports.count + total - 1)?)?
+		write(image, out, Section.start)?
+	}
 	out.extend(b"\x01\x00\x41\x01\x0b")?
 	uleb(out, count)?
 	for i in int64(0)..count {
 		uleb(out, checked(imports.count + i)?)?
 	}
 	write(image, out, Section.elements)?
+	if imports.shared {
+		out.append(2)?
+		write(image, out, Section.data_count)?
+	}
 	uleb(out, total)?
 	out.extend(u.obj.code)?
 	wrappers(out, u, imports, checked(layout.stack + u.obj.stack_reserve)?)?
+	if imports.shared {
+		shared.start(out, u, wide, top, layout.constants, layout.variables)?
+	}
 	write(image, out, Section.code)?
 	out.append(2)?
-	segment(out, u.obj.constants, layout.constants, wide)?
-	segment(out, u.obj.variables, layout.variables, wide)?
+	segment(out, u.obj.constants, layout.constants, wide, imports.shared)?
+	segment(out, u.obj.variables, layout.variables, wide, imports.shared)?
 	write(image, out, Section.data)?
 	if u.settings.debug {
 		debug_names(image, out, u, imports)?

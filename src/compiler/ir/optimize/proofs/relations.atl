@@ -9,6 +9,7 @@
 from compiler.frontend.analysis.ranges import Interval, size_range
 from compiler.frontend.syntax.operators import Operator
 from compiler.ir.optimize.numbering import Numbering
+from compiler.ir.optimize.constants.domain import width_mask, narrow
 from compiler.ir.schedule import Schedule
 from compiler.ir.ssa.model import Graph, Kind, Role
 from compiler.ir.steps import Cond, Operation
@@ -20,7 +21,7 @@ struct Fact {
 
 // In unsigned order subject + gap <= limit, without wrap. SSA IDs
 // start at one. A zero limit records subject >= gap. A zero subject
-// records 0 <= limit <= INT64_MAX - gap on a signed branch. All
+// records 0 <= limit <= signed_max - gap on a signed branch. All
 // three facts expire together at the end of the dominated subtree.
 struct Relation {
 	var subject, limit, gap, end, previous int64
@@ -29,33 +30,41 @@ struct Relation {
 @private
 struct Offset {
 	var id, delta int64
+	var width byte
 }
 
 @private @pure
-func form(g Graph, numbers Numbering, id int64) Result<Offset> {
+func form(g Graph, numbers Numbering, id int64, signed bool = false) Result<Offset> {
 	n := numbers.number(id)?
-	@borrow node := g.values.at(n)?
-	if (node.kind == Kind.literal || node.kind == Kind.clear || node.known) && node.width == 8 {
-		return Offset{delta: node.bits}
+	@borrow value := g.values.at(n)?
+	// A widened displacement still wraps at the width of the original
+	// operation. Retain that width for the no-wrap and induction proofs.
+	if value.kind == Kind.assign && value.width == 8 {
+		input := g.input(n, Role.operand)?
+		@borrow source := g.values.at(input)?
+		if source.width == 4 && source.signed == signed && value.signed == signed && source.form.numeric() {
+			n = numbers.number(input)?
+		}
 	}
-	if node.kind == Kind.binary && node.width == 8 {
+	@borrow node := g.values.at(n)?
+	if node.kind == Kind.literal || node.kind == Kind.clear || node.known {
+		return Offset{delta: int64.wrap(narrow(uint64.wrap(node.bits), node.width, node.signed)), width: node.width}
+	}
+	if node.kind == Kind.binary {
 		add := node.op == Operator.add || node.op == Operator.wrap_add
 		if add || node.op == Operator.sub || node.op == Operator.wrap_sub {
 			x := g.input(n, Role.left)?
 			y := g.input(n, Role.right)?
 			@borrow offset := g.values.at(y)?
-			if offset.kind == Kind.literal && offset.width == 8 && (g.values.at(x)?).width == 8 {
-				delta := add ? offset.bits : unchecked(-offset.bits)
-				return Offset{id: numbers.number(x)?, delta: delta}
+			if offset.kind == Kind.literal && offset.width == node.width && (g.values.at(x)?).width == node.width {
+				amount := int64.wrap(narrow(uint64.wrap(offset.bits), node.width, true))
+				delta := add ? amount : unchecked(-amount)
+				return Offset{id: numbers.number(x)?, delta: delta, width: node.width}
 			}
 		}
 	}
-	return Offset{id: n}
+	return Offset{id: n, width: node.width}
 }
-
-@private @pure
-func positive(bounds Interval) bool =>
-	bounds.known && int64.wrap(bounds.lo) >= 0 && int64.wrap(bounds.hi) >= 0
 
 // A loop-carried index starts nonnegative and can only increase. The
 // test must dominate every update and leave enough room for its stride.
@@ -63,15 +72,16 @@ func positive(bounds Interval) bool =>
 @private @no_heap
 func nonnegative(g Graph, numbers Numbering, @borrow_mut facts List<Fact>,
 				id, block, room int64) Result<bool> {
-	if positive((facts.at(id)?).bounds) {
+	width := (g.values.at(id)?).width
+	if (facts.at(id)?).bounds.nonnegative_in_both(width) {
 		return true
 	}
 	phi := numbers.number(id)?
 	@borrow node := g.values.at(phi)?
-	if node.kind != Kind.phi || node.width != 8 {
+	if node.kind != Kind.phi || node.width != width {
 		return false
 	}
-	if positive((facts.at(phi)?).bounds) {
+	if (facts.at(phi)?).bounds.nonnegative_in_both(width) {
 		return true
 	}
 	var initial bool
@@ -79,18 +89,18 @@ func nonnegative(g Graph, numbers Numbering, @borrow_mut facts List<Fact>,
 	for next != 0 {
 		edge := g.edges.at(next)?
 		next = edge.next_input
-		if positive((facts.at(edge.value)?).bounds) {
+		if (facts.at(edge.value)?).bounds.nonnegative_in_both(width) {
 			initial = true
 			continue
 		}
 		update := form(g, numbers, edge.value)?
-		if update.id != phi || update.delta < 0 || update.delta > room ||
+		if update.id != phi || update.width != width || update.delta < 0 || update.delta > room ||
 			!g.dom.dominates(block, (g.values.at(edge.value)?).block)? {
 			return false
 		}
 	}
 	if initial {
-		(facts.at_mut(phi)?).bounds = size_range()
+		(facts.at_mut(phi)?).bounds = size_range(width)
 	}
 	return initial
 }
@@ -148,13 +158,15 @@ func remember(g Graph, numbers Numbering, @borrow_mut facts List<Fact>, @borrow_
 	extra := strict ? int64(1) : int64(0)
 	@borrow index := g.values.at(left)?
 	if index.kind == Kind.literal {
-		if index.bits >= 0 && index.bits < maximum && (strict || index.bits != 0) {
+		if index.bits >= 0 && index.bits < maximum && uint64(index.bits) < width_mask(index.width) >> 1 && (strict || index.bits != 0) {
 			record(facts, relations, numbers.number(right)?, end, 0, index.bits + extra)?
 		}
 		return
 	}
-	bound := form(g, numbers, right)?
-	if bound.id == 0 || bound.delta > 0 || bound.delta <= -maximum {
+	bound := form(g, numbers, right, signed)?
+	mask := width_mask(bound.width)
+	ceiling := int64(mask >> 1)
+	if bound.id == 0 || bound.delta > 0 || bound.delta <= -ceiling || bound.delta <= -maximum {
 		return
 	}
 	gap := -bound.delta + extra
@@ -165,7 +177,7 @@ func remember(g Graph, numbers Numbering, @borrow_mut facts List<Fact>, @borrow_
 		// A strict comparison with an undisplaced signed limit alone
 		// leaves room for the increment, even for an unknown limit.
 		if bound.delta < 0 && (!bounds.known || int64.wrap(bounds.hi) < 0 ||
-				int64.wrap(bounds.hi) > maximum + bound.delta) {
+				int64.wrap(bounds.hi) > ceiling + bound.delta) {
 			return
 		}
 		if !nonnegative(g, numbers, facts, left, block, gap)? {
@@ -176,7 +188,7 @@ func remember(g Graph, numbers Numbering, @borrow_mut facts List<Fact>, @borrow_
 		record(facts, relations, 0, end, numbers.number(left)?, gap)?
 	} else if bound.delta < 0 {
 		// Underflow would put the result in the top -delta values.
-		exact := bounds.known && bounds.lo <= bounds.hi && bounds.hi < uint64.wrap(bound.delta)
+		exact := bounds.known && bounds.lo <= bounds.hi && bounds.hi < (uint64.wrap(bound.delta) & mask)
 		if !exact && !known(facts, relations, bound.id, 0, -bound.delta)? {
 			return
 		}
@@ -206,12 +218,13 @@ func enter(g Graph, s Schedule, numbers Numbering, @borrow_mut facts List<Fact>,
 	}
 	predicate := g.input((g.sites.at(at)?).value, Role.condition)?
 	@borrow test := g.values.at(predicate)?
-	if (test.kind != Kind.predicate && test.kind != Kind.bounds) || test.width != 8 || !test.form.numeric() {
+	if (test.kind != Kind.predicate && test.kind != Kind.bounds) ||
+		(test.width != 4 && test.width != 8) || !test.form.numeric() {
 		return
 	}
 	left := g.input(predicate, Role.left)?
 	right := g.input(predicate, Role.right)?
-	if (g.values.at(left)?).width != 8 || (g.values.at(right)?).width != 8 {
+	if (g.values.at(left)?).width != test.width || (g.values.at(right)?).width != test.width {
 		return
 	}
 	cc := edge.edge == parent.edges ? step.cc : step.cc.inverse()
@@ -296,12 +309,13 @@ func ordered(g Graph, numbers Numbering, facts List<Fact>, relations List<Relati
 
 @pure
 func sign_clear(g Graph, numbers Numbering, facts List<Fact>, relations List<Relation>, value int64) Result<bool> {
-	if positive((facts.at(value)?).bounds) {
+	width := (g.values.at(value)?).width
+	if (facts.at(value)?).bounds.nonnegative_in_both(width) {
 		return true
 	}
 	x := form(g, numbers, value)?
-	if x.id == 0 || x.delta < 0 {
+	if x.id == 0 || x.delta < 0 || x.width != width {
 		return false
 	}
-	return (x.delta == 0 && positive((facts.at(x.id)?).bounds)) || known(facts, relations, 0, x.id, x.delta)?
+	return (x.delta == 0 && (facts.at(x.id)?).bounds.nonnegative_in_both(width)) || known(facts, relations, 0, x.id, x.delta)?
 }
