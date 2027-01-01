@@ -10,11 +10,15 @@ const here = fileURLToPath(new URL(".", import.meta.url))
 const root = resolve(here, "../..")
 const destination = resolve(process.argv[2] ?? join(root, ".local-tmp/web"))
 const compiler = process.argv[3] ?? "atl"
+const target = process.argv[4] ?? "web-wasm32"
+if (target !== "web-wasm32" && target !== "web-wasm64") {
+	throw new RangeError("Expected web-wasm32 or web-wasm64 as the compiler target")
+}
 const stdlib = join(root, "src/stdlib")
 
 await mkdir(destination, { recursive: true })
 execFileSync(compiler, [
-	"build", "-lib", "-target", "web-wasm64", "-O2", "-verify-ir",
+	"build", "-lib", "-target", target, "-O2", "-verify-ir",
 	"-o", join(destination, "compiler.wasm"), join(root, "src/compiler/web.atl"), stdlib,
 ], { stdio: "inherit", windowsHide: true })
 
@@ -26,7 +30,7 @@ for (const path of paths.sort()) {
 	}
 }
 await writeFile(join(destination, "stdlib.json"), JSON.stringify(sources))
-for (const path of ["runtime.mjs", "files.mjs", "handles.mjs", "compiler.mjs", "worker.mjs", "playground.mjs", "editor.mjs", "index.html"]) {
+for (const path of ["runtime.mjs", "threads.mjs", "thread.mjs", "broker.mjs", "files.mjs", "handles.mjs", "compiler.mjs", "worker.mjs", "playground.mjs", "editor.mjs", "index.html"]) {
 	await copyFile(join(here, path), join(destination, path))
 }
 console.log(`Built ATL playground at ${destination}`)

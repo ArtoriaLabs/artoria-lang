@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { fileImports } from "./files.mjs"
+import { threadImports } from "./threads.mjs"
 
 function argumentsBlock(args) {
 	if (!args.length) {
@@ -47,14 +48,39 @@ function fillRandom(data) {
 	return true
 }
 
-export async function instantiate(source, { output, imports = {}, files = new Map(), args = [] } = {}) {
+function print(data, stderr) {
+	const text = new TextDecoder().decode(data)
+	if (stderr) {
+		console.error(text)
+	} else {
+		console.log(text)
+	}
+}
+
+export async function run(source, options) {
+	const pending = []
+	const program = await instantiate(source, { ...options, pending })
+	try {
+		return program.main()
+	} finally {
+		await Promise.all(pending)
+	}
+}
+
+export async function instantiate(source, { output = print, imports = {}, files = new Map(), args = [], thread, pending } = {}) {
 	let timer
 	let argv
 	function view(address, length) {
 		return new Uint8Array(instance.exports.memory.buffer, position(address), position(length))
 	}
+	// Browser decoders require an unshared buffer. Keep regular modules
+	// zero-copy and take a snapshot only at the shared text boundary.
+	function textBytes(address, length) {
+		const bytes = view(address, length)
+		return bytes.buffer instanceof ArrayBuffer ? bytes : bytes.slice()
+	}
 	const host = {
-		...fileImports(files, view),
+		...fileImports(files, view, textBytes),
 		argument_bytes(address, capacity) {
 			argv ??= argumentsBlock(args)
 			if (capacity === argv.length && capacity !== 0) {
@@ -63,17 +89,7 @@ export async function instantiate(source, { output, imports = {}, files = new Ma
 			return argv.length
 		},
 		output(address, length, stderr) {
-			const data = view(address, length)
-			if (output) {
-				output(data, Boolean(stderr))
-			} else {
-				const text = new TextDecoder().decode(data)
-				if (stderr) {
-					console.error(text)
-				} else {
-					console.log(text)
-				}
-			}
+			output(textBytes(address, length), Boolean(stderr))
 		},
 		clock(wall) {
 			return wall ? BigInt(Date.now()) * 1000000n : BigInt(Math.floor(performance.now() * 1000000))
@@ -94,10 +110,11 @@ export async function instantiate(source, { output, imports = {}, files = new Ma
 		},
 	}
 	const module = source instanceof WebAssembly.Module ? source : await WebAssembly.compile(source)
+	const threads = await threadImports(module, { thread, args, output, pending })
 	const instance = await WebAssembly.instantiate(module, {
 		__proto__: null,
 		...imports,
-		atl: { __proto__: null, ...host, ...imports.atl },
+		atl: { __proto__: null, ...host, ...threads, ...imports.atl },
 	})
 	return instance.exports
 }

@@ -14,6 +14,11 @@ for (const [name, expected] of [["controller", 37], ["numeric", 0], ["motion", 0
 	assert.equal(program.main(), expected, name)
 }
 
+const services = await instantiate(await readFile(join(root, "services.wasm")), {
+	args: ["ATL 🚀", "", "a b"],
+})
+assert.equal(services.main(), 0)
+
 const library = await readFile(join(root, "library.wasm"))
 const api = await instantiate(library, {
 	imports: {
@@ -26,6 +31,14 @@ const api = await instantiate(library, {
 	},
 })
 assert.equal(api.word_bytes(), wide ? 8n : 4)
+assert.equal(api.descriptors(), 1)
+assert.equal(api.signed_word(wide ? -2n : -2), -2n)
+for (const offset of [0n, 1n, 2n, 3n, 4n, -1n, -(1n << 32n), 1n << 32n, (1n << 32n) + 1n, 1n << 63n]) {
+	const sample = Buffer.from("abcd")
+	const index = Number(offset)
+	assert.equal(api.window(offset), index >= 0 && index <= 2 ? sample.readUInt16LE(index) : 0)
+	assert.equal(api.item(offset), sample[index] ?? 0)
+}
 assert.equal(api.next(wide ? -1n : -1), wide ? 0n : 0)
 assert.equal(api.combine(-7, 65535, 4.5, 0.5, -4294967295n, -5.75), 0.75)
 assert.equal(api.scale(12.5), 18.75)

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 import { loadCompiler } from "./compiler.mjs"
-import { instantiate } from "./runtime.mjs"
+import { run as execute } from "./runtime.mjs"
 
 let compiler
 
@@ -13,7 +13,7 @@ async function run(bytes, args) {
 	let stdout = ""
 	let stderr = ""
 	let size = 0
-	const program = await instantiate(bytes, {
+	const status = await execute(bytes, {
 		args,
 		output(chunk, error) {
 			size += chunk.length
@@ -27,7 +27,6 @@ async function run(bytes, args) {
 			}
 		},
 	})
-	const status = program.main()
 	return { status, stdout: stdout + out.decode(), stderr: stderr + err.decode(), runMs: performance.now() - start }
 }
 

@@ -24,7 +24,7 @@ function parent(path) {
 
 // A caller can share immutable source arrays between instances. Direct
 // writes replace the whole file. Open descriptions copy on first write.
-export function fileImports(files, view) {
+export function fileImports(files, view, textBytes) {
 	const dirs = new Set(["/", "/tmp"])
 	let nextTemp = 0
 	for (const file of files.keys()) {
@@ -34,7 +34,7 @@ export function fileImports(files, view) {
 	}
 
 	function path(address, length) {
-		return normalize(decoder.decode(view(address, length)))
+		return normalize(decoder.decode(textBytes(address, length)))
 	}
 	function available(file) {
 		return !dirs.has(file) && dirs.has(parent(file)) && !file.includes("\0")
