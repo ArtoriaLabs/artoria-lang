@@ -57,7 +57,11 @@ the current allocation.
   element replaces it with its default and keeps the length unchanged.
 - Reads and writes through `items[i]` require proof of `0 <= i < items.len`.
   Use `items[i].x = value` to update a field or `@borrow_mut item := items[i]`
-  to work directly on an element. Plain reads can copy the value.
+  to work directly on an element. For a copyable record, `row := items.at(i)?`
+  takes a snapshot. `@borrow row := items.at(i)?` borrows the element.
+  In a function returning `Result<Row>`, `return items.at(i)?` propagates
+  a lookup error and copies a successful row. A function returning
+  `Result<@borrow(items) Row>` can forward `return items.at(i)` directly.
 - `items[a..b]` borrows a half-open range and requires `0 <= a <= b <= items.len`.
   Missing endpoints default to zero and the length. `items[..]` borrows the
   whole view. Each endpoint is evaluated once, left to right.

@@ -72,7 +72,8 @@ precedence over a skip. Neither result is cached.
 
 `atl test -list tests` discovers names. `-explain` shows the build matrix
 without executing it. Use `-filter NAME` to narrow the selection, `-jobs N`
-to limit concurrent compilers and `-timings` for per-file wall time.
+to limit concurrent compilers and `-timings` for per-file wall time. Timed runs
+print completed batches as they finish. Other runs keep a fixed output order.
 
 An `@test @build` function runs on the host. A `#fixture` below it supplies
 the target program. Choose profiles, optimization levels, targets and

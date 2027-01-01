@@ -17,6 +17,8 @@ explicit mechanisms for persistent references. Check functions against contracts
   `process(data[..cut], data[cut..])` needs no copy or runtime overlap check.
   The compiler compares the endpoints as evaluated for each argument.
   Two independent views can have different origins even at the same index.
+  Nested fields, constant positions in fixed arrays and separate SoA columns
+  can be borrowed independently. Borrowing an entire parent covers all children.
 - Local `:=` preserves modes and dependencies already declared by its initializer;
   repeating the attribute is optional. Explicit annotations can document/check the
   mode but cannot silently change ownership. Resource-free copies/static literals

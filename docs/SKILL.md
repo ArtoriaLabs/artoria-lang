@@ -718,7 +718,7 @@ from std.testing.compiler import Fixture, Project, build
 
 @test @build // Reads PATH. Omit inputs so an old pass never hides a changed tool.
 func interoperability(@borrow_mut fixture Fixture) Result<void, Error> {
-	scoped project := Project.temporary()? // Private directory, removed on scope exit.
+	scoped project := Project.temporary()? // Runner removes the private directory after the controller exits.
 	if !project.set_executable("go")? { // Looks on PATH or accepts a file path.
 		fixture.skip("Go unavailable")
 		return // Skip records a reason. It does not change control flow.

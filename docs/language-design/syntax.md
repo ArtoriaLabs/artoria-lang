@@ -446,7 +446,9 @@ resources. Both `Holder<@owned int32>` and `Holder<string>` are errors.
 Use `Holder<@owned U>` to forward a parameter `U` that may own resources.
 The marker disappears for plain specializations. This storage rule covers
 fields and `oneof` payloads. Method arguments and results declare transfers
-separately. A return of `@borrow(this) T` borrows text and copies plain values.
+separately. A return of `@borrow(this) T` lends a plain record in place.
+Scalar specializations copy. When a generic oneof copies its borrowed
+payload, a result such as `Step<int32>` carries no loan from the cursor.
 
 Prefer `identity(x)` when the arguments determine the types. Write
 `identity<uint8>(1)` to select a width explicitly. Explicit arguments bind

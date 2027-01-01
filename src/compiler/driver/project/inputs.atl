@@ -4,6 +4,7 @@
 from compiler.incremental.syntax.files import capture, restore
 from compiler.frontend.syntax.tree import Syntax
 from compiler.frontend.syntax.directives import Symbols
+from compiler.frontend.syntax.preprocess.files import Decision
 from compiler.driver.project.timings import Totals
 from compiler.driver.cache.digest import checksum, Key
 from compiler.driver.project.namespaces import Namespaces
@@ -36,18 +37,38 @@ enum Reuse: byte {
 	@default skip, capture_file, restored
 }
 
+// As in Clang's preamble validation, test the inputs that can change
+// parsing before reusing syntax. Different targets often select identical
+// source. Only store a variant when a decision actually differs.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/lib/Frontend/PrecompiledPreamble.cpp#L597-L622
+@private
+struct Parsed {
+	var context ParseMode
+	var decisions List<Decision>
+	var data bytes
+
+	@pure
+	func matches(text string, symbols Symbols) Result<bool, Error> {
+		for decision in this.decisions {
+			if !decision.matches(text, symbols)? {
+				return false
+			}
+		}
+		return true
+	}
+}
+
 @private
 struct Input {
 	@owned var text string
-	var absent, conditional, hashed bool
+	var absent, hashed bool
 	var digest byte[32]
-	var parsed bytes
-	var context ParseMode
+	var parsed List<@owned Parsed>
 	var root usize
 
 	func new(path Path, limit usize) {
 		this.root = limit
-		pending this.parsed = bytes.new()?
+		pending this.parsed = List<@owned Parsed>.new()?
 		result := path.read_text()
 		if result is Result.Err(CommonError.NotFound) {
 			result.ignore_error()
@@ -146,38 +167,37 @@ struct Inputs {
 		return checked(i + 1)?
 	}
 
-	// The original source remains immutable for this build group. Only
-	// reuse unbound syntax when the preprocessor could not change tokens.
-	// Binding, analysis and target-dependent layout always run again.
+	// A command-line replacement may inject tokens from another source.
+	// Skip both lookup and capture if it could occur in this file. Entry
+	// definitions and provider probes are handled by the loader.
 	func reuse(id usize, @borrow_mut tree Syntax, symbols Symbols, start, stop int64, documentation bool) Result<Reuse, Error> {
 		@borrow file := this.files.at(checked(id - 1)?)?
-		if file.conditional {
-			return Reuse.skip
-		}
 		for option in symbols.definitions {
 			if file.text.contains(option.prefix(option.index_byte('=') ?? option.len)) {
 				return Reuse.skip
 			}
 		}
-		if file.context != mode(tree, documentation) {
-			return Reuse.capture_file
+		context := mode(tree, documentation)
+		for @borrow variant in file.parsed {
+			if variant.context == context && variant.matches(file.text, symbols)? {
+				restore(tree, variant.data, start, stop)?
+				checked(this.timings.restored++)?
+				return Reuse.restored
+			}
 		}
-		restore(tree, file.parsed, start, stop)?
-		checked(this.timings.restored++)?
-		return Reuse.restored
+		return Reuse.capture_file
 	}
 
 	func remember(id usize, @borrow_mut tree Syntax, documentation bool) Result<void, Error> {
-		@borrow_mut file := this.files.at_mut(checked(id - 1)?)?
-		file.context = ParseMode.empty
-		if capture(tree, file.parsed)? {
-			file.context = mode(tree, documentation)
+		pending variant := Parsed.new()?
+		variant.context = mode(tree, documentation)
+		variant.decisions.extend(tree.preprocessor.decisions.view())?
+		if !capture(tree, variant.data)? {
+			variant.destroy()
+			return
 		}
-	}
-
-	@no_heap
-	func conditional_file(id usize) Result {
-		(this.files.at_mut(checked(id - 1)?)?).conditional = true
+		@borrow_mut file := this.files.at_mut(checked(id - 1)?)?
+		file.parsed.append(move(variant))?
 	}
 
 	@readonly
