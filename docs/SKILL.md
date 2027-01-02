@@ -98,6 +98,21 @@ func example() Result {
 Contiguous `data[i]`, `data[a..b]` need proof. End is exclusive. Use `for i in usize(0)..data.len` or `for i, value in data`.
 For dynamic input use `.get(i)` (optional), `.at(i)?`, `.at_mut(i)?`, `.set(i, value)?` or `.slice(a, b)?`.
 `unchecked(expr)` means intentional wrapping. Otherwise prove the range, widen, or propagate `checked(expr)?`.
+Fixed-width integers include `int128`, `uint128`, `int256`, `uint256`. Use `T.min_value`, `T.max_value`, `T.parse(text)?` for any `T Integer`. A struct's `const` members are accessed through its type.
+`BigInt` grows dynamically. `parse` and `to_string` accept bases 2..36. `div_rem` truncates toward zero. Conversion back to a fixed width can fail.
+```atl
+from std.math.big import BigInt
+
+// Keep the full product even when it exceeds 256 bits.
+func mul_div(a, b, divisor uint256) Result<uint256> {
+	scoped x := BigInt.from_int(a)?
+	scoped y := BigInt.from_int(b)?
+	scoped d := BigInt.from_int(divisor)?
+	scoped product := x.mul(y)?
+	scoped quotient := product.div(d)?
+	return quotient.to_int<uint256>()
+}
+```
 ```atl
 // From the BitSet approach. Validate both lengths once, then borrow each destination.
 @no_heap
@@ -345,7 +360,7 @@ func widths() Result {
 from std.collections.order import sort_by, lower_bound
 from std.math import magnitude
 
-// magnitude<T SignedInteger>(value T) T.Unsigned represents even int16.min as uint16.
+// magnitude<T SignedInteger>(value T) T.Unsigned represents even int16.min_value as uint16.
 @pure
 func nearer(@borrow left, right int16) bool => magnitude(left) < magnitude(right)
 
