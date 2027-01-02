@@ -115,7 +115,7 @@ def build(compiler, root, output, version):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as directory:
         work = Path(directory)
-        subprocess.run([compiler, "bootstrap", "-all", "-o", work, root], cwd=root, check=True)
+        subprocess.run([compiler, "bootstrap", "-O3", "-all", "-o", work, root], cwd=root, check=True)
         for target in TARGETS:
             shutil.copyfile(root / "LICENSE", work / target / "LICENSE")
             for notice in (root / "licenses").iterdir():

@@ -89,7 +89,7 @@ if ($IsWindows -and !$packed -and $OutputDirectory) {
     }
 }
 
-$options = @('bootstrap', '-timings')
+$options = @('bootstrap', '-O3', '-timings')
 if ($Target) {
     $options += '-target', $Target
 }

@@ -115,6 +115,13 @@ Our compiler is already very very strict, it requires LOTS OF PROOFS, so exploit
 ## Prefer avoiding repeated scans, conversions and allocations in hot loops/paths
 This is not an absolute rule of "never allocate anything"; find the correct balance between allocations, runtime performance/speed and other things. We cannot apply an absolute rule to everything in the universe.
 
+## Building the compiler
+Run `./bootstrap.ps1` to build the local toolchain. For commands below and benchmarks, use `./.local-build/toolchain/atl` directly. The `atl` on PATH may be a different compiler.
+
+Build ATL **compiler** itself with `-O3` for development, releases and benchmark drivers. Vary the input project's optimization level independently. Compare drivers built at the same level on identical sources unless measuring that difference explicitly.
+
+Limit each command to 60 seconds. Use a focused ATL workload first and profile regressions before expanding the comparison. Use `--cache-bundle` for repeat runs on the trusted Linux VM.
+
 ## Benchmarks
 During development, run only the affected workloads using the topic README commands. Select a narrower case with `--only` where supported. Reserve full-suite runs for explicit requests or release-wide checks.
 
