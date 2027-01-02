@@ -8,6 +8,7 @@ from std.collections.lists.small import SmallList
 from compiler.frontend.types.requirements.postorder import Postorder
 from compiler.frontend.syntax.tree import Op
 from compiler.frontend.types.model import BoundKind, Model
+from compiler.frontend.types.constraints import combine_bounds
 from std.collections.map import Map
 
 @private type Proofs = Map<uint64, bool>
@@ -24,8 +25,8 @@ func unalias(m Model, id int64) int64 {
 // Its template includes all type and constant arguments.
 @private @pure
 func atomic(m Model, given, needed int64) bool {
-	x := m.info(given)
-	y := m.info(needed)
+	@borrow x := m.info(given)
+	@borrow y := m.info(needed)
 	if !x.promises.has(y.promises) {
 		return false
 	}
@@ -82,13 +83,13 @@ func prove(m Model, given, needed int64, @borrow_mut proofs Proofs) Result<bool>
 					given = int64(m.info(given).payload_bound)
 					needed = int64(m.info(needed).payload_bound)
 				} else if source == Op.require_one || (source == Op.require_all && target != Op.require_all) {
-					x := m.info(given)
+					@borrow x := m.info(given)
 					choice.other_source = x.offset
 					choice.other_target = needed
 					choice.either = source == Op.require_all
 					given = x.dependency
 				} else {
-					y := m.info(needed)
+					@borrow y := m.info(needed)
 					choice.other_source = given
 					choice.other_target = y.offset
 					choice.either = target == Op.require_one
@@ -122,14 +123,38 @@ func entails(m Model, given, needed int64) Result<bool> {
 	return prove(m, given, needed, proofs)
 }
 
-// A failed type test rules out an alternative only if the whole
-// alternative implies the test. Intersections stay intact when that
-// implication is unknown. Share untouched subtrees and visit each alias
-// once, without distributing alternatives into a product of cases.
+// A resolved bound keeps its own identity after substitution or narrowing.
+// Cache the implication between two such bounds, never a caller's branch
+// evidence, method availability or answer to the full satisfaction query.
+// https://github.com/gcc-mirror/gcc/blob/c0ecac9a15f4ae6bb454472a8caf2f10866a6480/gcc/cp/logic.cc#L754-L817
+func resolved_implication(@borrow_mut m Model, given, needed int64) Result<bool> {
+	if given == 0 || needed == 0 {
+		return false
+	}
+	if given == needed {
+		return true
+	}
+	@borrow source := m.info(given)
+	@borrow target := m.info(needed)
+	if !source.constrained || !target.constrained || source.structural || target.structural {
+		return entails(m, given, needed)
+	}
+	key := pair(given, needed)?
+	if index := m.implications.find(key)? {
+		return m.implications.values().at(index)?
+	}
+	answer := entails(m, given, needed)?
+	m.implications.set(key, answer)?
+	return answer
+}
+
+// A failed test on A & (B | C) can eliminate B while retaining A.
+// Visit only subtrees containing alternatives and share unchanged
+// requirements instead of distributing intersections into products.
 // https://github.com/dotnet/roslyn/blob/aae15a927a5e85bc9d20adcccb271e45d103445f/src/Compilers/CSharp/Portable/Binder/DecisionDagBuilder.cs#L1719-L1824
 func excluding(@borrow_mut m Model, given, tested int64, concrete bool = false) Result<int64, Error> {
 	root := unalias(m, given)
-	if m.node(root).op != Op.require_one {
+	if !m.info(root).has_alternatives {
 		return given
 	}
 	scoped proofs := Proofs.new()?
@@ -152,12 +177,13 @@ func exclude(@borrow_mut m Model, id, tested int64, concrete bool, @borrow_mut p
 			residual = remainder(m, root, walk.left, walk.right)?
 		} else if index := bound.shared_bound ? known.find(root)? : null {
 			residual = known.values().at(index)?
-		} else if m.node(root).op == Op.require_one {
+		} else if m.node(root).op != Op.require_one &&
+				(concrete ? (bound.bound_kind == BoundKind.exact && bound.typ == tested) : prove(m, root, tested, proofs)?) {
+			// Several conjuncts together may imply the entire test.
+			residual = 0
+		} else if bound.has_alternatives {
 			walk.descend(bound.dependency, bound.offset)?
 			continue
-		} else if concrete ? (bound.bound_kind == BoundKind.exact && bound.typ == tested) : prove(m, root, tested, proofs)? {
-			// Equality with a concrete type removes only that exact identity.
-			residual = 0
 		}
 		if bound.shared_bound {
 			known.set(root, residual)?
@@ -170,23 +196,26 @@ func exclude(@borrow_mut m Model, id, tested int64, concrete bool, @borrow_mut p
 
 @private
 func remainder(@borrow_mut m Model, root, left, right int64) Result<int64, Error> {
-	if left == 0 || left == right {
-		return right
-	}
-	if right == 0 {
+	if left == right {
 		return left
 	}
-	bound := m.info(root)
+	if left == 0 || right == 0 {
+		// Excluding a required conjunct rules out the entire intersection.
+		if m.node(root).op == Op.require_all {
+			return 0
+		}
+		return left != 0 ? left : right
+	}
+	@borrow bound := m.info(root)
 	if left == unalias(m, bound.dependency) && right == unalias(m, bound.offset) {
 		return root
 	}
-	bound.dependency = left
-	bound.offset = right
-	bound.member_index = 0
-	bound.promises = m.info(left).promises & m.info(right).promises
-	bound.choices = m.info(left).choices | m.info(right).choices
+	combined := combine_bounds(m, root, left, right)
+	combined.origin = m.original(root)
+	combined.constrained = true
+	combined.shared_bound = bound.shared_bound
 	residual := m.details.allocate()?
-	m.details.set(residual, bound)?
+	m.details.set(residual, combined)?
 	return residual
 }
 
@@ -233,7 +262,7 @@ struct Obligations {
 		if id >= this.base_id {
 			return this.nodes.at(unchecked(id - this.base_id))?
 		}
-		bound := m.info(id)
+		@borrow bound := m.info(id)
 		return Goal{op: m.node(id).op, left: bound.dependency, right: bound.offset}
 	}
 
@@ -329,7 +358,7 @@ func remaining(m Model, given, needed int64, @borrow_mut work Obligations) Resul
 				source := m.node(given).op
 				step := Reduction{key: key, source: given, target: needed}
 				if source == Op.require_all || source == Op.require_one {
-					x := m.info(given)
+					@borrow x := m.info(given)
 					step.rule = source == Op.require_all ? Reduce.apply_next : Reduce.common
 					step.sibling = x.offset
 					parents.append(step)?

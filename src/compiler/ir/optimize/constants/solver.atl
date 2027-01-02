@@ -20,7 +20,7 @@ struct Arrival {
 	var input, next int64
 }
 
-// Positive work items are definitions, negative ones are incoming edges.
+// Positive work items are revisited definitions, negative ones are incoming edges.
 // A value can change at most twice and an edge becomes executable once.
 // In particular, enabling a late edge does not rescan the predecessors
 // or instructions of an already active block.
@@ -125,14 +125,15 @@ struct Solver {
 
 	@private
 	func visit(g Graph, s Schedule, block int64) Result {
-		if (this.blocks.at(block)?).active {
-			return
-		}
 		(this.blocks.at_mut(block)?).active = true
 		unchecked(this.reached++)
+		// Phis are seeded on the incoming edge. Ordinary definitions
+		// dominate their uses and the block list follows definition order.
+		// The first visit can flow straight through to the terminator.
+		// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/llvm/lib/Transforms/Utils/SCCPSolver.cpp#L2272-L2297
 		id := (this.blocks.at(block)?).first
 		for id != 0 {
-			this.enqueue(id)?
+			this.process(g, s, id, first_visit: true)?
 			id = (this.facts.at(id)?).next
 		}
 		@borrow b := g.cfg.graph.blocks.at(block)?
@@ -146,24 +147,30 @@ struct Solver {
 	// Meet is monotone and idempotent. Fold just the arriving input,
 	// then propagate the changed phi on the worklist to handle cycles.
 	@private
-	func contribute(id int64, incoming Constant) Result {
+	func contribute(id int64, incoming Constant, revisit bool) Result {
 		before := (this.facts.at(id)?).value
 		now := before.meet(incoming)
 		if now.state != before.state {
 			(this.facts.at_mut(id)?).value = now
-			this.enqueue(id)?
+			if revisit {
+				this.enqueue(id)?
+			}
 		}
 	}
 
 	@private
 	func enable(g Graph, s Schedule, edge int64) Result {
-		this.visit(g, s, g.cfg.graph.edges.at(edge)?)?
+		block := g.cfg.graph.edges.at(edge)?
+		active := (this.blocks.at(block)?).active
 		next := (this.edges.at(edge)?).first
 		for next != 0 {
 			link := this.arrivals.at(unchecked(next - 1))?
 			@borrow arg := g.edges.at(link.input)?
-			this.contribute(arg.user, (this.facts.at(arg.value)?).value)?
+			this.contribute(arg.user, (this.facts.at(arg.value)?).value, active)?
 			next = link.next
+		}
+		if !active {
+			this.visit(g, s, block)?
 		}
 	}
 
@@ -173,7 +180,7 @@ struct Solver {
 			@borrow use := g.edges.at(next)?
 			if use.role == Role.incoming {
 				if (this.edges.at(use.edge)?).active {
-					this.contribute(use.user, now)?
+					this.contribute(use.user, now, revisit: true)?
 				}
 			} else if use.role != Role.memory && use.role != Role.region &&
 					use.role != Role.address && use.role != Role.index &&
@@ -188,8 +195,7 @@ struct Solver {
 	}
 
 	@private
-	func process(g Graph, s Schedule, id int64) Result {
-		(this.facts.at_mut(id)?).queued = false
+	func process(g Graph, s Schedule, id int64, first_visit bool) Result {
 		@borrow node := g.values.at(id)?
 		if node.kind == Kind.control {
 			step := s.control.steps.at(node.at)?
@@ -211,11 +217,16 @@ struct Solver {
 			}
 			return
 		}
+		if first_visit {
+			value := evaluate(g, s, this.facts, id, node)?
+			(this.facts.at_mut(id)?).value = value
+			return
+		}
 		before := (this.facts.at(id)?).value
 		if node.kind == Kind.phi {
 			return this.changed(g, node.uses, before)
 		}
-		now := before.meet(evaluate(g, s, this.facts, id)?)
+		now := before.meet(evaluate(g, s, this.facts, id, node)?)
 		if now.state != before.state {
 			(this.facts.at_mut(id)?).value = now
 			this.changed(g, node.uses, now)?
@@ -234,7 +245,8 @@ struct Solver {
 					edge := int64(-1) - item
 					this.enable(g, s, edge)?
 				} else {
-					this.process(g, s, item)?
+					(this.facts.at_mut(item)?).queued = false
+					this.process(g, s, item, first_visit: false)?
 				}
 			}
 			// A branch depending only on an unresolved cycle cannot
@@ -243,7 +255,7 @@ struct Solver {
 				if !(this.blocks.at(block)?).active {
 					continue
 				}
-				b := g.cfg.graph.blocks.at(block)?
+				@borrow b := g.cfg.graph.blocks.at(block)?
 				if unchecked(b.limit - b.edges) == 2 && !(this.edges.at(b.edges)?).active && !(this.edges.at(unchecked(b.edges + 1))?).active {
 					this.follow(b.edges)?
 					this.follow(unchecked(b.edges + 1))?
