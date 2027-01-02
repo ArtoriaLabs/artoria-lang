@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.analysis.ranges import Interval, singleton
+from compiler.frontend.analysis.ranges.wide import Facts
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.syntax.diagnostics import Reason
 from compiler.frontend.syntax.lexer import Kind, byte_at
 from compiler.frontend.syntax.literals import character, digit, integer_radix
 from compiler.frontend.types.model import Model, Type, Form
-from compiler.frontend.types.integers import integer_name
+from compiler.frontend.types.integers import integer_name, range_error
 from std.codegen.integers import Number, Format, storage_bytes
 from std.errors import CommonError
 
@@ -86,6 +87,9 @@ func literal(@borrow_mut m Model, token, typ int64, negative bool) Result<uint64
 	}
 	switch layout.from_magnitude(number, negative) {
 		case .Success(value):
+			if !contains(m, t, value)? {
+				return_err range_error(m.tree, token, t)?
+			}
 			return intern(m, typ, value)?
 		case .Err:
 			return_err m.tree.issue(token, Reason.literal_range, f"integer literal out of range for {integer_name(t)}"?)
@@ -105,7 +109,7 @@ func decode(m Model, typ int64, bits uint64) Result<Number> {
 // An exact scalar projection is useful to the ordinary range prover.
 // A multiword value outside that domain must stay unknown.
 @pure
-func bounds(@borrow t Type, @borrow value Number) Interval {
+func bounds(@borrow t Type, @borrow value Number, key uint64 = 0) Interval {
 	low := value.words[0]
 	fill := t.form == Form.signed_number && int64.wrap(low) < 0 ? ~uint64(0) : 0
 	for i in usize(1)..value.words.len {
@@ -113,10 +117,22 @@ func bounds(@borrow t Type, @borrow value Number) Interval {
 			break
 		}
 		if value.words[i] != fill {
-			return Interval{nonzero: true}
+			if key == 0 {
+				return Interval{nonzero: true}
+			}
+			return Interval{lo: key, hi: key, nonzero: true, facts: Facts.extended}
 		}
 	}
 	return singleton(low)
+}
+
+@pure
+func contains(m Model, @borrow t Type, @borrow value Number) Result<bool> {
+	if !t.bounded {
+		return true
+	}
+	layout := format(t)?
+	return layout.compare(value, lookup(m, t.lower)?) >= 0 && layout.compare(value, lookup(m, t.upper)?) <= 0
 }
 
 // For a narrowing conversion the original limbs must equal an extension
@@ -126,18 +142,27 @@ func convert(@borrow_mut m Model, source, target int64, bits uint64, wrapping bo
 		return bits
 	}
 	x := decode(m, source, bits)?
+	value := converted(m, source, target, x, wrapping)?
+	return m.typ(target).wide_integer() ? intern(m, target, value) : value.words[0]
+}
+
+@pure
+func converted(m Model, source, target int64, @borrow x Number, wrapping bool) Result<Number> {
 	src := m.typ(source)
 	dst := m.typ(target)
 	input := Format.of(src.size < 8 ? int64(8) : src.size, src.form == Form.signed_number)?
 	if dst.wide_integer() {
 		output := format(dst)?
 		value := input.extend(x, output)?
-		if !wrapping && !dst.integer().contains(src.integer()) {
+		if (!wrapping || dst.bounded) && !dst.integer().contains(src.integer()) {
 			if input.negative(x) != output.negative(value) || x.compare(output.extend(value, input)?) != 0 {
 				return_err CommonError.Overflow
 			}
 		}
-		return intern(m, target, value)
+		if !contains(m, dst, value)? {
+			return_err CommonError.Overflow
+		}
+		return value
 	}
 	out := integer_constant(m, target, x.words[0])
 	if !wrapping || dst.bounded {
@@ -149,5 +174,20 @@ func convert(@borrow_mut m Model, source, target int64, bits uint64, wrapping bo
 			return_err CommonError.Overflow
 		}
 	}
-	return uint64.wrap(out.bits)
+	var result Number
+	result.words[0] = uint64.wrap(out.bits)
+	return result
+}
+
+// For a machine-word base, 63 squarings reach 0, 1 or overflow for
+// integer magnitudes and a stable value for binary32/binary64. Keep the
+// low bits (including parity) and one bit for all remaining squarings.
+@pure
+func exponent(@borrow layout Format, @borrow value Number) uint64 {
+	absolute := layout.magnitude(value)
+	count := absolute.words[0]
+	if !absolute.single() {
+		count |= uint64(1) << 63
+	}
+	return layout.negative(value) ? unchecked(uint64(0) - count) : count
 }

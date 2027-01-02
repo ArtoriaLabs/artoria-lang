@@ -1,0 +1,210 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Materialize endpoints only for operations whose bounds exceed one word.
+// Ordinary intervals, including most guards on a wide input, stay inline.
+from compiler.frontend.analysis.ranges import Interval, range_of
+from compiler.frontend.analysis.ranges.wide import Facts
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model, Type, Form
+import compiler.frontend.types.wide
+from std.codegen.integers import Number, Format, calculate
+from std.errors import CommonError
+
+struct Limits {
+	var low, high Number
+
+	@pure
+	func within(layout Format, @borrow domain Limits) bool =>
+		layout.compare(this.low, domain.low) >= 0 && layout.compare(this.high, domain.high) <= 0
+
+	@pure
+	func includes(layout Format, @borrow value Number) bool =>
+		layout.compare(this.low, value) <= 0 && layout.compare(this.high, value) >= 0
+
+	@pure
+	func singleton() bool => this.low.compare(this.high) == 0
+
+	func interval(@borrow_mut m Model, typ int64, nonzero bool = false) Result<Interval> {
+		t := m.typ(typ)
+		layout := wide.format(t)?
+		first := wide.bounds(t, this.low)
+		last := wide.bounds(t, this.high)
+		if first.known && last.known {
+			return Interval{known: true, lo: first.lo, hi: last.hi, nonzero: nonzero}
+		}
+		flags := Facts.extended
+		if !layout.negative(this.low) {
+			flags |= Facts.nonnegative
+		} else if layout.signed && !this.includes(layout, layout.from_word(~uint64(0), true)?) {
+			flags |= Facts.not_minus_one
+		}
+		lo := wide.intern(m, typ, this.low)?
+		hi := this.singleton() ? lo : wide.intern(m, typ, this.high)?
+		return Interval{lo: lo, hi: hi, facts: flags, nonzero: nonzero || !this.includes(layout, Number{})}
+	}
+}
+
+@pure
+func expand(m Model, @borrow t Type, input Interval) Result<Limits> {
+	bounds := range_of(input, t)
+	if bounds.facts.has(Facts.extended) {
+		return Limits{low: wide.lookup(m, bounds.lo)?, high: wide.lookup(m, bounds.hi)?}
+	}
+	layout := Format.of(t.size < 8 ? int64(8) : t.size, t.form == Form.signed_number)?
+	var result Limits
+	if bounds.known || bounds.facts.has(Facts.lower) {
+		result.low = layout.from_word(bounds.lo, layout.signed && int64.wrap(bounds.lo) < 0)?
+	} else if !bounds.facts.has(Facts.nonnegative) {
+		result.low = layout.limit(false)?
+	}
+	if bounds.known || bounds.facts.has(Facts.upper) {
+		result.high = layout.from_word(bounds.hi, layout.signed && int64.wrap(bounds.hi) < 0)?
+	} else {
+		result.high = layout.limit(true)?
+	}
+	return result
+}
+
+// A strict guard removes one endpoint. Perform that step in the actual
+// type, including when the adjacent value crosses a limb boundary.
+func refine(@borrow_mut m Model, typ int64, input, other Interval, op Operator) Result<Interval> {
+	t := m.typ(typ)
+	layout := wide.format(t)?
+	value := expand(m, t, input)?
+	bound := expand(m, t, other)?
+	nonzero := input.nonzero
+	if op == Operator.unequal {
+		if !bound.singleton() {
+			return input
+		}
+		nonzero = nonzero || bound.low.is_zero()
+		if value.low.compare(bound.low) == 0 {
+			op = Operator.greater
+		} else if value.high.compare(bound.high) == 0 {
+			op = Operator.less
+		} else {
+			input.nonzero = nonzero
+			if layout.signed && bound.low.compare(layout.from_word(~uint64(0), true)?) == 0 {
+				input.facts |= Facts.not_minus_one
+			}
+			return input
+		}
+	}
+	one := layout.from_word(1, false)?
+	if op == Operator.equal || op == Operator.greater || op == Operator.greater_equal {
+		if layout.compare(bound.low, value.low) >= 0 {
+			if op == Operator.greater && layout.compare(bound.low, value.high) >= 0 {
+				return input
+			}
+			value.low = op == Operator.greater ? calculate(layout, bound.low, one, Operator.add, false)? : bound.low
+		}
+	}
+	if op == Operator.equal || op == Operator.less || op == Operator.less_equal {
+		if layout.compare(bound.high, value.high) <= 0 {
+			if op == Operator.less && layout.compare(bound.high, value.low) <= 0 {
+				return input
+			}
+			value.high = op == Operator.less ? calculate(layout, bound.high, one, Operator.sub, false)? : bound.high
+		}
+	}
+	if layout.compare(value.low, value.high) > 0 || (nonzero && value.singleton() && value.low.is_zero()) {
+		return input
+	}
+	return value.interval(m, typ, nonzero)
+}
+
+// Addition and subtraction are monotone in each operand. For a product
+// with either sign, the extrema occur at two of the four corners.
+@private @pure
+func evaluate(layout Format, @borrow a, b Limits, op Operator) Result<Limits> {
+	if op == Operator.invert {
+		return Limits{
+			low: calculate(layout, a.high, a.high, op, false)?,
+			high: calculate(layout, a.low, a.low, op, false)?,
+		}
+	}
+	if op != Operator.add && op != Operator.sub && op != Operator.mul {
+		return_err CommonError.InvalidArgument
+	}
+	result := Limits{
+		low: calculate(layout, a.low, op == Operator.sub ? b.high : b.low, op, false)?,
+		high: calculate(layout, a.high, op == Operator.sub ? b.low : b.high, op, false)?,
+	}
+	if op == Operator.mul && layout.signed {
+		if layout.compare(result.high, result.low) < 0 {
+			tmp := result.high
+			result.high = result.low
+			result.low = tmp
+		}
+		cross := Number[2]{
+			calculate(layout, a.low, b.high, op, false)?,
+			calculate(layout, a.high, b.low, op, false)?,
+		}
+		for corner in cross {
+			if layout.compare(corner, result.low) < 0 {
+				result.low = corner
+			}
+			if layout.compare(corner, result.high) > 0 {
+				result.high = corner
+			}
+		}
+	}
+	return result
+}
+
+func operation(@borrow_mut m Model, typ int64, x, y Interval, op Operator) Result<Interval?> {
+	t := m.typ(typ)
+	layout := wide.format(t)?
+	a := expand(m, t, x)?
+	b := expand(m, t, y)?
+	switch evaluate(layout, a, b, op) {
+		case .Success(result):
+			if t.bounded && !result.within(layout, expand(m, t, Interval{})?) {
+				return null
+			}
+			return result.interval(m, typ)?
+		case .Err:
+			return null
+	}
+}
+
+// A contract is resolved once. Keep its restriction in the typed clause,
+// so applying it on an entry or success path remains allocation-free.
+@pure
+func intersect(m Model, @borrow t Type, a, b Interval) Result<Interval> {
+	if a.known && b.known {
+		return a.intersect(b, t.form == Form.signed_number)
+	}
+	if a.facts.has(Facts.extended) && b.facts.has(Facts.extended) {
+		layout := wide.format(t)?
+		left := expand(m, t, a)?
+		right := expand(m, t, b)?
+		if layout.compare(left.low, right.low) < 0 {
+			a.lo = b.lo
+		}
+		if layout.compare(right.high, left.high) < 0 {
+			a.hi = b.hi
+		}
+		if layout.compare(wide.lookup(m, a.lo)?, wide.lookup(m, a.hi)?) > 0 {
+			return Interval{}
+		}
+		a.facts |= b.facts
+	} else if !a.known && !a.facts.has(Facts.extended) && (b.known || b.facts.has(Facts.extended)) {
+		b.nonzero = a.nonzero || b.nonzero
+		return b
+	} else if !a.known {
+		a.facts |= b.facts & (Facts.not_minus_one | Facts.nonnegative)
+	}
+	a.nonzero = a.nonzero || b.nonzero
+	return a
+}
+
+@pure
+func ordered(m Model, @borrow t Type, x, y Interval, strict bool) Result<bool> {
+	layout := wide.format(t)?
+	a := expand(m, t, x)?
+	b := expand(m, t, y)?
+	order := layout.compare(a.high, b.low)
+	return order < 0 || (order == 0 && !strict)
+}
