@@ -6,7 +6,7 @@ import std.codegen
 
 @test
 @build(
-	inputs: "../fixtures/web\n../fixtures/controller\n../fixtures/numeric\n../fixtures/motion\n../fixtures/standalone\n../../../scripts/web",
+	inputs: "../fixtures/web\n../fixtures/controller\n../fixtures/numeric\n../fixtures/motion\n../fixtures/standalone\n../../../scripts/web/runtime.mjs",
 	profiles: Profile.all, optimization: Optimization.all, targets: Targets.web, verify_ir: true,
 )
 func web_abi(@borrow_mut fixture Fixture) Result<void, Error> {
@@ -24,8 +24,7 @@ func web_abi(@borrow_mut fixture Fixture) Result<void, Error> {
 	scoped library := root.join("web/library.atl")?
 	scoped module := project.path("library.wasm")?
 	project.expect("build", "-lib", "-o", string(module), string(library))?
-	if !project.set_executable("node")? {
-		fixture.skip("compiled WebAssembly, install Node to execute the modules")
+	if !engine(project, fixture)? {
 		return
 	}
 	scoped runtime := project.input("../../../scripts/web/runtime.mjs")?
@@ -46,8 +45,10 @@ const { instantiate } = await import(pathToFileURL(runtime))
 const wide = target === "web-wasm64"
 
 for (const [name, expected] of [["controller", 37], ["numeric", 0], ["motion", 0], ["standalone", 0]]) {
-	const program = await instantiate(await readFile(name + ".wasm"))
-	assert.equal(program.main(), expected, name)
+	const module = await WebAssembly.compile(await readFile(name + ".wasm"))
+	assert.deepEqual(WebAssembly.Module.imports(module), [], name)
+	const program = await WebAssembly.instantiate(module)
+	assert.equal(program.exports.main(), expected, name)
 }
 
 const services = await instantiate(await readFile("services.wasm"), {
@@ -109,22 +110,22 @@ for (const a of values) {
 
 @test
 @build(
-	inputs: "../../runtime/atomic_test.atl\n../../runtime/mutex_test.atl\n../../runtime/threads_test.atl\n../../../scripts/web",
+	inputs: "../../runtime/atomic_test.atl\n../../runtime/mutex_test.atl\n../../runtime/threads_test.atl\n../../stdlib/big_test.atl\n../../language/wide_integers_test.atl\n../../../scripts/web/runtime.mjs",
 	profiles: Profile.release, optimization: Optimization.O0 | Optimization.O2, targets: Targets.web, verify_ir: true,
 )
-func web_workers(@borrow_mut fixture Fixture) Result<void, Error> {
+func web_runtime(@borrow_mut fixture Fixture) Result<void, Error> {
 	scoped project := Project.temporary()?
-	if !project.set_executable("node")? {
-		fixture.skip("worker test requires Node")
+	if !engine(project, fixture)? {
 		return
 	}
-	scoped runner := project.input("../../../scripts/web/run.mjs")?
-	suites := string[3]{"atomic", "mutex", "threads"}
-	for name in suites {
-		scoped source := project.input(f"../../runtime/{name}_test.atl"?)?
-		scoped binary := project.path(f"{name}.wasm"?)?
+	scoped runtime := project.input("../../../scripts/web/runtime.mjs")?
+	project.write("run.mjs", launcher)?
+	suites := string[5]{"runtime/atomic", "runtime/mutex", "runtime/threads", "stdlib/big", "language/wide_integers"}
+	for index, name in suites {
+		scoped source := project.input(f"../../{name}_test.atl"?)?
+		scoped binary := project.path(f"test-{index}.wasm"?)?
 		project.expect("test", "-c", "-o", string(binary), string(source))?
-		scoped output := project.cli(string(runner), string(binary))?
+		scoped output := project.cli("run.mjs", string(runtime), string(binary))?
 		output.require_exit()?
 	}
 }
@@ -149,19 +150,21 @@ func address_layout(@borrow_mut fixture Fixture) Result<void, Error> {
 }
 
 @test
-@build(inputs: "../../../src\n../../../scripts/web", profiles: Profile.release)
+@build(
+	inputs: "../../../src\n../../../scripts/web/runtime.mjs", profiles: Profile.release,
+	targets: Targets.web, optimization: Optimization.O2, verify_ir: true,
+)
 func browser_compiler(@borrow_mut fixture Fixture) Result<void, Error> {
 	scoped project := Project.temporary()?
-	if !project.set_executable("node")? {
-		fixture.skip("browser compiler test requires Node")
+	scoped source := project.input("../../../src/compiler/web.atl")?
+	scoped binary := project.path("compiler.wasm")?
+	project.expect("build", "-lib", "-o", string(binary), string(source), string(fixture.standard))?
+	if !engine(project, fixture)? {
 		return
 	}
-	scoped build_script := project.input("../../../scripts/web/build.mjs")?
+	scoped runtime := project.input("../../../scripts/web/runtime.mjs")?
 	project.write("compiler.mjs", compiler_checks)?
-	scoped site := project.path("site")?
-	scoped package := project.cli(string(build_script), string(site), string(fixture.compiler))?
-	package.require_exit()?
-	scoped run := project.cli("compiler.mjs", string(site))?
+	scoped run := project.cli("compiler.mjs", string(runtime), string(fixture.standard), fixture.target)?
 	run.require_exit()?
 }
 
@@ -169,16 +172,32 @@ func browser_compiler(@borrow_mut fixture Fixture) Result<void, Error> {
 // SPDX-License-Identifier: MIT
 
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readFile, readdir } from "node:fs/promises"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
 
-const site = process.argv[2]
-const { createCompiler } = await import(pathToFileURL(join(site, "compiler.mjs")))
-const { instantiate } = await import(pathToFileURL(join(site, "runtime.mjs")))
-const module = await WebAssembly.compile(await readFile(join(site, "compiler.wasm")))
-const sources = JSON.parse(await readFile(join(site, "stdlib.json"), "utf8"))
-const compile = createCompiler(module, sources)
+const [, , runtime, stdlib, target] = process.argv
+const { instantiate } = await import(pathToFileURL(runtime))
+const module = await WebAssembly.compile(await readFile("compiler.wasm"))
+const sdk = new Map()
+for (const path of await readdir(stdlib, { recursive: true })) {
+	if (path.endsWith(".atl") || path === "atl.mod") {
+		sdk.set("/stdlib/" + path.replaceAll("\\", "/"), await readFile(join(stdlib, path)))
+	}
+}
+
+const levels = ["O0", "O1", "O2", "O3", "Os"]
+async function compile(source, { optimization = "O1", library = false, files = {} } = {}) {
+	const project = new Map(sdk)
+	for (const [path, text] of Object.entries({ ...files, "main.atl": source })) {
+		project.set("/project/" + path, new TextEncoder().encode(text))
+	}
+	const chunks = []
+	const compiler = await instantiate(module, { files: project, output: data => chunks.push(data.slice()) })
+	const status = compiler.compile(target === "web-wasm64", levels.indexOf(optimization), optimization === "O0", library, true)
+	const diagnostics = Buffer.concat(chunks).toString()
+	return { status, diagnostics, bytes: project.get("/project/main.wasm") ?? null }
+}
 
 const invalid = await compile("func main() { missing() }")
 assert.equal(invalid.status, 1)
@@ -186,19 +205,17 @@ assert.match(invalid.diagnostics, /main\.atl:1:/)
 assert.equal(invalid.bytes, null)
 
 const source = 'from std.memory.layout import size_of\nfunc main() { println("ATL ✨", size_of<usize>()) }'
-for (const target of ["web-wasm32", "web-wasm64"]) {
-	for (const optimization of ["O0", "O1", "O2", "O3", "Os"]) {
-		const result = await compile(source, { target, optimization, debug: optimization === "O0", verifyIR: true })
-		assert.equal(result.status, 0, result.diagnostics)
-		const chunks = []
-		const program = await instantiate(result.bytes, {
-			output(data) {
-				chunks.push(data.slice())
-			},
-		})
-		assert.equal(program.main(), 0)
-		assert.equal(Buffer.concat(chunks).toString().trim(), target === "web-wasm32" ? "ATL ✨ 4" : "ATL ✨ 8")
-	}
+for (const optimization of levels) {
+	const result = await compile(source, { optimization })
+	assert.equal(result.status, 0, result.diagnostics)
+	const chunks = []
+	const program = await instantiate(result.bytes, {
+		output(data) {
+			chunks.push(data.slice())
+		},
+	})
+	assert.equal(program.main(), 0)
+	assert.equal(Buffer.concat(chunks).toString().trim(), target === "web-wasm32" ? "ATL ✨ 4" : "ATL ✨ 8")
 }
 
 const entry = "from game.motion import update\n@export @pure func tick(t int32) int32 => update(t)"
@@ -208,13 +225,148 @@ const files = {
 }
 const game = await compile(entry, { files, library: true })
 assert.equal(game.status, 0, game.diagnostics)
-assert.equal((await instantiate(game.bytes)).tick(41), 42)
+assert.equal((await WebAssembly.instantiate(game.bytes)).instance.exports.tick(41), 42)
 const isolated = await compile(entry, { library: true })
 assert.equal(isolated.status, 1)
 `
 
+// Keep host execution separate from the cross-compiler. An older runtime
+// can still exercise the 32-bit target when it lacks the memory64 proposal.
+@private
+func engine(@borrow_mut project Project, @borrow_mut fixture Fixture) Result<bool, Error> {
+	if !project.set_executable("node")? {
+		fixture.skip("WebAssembly execution requires an optional JS engine")
+		return false
+	}
+	scoped result := project.cli("-e", capabilities, fixture.target)?
+	if result.exit_code == 77 {
+		fixture.skip("the installed JS engine lacks features required by this target")
+		return false
+	}
+	result.require_exit()?
+	return true
+}
+
+@private const capabilities = `
+if (!globalThis.WebAssembly || !globalThis.crypto?.getRandomValues) {
+	process.exit(77)
+}
+if (process.argv[1] === "web-wasm64") {
+	// An empty module with one i64 memory.
+	const module = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 0)
+	if (!WebAssembly.validate(module)) {
+		process.exit(77)
+	}
+}
+`
+
+// This adapter exists only inside temporary test projects. Production
+// browser hosts use Web Workers and have no dependency on Node.
+@private const launcher = `
+import { readFile } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
+import { Worker, MessageChannel, workerData } from "node:worker_threads"
+
+const runtime = workerData?.runtime ?? pathToFileURL(process.argv[2]).href
+const { run, serveThread } = await import(runtime)
+
+function createWorker() {
+	const { port1, port2 } = new MessageChannel()
+	new Worker(new URL(import.meta.url), {
+		workerData: { runtime, port: port2 },
+		transferList: [port2],
+	})
+	return port1
+}
+
+if (workerData) {
+	serveThread(workerData.port, createWorker)
+} else {
+	process.exitCode = await run(await readFile(process.argv[3]), {
+		createWorker,
+		output(data, stderr) {
+			const stream = stderr ? process.stderr : process.stdout
+			stream.write(Buffer.from(data))
+		},
+	})
+}
+`
+
+@test
+@build(
+	inputs: "../../../scripts/web/runtime.mjs", profiles: Profile.release,
+	targets: Targets.web, optimization: Optimization.O0 | Optimization.O2, verify_ir: true,
+)
+func javascript_integers(@borrow_mut fixture Fixture) Result<void, Error> {
+	scoped project := Project.temporary()?
+	if !engine(project, fixture)? {
+		return
+	}
+	scoped runtime := project.input("../../../scripts/web/runtime.mjs")?
+	project.write("integers.mjs", integer_checks)?
+	scoped output := project.cli("integers.mjs", string(runtime), string(fixture.binary_path))?
+	output.require_exit()?
+}
+
+// Pass decimal strings across the boundary so a JavaScript Number never
+// rounds an operand. Exercise carries on both sides of limb boundaries.
+@private const integer_checks = `
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { pathToFileURL } from "node:url"
+
+const [, , runtime, binary] = process.argv
+const { instantiate } = await import(pathToFileURL(runtime))
+const args = []
+const expected = []
+for (const width of [0n, 31n, 63n, 64n, 127n, 128n, 255n, 256n, 512n, 1025n, 4096n]) {
+	for (const sign of [-1n, 1n]) {
+		for (const delta of [-1n, 0n, 1n]) {
+			const a = sign * ((1n << width) + delta)
+			const b = (delta || 1n) * ((1n << (width / 2n)) + 3n)
+			const bits = width + delta + 1n
+			args.push(String(a), String(b), String(bits))
+			expected.push([a + b, a - b, a * b, a / b, a % b, a << bits, a >> bits,
+				~a, a & b, a | b, a ^ b].join(" "))
+		}
+	}
+}
+const chunks = []
+const program = await instantiate(await readFile(binary), {
+	args, output: data => chunks.push(data.slice()),
+})
+assert.equal(program.main(), 0)
+assert.deepEqual(Buffer.concat(chunks).toString().trim().split(/\r?\n/), expected)
+`
+
 #fixture
 
-func main() {
-	println("ATL WebAssembly")
+from std.math.big import BigInt
+from std.os.arguments import arg, arg_count
+
+@private
+func calculate() Result {
+	var i int64
+	for i < arg_count() {
+		scoped a := BigInt.parse(arg(i)?)?
+		scoped b := BigInt.parse(arg(i + 1)?)?
+		bits := usize.parse(arg(i + 2)?)?
+		scoped sum := a.add(b)?
+		scoped diff := a.sub(b)?
+		scoped product := a.mul(b)?
+		scoped pair := a.div_rem(b)?
+		scoped left := a.shl(bits)?
+		scoped right := a.shr(bits)?
+		scoped inverted := a.invert()?
+		scoped both := a.bit_and(b)?
+		scoped either := a.bit_or(b)?
+		scoped exclusive := a.bit_xor(b)?
+		println(sum, diff, product, pair.quotient, pair.remainder, left, right, inverted, both, either, exclusive)
+		i += 3
+	}
+}
+
+func main() int32 => switch calculate() {
+	.Success => 0,
+	.Err => 1,
 }

@@ -1,0 +1,185 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.codegen.operators import Operator
+from std.errors import CommonError
+from std.internal.numeric.fixed.value import Number, Format, capacity
+import std.internal.numeric.multiword.words as limbs
+import std.internal.numeric.multiword.division
+
+@private @pure
+func sum(layout Format, @borrow x, y Number, subtract, wrapping bool) Result<Number> {
+	n := layout.count
+	if n == 0 || n > capacity {
+		return_err CommonError.InvalidArgument
+	}
+	result := x
+	carry := subtract ? limbs.subtract(result.words[..n], y.words[..n])? : limbs.add(result.words[..n], y.words[..n])?
+	if !wrapping {
+		if layout.signed {
+			sign := layout.negative(x)
+			if (sign != layout.negative(y)) == subtract && sign != layout.negative(result) {
+				return_err CommonError.Overflow
+			}
+		} else if carry != 0 {
+			return_err CommonError.Overflow
+		}
+	}
+	return result
+}
+
+const full_capacity = capacity * 2
+
+@pure
+func full_product(@borrow x, y Number) Result<uint64[full_capacity]> {
+	var result uint64[full_capacity]
+	left := limbs.width(x.words[..])
+	right := limbs.width(y.words[..])
+	if left < right {
+		limbs.multiply(result[..], y.words[..right], x.words[..left])?
+	} else {
+		limbs.multiply(result[..], x.words[..left], y.words[..right])?
+	}
+	return result
+}
+
+@pure
+func multiply(layout Format, @borrow x, y Number, wrapping bool) Result<Number> {
+	n := layout.count
+	if n == 0 || n > capacity {
+		return_err CommonError.InvalidArgument
+	}
+	a := wrapping ? x : layout.magnitude(x)?
+	b := wrapping ? y : layout.magnitude(y)?
+	wide := full_product(a, b)?
+	var result Number
+	for i in usize(0)..n {
+		result.words[i] = wide[i]
+	}
+	if wrapping {
+		return result
+	}
+	if limbs.width(wide[n..]) != 0 {
+		return_err CommonError.Overflow
+	}
+	return layout.from_magnitude(result, layout.negative(x) != layout.negative(y))
+}
+
+@pure
+func divide(layout Format, @borrow x, y Number, remainder bool) Result<Number> {
+	numerator := layout.magnitude(x)?
+	denominator := layout.magnitude(y)?
+	m := limbs.width(numerator.words[..])
+	n := limbs.width(denominator.words[..])
+	if n == 0 {
+		return_err CommonError.DivisionByZero
+	}
+	var quotient Number
+	if n == 1 {
+		quotient = numerator
+		digit := limbs.divide_word(quotient.words[..m], denominator.words[0])?
+		numerator = Number{}
+		numerator.words[0] = digit
+	} else if m >= n {
+		division.divide_many(quotient.words[..], numerator.words[..m], denominator.words[..n])?
+	}
+	// MIN / -1 overflows for both operators, including MIN % -1.
+	value := layout.from_magnitude(quotient, layout.negative(x) != layout.negative(y))?
+	if remainder {
+		return layout.negative(x) ? layout.negate(numerator) : numerator
+	}
+	return value
+}
+
+@pure
+func shift(layout Format, @borrow x, amount Number, left bool) Result<Number> {
+	n := layout.count
+	if n == 0 || n > capacity || !amount.single() || amount.words[0] >= n * 64 {
+		return_err CommonError.InvalidArgument
+	}
+	var result Number
+	offset := usize.try_from(amount.words[0] >> 6)?
+	bits := amount.words[0] & 63
+	if offset >= n {
+		return_err CommonError.InvalidArgument
+	}
+	if left {
+		for i in offset..n {
+			result.words[i] = x.words[i - offset]
+		}
+		_ = division.shift_left(result.words[offset..n], bits)
+	} else {
+		for i in usize(0)..n - offset {
+			result.words[i] = x.words.at(checked(i + offset)?)?
+		}
+		division.shift_right(result.words[..n - offset], bits)
+		if layout.negative(x) {
+			for i in n - offset..n {
+				result.words[i] = ~uint64(0)
+			}
+			if bits != 0 {
+				top := n - offset - 1
+				result.words[top] |= ~uint64(0) << ((uint64(64) - bits) & 63)
+			}
+		}
+	}
+	return result
+}
+
+// The exponent is an unsigned magnitude, independent of the base width.
+@pure
+func power(layout Format, @borrow value, exponent Number, wrapping bool) Result<Number> {
+	var result Number
+	result.words[0] = 1
+	factor := value
+	n := limbs.width(exponent.words[..])
+	for i in usize(0)..n {
+		digit := exponent.words[i]
+		for bit in usize(0)..64 {
+			if (digit & 1) != 0 {
+				result = multiply(layout, result, factor, wrapping)?
+			}
+			digit = digit >> 1
+			if i == n - 1 && digit == 0 {
+				return result
+			}
+			factor = multiply(layout, factor, factor, wrapping)?
+		}
+	}
+	return result
+}
+
+@pure
+func calculate(layout Format, @borrow x, y Number, op Operator, wrapping bool) Result<Number> {
+	switch op {
+		case Operator.add, Operator.wrap_add:
+			return sum(layout, x, y, false, wrapping || op.wrapping())
+		case Operator.sub, Operator.wrap_sub:
+			return sum(layout, x, y, true, wrapping || op.wrapping())
+		case Operator.mul, Operator.wrap_mul:
+			return multiply(layout, x, y, wrapping || op.wrapping())
+		case Operator.div, Operator.mod:
+			return divide(layout, x, y, op == Operator.mod)
+		case Operator.shl, Operator.shr:
+			return shift(layout, x, y, op == Operator.shl)
+		case Operator.power:
+			return power(layout, x, y, wrapping)
+		case Operator.bit_and, Operator.bit_or, Operator.bit_xor, Operator.invert:
+			var result Number
+			if layout.count > capacity {
+				return_err CommonError.InvalidArgument
+			}
+			for i in usize(0)..layout.count {
+				a := x.words[i]
+				b := y.words[i]
+				result.words[i] = switch op {
+					.bit_and => a & b,
+					.bit_or => a | b,
+					.bit_xor => a ^ b,
+					_ => ~a,
+				}
+			}
+			return result
+	}
+	return_err CommonError.InvalidArgument
+}

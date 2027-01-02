@@ -1,0 +1,248 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Lower at the shared IR boundary. Each low-to-high carry is the OR of
+// two single-word carries. The high signed word is checked separately.
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Form
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Cond
+from compiler.ir.lanes import Lane
+from compiler.ir.values.comparisons import condition
+from compiler.ir.values.machine import load, store, word, constant
+from compiler.target.integers import lane_bytes
+
+@pure @inline
+func limb(@borrow input Value, offset int64) Value {
+	if input.immediate {
+		if offset == 0 {
+			return word(input.bits)
+		}
+		return word(input.form == Form.signed_number && input.bits < 0 ? int64(-1) : 0)
+	}
+	return input.part(offset, lane_bytes)
+}
+
+func bitwise(@borrow_mut c Code, @borrow x, y, out Value, op Operator) {
+	operation := switch op {
+		.bit_and => Operation.bit_and,
+		.bit_or => Operation.bit_or,
+		_ => Operation.bit_xor,
+	}
+	for i in int64(0)..out.size / lane_bytes {
+		offset := i << 3
+		load(c, limb(x, offset), Lane.result)
+		if op == Operator.invert {
+			c.unary(Operation.invert, Lane.result, lane_bytes)
+		} else {
+			load(c, limb(y, offset), Lane.arg0)
+			c.pair(operation, Lane.result, Lane.arg0, lane_bytes)
+		}
+		store(c, out.part(offset, lane_bytes))
+	}
+}
+
+func sum(@borrow_mut c Code, @borrow x, y, out Value, subtract bool, fail int64) {
+	op := subtract ? Operation.sub : Operation.add
+	signed := x.form == Form.signed_number
+	last := unchecked(x.size - lane_bytes)
+	for i in int64(0)..x.size / lane_bytes {
+		offset := i << 3
+		load(c, limb(x, offset), Lane.result)
+		load(c, limb(y, offset), Lane.arg0)
+		carry := offset != last || (fail != 0 && !signed)
+		cc := carry ? Cond.below : Cond.none
+		c.pair(op, Lane.result, Lane.arg0, lane_bytes, cc)
+		if carry {
+			c.set_if(Cond.below, i == 0 ? Lane.arg1 : Lane.arg2)
+		}
+		if i != 0 {
+			c.pair(op, Lane.result, Lane.arg1, lane_bytes, cc)
+			if carry {
+				c.set_if(Cond.below, Lane.arg1)
+				c.pair(Operation.bit_or, Lane.arg1, Lane.arg2, 1)
+			}
+		}
+		if carry && offset != last {
+			// set_if defines only the low byte on x86.
+			c.pair(Operation.zero_extend, Lane.arg1, Lane.arg1, 1)
+		}
+		store(c, out.part(offset, lane_bytes))
+	}
+	if fail == 0 {
+		return
+	}
+	if !signed {
+		c.pair(Operation.test, Lane.arg1, Lane.arg1, 1)
+		c.branch(Cond.unequal, fail)
+		return
+	}
+	// For addition the result must differ in sign from both inputs.
+	// For subtraction it must differ from the left input alone.
+	load(c, limb(x, last), Lane.arg0)
+	load(c, limb(y, last), Lane.arg1)
+	load(c, out.part(last, lane_bytes), Lane.result)
+	c.pair(Operation.bit_xor, Lane.arg1, subtract ? Lane.arg0 : Lane.result, lane_bytes)
+	c.pair(Operation.bit_xor, Lane.result, Lane.arg0, lane_bytes)
+	c.pair(Operation.test, Lane.result, Lane.arg1, lane_bytes)
+	c.branch(Cond.negative, fail)
+}
+
+func comparison(@borrow_mut c Code, @borrow x, y, out Value, op Operator) {
+	if op == Operator.equal || op == Operator.unequal {
+		for i in int64(0)..x.size / lane_bytes {
+			offset := i << 3
+			dst := i == 0 ? Lane.result : Lane.arg1
+			load(c, limb(x, offset), dst)
+			load(c, limb(y, offset), Lane.arg0)
+			c.pair(Operation.bit_xor, dst, Lane.arg0, lane_bytes)
+			if i != 0 {
+				c.pair(Operation.bit_or, Lane.result, dst, lane_bytes)
+			}
+		}
+		c.pair(Operation.test, Lane.result, Lane.result, lane_bytes)
+		c.set_if(condition(op, false), Lane.result)
+		store(c, out)
+		return
+	}
+	// The most significant pair alone carries a sign. On equality,
+	// continue with an unsigned lexicographic comparison of the suffix.
+	less := c.label()
+	greater := c.label()
+	done := c.label()
+	last := unchecked(x.size - lane_bytes)
+	for i in int64(0)..x.size / lane_bytes {
+		offset := unchecked(last - (i << 3))
+		load(c, limb(x, offset), Lane.result)
+		load(c, limb(y, offset), Lane.arg0)
+		c.pair(Operation.compare, Lane.result, Lane.arg0, lane_bytes)
+		if offset != 0 {
+			signed := i == 0 && x.form == Form.signed_number
+			c.branch(signed ? Cond.less : Cond.below, less)
+			c.branch(signed ? Cond.greater : Cond.above, greater)
+		} else {
+			c.set_if(condition(op, false), Lane.result)
+			store(c, out)
+			c.jump(done)
+		}
+	}
+	before := op == Operator.less || op == Operator.less_equal
+	c.mark(less)
+	constant(c, out, before ? int64(1) : 0)
+	c.jump(done)
+	c.mark(greater)
+	constant(c, out, before ? int64(0) : 1)
+	c.mark(done)
+}
+
+// Preserve the low words. For a checked narrowing, extend the stored
+// result and require every discarded word to agree with the extension.
+func convert(@borrow_mut c Code, @borrow x, dst Value, fail int64) {
+	signed := x.form == Form.signed_number
+	to_signed := dst.form == Form.signed_number
+	if x.size <= lane_bytes {
+		load(c, x, Lane.result)
+		if fail != 0 && signed && !to_signed {
+			c.pair(Operation.test, Lane.result, Lane.result, lane_bytes)
+			c.branch(Cond.negative, fail)
+		}
+		store(c, dst.part(0, lane_bytes))
+		extend(c, dst, lane_bytes, signed)
+		return
+	}
+	high := unchecked(x.size - lane_bytes)
+	if fail != 0 && signed != to_signed && (signed || x.size >= dst.size) {
+		load(c, limb(x, high), Lane.result)
+		c.pair(Operation.test, Lane.result, Lane.result, lane_bytes)
+		c.branch(Cond.negative, fail)
+	}
+	if dst.size <= lane_bytes {
+		load(c, limb(x, 0), Lane.result)
+		store(c, dst)
+		if fail == 0 {
+			return
+		}
+		if dst.size < lane_bytes {
+			load(c, dst, Lane.arg0)
+			c.pair(Operation.compare, Lane.result, Lane.arg0, lane_bytes)
+			c.branch(Cond.unequal, fail)
+		}
+		if !signed && to_signed {
+			c.pair(Operation.test, Lane.result, Lane.result, lane_bytes)
+			c.branch(Cond.negative, fail)
+		}
+	} else {
+		n := x.size < dst.size ? x.size : dst.size
+		for i in int64(0)..n / lane_bytes {
+			offset := i << 3
+			load(c, limb(x, offset), Lane.result)
+			store(c, dst.part(offset, lane_bytes))
+		}
+		if dst.size > n {
+			extend(c, dst, n, signed)
+		} else if fail != 0 && !signed && to_signed {
+			c.pair(Operation.test, Lane.result, Lane.result, lane_bytes)
+			c.branch(Cond.negative, fail)
+		}
+	}
+	if fail != 0 && dst.size < x.size {
+		if to_signed {
+			c.immediate(Operation.sar, Lane.result, 63, lane_bytes)
+		} else {
+			c.immediate(Operation.copy, Lane.result, 0, lane_bytes)
+		}
+		start := dst.size < lane_bytes ? lane_bytes : dst.size
+		for i in start / lane_bytes..x.size / lane_bytes {
+			load(c, limb(x, i << 3), Lane.arg0)
+			c.pair(Operation.compare, Lane.result, Lane.arg0, lane_bytes)
+			c.branch(Cond.unequal, fail)
+		}
+	}
+}
+
+@private func extend(@borrow_mut c Code, @borrow dst Value, start int64, signed bool) {
+	if signed {
+		c.immediate(Operation.sar, Lane.result, 63, lane_bytes)
+	} else {
+		c.immediate(Operation.copy, Lane.result, 0, lane_bytes)
+	}
+	for i in start / lane_bytes..dst.size / lane_bytes {
+		store(c, dst.part(i << 3, lane_bytes))
+	}
+}
+
+// A compile-time shift is a word displacement and at most two shifts per
+// word. The count is validated before this point, including its upper limbs.
+func shift(@borrow_mut c Code, @borrow x, dst Value, amount int64, left bool) {
+	words := amount >> 6
+	bits := amount & 63
+	n := x.size / lane_bytes
+	signed := !left && x.form == Form.signed_number
+	for i in int64(0)..n {
+		index := left ? unchecked(i - words) : unchecked(i + words)
+		out := dst.part(i << 3, lane_bytes)
+		if index < 0 || index >= n {
+			if signed {
+				load(c, limb(x, unchecked(x.size - lane_bytes)), Lane.result)
+				c.immediate(Operation.sar, Lane.result, 63, lane_bytes)
+				store(c, out)
+			} else {
+				constant(c, out, 0)
+			}
+			continue
+		}
+		load(c, limb(x, index << 3), Lane.result)
+		if bits != 0 {
+			next := left ? index - 1 : index + 1
+			op := left ? Operation.shl : (signed && next == n ? Operation.sar : Operation.shr)
+			c.immediate(op, Lane.result, bits, lane_bytes)
+			if next >= 0 && next < n {
+				load(c, limb(x, next << 3), Lane.arg0)
+				c.immediate(left ? Operation.shr : Operation.shl, Lane.arg0, 64 - bits, lane_bytes)
+				c.pair(Operation.bit_or, Lane.result, Lane.arg0, lane_bytes)
+			}
+		}
+		store(c, out)
+	}
+}

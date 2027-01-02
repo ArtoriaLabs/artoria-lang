@@ -1,0 +1,208 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+from std.abi.status import Fault
+from std.codegen.integers import Control, Number, calculate, storage_bytes
+from compiler.frontend.analysis.bindings import Value
+from compiler.frontend.analysis.constants import fold_comparison
+from compiler.frontend.analysis.edges import Usage
+from compiler.frontend.analysis.numeric_diagnostics import arithmetic_error, arithmetic_reason
+from compiler.frontend.analysis.ranges import Interval
+import compiler.frontend.analysis.wide as proofs
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.types.model import Model, Form
+import compiler.frontend.types.wide
+from compiler.ir.code import Code
+from compiler.ir.steps import Operation, Cond
+from compiler.ir.lanes import Lane, input_words
+from compiler.ir.values.literals import constant_block
+from compiler.ir.values.machine import address, load
+import compiler.ir.values.wide.limbs
+
+@pure
+func known(@borrow x Value) bool => x.immediate || (x.literal && x.bits < 0)
+
+@pure
+func decode(m Model, @borrow x Value) Result<Number> {
+	if x.immediate {
+		if x.size > 8 {
+			return (wide.format(m.typ(x.typ))?).from_word(uint64.wrap(x.bits), x.form == Form.signed_number && x.bits < 0)
+		}
+		return wide.decode(m, x.typ, uint64.wrap(x.bits))
+	}
+	return wide.lookup(m, uint64.try_from(checked(-x.bits)?)?)
+}
+
+func literal(@borrow_mut m Model, @borrow_mut c Code, typ int64, @borrow value Number) Result<Value, Error> {
+	key := wide.intern(m, typ, value)?
+	return constant_block(m, c, typ, int64.try_from(key)?)
+}
+
+@private
+func fold(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, token int64) Result<Value?, Error> {
+	layout := wide.format(m.typ(x.typ))?
+	a := decode(m, x)?
+	b := decode(m, y)?
+	specialized := x.specialized || y.specialized
+	if op.comparison() {
+		order := layout.compare(a, b)
+		test := fold_comparison(m, uint64.wrap(int64(order)), 0, true, op)
+		test.specialized = specialized
+		return test
+	}
+	if op == Operator.power && y.form == Form.signed_number {
+		negative := y.size > 8 ? (wide.format(m.typ(y.typ))?).negative(b) : y.bits < 0
+		if negative {
+			return_err m.tree.issue(token, Reason.exponent, "a negative exponent requires a floating-point base")
+		}
+	}
+	switch calculate(layout, a, b, op, c.math.wrapping) {
+		case .Success(value):
+			out := literal(m, c, x.typ, value)?
+			out.specialized = specialized
+			return out
+		case .Err(problem):
+			if c.math.active && !c.math.wrapping {
+				// A checked expression returns the failure to its caller.
+				return null
+			}
+			return_err m.tree.issue(token, arithmetic_reason(op), f"{m.typ(x.typ).integer().name()} {problem.message()}"?)
+	}
+}
+
+@private @pure
+func helper(op Operator, size int64) string => switch op {
+	.mul => size == 16 ? "multiply128" : "multiply256",
+	(.div, .mod) => size == 16 ? "divide128" : "divide256",
+	(.shl, .shr) => size == 16 ? "shift128" : "shift256",
+	.power => size == 16 ? "power128" : "power256",
+	_ => "",
+}
+
+@private @no_heap
+func overflow(@borrow_mut c Code) int64 {
+	if c.math.branches.overflow == 0 {
+		c.math.branches.overflow = c.label()
+	}
+	return c.math.branches.overflow
+}
+
+@private @no_heap
+func argument(@borrow_mut c Code) int64 {
+	if c.math.branches.argument == 0 {
+		c.math.branches.argument = c.label()
+	}
+	return c.math.branches.argument
+}
+
+// Imported through the normal source graph. This is an ordinary ATL
+// function for inlining, stack analysis and target-specific lowering.
+@private
+func invoke(m Model, @borrow_mut c Code, @borrow x, y, dst Value, op Operator, guard bool) Result<void, Error> {
+	control := Control.none
+	if x.form == Form.signed_number {
+		control |= Control.signed
+	}
+	if c.math.wrapping {
+		control |= Control.wrapping
+	}
+	if op == Operator.mod {
+		control |= Control.remainder
+	}
+	if op == Operator.shl {
+		control |= Control.left
+	}
+	rhs := y
+	if op == Operator.power && y.size < storage_bytes {
+		rhs = c.allocate(storage_bytes)
+		limbs.convert(c, y, rhs, 0)
+	}
+	address(c, dst, Lane.arg0)
+	address(c, x, Lane.arg1)
+	address(c, rhs, Lane.arg2)
+	c.immediate(Operation.copy, Lane.arg3, int64(byte(control)), 8)
+	fn := m.tree.find(m.tree.wide_ops, helper(op, x.size))
+	if fn == 0 {
+		return_err Error.literal("missing wide integer runtime operation")
+	}
+	c.direct(fn, input_words(4), Usage.storage, prepared: true)
+	if !guard {
+		return
+	}
+	if op == Operator.div || op == Operator.mod {
+		if c.math.branches.division == 0 {
+			c.math.branches.division = c.label()
+		}
+		c.immediate(Operation.compare, Lane.result, int64(Fault.division), 1)
+		c.branch(Cond.equal, c.math.branches.division)
+	}
+	c.pair(Operation.test, Lane.result, Lane.result, 1)
+	if op == Operator.shr || op == Operator.shl {
+		label := argument(c)
+		c.branch(Cond.unequal, label)
+	} else {
+		label := overflow(c)
+		c.branch(Cond.unequal, label)
+	}
+}
+
+func arithmetic(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, token int64) Result<Value, Error> {
+	if known(x) && known(y) {
+		if result := fold(m, c, x, y, op, token)? {
+			return result
+		}
+	}
+	if op.comparison() {
+		test := c.temp(m, m.boolean)
+		limbs.comparison(c, x, y, test, op)
+		return test
+	}
+	t := m.typ(x.typ)
+	if op == Operator.power {
+		if !y.form.numeric() {
+			return_err m.tree.issue(token, Reason.exponent, "expected an integer exponent")
+		}
+		if !proofs.nonnegative(y) {
+			if !c.math.active || c.math.wrapping {
+				return_err m.tree.issue(token, Reason.exponent, "an integer power requires a nonnegative exponent")
+			}
+			sign := y.size > 8 ? limbs.limb(y, y.size - 8) : y
+			load(c, sign, Lane.result)
+			c.pair(Operation.test, Lane.result, Lane.result, 8)
+			label := argument(c)
+			c.branch(Cond.negative, label)
+		}
+	}
+	var bounds Interval
+	var guard bool
+	if proof := proofs.operation(t, x, y, op) {
+		bounds = proof
+	} else if !c.math.wrapping || op == Operator.div || op == Operator.mod || op == Operator.shl || op == Operator.shr {
+		if !c.math.active || c.math.wrapping {
+			scoped message := arithmetic_error(t, x.bounds, y.bounds, op)?
+			return_err m.tree.issue(token, arithmetic_reason(op), message)
+		}
+		guard = true
+	}
+	out := c.temp(m, x.typ)
+	out.bounds = bounds
+	switch op {
+		case Operator.add, Operator.sub:
+			fail := guard ? overflow(c) : int64(0)
+			limbs.sum(c, x, y, out, op == Operator.sub, fail)
+		case Operator.bit_and, Operator.bit_or, Operator.bit_xor, Operator.invert:
+			limbs.bitwise(c, x, y, out, op)
+		case Operator.shl, Operator.shr:
+			if !guard && y.bounds.known && y.bounds.lo == y.bounds.hi {
+				limbs.shift(c, x, out, int64.try_from(y.bounds.lo)?, op == Operator.shl)
+			} else {
+				invoke(m, c, x, y, out, op, guard)?
+			}
+		case Operator.mul, Operator.div, Operator.mod, Operator.power:
+			invoke(m, c, x, y, out, op, guard)?
+		default:
+			return_err m.tree.error_at(token, "invalid wide integer operator")
+	}
+	return out
+}

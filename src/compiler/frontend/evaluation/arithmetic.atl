@@ -1,6 +1,8 @@
 // Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
 // SPDX-License-Identifier: MIT
 
+from std.codegen.integers import calculate
+import compiler.frontend.types.wide
 from compiler.frontend.analysis.bindings import shape, Value
 from compiler.frontend.analysis.constants import float_operation, fold_comparison, fold_integer, integer_constant, scalar_constant
 from compiler.frontend.analysis.ranges.conversions import common_integer, fits_integer
@@ -26,12 +28,14 @@ func integer_result(m Model, token, typ int64, bits uint64) Result<Scalar, Error
 // An ordinary body is also checked with its declared parameter ranges.
 // At a typed boundary the target is fixed, so a conversion can only
 // preserve the scalar value. Distinct integer types still need a cast.
-@pure
-func adapt(m Model, value Scalar, typ int64, ordinary bool) Scalar {
-	if !ordinary || typ == 0 || value.typ == typ || !m.constant_word(value.typ) {
+func adapt(@borrow_mut m Model, value Scalar, typ int64, ordinary bool) Result<Scalar> {
+	if !ordinary || typ == 0 || value.typ == typ || !m.constant_type(value.typ) {
 		return value
 	}
 	if fits_integer(m, scalar_constant(m, value.typ, value.bits), typ) {
+		if m.typ(typ).wide_integer() || m.typ(value.typ).wide_integer() {
+			return Scalar{typ: typ, bits: wide.convert(m, value.typ, typ, value.bits, false)?}
+		}
 		return Scalar{typ: typ, bits: value.bits}
 	}
 	return value
@@ -52,15 +56,23 @@ func domain(m Model, a, b Scalar, op Operator) int64 {
 
 // Use the same target widths, overflow proof and signed extension as
 // ordinary ATL arithmetic. A dead arm is checked for types only.
-func binary(m Model, token int64, op Operator, a, b Scalar, active, wrapping, ordinary bool) Result<Scalar, Error> {
+func binary(@borrow_mut m Model, token int64, op Operator, a, b Scalar, active, wrapping, ordinary bool) Result<Scalar, Error> {
 	if ordinary && a.typ != b.typ && op != Operator.power && a.typ != m.text && b.typ != m.text {
 		typ := domain(m, a, b, op)
 		if typ != 0 {
-			a.typ = typ
-			b.typ = typ
+			if m.typ(a.typ).wide_integer() || m.typ(b.typ).wide_integer() {
+				a = adapt(m, a, typ, true)?
+				b = adapt(m, b, typ, true)?
+			} else {
+				a.typ = typ
+				b.typ = typ
+			}
 		}
 	}
 	t := m.typ(a.typ)
+	if t.wide_integer() {
+		return multiword(m, token, op, a, b, active, wrapping)
+	}
 	if op == Operator.power {
 		if (!t.numeric() && t.form != Form.real) || !m.typ(b.typ).numeric() {
 			return_err m.tree.issue(token, Reason.exponent, "expected a numeric base and an integer exponent")
@@ -143,13 +155,16 @@ func binary(m Model, token int64, op Operator, a, b Scalar, active, wrapping, or
 	return_err m.tree.issue(token, Reason.invariant, "constant arithmetic overflows or has an invalid divisor or shift")
 }
 
-func unary(m Model, token int64, value Scalar, active, wrapping bool) Result<Scalar, Error> {
+func unary(@borrow_mut m Model, token int64, value Scalar, active, wrapping bool) Result<Scalar, Error> {
 	op := m.tree.token(token).operator
 	if op == Operator.negate && value.typ == m.boolean {
 		return Scalar{typ: m.boolean, bits: value.bits == 0 ? 1 : 0}
 	}
 	if op == Operator.invert && m.typ(value.typ).flags {
 		return Scalar{typ: value.typ, bits: value.bits ^ m.typ(value.typ).mask}
+	}
+	if op == Operator.invert && m.typ(value.typ).wide_integer() {
+		return multiword(m, token, op, value, value, active, wrapping)
 	}
 	if op == Operator.invert && m.typ(value.typ).numeric() {
 		if !active {
@@ -158,6 +173,9 @@ func unary(m Model, token int64, value Scalar, active, wrapping bool) Result<Sca
 		return integer_result(m, token, value.typ, ~value.bits)
 	}
 	if op == Operator.sub || op == Operator.add {
+		if op == Operator.add && (m.typ(value.typ).numeric() || m.typ(value.typ).form == Form.real) {
+			return value
+		}
 		if m.typ(value.typ).form == Form.real {
 			sign := value.typ == m.f32 ? uint64(0x80000000) : uint64(0x8000000000000000)
 			return Scalar{typ: value.typ, bits: op == Operator.sub ? value.bits ^ sign : value.bits}
@@ -165,4 +183,38 @@ func unary(m Model, token int64, value Scalar, active, wrapping bool) Result<Sca
 		return binary(m, token, Operator.sub, Scalar{typ: value.typ}, value, active, wrapping, false)
 	}
 	return_err m.tree.issue(token, Reason.compile_time, "invalid constant prefix operator")
+}
+
+@private
+func multiword(@borrow_mut m Model, token int64, op Operator, a, b Scalar, active, wrapping bool) Result<Scalar, Error> {
+	if op == Operator.power {
+		if !m.typ(b.typ).numeric() {
+			return_err m.tree.issue(token, Reason.exponent, "expected an integer exponent")
+		}
+	} else if a.typ != b.typ {
+		return_err m.tree.issue(token, Reason.compile_time, "mismatched constant operand types")
+	}
+	if !active {
+		return Scalar{typ: op.comparison() ? m.boolean : a.typ}
+	}
+	layout := wide.format(m.typ(a.typ))?
+	left := wide.lookup(m, a.bits)?
+	right := wide.decode(m, b.typ, b.bits)?
+	if op.comparison() {
+		order := layout.compare(left, right)
+		result := fold_comparison(m, uint64.wrap(int64(order)), 0, true, op)
+		return Scalar{typ: m.boolean, bits: uint64.wrap(result.bits)}
+	}
+	if op == Operator.power && m.typ(b.typ).form == Form.signed_number {
+		negative := m.typ(b.typ).wide_integer() ? (wide.format(m.typ(b.typ))?).negative(right) : int64.wrap(b.bits) < 0
+		if negative {
+			return_err m.tree.issue(token, Reason.exponent, "a negative exponent requires a floating-point base")
+		}
+	}
+	switch calculate(layout, left, right, op, wrapping) {
+		case .Success(value):
+			return Scalar{typ: a.typ, bits: wide.intern(m, a.typ, value)?}
+		case .Err:
+			return_err m.tree.issue(token, Reason.invariant, "constant arithmetic overflows or has an invalid divisor or shift")
+	}
 }
