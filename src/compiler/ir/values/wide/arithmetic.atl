@@ -18,6 +18,8 @@ from compiler.frontend.types.model import Model, Form
 from compiler.frontend.types.integers import range_error
 import compiler.frontend.types.wide
 from compiler.ir.code import Code
+from compiler.target.integers import lane_bytes
+from compiler.ir.values.blocks import zero
 from compiler.ir.steps import Operation, Cond
 from compiler.ir.lanes import Lane, input_words
 from compiler.ir.values.literals import constant_block
@@ -43,11 +45,27 @@ func literal(@borrow_mut m Model, @borrow_mut c Code, typ int64, @borrow value N
 	return constant_block(m, c, typ, int64.try_from(key)?)
 }
 
+@private @pure
+func exact(@borrow value Value) bool =>
+	known(value) || (value.size > 8 && value.bounds.lo == value.bounds.hi &&
+		(value.bounds.known || value.bounds.facts.has(Facts.extended)))
+
+@private @pure
+func operand(m Model, @borrow x Value) Result<Number> {
+	if known(x) {
+		return decode(m, x)
+	}
+	if x.bounds.facts.has(Facts.extended) {
+		return wide.lookup(m, x.bounds.lo)
+	}
+	return (wide.format(m.typ(x.typ))?).from_word(x.bounds.lo, x.form == Form.signed_number && int64.wrap(x.bounds.lo) < 0)
+}
+
 @private
 func fold(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, token int64) Result<Value?, Error> {
 	layout := wide.format(m.typ(x.typ))?
-	a := decode(m, x)?
-	b := decode(m, y)?
+	a := operand(m, x)?
+	b := operand(m, y)?
 	specialized := x.specialized || y.specialized
 	if op.comparison() {
 		order := layout.compare(a, b)
@@ -186,8 +204,27 @@ func prove(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op Opera
 	return null
 }
 
+// This reduction is valid after an overflow proof or for wrapping
+// arithmetic. A checked product with unknown bounds still needs a guard.
+@private
+func scaled(@borrow_mut c Code, @borrow x, scale, out Value) bool {
+	if !scale.bounds.known || scale.bounds.lo != scale.bounds.hi || !proofs.nonnegative(scale) {
+		return false
+	}
+	n := scale.bounds.lo
+	if n == 0 {
+		zero(c, out)
+		return true
+	}
+	if (n & (n - 1)) != 0 {
+		return false
+	}
+	limbs.shift(c, x, out, int64.wrap(n.trailing_zeros()), true)
+	return true
+}
+
 func arithmetic(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op Operator, token int64) Result<Value, Error> {
-	if known(x) && known(y) {
+	if exact(x) && exact(y) {
 		if result := fold(m, c, x, y, op, token)? {
 			return result
 		}
@@ -240,7 +277,20 @@ func arithmetic(@borrow_mut m Model, @borrow_mut c Code, @borrow x, y Value, op 
 			} else {
 				invoke(m, c, x, y, out, op, guard)?
 			}
-		case Operator.mul, Operator.div, Operator.mod, Operator.power:
+		case Operator.mul:
+			if !guard {
+				if scaled(c, x, y, out) || scaled(c, y, x, out) {
+					return out
+				}
+				a := proofs.unsigned_word(x)
+				b := proofs.unsigned_word(y)
+				if t.size == 2 * lane_bytes || (a && b) {
+					limbs.product(c, x, y, out, !a, !b)
+					return out
+				}
+			}
+			invoke(m, c, x, y, out, op, guard)?
+		case Operator.div, Operator.mod, Operator.power:
 			invoke(m, c, x, y, out, op, guard)?
 		default:
 			return_err m.tree.error_at(token, "invalid wide integer operator")

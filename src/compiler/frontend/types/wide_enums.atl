@@ -1,0 +1,125 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Keep the same numbering rules and table shape as scalar enums.
+// Offsets, range endpoints and masks refer to interned target bytes.
+from std.codegen.integers import Number, calculate
+from compiler.frontend.syntax.predeclared import Modifier
+from compiler.frontend.syntax.diagnostics import Reason
+from compiler.frontend.syntax.operators import Operator
+from compiler.frontend.syntax.tree import Op
+from compiler.frontend.types.integers import integer_name
+from compiler.frontend.types.model import Model, Info, EnumRange
+from compiler.frontend.types.enums import initializer
+import compiler.frontend.types.wide
+
+func combine(@borrow_mut m Model, typ int64, left, right uint64) Result<uint64> {
+	if left == 0 {
+		return right
+	}
+	layout := wide.format(m.typ(typ))?
+	mask := calculate(layout, wide.lookup(m, left)?, wide.lookup(m, right)?, Operator.bit_or, false)?
+	return wide.intern(m, typ, mask)
+}
+
+@private
+struct Flags {
+	var used Number
+	var empty bool
+
+	// Named combinations only reference bits that were already declared.
+	@no_heap
+	func declare(@borrow bits Number) bool {
+		found := false
+		for i, word in bits.words {
+			if word == 0 {
+				continue
+			}
+			if found || (word & (word - 1)) != 0 || (word & this.used.words[i]) != 0 {
+				return false
+			}
+			found = true
+			this.used.words[i] |= word
+		}
+		if found {
+			return true
+		}
+		if this.empty {
+			return false
+		}
+		this.empty = true
+		return true
+	}
+}
+
+func members(@borrow_mut m Model, id, typ int64) Result<void, Error> {
+	t := m.typ(typ)
+	backing := m.typ(t.elem)
+	layout := wide.format(backing)?
+	maximum := layout.limit(true)?
+	one := layout.from_word(1, false)?
+	var flags Flags
+	var next Number
+	if t.flags {
+		next = one
+	}
+	var full bool
+	t.first_field = m.ranges.len
+	current := m.tree.node(id).left
+	for current != 0 {
+		item := m.tree.node(current)
+		if item.op != Op.enum_member {
+			current = item.next
+			continue
+		}
+		var key uint64
+		if item.left != 0 {
+			key = initializer(m, item.left, typ, backing, t.flags)?
+		} else if full {
+			reason := t.flags ? Reason.flag_range : Reason.enum_range
+			return_err m.tree.issue(item.token, reason, f"implicit value exceeds {integer_name(backing)} maximum"?)
+		} else {
+			key = wide.intern(m, typ, next)?
+		}
+		value := wide.lookup(m, key)?
+		if m.tree.has(item.attrs, Modifier.default_case) {
+			if t.flags || t.default_member != 0 {
+				return_err m.tree.error_at(item.token, "only one @default is allowed on an enum")
+			}
+			t.default_member = current
+			t.custom_default = !value.is_zero()
+		}
+		m.details.set(current, Info{typ: typ, offset: int64.try_from(key)?})?
+		if t.flags {
+			init := m.tree.node(item.left)
+			if (item.left == 0 || (init.op != Op.name && init.op != Op.binary)) && !flags.declare(value) {
+				return_err m.tree.error_at(item.token, "expected one unused bit or a single zero flag")
+			}
+			// Each step consumes one new bit across the entire declaration.
+			for !full && next.compare(value) <= 0 {
+				next = calculate(layout, next, one, Operator.shl, false)?
+				full = next.is_zero()
+			}
+		} else {
+			// Consecutive members, even across a word boundary, share one run.
+			if !full && m.ranges.len > t.first_field && value.compare(next) == 0 {
+				last := checked(m.ranges.len - 1)?
+				(m.ranges.at_mut(last)?).hi = key
+			} else {
+				m.ranges.append(EnumRange{lo: key, hi: key})?
+			}
+			full = value.compare(maximum) == 0
+			if !full {
+				next = calculate(layout, value, one, Operator.add, false)?
+			}
+		}
+		current = item.next
+	}
+	if t.flags {
+		t.mask = wide.intern(m, typ, flags.used)?
+	}
+	t.field_count = unchecked(m.ranges.len - t.first_field)
+	t.needs_value = !t.flags && t.default_member == 0
+	t.custom_default = t.custom_default || t.needs_value
+	m.types.set(typ, t)?
+}

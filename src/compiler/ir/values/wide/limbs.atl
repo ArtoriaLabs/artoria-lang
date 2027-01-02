@@ -7,6 +7,7 @@ from compiler.frontend.analysis.bindings import Value
 from compiler.frontend.syntax.operators import Operator
 from compiler.frontend.types.model import Form
 from compiler.ir.code import Code
+from compiler.ir.frame import Action
 from compiler.ir.steps import Operation, Cond
 from compiler.ir.lanes import Lane
 from compiler.ir.values.comparisons import condition
@@ -15,11 +16,14 @@ from compiler.target.integers import lane_bytes
 
 @pure @inline
 func limb(@borrow input Value, offset int64) Value {
-	if input.immediate {
+	// Literals in the static pool keep their original address for ABI
+	// calls. Scalar operations can still use a known word directly.
+	if input.immediate || (input.literal && input.bounds.known && input.bounds.lo == input.bounds.hi) {
+		bits := input.immediate ? input.bits : int64.wrap(input.bounds.lo)
 		if offset == 0 {
-			return word(input.bits)
+			return word(bits)
 		}
-		return word(input.form == Form.signed_number && input.bits < 0 ? int64(-1) : 0)
+		return word((input.form == Form.signed_number || input.signed_enum) && bits < 0 ? int64(-1) : 0)
 	}
 	return input.part(offset, lane_bytes)
 }
@@ -50,18 +54,26 @@ func sum(@borrow_mut c Code, @borrow x, y, out Value, subtract bool, fail int64)
 	for i in int64(0)..x.size / lane_bytes {
 		offset := i << 3
 		load(c, limb(x, offset), Lane.result)
-		load(c, limb(y, offset), Lane.arg0)
+		right := limb(y, offset)
 		carry := offset != last || (fail != 0 && !signed)
 		cc := carry ? Cond.below : Cond.none
-		c.pair(op, Lane.result, Lane.arg0, lane_bytes, cc)
-		if carry {
-			c.set_if(Cond.below, i == 0 ? Lane.arg1 : Lane.arg2)
+		// A zero upper word only consumes the carry from its neighbor.
+		// There is no second carry to combine for x + 1 or x - 1.
+		single := i != 0 && right.immediate && right.bits == 0
+		if !single {
+			load(c, right, Lane.arg0)
+			c.pair(op, Lane.result, Lane.arg0, lane_bytes, cc)
+			if carry {
+				c.set_if(Cond.below, i == 0 ? Lane.arg1 : Lane.arg2)
+			}
 		}
 		if i != 0 {
 			c.pair(op, Lane.result, Lane.arg1, lane_bytes, cc)
 			if carry {
 				c.set_if(Cond.below, Lane.arg1)
-				c.pair(Operation.bit_or, Lane.arg1, Lane.arg2, 1)
+				if !single {
+					c.pair(Operation.bit_or, Lane.arg1, Lane.arg2, 1)
+				}
 			}
 		}
 		if carry && offset != last {
@@ -89,14 +101,44 @@ func sum(@borrow_mut c Code, @borrow x, y, out Value, subtract bool, fail int64)
 	c.branch(Cond.negative, fail)
 }
 
+// A 64 x 64 product needs exactly two limbs. For a truncated two-limb
+// product only the low halves of the two cross products contribute.
+func product(@borrow_mut c Code, @borrow x, y, dst Value, left_high bool = false, right_high bool = false) {
+	load(c, limb(x, 0), Lane.result)
+	load(c, limb(y, 0), Lane.arg0)
+	c.unary(Operation.wide_product, Lane.arg0, lane_bytes)
+	store(c, dst.part(0, lane_bytes))
+	if left_high {
+		cross(c, x, y)
+	}
+	if right_high {
+		cross(c, y, x)
+	}
+	c.transfer(Action.write, dst.part(lane_bytes, lane_bytes), Lane.arg1)
+	if dst.size > 2 * lane_bytes {
+		extend(c, dst, 2 * lane_bytes, false)
+	}
+}
+
+@private
+func cross(@borrow_mut c Code, @borrow x, y Value) {
+	load(c, limb(x, lane_bytes), Lane.result)
+	load(c, limb(y, 0), Lane.arg0)
+	c.pair(Operation.multiply, Lane.result, Lane.arg0, lane_bytes)
+	c.pair(Operation.add, Lane.arg1, Lane.result, lane_bytes)
+}
+
 func comparison(@borrow_mut c Code, @borrow x, y, out Value, op Operator) {
 	if op == Operator.equal || op == Operator.unequal {
 		for i in int64(0)..x.size / lane_bytes {
 			offset := i << 3
 			dst := i == 0 ? Lane.result : Lane.arg1
 			load(c, limb(x, offset), dst)
-			load(c, limb(y, offset), Lane.arg0)
-			c.pair(Operation.bit_xor, dst, Lane.arg0, lane_bytes)
+			right := limb(y, offset)
+			if !right.immediate || right.bits != 0 {
+				load(c, right, Lane.arg0)
+				c.pair(Operation.bit_xor, dst, Lane.arg0, lane_bytes)
+			}
 			if i != 0 {
 				c.pair(Operation.bit_or, Lane.result, dst, lane_bytes)
 			}
@@ -118,7 +160,7 @@ func comparison(@borrow_mut c Code, @borrow x, y, out Value, op Operator) {
 		load(c, limb(y, offset), Lane.arg0)
 		c.pair(Operation.compare, Lane.result, Lane.arg0, lane_bytes)
 		if offset != 0 {
-			signed := i == 0 && x.form == Form.signed_number
+			signed := i == 0 && (x.form == Form.signed_number || x.signed_enum)
 			c.branch(signed ? Cond.less : Cond.below, less)
 			c.branch(signed ? Cond.greater : Cond.above, greater)
 		} else {
