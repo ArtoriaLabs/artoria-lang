@@ -10,9 +10,10 @@
 from compiler.frontend.syntax.predeclared import Modifier
 from compiler.frontend.syntax.features import Feature, MemberSpan
 from compiler.frontend.syntax.receivers import Receivers
-from compiler.frontend.syntax.references import name_bit
 from compiler.frontend.syntax.tree import Syntax, Node, NodeFlags, Op
 from std.collections.string_table import StringTable
+from std.contracts import ensures
+from std.hash.strings import table
 
 // An import only has a unit ID once requested. The entry unit is zero.
 const dormant int64 = -1
@@ -47,6 +48,7 @@ bitflags Receiver: uint8 {
 struct Reference {
 	var first usize
 	var families, selected, published, statics Receiver
+	var hash uint32
 }
 
 @private
@@ -67,6 +69,43 @@ func family_of(s Syntax, root int64) Receiver {
 	return root == s.float_scope ? Receiver.floating : Receiver.ordinary
 }
 
+@private const buckets usize = 512
+
+@private @pure @inline @ensures(return < buckets)
+func bucket(hash uint32) usize => usize(hash) & (buckets - 1)
+
+// Count one entry per unresolved spelling, even with multiple receivers.
+// A collision can add a full lookup but resolving one spelling cannot
+// hide another. Both indices come from the cached spelling hash.
+// https://github.com/torvalds/linux/blob/87b69755cfd30f028f8f8822a7f1ea88036f7d88/kernel/bpf/bloom_filter.c#L23-L46
+@private
+struct PendingNames {
+	var low, high uint32[buckets]
+	var count usize
+
+	@no_heap
+	func add(hash uint32) Result {
+		@borrow_mut first := this.low[bucket(hash)]
+		checked(first++)?
+		@borrow_mut second := this.high[bucket(hash >> 16)]
+		checked(second++)?
+		checked(this.count++)?
+	}
+
+	@no_heap
+	func remove(hash uint32) Result {
+		@borrow_mut first := this.low[bucket(hash)]
+		checked(first--)?
+		@borrow_mut second := this.high[bucket(hash >> 16)]
+		checked(second--)?
+		checked(this.count--)?
+	}
+
+	@pure @inline
+	func may_contain(hash uint32) bool =>
+		this.low[bucket(hash)] != 0 && this.high[bucket(hash >> 16)] != 0
+}
+
 // Keep only names with SDK dependencies. Adding a new group of definitions
 // revisits earlier uses once, regardless of the number of methods in it.
 // https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/clang/include/clang/Basic/IdentifierTable.h#L703-L713
@@ -75,8 +114,8 @@ struct Demand {
 	@private var uses List<Dependency>
 	@private var receivers Receivers
 	@private var active List<MemberSpan>
-	@private var covered, cursor, methods, unresolved usize
-	@private var candidates uint64
+	@private var covered, cursor, methods usize
+	@private var unresolved PendingNames
 	@private var added Feature
 	var ready List<int64>
 
@@ -138,9 +177,9 @@ struct Demand {
 		if !ref.families.has(owner) {
 			// Replay references only when a new receiver becomes possible.
 			this.cursor = 0
-			this.candidates |= name_bit(name)
 			if ref.selected.has(ref.families) {
-				checked(this.unresolved++)?
+				ref.hash = table(name)
+				this.unresolved.add(ref.hash)?
 			}
 			ref.families |= owner
 		}
@@ -159,7 +198,7 @@ struct Demand {
 	}
 
 	@private
-	func activate(@borrow_mut s Syntax, id usize, member Node) Result<void, Error> {
+	func activate(@borrow_mut s Syntax, id usize, node int64) Result<void, Error> {
 		ref := this.names.value(id)?
 		needed := ref.families.without(ref.selected)
 		if needed == Receiver.none {
@@ -168,6 +207,7 @@ struct Demand {
 		if needed.has_any(ref.statics) {
 			// A primitive name or alias selects a static receiver. An
 			// unresolved generic projection may select either primitive.
+			member := s.node(node)
 			family := this.receivers.family(s, member)?
 			if !family.has(Feature.integers) {
 				needed = needed.without(ref.statics & Receiver.integers)
@@ -213,7 +253,7 @@ struct Demand {
 		}
 		this.names.set(id, ref)?
 		if ref.selected.has(ref.families) {
-			checked(this.unresolved--)?
+			this.unresolved.remove(ref.hash)?
 		}
 	}
 
@@ -233,18 +273,18 @@ struct Demand {
 		this.methods = s.methods.len
 		this.enable(0, MemberSpan{first: this.covered, end: s.members.len})?
 		this.covered = s.members.len
-		for this.unresolved != 0 {
+		for this.unresolved.count != 0 {
 			for this.cursor < this.active.len {
 				span := this.active[this.cursor]
 				this.cursor++
 				for index in span.first..span.end {
-					member := s.node(s.members.at(index)?)
-					name := s.text(member.token)
-					if (this.candidates & name_bit(name)) != 0 {
-						id := this.names.find(name)?
-						if id != 0 {
-							this.activate(s, id, member)?
-						}
+					use := s.members.at(index)?
+					if !this.unresolved.may_contain(use.hash) {
+						continue
+					}
+					id := this.names.find(s.text(s.node(use.node).token))?
+					if id != 0 {
+						this.activate(s, id, use.node)?
 					}
 				}
 			}
