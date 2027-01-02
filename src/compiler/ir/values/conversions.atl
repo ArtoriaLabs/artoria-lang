@@ -2,6 +2,12 @@
 // SPDX-License-Identifier: MIT
 
 from compiler.frontend.syntax.diagnostics import Reason
+from compiler.ir.values.literals import constant_block
+import compiler.ir.values.wide.limbs
+import compiler.ir.values.wide.arithmetic as multiword
+import compiler.frontend.types.wide
+import compiler.frontend.analysis.ranges.wide as proofs
+from std.errors import CommonError
 from compiler.ir.code import Code
 from compiler.ir.steps import Operation, Cond
 from compiler.ir.lanes import Lane
@@ -10,16 +16,19 @@ from compiler.frontend.analysis.bindings import shape, Value
 from compiler.frontend.analysis.constants import integer_constant
 from compiler.frontend.analysis.numeric_diagnostics import conversion_error
 from compiler.frontend.analysis.ranges import Interval, range_of
-from compiler.frontend.analysis.ranges.conversions import implicit_domain
+from compiler.frontend.analysis.ranges.conversions import implicit_domain, converted_range
 from compiler.frontend.types.capabilities import Domain
 from compiler.frontend.types.model import Model, Form
 from compiler.frontend.types.integers import range_error
 
 // No guard, truncation or allocation. At equal widths the machine
 // representation is identical, including for a value still in memory.
-func integer_value(m Model, @borrow_mut c Code, @borrow x Value, typ int64) Result<Value, Error> {
+func integer_value(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, typ int64) Result<Value, Error> {
 	if x.typ == typ {
 		return x
+	}
+	if x.size > 8 || m.typ(typ).wide_integer() {
+		return convert_wide(m, c, x, typ, false, c.flow.step)
 	}
 	if x.immediate {
 		return integer_constant(m, typ, uint64.wrap(x.bits))
@@ -43,13 +52,19 @@ func lossless(m Model, @borrow_mut c Code, @borrow x Value, typ, token int64) Re
 	if bounds.fits(x.form == Form.signed_number, m.typ(typ)) {
 		return bounds
 	}
+	if x.size > 8 || m.typ(typ).wide_integer() {
+		if proofs.fits(bounds, m.typ(x.typ), m.typ(typ)) {
+			return bounds
+		}
+		return null
+	}
 	if c.flow.induction.active.serial != 0 {
 		return c.flow.prove_conversion(m, x, typ, token)
 	}
 	return null
 }
 
-func implicit_integer(m Model, @borrow_mut c Code, @borrow x Value, typ, token int64) Result<Value?, Error> {
+func implicit_integer(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, typ, token int64) Result<Value?, Error> {
 	if x.form.numeric() && implicit_domain(m.typ(x.typ), m.typ(typ)) {
 		if proven := lossless(m, c, x, typ, token)? {
 			source := x
@@ -60,7 +75,7 @@ func implicit_integer(m Model, @borrow_mut c Code, @borrow x Value, typ, token i
 	return null
 }
 
-func convert(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
+func convert(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
 	if x.form == Form.enumeration && m.typ(typ).numeric() {
 		number := shape(m, x, m.typ(x.typ).elem)
 		return convert_number(m, c, number, typ, wrapping, token)
@@ -69,7 +84,7 @@ func convert(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping b
 }
 
 @private
-func convert_number(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
+func convert_number(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
 	target := m.typ(typ)
 	if m.proving && wrapping && target.numeric() && m.typ(x.typ).choices == Domain.integral {
 		return c.temp(m, typ)
@@ -79,6 +94,9 @@ func convert_number(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wra
 	}
 	var bounds Interval
 	if target.numeric() && m.typ(x.typ).numeric() {
+		if x.size > 8 || target.wide_integer() {
+			return convert_wide(m, c, x, typ, wrapping, token)
+		}
 		if !wrapping || target.bounded {
 			if proven := lossless(m, c, x, typ, token)? {
 				bounds = proven
@@ -143,6 +161,10 @@ func convert_number(m Model, @borrow_mut c Code, @borrow x Value, typ int64, wra
 }
 
 func checked_integer(@borrow_mut c Code, @borrow x, dst Value, fail int64) {
+	if x.size > 8 || dst.size > 8 {
+		limbs.convert(c, x, dst, fail)
+		return
+	}
 	load(c, x, Lane.result)
 	if fail != 0 && x.form != dst.form {
 		// Equal-width signedness changes reject the source sign bit.
@@ -158,4 +180,46 @@ func checked_integer(@borrow_mut c Code, @borrow x, dst Value, fail int64) {
 		c.pair(Operation.compare, Lane.result, Lane.arg0, 8)
 		c.branch(Cond.unequal, fail)
 	}
+}
+
+@private
+func convert_wide(@borrow_mut m Model, @borrow_mut c Code, @borrow x Value, typ int64, wrapping bool, token int64) Result<Value, Error> {
+	if x.typ == typ {
+		return x
+	}
+	source := m.typ(x.typ)
+	target := m.typ(typ)
+	if multiword.known(x) {
+		bits := x.immediate ? uint64.wrap(x.bits) : uint64.try_from(checked(-x.bits)?)?
+		switch wide.convert(m, x.typ, typ, bits, wrapping) {
+			case .Success(converted):
+				out := target.wide_integer() ? constant_block(m, c, typ, int64.try_from(converted)?)? : integer_constant(m, typ, converted)
+				out.specialized = x.specialized
+				return out
+			case .Err(error):
+				if !(error is CommonError.Overflow) {
+					return_err Error.Common(error)
+				}
+				return_err m.tree.issue(token, Reason.narrowing, f"integer constant does not fit {target.integer().name()}"?)
+		}
+	}
+	if !wrapping || target.bounded {
+		if lossless(m, c, x, typ, token)? == null {
+			scoped message := conversion_error(source, x.bounds, target)?
+			return_err m.tree.issue(token, Reason.narrowing, message)
+		}
+	}
+	var bounds Interval
+	if !wrapping {
+		bounds = converted_range(x.bounds, source, target)
+	}
+	if x.size == target.size {
+		result := shape(m, x, typ)
+		result.bounds = bounds
+		return result
+	}
+	out := c.temp(m, typ)
+	out.bounds = bounds
+	limbs.convert(c, x, out, 0)
+	return out
 }
