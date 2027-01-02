@@ -1,0 +1,93 @@
+// Artoria (ATL) - Copyright (c) 2026 ArtoriaLabs
+// SPDX-License-Identifier: MIT
+
+// Conversion policy is shared by constant evaluation and the target
+// helpers. See LLVM's compiler-rt for binary scaling and round-to-even.
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/compiler-rt/lib/builtins/int_to_fp_impl.inc#L17-L90
+// https://github.com/llvm/llvm-project/blob/52803c74dad418c4baf1b6e792d1de50c440c5ef/compiler-rt/lib/builtins/fp_fixint_impl.inc#L16-L40
+
+from std.errors import CommonError
+from std.internal.numeric.fixed.value import Format, Number, capacity
+from std.internal.numeric.multiword.words import width
+
+// A binary32 input widens exactly to binary64. Truncate fractions
+// before checking signedness, so even -0.75 fits an unsigned integer.
+@pure
+func truncate(layout Format, bits uint64) Result<Number> {
+	biased := (bits >> 52) & 2047
+	var result Number
+	if biased < 1023 {
+		return result
+	}
+	fraction := bits & 0x000f_ffff_ffff_ffff
+	if biased == 2047 && fraction != 0 {
+		return_err CommonError.InvalidValue
+	}
+	exponent := biased - 1023
+	width_bits := uint64(layout.count) << 6
+	negative := (bits >> 63) != 0
+	if exponent >= width_bits || (negative && !layout.signed) {
+		return_err CommonError.Overflow
+	}
+	// Only the exact negative power of two can use the sign bit.
+	if layout.signed && exponent == width_bits - 1 && (!negative || fraction != 0) {
+		return_err CommonError.Overflow
+	}
+	significand := fraction | (uint64(1) << 52)
+	if exponent <= 52 {
+		result.words[0] = significand >> (52 - exponent)
+	} else {
+		shift := exponent - 52
+		word := usize(shift >> 6)
+		offset := shift & 63
+		if word >= capacity {
+			return_err CommonError.Overflow
+		}
+		result.words[word] = significand << offset
+		next := word + 1
+		if offset != 0 && next < capacity {
+			result.words[next] = significand >> (64 - offset)
+		}
+	}
+	return negative ? layout.negate(result) : result
+}
+
+// Normalize only the top 64 bits. All lower words contribute a single
+// sticky bit. Rounding directly to the requested precision avoids
+// double rounding when the target is binary32.
+@pure
+func float_bits(layout Format, @borrow x Number, single bool) uint64 {
+	magnitude := layout.magnitude(x)
+	n := width(magnitude.words[..])
+	if n == 0 {
+		return 0
+	}
+	top := n - 1
+	high := magnitude.words[top]
+	leading := high.leading_zeros() & 63
+	exponent := (uint64(top) << 6) | (63 - leading)
+	sign := layout.negative(x) ? (single ? uint64(1) << 31 : uint64(1) << 63) : 0
+	if single && exponent > 127 {
+		return sign | 0x7f80_0000
+	}
+	window := high << leading
+	var sticky bool
+	if top > 0 {
+		next := magnitude.words[top - 1]
+		if leading != 0 {
+			window |= next >> (64 - leading)
+		}
+		sticky = (next << leading) != 0 || width(magnitude.words[..top - 1]) != 0
+	}
+	discard := single ? uint64(40) : 11
+	half := uint64(1) << (discard - 1)
+	tail := window & ((half << 1) - 1)
+	significand := window >> discard
+	if tail > half || (tail == half && (sticky || (significand & 1) != 0)) {
+		significand++
+	}
+	// Add the implicit leading bit into the biased exponent. A carry
+	// from rounding then advances the exponent automatically.
+	prefix := single ? (exponent + 126) << 23 : (exponent + 1022) << 52
+	return sign | (prefix + significand)
+}
