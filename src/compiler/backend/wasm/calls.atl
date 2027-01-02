@@ -8,7 +8,7 @@ from compiler.backend.wasm.frame import Frame
 from compiler.backend.wasm.floating import bits
 from compiler.backend.wasm.memory import transfer
 from compiler.ir.lanes import input_bit, float_arg
-from compiler.link.object import Part
+from compiler.backend.wasm.abi import Entry, entry, indirect_type
 from std.codegen.program import Binding, Scalar, Output
 from std.codegen.steps import Step, Args, Operation
 
@@ -57,15 +57,6 @@ struct Imports {
 				checked(this.count++)?
 			}
 		}
-	}
-
-	@readonly
-	func function(u Unit, symbol int64) Result<int64, Error> {
-		item := u.obj.symbols.at(symbol)?
-		if item.part != Part.code {
-			return_err Error.box(f"undefined WebAssembly function {u.name(symbol)?}"?)?
-		}
-		return checked(this.count + item.value)?
 	}
 }
 
@@ -128,8 +119,8 @@ func foreign(@borrow_mut c Code, u Unit, imports Imports, id int64) Result<void,
 		c.get(local)?
 		to_host(c, kind)?
 	}
-	entry := imports.entries.at(id)?
-	entry.op.emit(c, entry.index)?
+	external := imports.entries.at(id)?
+	external.op.emit(c, external.index)?
 	kind := binding.output
 	if kind == Scalar.none {
 		return
@@ -161,26 +152,61 @@ func invoke(@borrow_mut c Code, u Unit, imports Imports, step Step) Result<void,
 		}
 		return
 	}
-	for i in int64(0)..4 {
-		c.get((step.target & input_bit(float_arg(i))) != 0 ? fp0 + i : i)?
+	dispatch := step.op == Operation.dispatch
+	fn := dispatch ? Entry{inputs: 4, results: 2} : entry(u, step.value)?
+	for i in int64(0)..fn.inputs {
+		c.get((step.target & input_bit(float_arg(i))) != 0 ? checked(fp0 + i)? : i)?
 	}
-	if step.op == Operation.dispatch {
+	if dispatch {
 		c.get(step.args == Args.load ? temp : reg(step.src))?
 		c.op(Op.wrap)?
-		c.immediate(Op.indirect, 0)?
+		c.immediate(Op.indirect, indirect_type)?
 		c.body.append(0)?
-	} else {
-		c.immediate(Op.call, imports.function(u, step.value)?)?
+		c.set(1)?
+		c.set(result)?
+		c.get(result)?
+		c.set(fp0)?
+		return
 	}
-	c.set(1)?
-	c.set(result)?
-	c.get(result)?
-	c.set(fp0)?
+	c.immediate(Op.call, checked(imports.count + fn.index)?)?
+	if fn.results == 2 {
+		if fn.output == Output.pair {
+			c.set(1)?
+		} else {
+			c.op(Op.drop)?
+		}
+	}
+	if fn.output != Output.none {
+		c.set(fn.output == Output.floating ? fp0 : result)?
+	} else if fn.results != 0 {
+		c.op(Op.drop)?
+	}
 }
 
-func enter(@borrow_mut c Code, frame Frame, inputs int64) Result {
+// Examine the original parameter writes before store forwarding removes
+// them. Integer inputs already occupy locals 0..3.
+@pure
+func floating_inputs(steps Step[], inputs int64) int64 {
+	var mask int64
+	for @borrow step in steps {
+		if inputs <= 0 {
+			break
+		}
+		if step.op == Operation.location || step.op == Operation.omit {
+			continue
+		}
+		if step.op != Operation.write || step.args != Args.local {
+			break
+		}
+		mask |= input_bit(step.dst)
+		inputs--
+	}
+	return mask
+}
+
+func enter(@borrow_mut c Code, frame Frame, inputs, mask int64) Result {
 	for i in int64(0)..4 {
-		if i < inputs {
+		if (mask & input_bit(float_arg(i))) != 0 {
 			c.get(i)?
 			c.set(fp0 + i)?
 		}
@@ -194,20 +220,20 @@ func enter(@borrow_mut c Code, frame Frame, inputs int64) Result {
 	}
 }
 
-func leave(@borrow_mut c Code, frame Frame, output Output) Result {
+func leave(@borrow_mut c Code, frame Frame, fn Entry) Result {
 	if frame.size != 0 {
 		c.get(sp)?
 		c.offset(frame.size)?
 		c.immediate(Op.global_set, 0)?
 	}
-	if output == Output.none {
+	if fn.output != Output.none {
+		c.get(fn.output == Output.floating ? fp0 : result)?
+	} else if fn.results != 0 {
 		c.constant(0)?
-	} else {
-		c.get(output == Output.floating ? fp0 : result)?
 	}
-	if output == Output.pair {
+	if fn.output == Output.pair {
 		c.get(1)?
-	} else {
+	} else if fn.results == 2 {
 		c.constant(0)?
 	}
 	c.op(Op.ret)?

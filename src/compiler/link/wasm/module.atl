@@ -4,6 +4,7 @@
 from compiler.backend.unit import Unit
 from compiler.backend.wasm.calls import Imports, provider, value_type
 from compiler.backend.wasm.encoding import Op
+import compiler.backend.wasm.abi
 from compiler.backend.wasm.intrinsics import Intrinsic
 from compiler.link.wasm.exports import wrappers
 import compiler.link.wasm.shared
@@ -47,12 +48,47 @@ func signature(@borrow_mut out bytes, u Unit, binding Binding, wide bool) Result
 	}
 }
 
+// Five input counts and three result counts cover the entire internal
+// ABI. Assign compact IDs on first use, with type zero for table calls.
 @private
-func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool) Result {
-	uleb(out, checked(imports.count + u.exports.len + (imports.shared ? int64(3) : int64(2)))?)?
-	// A table call has the same signature as a direct ATL call. Scalar
-	// floating point values cross this boundary as their exact bits.
-	out.extend(b"\x60\x04\x7e\x7e\x7e\x7e\x02\x7e\x7e")?
+struct Types {
+	var indices byte[15]
+	var count byte
+
+	func intern(@borrow_mut out bytes, body abi.Entry) Result<byte> {
+		tag := checked(body.inputs * 3 + body.results)?
+		index := this.indices.at(tag)?
+		if index != 0 {
+			return index - 1
+		}
+		index = this.count
+		checked(this.count++)?
+		this.indices.set(tag, this.count)?
+		out.append(0x60)?
+		uleb(out, body.inputs)?
+		for i in int64(0)..body.inputs {
+			out.append(0x7e)?
+		}
+		uleb(out, body.results)?
+		for i in int64(0)..body.results {
+			out.append(0x7e)?
+		}
+		return index
+	}
+}
+
+@private
+func signatures(@borrow_mut image, functions bytes, u Unit, imports Imports, wide bool) Result<int64, Error> {
+	scoped internal := bytes.new()?
+	var types Types
+	_ = types.intern(internal, abi.Entry{inputs: 4, results: 2})?
+	for @borrow fn in u.program.functions {
+		functions.append(types.intern(internal, abi.entry(u, fn.symbol)?)?)?
+	}
+	scoped out := bytes.new()?
+	first := int64(types.count) + 1
+	uleb(out, checked(first + imports.count + u.exports.len + (imports.shared ? int64(1) : int64(0)))?)?
+	out.extend(internal)?
 	out.extend(b"\x60\x00\x01\x7f")?
 	for i, binding in u.program.bindings {
 		if (imports.entries.at(i)?).op != Intrinsic.host {
@@ -68,7 +104,7 @@ func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool
 	}
 	write(image, out, Section.types)?
 	if imports.count == 0 && !imports.shared {
-		return
+		return first
 	}
 	uleb(out, checked(imports.count + (imports.shared ? int64(2) : int64(0)))?)?
 	for i, binding in u.program.bindings {
@@ -77,13 +113,14 @@ func signatures(@borrow_mut image, out bytes, u Unit, imports Imports, wide bool
 			name(out, provider(u, binding)?)?
 			name(out, u.name(binding.symbol)?)?
 			out.append(0)?
-			uleb(out, checked(entry.index + 2)?)?
+			uleb(out, checked(first + entry.index)?)?
 		}
 	}
 	if imports.shared {
 		shared.shared_imports(out, wide)?
 	}
 	write(image, out, Section.imports)?
+	return first
 }
 
 @private
@@ -128,7 +165,6 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 	pending image := bytes.new()?
 	scoped out := bytes.new()?
 	image.extend(b"\x00asm\x01\x00\x00\x00")?
-	signatures(image, out, u, imports, wide)?
 	count := int64(u.program.functions.len)
 	var exposed int64 = u.exports.len
 	if u.program.main != 0 {
@@ -139,20 +175,20 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 		checked(total++)?
 	}
 	uleb(out, total)?
-	out.resize(checked(out.len + usize(count))?)?
+	first_type := signatures(image, out, u, imports, wide)?
 	if u.program.main != 0 {
-		out.append(1)?
+		uleb(out, checked(first_type - 1)?)?
 	}
 	for i in usize(0)..u.exports.len {
-		uleb(out, checked(imports.count + 2 + i)?)?
+		uleb(out, checked(first_type + imports.count + i)?)?
 	}
 	if imports.shared {
-		uleb(out, checked(imports.count + 2 + u.exports.len)?)?
+		uleb(out, checked(first_type + imports.count + u.exports.len)?)?
 	}
 	write(image, out, Section.functions)?
 
 	out.extend(b"\x01\x70\x00")?
-	uleb(out, checked(count + 1)?)?
+	uleb(out, checked(int64(u.table.len) + 1)?)?
 	write(image, out, Section.tables)?
 	if !imports.shared {
 		out.append(1)?
@@ -189,12 +225,14 @@ func module_image(@borrow_mut u Unit) Result<@owned bytes, Error> {
 		uleb(out, checked(imports.count + total - 1)?)?
 		write(image, out, Section.start)?
 	}
-	out.extend(b"\x01\x00\x41\x01\x0b")?
-	uleb(out, count)?
-	for i in int64(0)..count {
-		uleb(out, checked(imports.count + i)?)?
+	if u.table.len != 0 {
+		out.extend(b"\x01\x00\x41\x01\x0b")?
+		uleb(out, u.table.len)?
+		for index in u.table {
+			uleb(out, checked(imports.count + index)?)?
+		}
+		write(image, out, Section.elements)?
 	}
-	write(image, out, Section.elements)?
 	if imports.shared {
 		out.append(2)?
 		write(image, out, Section.data_count)?
